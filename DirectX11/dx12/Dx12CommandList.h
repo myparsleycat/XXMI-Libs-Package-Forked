@@ -30,6 +30,8 @@ public:
 
 	// Since the last Reset. A list is recorded by one thread at a time.
 	UINT mDraws;
+	uint64_t mRecordedDraws = 0;
+	uint64_t mBundleDraws = 0;
 	UINT mDispatches;
 	// See Dx12FlushFastDraws
 	UINT mFastDraws;

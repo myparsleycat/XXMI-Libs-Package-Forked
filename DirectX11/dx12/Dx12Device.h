@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "Dx12Common.h"
 
 class Dx12Device final : public ID3D12Device14
@@ -14,6 +16,8 @@ public:
 	volatile LONG mRef;
 	// Lives as long as the original, see Dx12WrapDevice
 	bool mTied;
+	// Draws of the game's lists executed on any queue of the device
+	std::atomic<uint64_t> mSubmittedDraws{0};
 
 	Dx12Device(ID3D12Device *orig);
 	// See Dx12KeepGone

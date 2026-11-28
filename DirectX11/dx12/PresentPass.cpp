@@ -9,7 +9,9 @@
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
 #include "Dx12SwapChain.h"
+#include "FrameBoundary.h"
 #include "FrameDump.h"
+#include "PresentTimeline.h"
 #include "ShimContext.h"
 #include "ShimObjects.h"
 
@@ -32,6 +34,17 @@
 // presents. Another only gets its turn when that one is gone.
 static Dx12SwapChain *presenting;
 static bool resolution_known;
+static PresentTimeline timeline;
+static uint64_t last_frame_ticks;
+static uint64_t present_serial;
+static uint64_t pending_present;
+static bool pending_post;
+static bool pending_interrupted;
+static UINT phase_buffer = UINT_MAX;
+// While the boundary pass runs, which has no buffer of the swap chain to use
+static bool boundary_commands;
+static void invalidate_replay();
+static void invalidate_snapshot();
 // Mods that draw to the screen from [Present] count on the viewport the game
 // left behind, which with D3D11 covers the back buffer by then. Here the game
 // leaves nothing behind, so every frame starts out with this.
@@ -50,10 +63,10 @@ ID3D11Resource* Dx12ShimBackBuffer()
 	UINT index;
 
 	// Every swap chain that can present for D3D12 is an IDXGISwapChain3
-	if (!presenting || presenting->mVersion < 3 || presenting->Resizing())
+	if (boundary_commands || !presenting || presenting->mVersion < 3 || presenting->Resizing())
 		return NULL;
 
-	index = presenting->mOrig->GetCurrentBackBufferIndex();
+	index = phase_buffer != UINT_MAX ? phase_buffer : presenting->mOrig->GetCurrentBackBufferIndex();
 	if (index >= ARRAYSIZE(back_buffers))
 		return NULL;
 	ID3D12CommandQueue *queue = presenting->PresentQueue(index);
@@ -150,8 +163,12 @@ void Dx12SwapChainBuffersResized(Dx12SwapChain *swap_chain, HRESULT hr)
 	if (swap_chain != presenting)
 		return;
 	discard_back_buffers(swap_chain, FAILED(hr) && SUCCEEDED(swap_chain->mQueue->mDevice->mOrig->GetDeviceRemovedReason()));
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
 		resolution_known = false;
+		pending_present = 0;
+		invalidate_replay();
+		invalidate_snapshot();
+	}
 }
 
 void Dx12SwapChainBuffersReleased(Dx12SwapChain *swap_chain)
@@ -160,32 +177,43 @@ void Dx12SwapChainBuffersReleased(Dx12SwapChain *swap_chain)
 	if (swap_chain == presenting) {
 		discard_back_buffers(swap_chain, false);
 		resolution_known = false;
+		timeline = {};
+		last_frame_ticks = 0;
+		pending_present = 0;
+		invalidate_replay();
+		invalidate_snapshot();
 		presenting = NULL;
 	}
 	Dx12ShimUnlock();
 }
 
-static ID3D12CommandQueue *current_present_queue(Dx12SwapChain *swap_chain)
+static bool select_present_buffer(Dx12SwapChain *swap_chain)
 {
 	if (swap_chain->mVersion < 3 || swap_chain->Resizing())
-		return nullptr;
-	return swap_chain->PresentQueue(swap_chain->mOrig->GetCurrentBackBufferIndex());
+		return false;
+	const UINT index = swap_chain->mOrig->GetCurrentBackBufferIndex();
+	ID3D12CommandQueue *queue = swap_chain->PresentQueue(index);
+	if (!queue)
+		return false;
+	if (!dx12_shim && !Dx12ShimCreate(swap_chain->mQueue->mDevice, swap_chain->mQueue, swap_chain->mHardwareAdapter))
+		return false;
+	if (swap_chain->mQueue->mDevice->mOrig != dx12_shim->device || !Dx12ShimSetQueue(queue))
+		return false;
+	phase_buffer = index;
+	return true;
 }
 
 static bool begin(Dx12SwapChain *swap_chain)
 {
 	DXGI_SWAP_CHAIN_DESC desc;
 
-	if ((presenting && swap_chain != presenting) || swap_chain->mQueue->mOrig->GetDesc().NodeMask > 1)
+	if ((presenting && swap_chain != presenting) || swap_chain->mQueue->mOrig->GetDesc().NodeMask > 1
+	    || !select_present_buffer(swap_chain))
 		return false;
-	ID3D12CommandQueue *queue = current_present_queue(swap_chain);
-	if (!queue)
-		return false;
-	if (!dx12_shim && !Dx12ShimCreate(swap_chain->mQueue->mDevice, swap_chain->mQueue, swap_chain->mHardwareAdapter))
-		return false;
-
-	if (swap_chain->mQueue->mDevice->mOrig != dx12_shim->device || !Dx12ShimSetQueue(queue))
-		return false;
+	// Frame generation middleware may load nvapi64.dll after the device was
+	// made and the first present
+	if (!presenting || !(present_serial & 255))
+		Dx12HookLatencyMarkers(0);
 	presenting = swap_chain;
 
 	if (!resolution_known && SUCCEEDED(swap_chain->mOrig->GetDesc(&desc))) {
@@ -236,10 +264,10 @@ bool Dx12DrawOverlay()
 static VariableWriteLog frame_writes;
 static PoolUndoLog frame_pools;
 static std::vector<DirectX::XMFLOAT4> params_seen;
+static CommandListFrame pre_frame, post_frame;
 static bool present_seen_valid;
 // Post of this present is still to go to frame_writes
 static bool frame_writes_open;
-static bool present_repeated;
 
 // Whether [Present] and its post for the game's frame left the swap chain's
 // buffers alone. Then running them again for a repeat would only do again to
@@ -247,40 +275,13 @@ static bool present_repeated;
 // presented, and the repeat leaves them out.
 static bool present_left_buffers;
 
-// As many pictures as frame generation adds to one frame of the game, as for
-// Vulkan (vk/VkDrawPath.cpp)
-const UINT PRESENT_REPEATS_MAX = 3;
-// The draws of the game below this share of the last frame's, as of an
-// overlay drawing with the game's device, are no frame of the game
-const LONG64 FRAME_DRAWS_SHARE = 16;
-
-// D3D12 has no submissions of the game to count frames by, as Vulkan has: a
-// present is of a frame if the game closed lists with draws since the one
-// before, and one without, after one that had, is frame generation's.
-static bool dx12_repeat_present()
+static void invalidate_replay()
 {
-	static LONG64 draws_seen, frame_draws;
-	static bool had_frame;
-	static UINT repeats;
-	LONG64 draws = dx12_game_draws, since = draws - draws_seen;
-
-	draws_seen = draws;
-	if (since > 0 && since * FRAME_DRAWS_SHARE > frame_draws) {
-		frame_draws = since;
-		had_frame = true;
-		repeats = 0;
-		return false;
-	}
-	if (had_frame && repeats < PRESENT_REPEATS_MAX) {
-		repeats++;
-		return true;
-	}
-	// Without a frame for longer the game draws far less than before, or
-	// nothing: the next present with draws is a frame
-	had_frame = false;
-	frame_draws = 0;
-	repeats = 0;
-	return false;
+	present_seen_valid = false;
+	frame_writes_open = false;
+	frame_writes.clear();
+	frame_pools.clear();
+	params_seen.clear();
 }
 
 static void upload_params()
@@ -317,12 +318,216 @@ static bool back_buffer_used()
 	return false;
 }
 
+static CommandListFrame command_list_frame()
+{
+	return {G->frame_no, G->gTime, G->gFrameTime};
+}
+
+// What [Present] reads of the game's frame, taken at its boundary: the values
+// of all variables and of the local variables of [Present], the ini params,
+// and the slots of pools and what custom resources refer to as they were
+// before the boundary pass first changed them. Pools and custom resources
+// that only the presentation pass changes are as they are.
+struct BoundarySnapshot {
+	uint64_t number = 0;
+	unsigned generation = 0;
+	std::vector<std::pair<float*, float>> values;
+	std::vector<DirectX::XMFLOAT4> params;
+	PoolUndoLog pools;
+	CustomResourceUndoLog resources;
+	CommandListFrame pre{}, post{};
+	bool presented = false;
+	bool left_buffers = false;
+};
+static BoundarySnapshot snapshot;
+// Moved on with each time the configuration is read, which makes new
+// variables, pools and command lists
+static unsigned config_generation = 1;
+static unsigned presentation_generation;
+static bool present_has_presentation;
+static unsigned locals_generation;
+static std::vector<float*> present_locals;
+// For CommandListFrame::limit_frame, apart from any FRAME_NUMBER
+static unsigned presentation_serial = 0x80000000u;
+
+// The last frame of the game that a source other than the DXGI presents
+// reported, see FrameBoundary.h
+static RenderFrameStamp boundary_stamp;
+static uint64_t marker_ticks;
+static uint64_t marker_id;
+static FrameBoundarySource marker_source;
+static bool marker_seen;
+static bool boundary_deferred;
+static uint64_t last_boundary_ticks;
+// An input event at a boundary, for the timeout of hunting at the next present
+static bool boundary_input_event;
+
+static void invalidate_snapshot()
+{
+	snapshot.number = 0;
+	snapshot.values.clear();
+	snapshot.pools.clear();
+	ReleaseCustomResourceStates(snapshot.resources);
+}
+
+static RenderFrameStamp external_boundary(uint64_t ticks)
+{
+	if (boundary_stamp.number && PresentTimeline::IsRecent(ticks, boundary_stamp.ticks))
+		return boundary_stamp;
+	return {};
+}
+
+static bool presentation_needed()
+{
+	if (presentation_generation != config_generation) {
+		presentation_generation = config_generation;
+		const CommandListCommand *first = nullptr;
+		present_has_presentation = !CommandListIsFrameStateOnly(&G->present_command_list, &first)
+			|| !CommandListIsFrameStateOnly(&G->post_present_command_list, &first);
+		if (first)
+			Dx12LogInfo("[Present] has commands that only run for the pictures presented, the first: %S\n", first->ini_line.c_str());
+		else
+			Dx12LogInfo("[Present] has no commands that only run for the pictures presented\n");
+	}
+	return present_has_presentation;
+}
+
+static bool frame_input_actions(HackerDevice *device)
+{
+	bool new_event;
+
+	Dx12FrameDumpAdvanceCaptureWindow();
+
+	if (G->hunting == HUNTING_MODE_ENABLED)
+		UpdateHuntingBufferSelection(device);
+
+	new_event = DispatchInputEvents(device);
+
+	CurrentTransition.UpdatePresets(device);
+	CurrentTransition.UpdateTransitions(device);
+	return new_event;
+}
+
+static void take_snapshot()
+{
+	if (locals_generation != config_generation) {
+		locals_generation = config_generation;
+		present_locals.clear();
+		CommandListCollectLocalVariables(&G->present_command_list, present_locals);
+		CommandListCollectLocalVariables(&G->post_present_command_list, present_locals);
+	}
+	snapshot.values.clear();
+	snapshot.values.reserve(command_list_globals.size() + present_locals.size());
+	for (auto &variable : command_list_globals)
+		snapshot.values.emplace_back(&variable.second.fval, variable.second.fval);
+	for (float *variable : present_locals)
+		snapshot.values.emplace_back(variable, *variable);
+	snapshot.params = G->iniParams;
+	snapshot.pools.clear();
+	ReleaseCustomResourceStates(snapshot.resources);
+	snapshot.pre = command_list_frame();
+	snapshot.number = boundary_stamp.number;
+	snapshot.generation = config_generation;
+	snapshot.presented = false;
+	snapshot.left_buffers = false;
+}
+
+// The end of a frame of the game, apart from the presents: what [Present]
+// does to variables, ini params, pools and references happens here, once per
+// frame and before the game records the next one. The commands that do more
+// wait for the presentation pass.
+static void boundary_pass(uint64_t ticks)
+{
+	const bool by_submission = VkModsCountsFrames();
+
+	boundary_deferred = false;
+	if (!by_submission && last_boundary_ticks)
+		G->gFrameTime = (ticks - last_boundary_ticks) / 1'000'000.0f;
+	last_boundary_ticks = ticks;
+	G->gTime = (ticks - G->ticks_at_launch) / 1'000'000.0f;
+
+	if (!dx12_shim || !presenting || presenting->Resizing()) {
+		if (!by_submission)
+			G->frame_no++;
+		snapshot.number = 0;
+		return;
+	}
+	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] at the frame boundary");
+
+	boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
+
+	if (G->gConfigInitialized && !dx12_mods_disabled) {
+		take_snapshot();
+		boundary_commands = true;
+		pool_undo_epoch++;
+		pool_undo_log = &snapshot.pools;
+		custom_resource_undo_log = &snapshot.resources;
+		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
+			&snapshot.pre, CommandListPass::BOUNDARY);
+		if (!by_submission)
+			G->frame_no++;
+		snapshot.post = command_list_frame();
+		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
+			&snapshot.post, CommandListPass::BOUNDARY);
+		pool_undo_log = NULL;
+		custom_resource_undo_log = NULL;
+		boundary_commands = false;
+	} else {
+		snapshot.number = 0;
+		if (!by_submission)
+			G->frame_no++;
+	}
+
+	dx12_shim->hacker_context->ResetCallCounters();
+	Dx12DrawPathFrameEnded();
+	Dx12DrawPathEngineRan();
+}
+
+void Dx12FrameBoundary(FrameBoundarySource source, uint64_t id)
+{
+	const uint64_t ticks = GetSystemTicks();
+
+	if (source != FrameBoundarySource::VULKAN_PRESENT) {
+		if (marker_seen && source != marker_source && PresentTimeline::IsRecent(ticks, marker_ticks))
+			return;
+		if (marker_seen && source == marker_source && id == marker_id)
+			return;
+		if (!marker_seen || source != marker_source)
+			Dx12LogInfo("Frame boundaries from Reflex latency markers of the %s device\n",
+				source == FrameBoundarySource::D3D_LATENCY_MARKER ? "D3D" : "Vulkan");
+		marker_seen = true;
+		marker_source = source;
+		marker_id = id;
+		marker_ticks = ticks;
+	} else if (marker_seen && PresentTimeline::IsRecent(ticks, marker_ticks)) {
+		return;
+	}
+
+	boundary_stamp = {boundary_stamp.number + 1, ticks};
+	// Our present ran [Present] for the frame before, and its post is
+	// still to run in Dx12PresentEnd. A present of the presentation pass
+	// has nothing left to run there, and the game may be recording its next
+	// frame while that present waits in DXGI.
+	if (pending_present && pending_post) {
+		boundary_deferred = true;
+		return;
+	}
+	boundary_pass(ticks);
+}
+
+static void run_deferred_boundary()
+{
+	if (boundary_deferred && !pending_present)
+		boundary_pass(GetSystemTicks());
+}
+
 static void run_present_list_for_frame()
 {
 	frame_writes.clear();
 	frame_pools.clear();
 	pool_undo_epoch++;
 	params_seen = G->iniParams;
+	pre_frame = command_list_frame();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false);
@@ -373,12 +578,17 @@ static void repeat_present_list()
 	params_kept = G->iniParams;
 	set_params(params_seen);
 
+	if (!++presentation_serial)
+		presentation_serial = 0x80000000u;
+	CommandListFrame pre = pre_frame, post = post_frame;
+	pre.limit_frame = post.limit_frame = presentation_serial;
+
 	// Post right away too: the draws of the game must not see the
 	// variables of the repeat, and the lock is let go of for the present.
 	// What it sets free of resources, such as references, is kept.
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false);
+	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, &pre);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true);
+	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post);
 
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
@@ -389,50 +599,136 @@ static void repeat_present_list()
 	set_params(params_kept);
 }
 
+// [Present] for a picture presented apart from the boundary of the game's
+// frame: run as it would have at the boundary, with the variables, ini params
+// and pool slots of the snapshot, and undone after. What the commands that
+// only this pass runs write to variables at the first picture of a frame is
+// kept, so that it has its effect once per frame.
+static void presentation_pass()
+{
+	static VariableWriteLog writes;
+	static PoolUndoLog pools;
+	static CustomResourceUndoLog resources, resources_kept;
+	static std::vector<float*> keep;
+	static std::vector<CustomResource*> keep_resources;
+	static std::vector<std::pair<float*, float>> kept;
+	static std::vector<DirectX::XMFLOAT4> params_kept;
+
+	if (dx12_mods_disabled || !snapshot.number || snapshot.generation != config_generation
+	    || snapshot.params.size() != G->iniParams.size() || !presentation_needed())
+		return;
+	if (snapshot.presented && snapshot.left_buffers) {
+		skip_present_list();
+		return;
+	}
+	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] for the picture presented");
+
+	const bool first = !snapshot.presented;
+	if (!first)
+		InterlockedIncrement64(&dx12_stats.present_reruns);
+
+	writes.clear();
+	pools.clear();
+	keep.clear();
+	keep_resources.clear();
+	kept.clear();
+	pool_undo_epoch++;
+	variable_write_log = &writes;
+	pool_undo_log = &pools;
+	custom_resource_undo_log = &resources;
+
+	for (auto &value : snapshot.values) {
+		if (*value.first != value.second) {
+			LogVariableWrite(value.first);
+			*value.first = value.second;
+		}
+	}
+	for (auto &pool : snapshot.pools) {
+		pool.first->SaveStateForUndo();
+		pool.first->RestoreState(pool.second);
+	}
+	for (auto &resource : snapshot.resources) {
+		SaveCustomResourceForUndo(resource.custom_resource);
+		RestoreCustomResource(resource);
+	}
+	params_kept = G->iniParams;
+	set_params(snapshot.params);
+
+	if (!++presentation_serial)
+		presentation_serial = 0x80000000u;
+	CommandListFrame pre = snapshot.pre, post = snapshot.post;
+	pre.limit_frame = post.limit_frame = presentation_serial;
+	variable_keep_log = first ? &keep : NULL;
+	custom_resource_keep_log = first ? &keep_resources : NULL;
+	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
+		&pre, CommandListPass::PRESENTATION);
+	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
+	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
+		&post, CommandListPass::PRESENTATION);
+	variable_keep_log = NULL;
+	custom_resource_keep_log = NULL;
+	variable_write_log = NULL;
+	pool_undo_log = NULL;
+	custom_resource_undo_log = NULL;
+	const bool left_buffers = !back_buffer_used();
+
+	for (float *variable : keep)
+		kept.emplace_back(variable, *variable);
+	for (CustomResource *resource : keep_resources)
+		resources_kept.push_back(SaveCustomResourceState(resource));
+	for (auto write = writes.rbegin(); write != writes.rend(); ++write)
+		*write->first = write->second;
+	for (auto pool = pools.rbegin(); pool != pools.rend(); ++pool)
+		pool->first->RestoreState(pool->second);
+	for (auto resource = resources.rbegin(); resource != resources.rend(); ++resource)
+		RestoreCustomResource(*resource);
+	ReleaseCustomResourceStates(resources);
+	set_params(params_kept);
+	for (auto &variable : kept)
+		*variable.first = variable.second;
+	for (auto &resource : resources_kept)
+		RestoreCustomResource(resource);
+	ReleaseCustomResourceStates(resources_kept);
+
+	if (first) {
+		snapshot.presented = true;
+		snapshot.left_buffers = left_buffers;
+	}
+	Dx12DrawPathEngineRan();
+}
+
+static void config_changed()
+{
+	config_generation++;
+	invalidate_replay();
+	invalidate_snapshot();
+}
+
 // HackerSwapChain::RunFrameActions without what needs a D3D11 swap chain:
-// frame analysis
-static void frame_actions()
+// frame analysis. With external set, the boundary pass ran [Present] and the
+// input of the game's frame.
+static void frame_actions(bool frames_by_submission, bool external, uint64_t ticks)
 {
 	HackerDevice *device = dx12_shim->hacker_device;
-	uint64_t ticks = GetSystemTicks();
-	bool frames_by_submission = VkModsCountFrames();
-	bool repeat = VkModsRepeatPresent();
 	bool new_event;
 
-	if (!frames_by_submission)
-		repeat = dx12_repeat_present();
-
-	if (!frames_by_submission)
-		G->gFrameTime = (ticks - G->gSystemTickCount) / 1'000'000.0f;
-	G->gTime = (ticks - G->ticks_at_launch) / 1'000'000.0f;
-	G->gSystemTickCount = ticks;
-	G->gFPSCounter.Update(ticks);
-	ReleaseIdleReadBuffers();
-
-	present_repeated = repeat && present_seen_valid && params_seen.size() == G->iniParams.size() && !dx12_mods_disabled;
-	frame_writes_open = false;
-	if (present_repeated && present_left_buffers)
-		skip_present_list();
-	else if (present_repeated)
-		repeat_present_list();
-	else if (!dx12_mods_disabled)
-		run_present_list_for_frame();
-	else
-		present_seen_valid = false;
-
-	Dx12FrameDumpAdvanceCaptureWindow();
-
-	if (G->hunting == HUNTING_MODE_ENABLED)
-		UpdateHuntingBufferSelection(device);
-
-	new_event = DispatchInputEvents(device);
-
-	CurrentTransition.UpdatePresets(device);
-	CurrentTransition.UpdateTransitions(device);
+	if (external) {
+		invalidate_replay();
+		new_event = boundary_input_event;
+		boundary_input_event = false;
+	} else {
+		if (!frames_by_submission && last_frame_ticks)
+			G->gFrameTime = (ticks - last_frame_ticks) / 1'000'000.0f;
+		if (!dx12_mods_disabled)
+			run_present_list_for_frame();
+		else
+			invalidate_replay();
+		new_event = frame_input_actions(device);
+	}
+	last_frame_ticks = ticks;
 
 	if (G->gReloadConfigPending) {
-		present_seen_valid = false;
-		frame_writes_open = false;
+		config_changed();
 		ReloadConfig(device);
 		Dx12DrawPathConfigReloaded();
 		VkModsConfigReloaded();
@@ -444,8 +740,7 @@ static void frame_actions()
 			SavePersistentSettingsInBackground();
 	} else if (G->gTime > G->gConfigInitializationDelay) {
 		G->gConfigInitialized = true;
-		present_seen_valid = false;
-		frame_writes_open = false;
+		config_changed();
 		ReloadConfig(device);
 		Dx12DrawPathConfigReloaded();
 		VkModsConfigReloaded();
@@ -455,18 +750,11 @@ static void frame_actions()
 	if (G->gConfigInitialized)
 		dx12_config_loaded = true;
 
-	Profiling::Spike::sample_mod_state();
-
-	if (desktop_channel_enabled)
-		DesktopChannelFrame(NULL, NULL, vk_mods_active ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
-
-	if (!G->suppress_overlay)
-		Dx12DrawOverlay();
-	G->suppress_overlay = false;
-
-	if (!frames_by_submission)
-		G->frame_no++;
-	dx12_shim->hacker_context->ResetCallCounters();
+	if (!external) {
+		if (!frames_by_submission)
+			G->frame_no++;
+		dx12_shim->hacker_context->ResetCallCounters();
+	}
 
 	if (G->hunting != HUNTING_MODE_ENABLED)
 		return;
@@ -480,36 +768,87 @@ static void frame_actions()
 	}
 }
 
-bool Dx12PresentBegin(Dx12SwapChain *swap_chain)
+uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 {
 	Dx12ShimLock();
+	if (pending_present && swap_chain == presenting) {
+		pending_interrupted = true;
+		invalidate_replay();
+		Dx12ShimUnlock();
+		return 0;
+	}
 	bool active = begin(swap_chain);
 	if (active) {
+		run_deferred_boundary();
+		pending_present = ++present_serial;
+		pending_interrupted = false;
+		const uint64_t ticks = GetSystemTicks();
+		const bool by_submission = VkModsFramesBySubmission(ticks);
+		const RenderFrameStamp boundary = external_boundary(ticks);
+		const bool external = boundary.number != 0;
+		const uint64_t draws = swap_chain->mQueue->mDevice->mSubmittedDraws.load(std::memory_order_relaxed);
+		const PresentFrame frame = timeline.Classify(ticks, draws, boundary);
+		const bool new_frame = frame != PresentFrame::Repeat;
+		// The presentation pass runs post together with [Present]
+		pending_post = new_frame && !external;
+		G->gTime = (ticks - G->ticks_at_launch) / 1'000'000.0f;
+		G->gSystemTickCount = ticks;
+		G->gFPSCounter.Update(ticks);
+		ReleaseIdleReadBuffers();
+
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);
-		Dx12ShimMakeComputePipelinesAhead();
-		frame_actions();
+		if (new_frame) {
+			Dx12ShimMakeComputePipelinesAhead();
+			frame_actions(by_submission, external, ticks);
+		}
+		if (external) {
+			presentation_pass();
+		} else if (!new_frame && !dx12_mods_disabled && present_seen_valid && params_seen.size() == G->iniParams.size()) {
+			if (present_left_buffers)
+				skip_present_list();
+			else
+				repeat_present_list();
+		}
+
+		Profiling::Spike::sample_mod_state();
+		if (desktop_channel_enabled)
+			DesktopChannelFrame(NULL, NULL, vk_mods_active ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
+		if (!G->suppress_overlay)
+			Dx12DrawOverlay();
+		G->suppress_overlay = false;
+
 		Dx12ShimFramePresented();
-		Dx12DrawPathFramePresented();
+		if (new_frame && !external)
+			Dx12DrawPathFrameEnded();
 		submit();
-		Dx12FrameDumpFramePresented();
+		if (new_frame)
+			Dx12FrameDumpFramePresented();
+		phase_buffer = UINT_MAX;
 	}
+	const uint64_t serial = active ? pending_present : 0;
 	Dx12ShimUnlock();
-	return active;
+	return serial;
 }
 
-void Dx12PresentEnd(Dx12SwapChain *swap_chain)
+void Dx12PresentEnd(Dx12SwapChain *swap_chain, uint64_t serial, HRESULT result)
 {
 	Dx12ShimLock();
-	if (dx12_shim && swap_chain == presenting && !dx12_mods_disabled) {
-		ID3D12CommandQueue *queue = current_present_queue(swap_chain);
-		bool queue_ready = queue && Dx12ShimSetQueue(queue);
+	if (!serial || serial != pending_present || swap_chain != presenting) {
+		run_deferred_boundary();
+		Dx12ShimUnlock();
+		return;
+	}
+	pending_present = 0;
+	if (FAILED(result) || pending_interrupted) {
+		invalidate_replay();
+	} else if (pending_post && !dx12_mods_disabled) {
 		G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
-		if (!queue_ready) {
+		if (!select_present_buffer(swap_chain)) {
 			// Post commands can use the next back buffer and need its present queue.
-			present_seen_valid = false;
-		} else if (!present_repeated) {
-			// A repeat of [Present] ran its post already
+			invalidate_replay();
+		} else {
+			post_frame = command_list_frame();
 			variable_write_log = frame_writes_open ? &frame_writes : NULL;
 			pool_undo_log = frame_writes_open ? &frame_pools : NULL;
 			RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true);
@@ -521,6 +860,8 @@ void Dx12PresentEnd(Dx12SwapChain *swap_chain)
 		frame_writes_open = false;
 		Dx12DrawPathEngineRan();
 		submit();
+		phase_buffer = UINT_MAX;
 	}
+	run_deferred_boundary();
 	Dx12ShimUnlock();
 }

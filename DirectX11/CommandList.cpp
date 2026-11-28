@@ -45,9 +45,75 @@ std::unordered_map<std::wstring, CommandListVariable*> persistent_variable_path_
 std::map<std::wstring, float> unknown_variables;
 std::vector<CommandList*> registered_command_lists;
 VariableWriteLog *variable_write_log;
+std::vector<float*> *variable_keep_log;
+unsigned presentation_owned_depth;
 PoolUndoLog *pool_undo_log;
 unsigned pool_undo_epoch = 1;
+CustomResourceUndoLog *custom_resource_undo_log;
+std::vector<CustomResource*> *custom_resource_keep_log;
+
+CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource)
+{
+	CustomResourceSavedState state = { custom_resource, custom_resource->resource, custom_resource->view,
+		custom_resource->device, custom_resource->stride, custom_resource->offset, custom_resource->buf_size,
+		custom_resource->format, custom_resource->is_null };
+	if (state.resource)
+		state.resource->AddRef();
+	if (state.view)
+		state.view->AddRef();
+	return state;
+}
+
+void SaveCustomResourceForUndo(CustomResource *custom_resource)
+{
+	if (!custom_resource_undo_log || custom_resource->saved_in_undo_epoch == pool_undo_epoch)
+		return;
+	custom_resource->saved_in_undo_epoch = pool_undo_epoch;
+	custom_resource_undo_log->push_back(SaveCustomResourceState(custom_resource));
+}
+
+void RestoreCustomResource(const CustomResourceSavedState &state)
+{
+	CustomResource *custom_resource = state.custom_resource;
+
+	if (custom_resource->view != state.view) {
+		if (custom_resource->view)
+			custom_resource->view->Release();
+		custom_resource->view = state.view;
+		if (custom_resource->view)
+			custom_resource->view->AddRef();
+	}
+	if (custom_resource->resource != state.resource) {
+		if (custom_resource->resource)
+			custom_resource->resource->Release();
+		custom_resource->resource = state.resource;
+		if (custom_resource->resource)
+			custom_resource->resource->AddRef();
+	}
+	custom_resource->device = state.device;
+	custom_resource->stride = state.stride;
+	custom_resource->offset = state.offset;
+	custom_resource->buf_size = state.buf_size;
+	custom_resource->format = state.format;
+	custom_resource->is_null = state.is_null;
+}
+
+void ReleaseCustomResourceStates(CustomResourceUndoLog &log)
+{
+	for (CustomResourceSavedState &state : log) {
+		if (state.resource)
+			state.resource->Release();
+		if (state.view)
+			state.view->Release();
+	}
+	log.clear();
+}
 std::unordered_set<CommandList*> command_lists_profiling;
+
+static unsigned limit_frame(const CommandListState *state)
+{
+	return state->frame && state->frame->limit_frame ? state->frame->limit_frame : G->frame_no;
+}
 std::unordered_set<CommandListCommand*> command_lists_cmd_profiling;
 std::vector<std::shared_ptr<CommandList>> dynamically_allocated_command_lists;
 
@@ -189,6 +255,13 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 	profile_command_list_start(command_list, state, &profiling_state);
 
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
+		bool presentation_owned = false;
+		if (state->pass != CommandListPass::NORMAL && !(*i)->frame_state) {
+			if (state->pass == CommandListPass::BOUNDARY)
+				continue;
+			presentation_owned = true;
+			presentation_owned_depth++;
+		}
 		profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(Profiling::Spike::threshold && dx12_shim, (*i)->ini_line.c_str());
 		if ((*i)->leaves_bindings_alone) {
@@ -218,6 +291,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			state->mHackerContext->ForgetGameBindings();
 		}
 		profile_command_list_cmd_end(i->get(), state, &profiling_state);
+		if (presentation_owned)
+			presentation_owned_depth--;
 	}
 
 	profile_command_list_end(command_list, state, &profiling_state);
@@ -494,7 +569,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		DrawCallInfo *call_info,
 		ID3D11Resource **resource,
 		ID3D11View *view,
-		bool post)
+		bool post, const CommandListFrame *frame = nullptr,
+		CommandListPass pass = CommandListPass::NORMAL)
 {
 	// Empty command lists are common (the built-in Clear* lists and shader
 	// overrides that only use the old style filters are empty unless the
@@ -515,6 +591,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.resource = resource;
 	state.view = view;
 	state.post = post;
+	state.frame = frame;
+	state.pass = pass;
 
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
@@ -527,14 +605,14 @@ void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
 		DrawCallInfo *call_info,
-		bool post)
+		bool post, const CommandListFrame *frame, CommandListPass pass)
 {
 	ID3D11Resource **resource = NULL;
 	if (call_info)
 		resource = (ID3D11Resource**)call_info->indirect_buffer;
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
-		call_info, resource, NULL, post);
+		call_info, resource, NULL, post, frame, pass);
 }
 
 void RunResourceCommandList(HackerDevice *mHackerDevice,
@@ -569,6 +647,8 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 	if (res)
 		res->Release();
 }
+
+static void note_frame_state_commands(CommandList *list);
 
 void optimise_command_lists(HackerDevice *device)
 {
@@ -643,6 +723,7 @@ void optimise_command_lists(HackerDevice *device)
 		merge_check_texture_override_batches(command_list);
 		merge_constant_assignment_batches(command_list);
 		note_bound_slots(command_list);
+		note_frame_state_commands(command_list);
 	}
 
 	Profiling::update_cto_warning(!ignore_cto_post);
@@ -3526,8 +3607,9 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 	if (custom_shader->max_executions_per_frame) {
-		if (custom_shader->frame_no != G->frame_no) {
-			custom_shader->frame_no = G->frame_no;
+		const unsigned frame_no = limit_frame(state);
+		if (custom_shader->frame_no != frame_no) {
+			custom_shader->frame_no = frame_no;
 			custom_shader->executions_this_frame = 1;
 		} else if (custom_shader->executions_this_frame++ >= custom_shader->max_executions_per_frame) {
 			COMMAND_LIST_LOG(state, "  max_executions_per_frame exceeded\n");
@@ -4606,13 +4688,13 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::RES_HEIGHT:
 			return (float)G->mResolutionInfo.height;
 		case ParamOverrideType::TIME:
-			return G->gTime;
+			return state && state->frame ? state->frame->time : G->gTime;
 		case ParamOverrideType::FRAME_TIME:
-			return G->gFrameTime;
+			return state && state->frame ? state->frame->frame_time : G->gFrameTime;
 		case ParamOverrideType::FPS:
 			return G->gFPSCounter.GetFPS();
 		case ParamOverrideType::FRAME_NUMBER:
-			return (float)G->frame_no;
+			return (float)(state && state->frame ? state->frame->number : G->frame_no);
 		case ParamOverrideType::HUNTING:
 			return (float)G->hunting;
 		case ParamOverrideType::FRAME_ANALYSIS:
@@ -12760,6 +12842,11 @@ void ResourceCopyTarget::SetResource(
 	{
 		CustomResource* custom_resource = GetCustomResource(state, true);
 
+		if (custom_resource_undo_log) {
+			SaveCustomResourceForUndo(custom_resource);
+			if (custom_resource_keep_log && presentation_owned_depth)
+				custom_resource_keep_log->push_back(custom_resource);
+		}
 		custom_resource->stride = stride;
 		custom_resource->offset = offset;
 		custom_resource->format = format;
@@ -15299,8 +15386,9 @@ void ResourceCopyOperation::CopyResourceToResource(
 		pp_cached_view = &dst_custom_resource->view;
 
 		if (dst_custom_resource->max_copies_per_frame) {
-			if (dst_custom_resource->frame_no != G->frame_no) {
-				dst_custom_resource->frame_no = G->frame_no;
+			const unsigned frame_no = limit_frame(state);
+			if (dst_custom_resource->frame_no != frame_no) {
+				dst_custom_resource->frame_no = frame_no;
 				dst_custom_resource->copies_this_frame = 1;
 			} else if (dst_custom_resource->copies_this_frame++ >= dst_custom_resource->max_copies_per_frame) {
 				COMMAND_LIST_LOG(state, "  max_copies_per_frame exceeded\n");
@@ -15923,6 +16011,175 @@ static bool expression_reads_pipeline(CommandListEvaluatable *node)
 		return (op->lhs && expression_reads_pipeline(op->lhs.get()))
 			|| (op->rhs && expression_reads_pipeline(op->rhs.get()));
 	return false;
+}
+
+static bool is_frame_state_expression(const CommandListEvaluatable *node);
+
+// Reading what is in a resource waits for the GPU or depends on the draws of
+// the game, which a boundary pass must not
+static bool reads_resource_contents(ResourceCopyTargetEvaluationMode mode)
+{
+	using Mode = ResourceCopyTargetEvaluationMode;
+	const unsigned contents = (unsigned)Mode::RESOURCE_UINT | (unsigned)Mode::RESOURCE_FLOAT
+		| (unsigned)Mode::RESOURCE_REGION | (unsigned)Mode::RESOURCE_REGION_HASH
+		| (unsigned)Mode::RESOURCE_SPATIAL_HASH | (unsigned)Mode::RESOURCE_HAMMING_DISTANCE;
+	return ((unsigned)mode & contents) != 0;
+}
+
+static bool is_frame_state_target(const ResourceCopyTarget &target)
+{
+	using Target = ResourceCopyTargetType;
+	if (target.type != Target::EMPTY && target.type != Target::CUSTOM_RESOURCE
+	    && target.type != Target::POOL && target.type != Target::VARIABLE)
+		return false;
+	if (reads_resource_contents(target.evaluation_mode))
+		return false;
+	for (const MemberArg &arg : target.member_args) {
+		if (arg.resource || arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
+			return false;
+	}
+	return (!target.pool_dynamic_index_expression || is_frame_state_expression(target.pool_dynamic_index_expression->evaluatable.get()))
+		&& !target.slot_expression && !target.range_start && !target.range_end && !target.slot_filter;
+}
+
+static bool is_frame_state_expression(const CommandListEvaluatable *node)
+{
+	if (!node)
+		return true;
+	if (auto op = dynamic_cast<const CommandListOperator *>(node))
+		return is_frame_state_expression(op->lhs.get()) && is_frame_state_expression(op->rhs.get());
+	auto operand = dynamic_cast<const CommandListOperand *>(node);
+	if (!operand)
+		return false;
+	switch (operand->type) {
+	case ParamOverrideType::RT_WIDTH:
+	case ParamOverrideType::RT_HEIGHT:
+	case ParamOverrideType::SCISSOR_LEFT:
+	case ParamOverrideType::SCISSOR_TOP:
+	case ParamOverrideType::SCISSOR_RIGHT:
+	case ParamOverrideType::SCISSOR_BOTTOM:
+	case ParamOverrideType::SHADER:
+	case ParamOverrideType::RESOURCE_FILTER:
+		return false;
+	case ParamOverrideType::TEXTURE:
+		return is_frame_state_target(operand->texture_filter_target);
+	default:
+		return true;
+	}
+}
+
+// Judges the command itself only: commands are shared between the pre and
+// post lists of a section, and those it calls into are judged on their own
+static bool command_is_frame_state(CommandListCommand *command)
+{
+	if (auto branch = dynamic_cast<IfCommand *>(command))
+		return is_frame_state_expression(branch->expression.evaluatable.get());
+	if (dynamic_cast<RunExplicitCommandList *>(command) || dynamic_cast<RunLinkedCommandList *>(command)
+	    || dynamic_cast<ConstantAssignmentBatch *>(command) || dynamic_cast<PresetCommand *>(command)
+	    || dynamic_cast<AbortCommand *>(command))
+		return true;
+	if (auto assignment = dynamic_cast<AssignmentCommand *>(command)) {
+		auto pool = dynamic_cast<PoolVariableOperation *>(assignment);
+		return is_frame_state_expression(assignment->expression.evaluatable.get()) && (!pool || is_frame_state_target(pool->dst));
+	}
+	if (auto pool = dynamic_cast<PoolCopyOperation *>(command))
+		return pool->src.type == ResourceCopyTargetType::EMPTY && is_frame_state_target(pool->dst);
+	if (typeid(*command) == typeid(ResourceCopyOperation)) {
+		auto copy = static_cast<ResourceCopyOperation *>(command);
+		// Null is assigned whatever the options say, see ResourceCopyOperation::run
+		if (copy->src.type == ResourceCopyTargetType::EMPTY)
+			return is_frame_state_target(copy->dst);
+		return is_frame_state_target(copy->src) && is_frame_state_target(copy->dst)
+			&& !(copy->options & ResourceCopyOptions::COPY_MASK) && !(copy->options & ResourceCopyOptions::SET_VIEWPORT);
+	}
+	return false;
+}
+
+static void note_frame_state_commands(CommandList *list)
+{
+	for (const auto &command : list->commands)
+		command->frame_state = command_is_frame_state(command.get());
+}
+
+static bool is_frame_state_list(CommandList *list, unsigned depth, std::unordered_map<CommandList*, bool> &checked,
+		const CommandListCommand **first_other)
+{
+	if (!list)
+		return true;
+	if (depth > MAX_COMMAND_LIST_RECURSION)
+		return false;
+	list = list->ResolveCommandList();
+	if (list->runtime_populated)
+		return false;
+	auto [entry, inserted] = checked.try_emplace(list, false);
+	if (!inserted)
+		return entry->second;
+
+	for (const auto &command : list->commands) {
+		if (!command->frame_state) {
+			if (first_other && !*first_other)
+				*first_other = command.get();
+			return false;
+		}
+		if (auto branch = dynamic_cast<IfCommand *>(command.get())) {
+			if (!is_frame_state_list((list->post ? branch->true_commands_post : branch->true_commands_pre).get(), depth + 1, checked, first_other)
+			    || !is_frame_state_list((list->post ? branch->false_commands_post : branch->false_commands_pre).get(), depth + 1, checked, first_other))
+				return false;
+		} else if (auto run = dynamic_cast<RunExplicitCommandList *>(command.get())) {
+			auto section = run->command_list_section;
+			if (!section || !is_frame_state_list(&section->command_list, depth + 1, checked, first_other)
+			    || !is_frame_state_list(&section->post_command_list, depth + 1, checked, first_other))
+				return false;
+		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
+			if (!is_frame_state_list(linked->link, depth + 1, checked, first_other))
+				return false;
+		}
+	}
+	checked[list] = true;
+	return true;
+}
+
+bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **first_other)
+{
+	std::unordered_map<CommandList*, bool> checked;
+	return is_frame_state_list(list, 0, checked, first_other);
+}
+
+static void collect_local_variables(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, std::vector<float*> &locals)
+{
+	if (!list || depth > MAX_COMMAND_LIST_RECURSION)
+		return;
+	list = list->ResolveCommandList();
+	if (!seen.insert(list).second)
+		return;
+	for (CommandListVariable &variable : list->static_vars)
+		locals.push_back(&variable.fval);
+	for (const auto &command : list->commands) {
+		if (auto branch = dynamic_cast<IfCommand *>(command.get())) {
+			collect_local_variables(branch->true_commands_pre.get(), depth + 1, seen, locals);
+			collect_local_variables(branch->true_commands_post.get(), depth + 1, seen, locals);
+			collect_local_variables(branch->false_commands_pre.get(), depth + 1, seen, locals);
+			collect_local_variables(branch->false_commands_post.get(), depth + 1, seen, locals);
+		} else if (auto run = dynamic_cast<RunExplicitCommandList *>(command.get())) {
+			if (run->command_list_section) {
+				collect_local_variables(&run->command_list_section->command_list, depth + 1, seen, locals);
+				collect_local_variables(&run->command_list_section->post_command_list, depth + 1, seen, locals);
+			}
+		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
+			collect_local_variables(linked->link, depth + 1, seen, locals);
+		} else if (auto shader = dynamic_cast<RunCustomShaderCommand *>(command.get())) {
+			if (shader->custom_shader) {
+				collect_local_variables(&shader->custom_shader->command_list, depth + 1, seen, locals);
+				collect_local_variables(&shader->custom_shader->post_command_list, depth + 1, seen, locals);
+			}
+		}
+	}
+}
+
+void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals)
+{
+	std::unordered_set<CommandList*> seen;
+	collect_local_variables(list, 0, seen, locals);
 }
 
 // An if/elif/else chain is registered in both of its section's lists,

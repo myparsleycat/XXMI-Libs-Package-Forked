@@ -4,7 +4,10 @@
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
-#   fg     the fg_*.ini with frame generation (--generated 1): the triangle of
+#   fg     the fg_*.ini with 1 and 5 generated presents, also on an overlay thread
+#          and with a frame drawn by 6 submissions, and both with an overlay
+#          of 3 draws, more than one submission of the frame has, also with
+#          only the last submission signalling a semaphore: the triangle of
 #          the mod has to be there at the end, which a corner pixel unlike
 #          that of a run without the DLL tells
 #   upload test_plain with the indices copied from a staging buffer into
@@ -77,20 +80,23 @@ run_tests() {
 }
 
 run_fg() {
-	local ini name background got out status
+	local ini name variant background got out status
 	background=$(harness --pool --generated 1 --nodll 2>&1) && background=$(echo "$background" | sed -n 's/^corner: //p') || background=
 	[ -n "$background" ] || { echo "fg: FAILED, no picture without the DLL"; ok=0; return; }
 	for ini in ../case/tests/fg_*.ini; do
 		name=$(basename "$ini" .ini)
 		cp "$ini" Mods/test.ini
-		out=$(harness --pool --generated 1 2>&1); status=$?
-		got=$(echo "$out" | sed -n 's/^corner: //p')
-		if [ $status = 0 ] && [ -n "$got" ] && [ "$got" != "$background" ]; then
-			echo "kept  $name: corner $got"
-		else
-			echo "LOST  $name: exit $status, corner ${got:-not reported}, without the DLL $background"
-			ok=0
-		fi
+		for variant in 1 5 "5 --overlay" "1 --submits 6" "5 --submits 6" "5 --overlay --overlay-draws 3 --submits 6" \
+			"5 --overlay --overlay-draws 3 --submits 6 --unsignalled-parts"; do
+			out=$(harness --pool --generated $variant 2>&1); status=$?
+			got=$(echo "$out" | sed -n 's/^corner: //p')
+			if [ $status = 0 ] && [ -n "$got" ] && [ "$got" != "$background" ]; then
+				echo "kept  $name (--generated $variant): corner $got"
+			else
+				echo "LOST  $name (--generated $variant): exit $status, corner ${got:-not reported}, without the DLL $background"
+				ok=0
+			fi
+		done
 	done
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }

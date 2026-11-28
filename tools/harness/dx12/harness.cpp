@@ -4,15 +4,18 @@
 // heap for every draw, constant buffers and some vertex buffers handed out
 // anew from an upload buffer every frame, and buffers uploaded every frame.
 //
-// harness.exe [frames=3000] [nodll] [meshes=350] [passes=3] [dump=file.bmp]
+// harness.exe [frames=3000] [nodll] [meshes=350] [passes=3] [draw-from=K] [dump=file.bmp]
 //             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N]
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
 //             [dxil] [no-srv] [rootconst] [debug] [threads=1] [rereach=K] [contend] [generated=N]
+//             [generated_thread=1] [interleave=1] [queue2=1] [markers=1]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
 //             [scene=file [slot=vb0] [appear=N]]
 // Prints the median frame time of the frames after the first 300.
 //   dump=file.bmp  the last frame as a picture and its checksum
+//   draw-from=K    only the meshes from index K on are drawn, for a scene of
+//                  a few draws a frame
 //   capture=N,...  report pictures at these zero-based frames without BMP files
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
 //   min-ms=MS   keep drawing for at least MS milliseconds
@@ -35,6 +38,20 @@
 //   generated=N    N more presents after each frame's, without draws, as frame
 //                  generation adds, from frame GENERATED_FROM on: the present
 //                  after the one that loads the mods runs [Present] as a frame
+//   generated_thread=1  the generated presents made by a thread of their own,
+//                  started after the frame's present; the next frame waits for them
+//   interleave=1   the generated presents of a frame made while the next frame
+//                  executes its first list, which then holds the first half of
+//                  the passes (at least half of the draws): half of them (rounded down) before
+//                  it, the others after it, then its second list and its own
+//                  present. The frame is drawn to an offscreen target that the
+//                  second list copies to the swap chain's buffer.
+//   queue2=1       the scene's two lists executed on a second direct queue,
+//                  drawn to an offscreen target that a list on the swap chain's
+//                  queue copies to its buffer after a fence wait
+//   markers=1      loads fake_nvapi/nvapi64.dll (build.bat) before the device is
+//                  made and calls its NvAPI_D3D_SetLatencyMarker PRESENT_START
+//                  with the frame index right before each frame's own present
 //   test           the meshes and textures that Mods/test.ini looks for (check.sh)
 //   move, evict    with test: see move_test and evict_test below
 //   lowmip         with test: see lowmip_test below
@@ -95,6 +112,36 @@ static bool contend;
 static std::atomic<bool> contend_stop;
 static UINT generated_presents;
 const UINT GENERATED_FROM = 100;
+// generated_thread: the generated presents made by a thread of their own, as
+// frame generation presents from a thread other than the game's
+static bool generated_thread;
+static HANDLE generated_go, generated_done;
+static UINT generated_count;
+static bool generated_pending;
+// interleave: a frame's generated presents are made while the next frame
+// executes its first list, which holds at least half of the draws
+static bool interleave;
+// queue2: the scene's lists executed on a second direct queue, drawn to
+// side_target and copied to the swap chain's buffer on the first queue
+static bool scene_queue_mode;
+static ID3D12CommandQueue *scene_queue;
+static ID3D12Fence *scene_fence;
+static ID3D12CommandAllocator *scene_copy_allocators[BACK_BUFFERS];
+static ID3D12GraphicsCommandList *scene_copy_list;
+// markers: NvAPI_D3D_SetLatencyMarker PRESENT_START of fake_nvapi/nvapi64.dll
+// before every frame's own present, with the frame index as its frame ID
+static bool markers;
+typedef int (__cdecl *SetLatencyMarkerProc)(IUnknown *device, void *params);
+static SetLatencyMarkerProc set_latency_marker;
+typedef LONG (__cdecl *FakeMarkerCallsProc)(LONG64 *last_frame);
+static FakeMarkerCallsProc fake_marker_calls;
+struct LatencyMarkerParams {
+	UINT version;
+	UINT64 frame_id;
+	UINT marker_type;
+	BYTE reserved[64];
+};
+static_assert(sizeof(LatencyMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS_V1");
 static std::atomic<UINT> contend_rounds;
 static bool test;
 // move (with test): the positions of mesh A are moved by copies between
@@ -403,6 +450,41 @@ static void upload_new_buffer(ID3D12GraphicsCommandList *list, Frame *frame, UIN
 	new_buffer_bytes += buffer_bytes;
 	new_buffer_count++;
 	buffer_pool_at += (buffer_bytes + 255) & ~255ull;
+}
+
+// Starts count generated presents; finish_generated waits for them. Without
+// generated_thread they are made here at once.
+static void start_generated(UINT count)
+{
+	if (!count)
+		return;
+	if (!generated_thread) {
+		for (UINT g = 0; g < count; g++)
+			CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		return;
+	}
+	if (!generated_go) {
+		generated_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+		generated_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+		std::thread([] {
+			for (;;) {
+				WaitForSingleObject(generated_go, INFINITE);
+				for (UINT g = 0; g < generated_count; g++)
+					CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+				SetEvent(generated_done);
+			}
+		}).detach();
+	}
+	generated_count = count;
+	generated_pending = true;
+	SetEvent(generated_go);
+}
+
+static void finish_generated()
+{
+	if (generated_pending)
+		WaitForSingleObject(generated_done, INFINITE);
+	generated_pending = false;
 }
 
 static void wait_for(UINT64 value)
@@ -1378,7 +1460,7 @@ static void report_appearances()
 
 int main(int argc, char **argv)
 {
-	UINT frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0;
+	UINT frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL;
@@ -1401,6 +1483,7 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "min-ms=", 7)) min_ms = strtoul(argv[a] + 7, NULL, 10);
 		else if (!strncmp(argv[a], "meshes=", 7)) mesh_count = atoi(argv[a] + 7);
+		else if (!strncmp(argv[a], "draw-from=", 10)) draw_from = atoi(argv[a] + 10);
 		else if (!strcmp(argv[a], "slot=vb0")) scene_on_vb0 = true;
 		else if (!strncmp(argv[a], "scene=", 6)) {
 			FILE *file = fopen(argv[a] + 6, "r");
@@ -1492,10 +1575,19 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "rereach=", 8)) rereach = atoi(argv[a] + 8);
 		else if (!strcmp(argv[a], "contend")) contend = true;
 		else if (!strncmp(argv[a], "generated=", 10)) generated_presents = atoi(argv[a] + 10);
+		else if (!strcmp(argv[a], "generated_thread=1")) generated_thread = true;
+		else if (!strcmp(argv[a], "interleave=1")) interleave = true;
+		else if (!strcmp(argv[a], "queue2=1")) scene_queue_mode = true;
+		else if (!strcmp(argv[a], "markers=1")) markers = true;
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
 		}
+	}
+
+	if (scene_queue_mode && side_test) {
+		printf("queue2=1 and side cannot be combined\n");
+		return 1;
 	}
 
 	if (probe_converter) {
@@ -1523,6 +1615,31 @@ int main(int argc, char **argv)
 		wcscpy_s(wcsrchr(path, L'\\') + 1, 16, L"d3d11.dll");
 		if (!LoadLibraryW(path)) {
 			printf("could not load %ls: %lu\n", path, GetLastError());
+			return 1;
+		}
+	}
+
+	if (markers) {
+		// In a folder of its own: in the harness's folder it would be what any
+		// LoadLibrary("nvapi64.dll") of a run without markers=1 finds first
+		wchar_t path[MAX_PATH];
+		HMODULE nvapi;
+
+		GetModuleFileNameW(NULL, path, MAX_PATH);
+		wcscpy_s(wcsrchr(path, L'\\') + 1, 32, L"fake_nvapi\\nvapi64.dll");
+		nvapi = LoadLibraryW(path);
+		if (!nvapi) {
+			printf("could not load %ls: %lu\n", path, GetLastError());
+			return 1;
+		}
+		if (GetModuleHandleW(L"nvapi64.dll") != nvapi)
+			printf("markers: GetModuleHandleW(nvapi64.dll) finds another nvapi64.dll than %ls\n", path);
+		typedef void *(__cdecl *QueryInterfaceProc)(unsigned id);
+		QueryInterfaceProc query = (QueryInterfaceProc)GetProcAddress(nvapi, "nvapi_QueryInterface");
+		set_latency_marker = query ? (SetLatencyMarkerProc)query(0xD9984C05) : NULL;
+		fake_marker_calls = (FakeMarkerCallsProc)GetProcAddress(nvapi, "fake_nvapi_marker_calls");
+		if (!set_latency_marker || !fake_marker_calls) {
+			printf("%ls has no NvAPI_D3D_SetLatencyMarker\n", path);
 			return 1;
 		}
 	}
@@ -1608,12 +1725,22 @@ int main(int argc, char **argv)
 		CHECK(swap_chain->GetBuffer(i, IID_PPV_ARGS(&back_buffers[i])));
 		device->CreateRenderTargetView(back_buffers[i], NULL, { rtv.ptr + i * rtv_size });
 	}
-	if (side_test) {
+	if (side_test || scene_queue_mode || interleave) {
 		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
 		D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
 		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE,
 				NULL, IID_PPV_ARGS(&side_target)));
 		device->CreateRenderTargetView(side_target, NULL, { rtv.ptr + BACK_BUFFERS * rtv_size });
+	}
+	if (scene_queue_mode) {
+		D3D12_COMMAND_QUEUE_DESC desc = {};
+		desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+		CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&scene_queue)));
+		CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&scene_fence)));
+		for (i = 0; i < BACK_BUFFERS; i++)
+			CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&scene_copy_allocators[i])));
+		CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, scene_copy_allocators[0], NULL, IID_PPV_ARGS(&scene_copy_list)));
+		CHECK(scene_copy_list->Close());
 	}
 
 	CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
@@ -1713,6 +1840,10 @@ int main(int argc, char **argv)
 	MachineLoad timed_load = machine_load_now();
 
 	LARGE_INTEGER previous_end;
+	// The generated presents of the frame before, with interleave
+	UINT deferred_generated = 0;
+	bool index_mismatch_reported = false, marker_failure_reported = false;
+	const UINT first_list_passes = interleave ? (passes + 1) / 2 : 1;
 	QueryPerformanceCounter(&previous_end);
 	for (f = 0; f < frame_count; f++) {
 		if (f + 1 == frame_count && previous_end.QuadPart - start.QuadPart < freq.QuadPart * min_ms / 1000)
@@ -1727,7 +1858,8 @@ int main(int argc, char **argv)
 		visible_group = appear_frames && f >= 300 ? (int)((f - 300) / appear_frames) % appear_groups : -1;
 		if (appear_frames && profile)
 			profiling = getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1;
-		UINT index = swap_chain->GetCurrentBackBufferIndex();
+		finish_generated();
+		UINT index = (swap_chain->GetCurrentBackBufferIndex() + deferred_generated) % BACK_BUFFERS;
 		Frame *frame = &frames[index];
 		D3D12_VIEWPORT viewport = { 0, 0, (float)WIDTH, (float)HEIGHT, 0, 1 };
 		D3D12_RECT scissor = { 0, 0, (LONG)WIDTH, (LONG)HEIGHT };
@@ -1736,7 +1868,10 @@ int main(int argc, char **argv)
 		D3D12_CPU_DESCRIPTOR_HANDLE gpu_cpu_start = gpu_heap->GetCPUDescriptorHandleForHeapStart();
 		D3D12_GPU_DESCRIPTOR_HANDLE gpu_start = gpu_heap->GetGPUDescriptorHandleForHeapStart();
 		const bool side = side_test && f >= SIDE_FROM;
-		D3D12_CPU_DESCRIPTOR_HANDLE target = { rtv.ptr + (side ? BACK_BUFFERS : index) * rtv_size };
+		// A list may write the swap chain's buffer only while it is the one the
+		// next present shows, which with interleave the first list's is not
+		const bool offscreen = side || scene_queue_mode || interleave;
+		D3D12_CPU_DESCRIPTOR_HANDLE target = { rtv.ptr + (offscreen ? BACK_BUFFERS : index) * rtv_size };
 		UINT pass;
 
 		while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
@@ -2185,18 +2320,18 @@ int main(int argc, char **argv)
 			*slot = create_buffer(4096 + ((f + i) % 4) * 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
 		}
 
-		if (side)
+		if (offscreen)
 			transition(lists[0], side_target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		else
 			transition(lists[0], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		lists[0]->ClearRenderTargetView(target, clear, 0, NULL);
 
 		auto record_pass = [&](UINT pass) {
-			ID3D12GraphicsCommandList *list = lists[pass ? 1 : 0];
+			ID3D12GraphicsCommandList *list = lists[pass < first_list_passes ? 0 : 1];
 			UINT m;
 
 			list->OMSetRenderTargets(1, &target, FALSE, NULL);
-			for (m = 0; m < mesh_count; m++) {
+			for (m = draw_from; m < mesh_count; m++) {
 				Mesh *mesh = &meshes[m];
 				if (appear_frames && m < scene_parts.size() && scene_parts[m].group != visible_group)
 					continue;
@@ -2271,13 +2406,14 @@ int main(int argc, char **argv)
 			}
 		};
 
-		if (threaded && passes > 1) {
-			// The first pass here and the others on a thread of their own, each to its list
+		if (threaded && passes > first_list_passes) {
+			// The passes of the first list here and the others on a thread of their own, each to its list
 			std::thread other([&] {
-				for (UINT later = 1; later < passes; later++)
+				for (UINT later = first_list_passes; later < passes; later++)
 					record_pass(later);
 			});
-			record_pass(0);
+			for (pass = 0; pass < first_list_passes; pass++)
+				record_pass(pass);
 			other.join();
 		} else {
 			for (pass = 0; pass < passes; pass++)
@@ -2286,11 +2422,19 @@ int main(int argc, char **argv)
 
 		if (probe_shader && f > 0)
 			draw_probe_shader(lists[1]);
-		if (side) {
+		if (offscreen && !scene_queue_mode) {
 			transition(lists[1], side_target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
 			lists[1]->CopyResource(back_buffers[index], side_target);
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+		} else if (scene_queue_mode) {
+			transition(lists[1], side_target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			CHECK(scene_copy_allocators[index]->Reset());
+			CHECK(scene_copy_list->Reset(scene_copy_allocators[index], NULL));
+			transition(scene_copy_list, back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+			scene_copy_list->CopyResource(back_buffers[index], side_target);
+			transition(scene_copy_list, back_buffers[index], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+			CHECK(scene_copy_list->Close());
 		} else {
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		}
@@ -2302,6 +2446,9 @@ int main(int argc, char **argv)
 		}
 		if (move_test && f == 1700)
 			CHECK(queue->Wait(queue2_fence, 1));
+		const UINT generated_before = deferred_generated / 2;
+		start_generated(generated_before);
+		finish_generated();
 		if (side_test && f >= SIDE_FROM) {
 			if (!side_queue) {
 				D3D12_COMMAND_QUEUE_DESC desc = {};
@@ -2317,9 +2464,16 @@ int main(int argc, char **argv)
 			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f + 1));
 			CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
 			CHECK(side_cpu_fence->Signal(f));
+		} else if (scene_queue_mode) {
+			// After the copy of the frame before out of side_target
+			CHECK(scene_queue->Wait(scene_fence, 2 * (UINT64)f));
+			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		} else {
 			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		}
+		start_generated(deferred_generated - generated_before);
+		finish_generated();
+		deferred_generated = 0;
 		if (move_test && f == 1800) {
 			CHECK(queue->Signal(queue2_fence, 2));
 			CHECK(queue2->Wait(queue2_fence, 2));
@@ -2327,7 +2481,15 @@ int main(int argc, char **argv)
 			CHECK(queue2->Signal(queue2_fence, 3));
 			CHECK(queue->Wait(queue2_fence, 3));
 		}
-		queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[1]);
+		if (scene_queue_mode) {
+			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[1]);
+			CHECK(scene_queue->Signal(scene_fence, 2 * (UINT64)f + 1));
+			CHECK(queue->Wait(scene_fence, 2 * (UINT64)f + 1));
+			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&scene_copy_list);
+			CHECK(queue->Signal(scene_fence, 2 * (UINT64)f + 2));
+		} else {
+			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[1]);
+		}
 		if (move_test && f == 1700) {
 			queue2->ExecuteCommandLists(1, (ID3D12CommandList**)&queue2_list);
 			CHECK(queue2->Signal(queue2_fence, 1));
@@ -2354,9 +2516,26 @@ int main(int argc, char **argv)
 		QueryPerformanceCounter(&t1);
 		if (profile_present && f >= 300)
 			profiling = true;
+		if (swap_chain->GetCurrentBackBufferIndex() != index && !index_mismatch_reported) {
+			printf("frame %u drew to back buffer %u, its present shows %u\n", f, index, swap_chain->GetCurrentBackBufferIndex());
+			index_mismatch_reported = true;
+		}
+		if (markers) {
+			LatencyMarkerParams params = {};
+			params.version = 88 | (1 << 16);
+			params.frame_id = f;
+			params.marker_type = 4; // PRESENT_START
+			int status = set_latency_marker(device, &params);
+			if (status && !marker_failure_reported) {
+				printf("NvAPI_D3D_SetLatencyMarker at frame %u returned %d\n", f, status);
+				marker_failure_reported = true;
+			}
+		}
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
-		for (UINT g = 0; f >= GENERATED_FROM && g < generated_presents; g++)
-			CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		if (interleave)
+			deferred_generated = f >= GENERATED_FROM ? generated_presents : 0;
+		else
+			start_generated(f >= GENERATED_FROM ? generated_presents : 0);
 		frame->fence = signal();
 		if (profile_present)
 			profiling = false;
@@ -2389,6 +2568,7 @@ int main(int argc, char **argv)
 		}
 	}
 
+	finish_generated();
 	profiling = false;
 	stop_profile();
 	wait_for(signal());
@@ -2450,6 +2630,11 @@ int main(int argc, char **argv)
 		printf("  new buffers: %llu uploaded (%.1f MB%s), recording their copies %.3f ms in all, %.3f ms each, %.1f MB/s\n",
 			new_buffer_count, new_buffer_bytes / 1048576.0, gpu_upload ? " from video memory" : "", ms, ms / new_buffer_count,
 			ms > 0 ? new_buffer_bytes / 1048576.0 / (ms / 1000.0) : 0.0);
+	}
+	if (markers) {
+		LONG64 last_frame = -1;
+		LONG calls = fake_marker_calls(&last_frame);
+		printf("  markers: %ld PRESENT_START markers of %u frames reached nvapi64.dll, the last for frame %lld\n", calls, frame_count, last_frame);
 	}
 	if (contend)
 		printf("  contend: %u rounds of making and releasing 80 MB\n", contend_rounds.load());

@@ -108,8 +108,9 @@ void Dx12FlushFastDraws(Dx12GraphicsCommandList *list);
 extern volatile UINT dx12_standins_live;
 void Dx12GameDispatched(Dx12GraphicsCommandList *list);
 
-// Once per present, with the lock of Bridge.h held
-void Dx12DrawPathFramePresented();
+// Once per frame of the game (dx12/PresentPass.cpp), with the lock of Bridge.h
+// held
+void Dx12DrawPathFrameEnded();
 // After the configuration was read again, which threw away what was worked
 // out for the game's shaders
 void Dx12DrawPathConfigReloaded();

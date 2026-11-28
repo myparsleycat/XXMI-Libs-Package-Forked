@@ -109,8 +109,6 @@ struct Dx12Stats {
 	volatile LONG64 present_reruns;
 };
 extern Dx12Stats dx12_stats;
-// Draws in the game's command lists closed so far, never reset
-extern volatile LONG64 dx12_game_draws;
 
 // What the resources of mods take of the memory of the GPU now, by what
 // GetResourceAllocationInfo says of them

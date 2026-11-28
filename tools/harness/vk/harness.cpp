@@ -7,7 +7,8 @@
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
 //               [--rewrite] [--bonetick] [--unmapped | --map2 | --gpufilled]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
-//               [--generated N [--overlay]] [--reload 1|2|3] [--profile]
+//               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts]]
+//               [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--cbring N]
 //
@@ -155,6 +156,17 @@ int main(int argc, char **argv)
 	// generation's pacer does, and their submissions draw 3 indices with the
 	// game's pipeline, as an overlay over every picture presented does
 	bool overlay = false;
+	// --overlay-draws N: the overlay's submission draws its 3 indices N
+	// times, as frame generation compositing the UI with draws of its own
+	int overlay_draws = 1;
+	// --submits N: a frame is drawn by N submissions on the same queue, each
+	// drawing the mesh, chained by binary semaphores (the first waits for the
+	// acquired image, the last signals the one the present waits for), as an
+	// engine that submits many times a frame does
+	int submits = 1;
+	// --unsignalled-parts: only the last of those signals a semaphore and
+	// only the first waits for one, the others go by the order of the queue
+	bool unsignalled_parts = false;
 	// --unmapped: the memory the texture is filled through is unmapped before
 	// the copy is recorded, as the game does for many of its textures
 	bool unmapped = false;
@@ -237,6 +249,8 @@ int main(int argc, char **argv)
 			efmi_characters = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--overlay"))
 			overlay = true;
+		else if (!strcmp(argv[i], "--overlay-draws") && i + 1 < argc)
+			overlay_draws = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--unmapped"))
 			unmapped = true;
 		else if (!strcmp(argv[i], "--map2"))
@@ -253,6 +267,10 @@ int main(int argc, char **argv)
 			upload = argv[++i];
 		else if (!strcmp(argv[i], "--generated") && i + 1 < argc)
 			generated = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--submits") && i + 1 < argc)
+			submits = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--unsignalled-parts"))
+			unsignalled_parts = true;
 		else if (!strcmp(argv[i], "--reload") && i + 1 < argc)
 			reload = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
@@ -287,6 +305,10 @@ int main(int argc, char **argv)
 
 	if (cbring < 0 || cbring > 32) {
 		printf("--cbring takes 0 to 32 places\n");
+		return 1;
+	}
+	if (submits < 1 || submits > 64) {
+		printf("--submits takes 1 to 64 submissions\n");
 		return 1;
 	}
 	if ((frame_limit && appear) || (min_seconds && !frame_limit)) {
@@ -510,6 +532,24 @@ int main(int argc, char **argv)
 	pass_info.subpassCount = 1;
 	pass_info.pSubpasses = &subpass;
 	CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &pass));
+	// For the submissions of --submits after the first, which draw over what
+	// those before drew; compatible with pass, as only the load operation, the
+	// initial layout and the dependency differ. The dependency orders the
+	// drawing after that of earlier submissions of the queue that no
+	// semaphore orders (--unsignalled-parts).
+	VkRenderPass load_pass;
+	VkSubpassDependency after_parts = {};
+	after_parts.srcSubpass = VK_SUBPASS_EXTERNAL;
+	after_parts.dstSubpass = 0;
+	after_parts.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	after_parts.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	after_parts.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	after_parts.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachment.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	pass_info.dependencyCount = 1;
+	pass_info.pDependencies = &after_parts;
+	CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &load_pass));
 
 	VkImageView views[16];
 	VkFramebuffer framebuffers[16];
@@ -1139,6 +1179,17 @@ int main(int argc, char **argv)
 	VkSemaphore acquired, rendered;
 	CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &acquired));
 	CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &rendered));
+	// The command buffers of the submissions of a frame, the first being cmd,
+	// and the semaphores between them: chain[i] is signalled by submission i
+	// and waited for by i + 1
+	std::vector<VkCommandBuffer> frame_cmds(submits, cmd);
+	std::vector<VkSemaphore> chain(submits - 1);
+	if (submits > 1) {
+		cmd_info.commandBufferCount = submits - 1;
+		CHECK(vk.AllocateCommandBuffers(device, &cmd_info, &frame_cmds[1]));
+	}
+	for (VkSemaphore &semaphore : chain)
+		CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &semaphore));
 
 	if (profile)
 		start_profile();
@@ -1220,85 +1271,100 @@ int main(int argc, char **argv)
 		profiling = profile && frames >= 120;
 		if (appear)
 			profiling = profile && (getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1);
-		CHECK(vk.BeginCommandBuffer(cmd, &begin));
-		if (last && !strcmp(upload, "lastfill")) {
-			VkBufferMemoryBarrier filled = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
-			filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			filled.dstAccessMask = VK_ACCESS_INDEX_READ_BIT;
-			filled.srcQueueFamilyIndex = filled.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			filled.buffer = ib;
-			filled.size = VK_WHOLE_SIZE;
-			vk.CmdFillBuffer(cmd, ib, 0, VK_WHOLE_SIZE, 0);
-			vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &filled, 0, NULL);
-		}
-		vk.CmdBeginRenderPass(cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
-		if (efmi) {
-			VkBuffer streams[5] = { efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer };
-			VkDeviceSize stream_offsets[5] = { EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB };
-			vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_pipeline);
-			vk.CmdSetViewport(cmd, 0, 1, &viewport);
-			vk.CmdSetScissor(cmd, 0, 1, &scissor);
-			vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_layout, 0, 2, efmi_sets, 0, NULL);
-			vk.CmdBindVertexBuffers(cmd, 0, 5, streams, stream_offsets);
-			vk.CmdBindIndexBuffer(cmd, efmi_buffer, EFMI_IB, VK_INDEX_TYPE_UINT16);
-			for (int pass_number = 0; pass_number < efmi_passes; pass_number++) {
-				for (int c = 0; c < efmi_characters; c++) {
-					uint32_t instance_offset = c * 65536;
-					vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_layout, 2, 1, &efmi_sets[2], 1, &instance_offset);
-					// A mesh at a time, each from its own place in the buffer
-					for (const EfmiPart &part : efmi_parts) {
-						if (appear && part.group != visible)
-							continue;
-						vk.CmdBindIndexBuffer(cmd, efmi_buffer, EFMI_IB + part.first * 2, VK_INDEX_TYPE_UINT16);
-						vk.CmdDrawIndexed(cmd, part.count, 1, 0, 0, 0);
+		for (int submission = 0; submission < submits; submission++) {
+			VkCommandBuffer part_cmd = frame_cmds[submission];
+			bool first_part = submission == 0, last_part = submission == submits - 1;
+			CHECK(vk.BeginCommandBuffer(part_cmd, &begin));
+			if (first_part && last && !strcmp(upload, "lastfill")) {
+				VkBufferMemoryBarrier filled = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+				filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				filled.dstAccessMask = VK_ACCESS_INDEX_READ_BIT;
+				filled.srcQueueFamilyIndex = filled.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				filled.buffer = ib;
+				filled.size = VK_WHOLE_SIZE;
+				vk.CmdFillBuffer(part_cmd, ib, 0, VK_WHOLE_SIZE, 0);
+				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &filled, 0, NULL);
+			}
+			pass_begin.renderPass = first_part ? pass : load_pass;
+			vk.CmdBeginRenderPass(part_cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
+			if (first_part && efmi) {
+				VkBuffer streams[5] = { efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer };
+				VkDeviceSize stream_offsets[5] = { EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB };
+				vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_pipeline);
+				vk.CmdSetViewport(part_cmd, 0, 1, &viewport);
+				vk.CmdSetScissor(part_cmd, 0, 1, &scissor);
+				vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_layout, 0, 2, efmi_sets, 0, NULL);
+				vk.CmdBindVertexBuffers(part_cmd, 0, 5, streams, stream_offsets);
+				vk.CmdBindIndexBuffer(part_cmd, efmi_buffer, EFMI_IB, VK_INDEX_TYPE_UINT16);
+				for (int pass_number = 0; pass_number < efmi_passes; pass_number++) {
+					for (int c = 0; c < efmi_characters; c++) {
+						uint32_t instance_offset = c * 65536;
+						vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_layout, 2, 1, &efmi_sets[2], 1, &instance_offset);
+						// A mesh at a time, each from its own place in the buffer
+						for (const EfmiPart &part : efmi_parts) {
+							if (appear && part.group != visible)
+								continue;
+							vk.CmdBindIndexBuffer(part_cmd, efmi_buffer, EFMI_IB + part.first * 2, VK_INDEX_TYPE_UINT16);
+							vk.CmdDrawIndexed(part_cmd, part.count, 1, 0, 0, 0);
+						}
 					}
 				}
 			}
-		}
-		vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-		vk.CmdSetViewport(cmd, 0, 1, &viewport);
-		vk.CmdSetScissor(cmd, 0, 1, &scissor);
-		vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
-		if (pool_path) {
-			vk.CmdBindVertexBuffers(cmd, 0, 1, &pool_buffer, &pool_vb);
-			vk.CmdBindIndexBuffer(cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);
-		} else {
-			vk.CmdBindVertexBuffers(cmd, 0, 1, &vb, &zero);
-			vk.CmdBindIndexBuffer(cmd, ib, 0, VK_INDEX_TYPE_UINT16);
-		}
-		for (int n = 0; n < draws; n++)
-			vk.CmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
-		vk.CmdEndRenderPass(cmd);
-		if (last) {
-			VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-			VkBufferImageCopy region = {};
-			barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-			barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-			barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-			barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-			barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.image = images[image];
-			barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-			vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-				0, NULL, 0, NULL, 1, &barrier);
-			region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-			region.imageExtent = { capabilities.currentExtent.width, capabilities.currentExtent.height, 1 };
-			vk.CmdCopyImageToBuffer(cmd, images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot, 1, &region);
-			barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-			barrier.dstAccessMask = 0;
-			barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-			barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-			vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
-				0, NULL, 0, NULL, 1, &barrier);
-		}
-		CHECK(vk.EndCommandBuffer(cmd));
+			vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+			vk.CmdSetViewport(part_cmd, 0, 1, &viewport);
+			vk.CmdSetScissor(part_cmd, 0, 1, &scissor);
+			vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
+			if (pool_path) {
+				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &pool_buffer, &pool_vb);
+				vk.CmdBindIndexBuffer(part_cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);
+			} else {
+				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &vb, &zero);
+				vk.CmdBindIndexBuffer(part_cmd, ib, 0, VK_INDEX_TYPE_UINT16);
+			}
+			for (int n = 0; n < draws; n++)
+				vk.CmdDrawIndexed(part_cmd, 6, 1, 0, 0, 0);
+			vk.CmdEndRenderPass(part_cmd);
+			if (last_part && last) {
+				VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+				VkBufferImageCopy region = {};
+				barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+				barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.image = images[image];
+				barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+					0, NULL, 0, NULL, 1, &barrier);
+				region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+				region.imageExtent = { capabilities.currentExtent.width, capabilities.currentExtent.height, 1 };
+				vk.CmdCopyImageToBuffer(part_cmd, images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot, 1, &region);
+				barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				barrier.dstAccessMask = 0;
+				barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+					0, NULL, 0, NULL, 1, &barrier);
+			}
+			CHECK(vk.EndCommandBuffer(part_cmd));
 
+			VkSubmitInfo part_submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+			part_submit.waitSemaphoreCount = first_part || !unsignalled_parts ? 1 : 0;
+			part_submit.pWaitSemaphores = first_part ? &acquired : &chain[submission - 1];
+			part_submit.pWaitDstStageMask = &wait_stage;
+			part_submit.commandBufferCount = 1;
+			part_submit.pCommandBuffers = &part_cmd;
+			part_submit.signalSemaphoreCount = last_part || !unsignalled_parts ? 1 : 0;
+			part_submit.pSignalSemaphores = last_part ? &rendered : &chain[submission];
+			CHECK(vk.QueueSubmit(queue, 1, &part_submit, VK_NULL_HANDLE));
+		}
+		// What the presents of frame generation submit
+		pass_begin.renderPass = pass;
 		submit.waitSemaphoreCount = 1;
 		submit.pWaitSemaphores = &acquired;
 		submit.pWaitDstStageMask = &wait_stage;
 		submit.signalSemaphoreCount = 1;
 		submit.pSignalSemaphores = &rendered;
-		CHECK(vk.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
 		profiling = false;
 		QueryPerformanceCounter(&after);
 		QueryThreadCycleTime(GetCurrentThread(), &cycles_after);
@@ -1328,7 +1394,8 @@ int main(int argc, char **argv)
 					vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
 					vk.CmdBindVertexBuffers(cmd, 0, 1, &vb, &zero);
 					vk.CmdBindIndexBuffer(cmd, ib, 0, VK_INDEX_TYPE_UINT16);
-					vk.CmdDrawIndexed(cmd, 3, 1, 0, 0, 0);
+					for (int n = 0; n < overlay_draws; n++)
+						vk.CmdDrawIndexed(cmd, 3, 1, 0, 0, 0);
 				}
 				vk.CmdEndRenderPass(cmd);
 				CHECK(vk.EndCommandBuffer(cmd));
@@ -1430,11 +1497,14 @@ int main(int argc, char **argv)
 	vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
 	vk.DestroySemaphore(device, acquired, NULL);
 	vk.DestroySemaphore(device, rendered, NULL);
+	for (VkSemaphore semaphore : chain)
+		vk.DestroySemaphore(device, semaphore, NULL);
 	for (uint32_t n = 0; n < image_count; n++) {
 		vk.DestroyFramebuffer(device, framebuffers[n], NULL);
 		vk.DestroyImageView(device, views[n], NULL);
 	}
 	vk.DestroyRenderPass(device, pass, NULL);
+	vk.DestroyRenderPass(device, load_pass, NULL);
 	vk.DestroyCommandPool(device, pool, NULL);
 	vk.DestroySwapchainKHR(device, swapchain, NULL);
 	puts("destroying device");

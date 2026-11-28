@@ -6,6 +6,7 @@
 #include "Dx12Common.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "FrameBoundary.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
@@ -117,6 +118,14 @@ static void device_created(const char *func, IUnknown *adapter, D3D_FEATURE_LEVE
 	}
 
 	Dx12WrapDevice(riid, ppDevice);
+
+	DXGI_ADAPTER_DESC desc = {};
+	IDXGIAdapter *dxgi_adapter = NULL;
+	if (adapter && SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&dxgi_adapter)))) {
+		dxgi_adapter->GetDesc(&desc);
+		dxgi_adapter->Release();
+	}
+	Dx12HookLatencyMarkers(desc.VendorId);
 }
 
 // -----------------------------------------------------------------------------

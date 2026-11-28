@@ -65,13 +65,13 @@ void VkScopeFinishRefresh(const ShimResource *resource);
 
 // After the configuration was read again
 void VkModsConfigReloaded();
-// At a present of the D3D12 device, with the lock of dx12/Bridge.h held: true
-// if the frames of the engine are counted by what the game submits, not by
-// the presents
-bool VkModsCountFrames();
-// Right after the above: true if [Present] is to repeat what it did for the
-// last frame of the game rather than run for a new one
-bool VkModsRepeatPresent();
+
+// With the shim lock held: true while the frames of the engine are counted by
+// what the game's Vulkan device submits. VkModsFramesBySubmission stops that
+// when the game has submitted nothing for a while, VkModsCountsFrames only
+// tells.
+bool VkModsFramesBySubmission(uint64_t ticks);
+bool VkModsCountsFrames();
 // With the lock of dx12/Bridge.h held: true while the game has a Vulkan
 // device, whose draws D3D12 frame analysis does not see
 bool VkModsHaveDevice();

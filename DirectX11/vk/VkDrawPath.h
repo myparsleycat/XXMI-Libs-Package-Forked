@@ -213,11 +213,17 @@ void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 // see VkModsCommandsShown: no other submission is one to wait.
 VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown);
 
-// How many draws of the command buffer the engine was shown, and that a
-// submission with such is handed to a queue, with how many it has: the
-// game's frame, which the engine counts by. True if it counted a frame.
-unsigned VkModsCommandsShown(VkCommandBuffer cmd);
-bool VkModsFrameSubmitted(unsigned draws);
+// Draws recorded to the command buffer that VkModsDraw does not see: the
+// indirect ones, at most as many as the call may make
+void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws);
+// How many draws of the command buffer the engine was shown. render_draws is
+// given all draws recorded to it.
+unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws);
+// After a submission with draws was handed to the queue: draws is all of
+// them, signals whether it signals a semaphore, shown whether the engine was
+// shown any. The game's frames, which the engine counts by, are told from
+// these. True if it counted a frame.
+bool VkModsFrameSubmitted(VkQueue queue, unsigned draws, bool signals, bool shown);
 // After the queue took the command buffers, those with draws the engine was
 // shown among them: they are followed to when the GPU is done with them
 void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count);
@@ -228,6 +234,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed);
 
 void VkModsPresent(VkQueue queue);
+// vkSetLatencyMarkerNV with VK_LATENCY_MARKER_PRESENT_START_NV
+void VkModsLatencyMarker(VkDevice device, uint64_t present_id);
 
 // With vk_dump_hashes the device is created with VK_EXT_device_fault and
 // VK_NV_device_diagnostic_checkpoints where the driver has them, for

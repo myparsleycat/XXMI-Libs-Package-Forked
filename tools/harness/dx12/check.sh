@@ -15,9 +15,20 @@
 #   filter a texture bound over the game's after SnapshotInitialTextures, with
 #          a ps-t[Filter] line, is taken back by RestoreInitialTextures: the
 #          picture has to be the one without them
-#   present  with 1 and 3 presents frame generation would add (harness.cpp
+#   present  with 1 and 5 presents frame generation would add (harness.cpp
 #          generated=N), [Present] is left out of them, or with bb run again
-#          leaving the variables and ini params as the frame did
+#          leaving the variables and ini params as the frame did, also a
+#          variable written in a custom shader section of [Present]; with two
+#          draws a frame (draw-from) every present is still a frame
+#   present-fg, present-fg-bb, present-fg-var  the pictures of present
+#          without bb, with bb, and of the custom shader section's variable,
+#          with 1 and 5 generated presents made from a thread of their own,
+#          with the scene on a second direct queue, with Reflex PRESENT_START
+#          markers, or interleaved with the next frame's draws together with
+#          markers (harness.cpp generated_thread, queue2, markers, interleave),
+#          are those of no generated presents. Interleaved presents without
+#          markers are left out: half a frame's draws before each present
+#          cannot be told from a game at twice the frame rate.
 #   blend-stream  a custom shader's blend state on game pipelines made from
 #          pipeline state streams (harness.cpp stream) gives the picture it
 #          gives on pipelines made from descriptions
@@ -679,23 +690,6 @@ run_custom_sampler_restore() {
 	fi
 }
 
-present_picture() {
-	# present_picture <name> <harness arguments>: the picture checksum, or
-	# "exit N"; the output and the log of the run go to run/present-<name>.*
-	local status
-	rm -f run/d3d11_log.txt
-	(cd run && ./harness.exe "${@:2}" dump=present-$1.bmp >present-$1.out 2>&1); status=$?
-	cp run/d3d11_log.txt run/present-$1.log 2>/dev/null
-	[ $status = 0 ] || { echo "exit $status"; return; }
-	sed -n 's/^picture checksum //p' run/present-$1.out
-}
-
-present_counts() {
-	# present_counts <name>: the presents frame generation added that left
-	# [Present] out and that ran it again, from the report of the first 5 s
-	sed -n 's/.*Frame generation presents: \([0-9]*\) left \[Present\] out, \([0-9]*\) ran it again$/\1 \2/p' run/present-$1.log 2>/dev/null | head -1
-}
-
 blend_picture() {
 	# blend_picture <name> <harness arguments>: the picture checksum, or
 	# "exit N" (124 when it did not finish in time)
@@ -746,43 +740,96 @@ run_side() {
 	fi
 }
 
-run_present() {
-	local mod=run/Mods/mod/mod.ini frames=400 fail="" s0 s1 s3 snext b0 b1 b3 skips reruns bskips breruns
-	cp "$mod" "$mod.present-backup" || { ok=0; return; }
-	cp run/d3dx.ini run/d3dx.ini.present-backup || { ok=0; return; }
+present_prepare() {
+	# The mod of case/present.ini on the mesh, the log on for the counts,
+	# fake_nvapi for markers=1
+	local mod=run/Mods/mod/mod.ini
+	[ -f bin/fake_nvapi/nvapi64.dll ] || { echo "no bin/fake_nvapi/nvapi64.dll: run build.bat first"; return 1; }
+	mkdir -p run/fake_nvapi && cp bin/fake_nvapi/nvapi64.dll run/fake_nvapi/ || return 1
+	cp "$mod" "$mod.present-backup" || return 1
+	cp run/d3dx.ini run/d3dx.ini.present-backup || return 1
 	sed -i '/^\[TextureOverrideMesh100\]/,/^\[/{ s/^ps-t0 = ResourceModDiffuse$/ps-t0 = ResourcePresentSum/; }' "$mod"
 	cat case/present.ini >> "$mod"
-	cp case/present-tint.hlsl case/present-sum.hlsl run/Mods/mod/
+	cp case/present-tint.hlsl case/present-sum.hlsl case/present-count.hlsl run/Mods/mod/
 	sed -i 's/^log_level = disabled$/log_level = info/' run/d3dx.ini
+}
+
+present_restore() {
+	local mod=run/Mods/mod/mod.ini
+	mv "$mod.present-backup" "$mod"
+	mv run/d3dx.ini.present-backup run/d3dx.ini
+	rm -f run/Mods/mod/present-tint.hlsl run/Mods/mod/present-sum.hlsl run/Mods/mod/present-count.hlsl
+}
+
+present_mode() {
+	# present_mode sum|bb|var: the texture the mesh shows
+	#   sum  how often the compute shaders ran ($present_bb = 0)
+	#   bb   the colour made of the frame count of [Present] ($present_bb = 1)
+	#   var  the colour made of the count of CustomShaderPresentCount ($present_bb = 1)
+	local bb=1 texture=Tint
+	case $1 in sum) bb=0; texture=Sum ;; var) texture=Count ;; esac
+	sed -i "s/^global \\\$present_bb = [01]\$/global \$present_bb = $bb/; s/^ps-t0 = ResourcePresent[A-Za-z]*\$/ps-t0 = ResourcePresent$texture/" run/Mods/mod/mod.ini
+}
+
+present_picture() {
+	# present_picture <name> <harness arguments>: the picture checksum, or
+	# "exit N" (124 when it did not finish in time); the output and the log
+	# of the run go to run/present-<name>.*
+	local status
+	rm -f run/d3d11_log.txt
+	(cd run && timeout 60 ./harness.exe "${@:2}" dump=present-$1.bmp >present-$1.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/present-$1.log 2>/dev/null
+	[ $status = 0 ] || { echo "exit $status"; return; }
+	sed -n 's/^picture checksum //p' run/present-$1.out
+}
+
+present_counts() {
+	# present_counts <name>: the presents frame generation added that left
+	# [Present] out and that ran it again, from the report of the first 5 s
+	sed -n 's/.*Frame generation presents: \([0-9]*\) left \[Present\] out, \([0-9]*\) ran it again$/\1 \2/p' run/present-$1.log 2>/dev/null | head -1
+}
+
+run_present() {
+	local frames=400 fail="" s0 s1 s5 snext l0 lnext b0 b1 b5 v0 v1 v5 skips reruns bskips breruns
+	present_prepare || { present_restore 2>/dev/null; echo "present: FAILED to prepare the mod"; ok=0; return; }
 
 	# The mesh shows how often the compute shaders ran
+	present_mode sum
 	s0=$(present_picture 0 frames=$frames)
 	s1=$(present_picture 1 frames=$frames generated=1)
-	s3=$(present_picture 3 frames=$frames generated=3)
+	s5=$(present_picture 5 frames=$frames generated=5)
 	snext=$(present_picture next frames=$((frames + 1)))
+	# Two draws a frame, the mod's mesh among them: every present is a frame
+	l0=$(present_picture low frames=$frames meshes=101 draw-from=99 passes=1)
+	lnext=$(present_picture lownext frames=$((frames + 1)) meshes=101 draw-from=99 passes=1)
 	# Long enough for the report of the first 5 s
 	present_picture long frames=4000 min-ms=6000 generated=1 >/dev/null
 	read skips reruns <<< "$(present_counts long)"
 	# Using the swap chain's buffer has repeats run [Present] again, which
 	# leaves the variables and ini params as the frame did: the mesh shows
 	# the colour made of the frame count
-	sed -i 's/^global \$present_bb = 0$/global $present_bb = 1/; s/^ps-t0 = ResourcePresentSum$/ps-t0 = ResourcePresentTint/' "$mod"
+	present_mode bb
 	b0=$(present_picture bb0 frames=$frames)
 	b1=$(present_picture bb1 frames=$frames generated=1)
-	b3=$(present_picture bb3 frames=$frames generated=3)
+	b5=$(present_picture bb5 frames=$frames generated=5)
 	present_picture bblong frames=4000 min-ms=6000 generated=1 >/dev/null
 	read bskips breruns <<< "$(present_counts bblong)"
+	# The same for a variable written in a custom shader section of [Present]
+	present_mode var
+	v0=$(present_picture var0 frames=$frames)
+	v1=$(present_picture var1 frames=$frames generated=1)
+	v5=$(present_picture var5 frames=$frames generated=5)
 
-	mv "$mod.present-backup" "$mod"
-	mv run/d3dx.ini.present-backup run/d3dx.ini
-	rm -f run/Mods/mod/present-tint.hlsl run/Mods/mod/present-sum.hlsl
+	present_restore
 
-	for sum in "$s0" "$s1" "$s3" "$snext" "$b0" "$b1" "$b3"; do
+	for sum in "$s0" "$s1" "$s5" "$snext" "$l0" "$lnext" "$b0" "$b1" "$b5" "$v0" "$v1" "$v5"; do
 		case $sum in ""|exit*) fail="$fail a run failed ($sum);" ;; esac
 	done
 	[ "$s0" != "$snext" ] || fail="$fail the picture does not show one frame more;"
-	[ "$s0" = "$s1" ] && [ "$s0" = "$s3" ] || fail="$fail repeats ran the compute shaders again;"
-	[ "$b0" = "$b1" ] && [ "$b0" = "$b3" ] || fail="$fail repeats that ran [Present] again changed what the frame left;"
+	[ "$l0" != "$lnext" ] || fail="$fail with two draws a frame the picture does not show one frame more;"
+	[ "$s0" = "$s1" ] && [ "$s0" = "$s5" ] || fail="$fail repeats ran the compute shaders again;"
+	[ "$b0" = "$b1" ] && [ "$b0" = "$b5" ] || fail="$fail repeats that ran [Present] again changed what the frame left;"
+	[ "$v0" = "$v1" ] && [ "$v0" = "$v5" ] || fail="$fail repeats that ran [Present] again changed a variable of its custom shader section;"
 	if [ -z "$skips" ] || [ "$skips" -lt 100 ] || [ "$reruns" -gt 0 ]; then
 		fail="$fail without bb: left out ${skips:-?}, ran again ${reruns:-?};"
 	fi
@@ -793,6 +840,42 @@ run_present() {
 		echo "present: OK (left out $skips times, with bb ran again $breruns times)"
 	else
 		echo "present: FAILED:$fail"; ok=0
+	fi
+}
+
+run_present_fg() {
+	# run_present_fg <check name> sum|bb|var: the pictures of present_mode
+	# with generated=1 and 5 made the ways frame generation makes them
+	# (harness.cpp generated_thread, interleave, queue2, markers), each
+	# against the picture of generated=0
+	local check=$1 mode=$2 frames=400 fail="" base option option_list g name sum args part
+	present_prepare || { present_restore 2>/dev/null; echo "$check: FAILED to prepare the mod"; ok=0; return; }
+	present_mode $mode
+	base=$(present_picture fg-$mode-0 frames=$frames)
+	case $base in ""|exit*) fail="$fail generated=0 failed ($base);"; option_list="" ;; *) option_list="generated_thread queue2 markers interleave+markers generated_thread+markers" ;; esac
+	for option in $option_list; do
+		for g in 1 5; do
+			name=fg-$mode-${option//+/-}-$g
+			args=()
+			for part in ${option//+/ }; do args+=("$part=1"); done
+			sum=$(present_picture $name frames=$frames generated=$g "${args[@]}")
+			case $sum in
+			""|exit*) fail="$fail $option generated=$g failed ($sum);" ;;
+			"$base") ;;
+			*) fail="$fail $option generated=$g gives another picture;" ;;
+			esac
+			grep -q '^frame .* drew to back buffer' run/present-$name.out &&
+				fail="$fail $option generated=$g presented another buffer than it drew to;"
+			if [[ $option == *markers* ]] && ! grep -q "^  markers: $frames PRESENT_START markers of $frames frames reached" run/present-$name.out; then
+				fail="$fail markers=1 generated=$g: $(sed -n 's/^  markers: //p' run/present-$name.out | head -1);"
+			fi
+		done
+	done
+	present_restore
+	if [ -z "$fail" ]; then
+		echo "$check: OK"
+	else
+		echo "$check: FAILED:$fail"; ok=0
 	fi
 }
 
@@ -853,6 +936,9 @@ for what in ${@:-test refetch fold move lowmip filter present}; do
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
 	present) run_present ;;
+	present-fg) run_present_fg $what sum ;;
+	present-fg-bb) run_present_fg $what bb ;;
+	present-fg-var) run_present_fg $what var ;;
 	blend-stream) run_blend_stream ;;
 	side) run_side ;;
 	ref) run_ref ;;

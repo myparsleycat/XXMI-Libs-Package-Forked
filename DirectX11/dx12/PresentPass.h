@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11_1.h>
+#include <cstdint>
 
 class Dx12SwapChain;
 
@@ -8,9 +9,12 @@ class Dx12SwapChain;
 // work, with the [Present] command list before the frame is presented and the
 // post one after. The commands those record are executed on the swap chain's
 // queue right away, so they land on the finished frame and at the start of
-// the next one like they do on D3D11.
-bool Dx12PresentBegin(Dx12SwapChain *swap_chain);
-void Dx12PresentEnd(Dx12SwapChain *swap_chain);
+// the next one like they do on D3D11. With the end of the game's frame known
+// apart from the presents (FrameBoundary.h), both run at that end for what
+// they do to variables and the like, and both before each picture is
+// presented for the rest (PresentPass.cpp).
+uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain);
+void Dx12PresentEnd(Dx12SwapChain *swap_chain, uint64_t serial, HRESULT result);
 
 HRESULT Dx12SwapChainBuffersIdle(Dx12SwapChain *swap_chain);
 // With the shim lock held on either side of the native resize.

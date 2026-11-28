@@ -130,7 +130,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::GetDevice(REFIID riid, void **ppDevice)
 HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
 	HRESULT hr;
-	bool active;
+	uint64_t serial;
 
 	if (Flags & DXGI_PRESENT_TEST)
 		return mOrig->Present(SyncInterval, Flags);
@@ -138,7 +138,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	Profiling::Spike::frame(dx12_mods_disabled);
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
-		active = Dx12PresentBegin(this);
+		serial = Dx12PresentBegin(this);
 		Dx12FramePresented();
 	}
 	{
@@ -146,15 +146,15 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		hr = mOrig->Present(SyncInterval, Flags);
 	}
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
-	if (active)
-		Dx12PresentEnd(this);
+	if (serial)
+		Dx12PresentEnd(this, serial, hr);
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters)
 {
 	HRESULT hr;
-	bool active;
+	uint64_t serial;
 
 	if (PresentFlags & DXGI_PRESENT_TEST)
 		return mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
@@ -162,7 +162,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 	Profiling::Spike::frame(dx12_mods_disabled);
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
-		active = Dx12PresentBegin(this);
+		serial = Dx12PresentBegin(this);
 		Dx12FramePresented();
 	}
 	{
@@ -170,8 +170,8 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 		hr = mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
 	}
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
-	if (active)
-		Dx12PresentEnd(this);
+	if (serial)
+		Dx12PresentEnd(this, serial, hr);
 	return hr;
 }
 

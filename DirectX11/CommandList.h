@@ -51,6 +51,27 @@ struct InputLayoutElementOverride {
 	} replace;
 };
 
+struct CommandListFrame {
+	unsigned number;
+	float time;
+	float frame_time;
+	// Stands in for FRAME_NUMBER in max_executions_per_frame and
+	// max_copies_per_frame when not 0: each picture frame generation
+	// presents is a frame of its own for those
+	unsigned limit_frame = 0;
+};
+
+// How [Present] runs when the game's frame and the pictures presented for it
+// are apart (dx12/PresentPass.cpp). The boundary pass, at the end of the
+// game's frame, runs only the commands that change nothing but variables, ini
+// params and references (CommandListCommand::frame_state). The presentation
+// pass, for each picture, runs everything.
+enum class CommandListPass : uint8_t {
+	NORMAL,
+	BOUNDARY,
+	PRESENTATION,
+};
+
 class CommandListState {
 public:
 	HackerDevice *mHackerDevice;
@@ -64,6 +85,8 @@ public:
 	float rt_width, rt_height;
 	DrawCallInfo *call_info;
 	bool post;
+	const CommandListFrame *frame = nullptr;
+	CommandListPass pass = CommandListPass::NORMAL;
 	bool aborted;
 
 	bool scissor_valid;
@@ -131,6 +154,11 @@ public:
 	wchar_t bound_shader_type = L'\0';
 	unsigned bound_first_slot = 0;
 	unsigned bound_slot_count = 0;
+	// Set by the optimiser for a command whose own run() changes nothing
+	// but variables, ini params, pool slots and references between custom
+	// resources, and reads no contents of resources. The commands of
+	// command lists it calls into are judged one by one.
+	bool frame_state = false;
 
 	virtual ~CommandListCommand() {};
 
@@ -195,10 +223,17 @@ extern std::map<std::wstring, float> unknown_variables;
 // run of command lists in a game where it can be set holds as well.
 typedef std::vector<std::pair<float*, float>> VariableWriteLog;
 extern VariableWriteLog *variable_write_log;
+// While set as well, the variables written by commands that only the
+// presentation pass runs (CommandListPass), which it keeps rather than undo
+extern std::vector<float*> *variable_keep_log;
+extern unsigned presentation_owned_depth;
 static inline void LogVariableWrite(float *fval)
 {
-	if (variable_write_log)
+	if (variable_write_log) {
 		variable_write_log->emplace_back(fval, *fval);
+		if (variable_keep_log && presentation_owned_depth)
+			variable_keep_log->push_back(fval);
+	}
 }
 
 // The scope object is used to declare local variables in a command list. The
@@ -737,6 +772,8 @@ public:
 	ID3D11Device *device;
 	ID3D11View *view;
 	bool is_null;
+	// See SaveCustomResourceForUndo
+	unsigned saved_in_undo_epoch = 0;
 
 	D3D11_BIND_FLAG bind_flags;
 	D3D11_RESOURCE_MISC_FLAG misc_flags;
@@ -987,6 +1024,30 @@ extern CustomResourcePools customResourcePools;
 typedef std::vector<std::pair<CustomResourcePool*, CustomResourcePool::SavedState>> PoolUndoLog;
 extern PoolUndoLog *pool_undo_log;
 extern unsigned pool_undo_epoch;
+
+// Like pool_undo_log, for what custom resources refer to, noted the first time
+// a reference or null is assigned to one in a pool_undo_epoch. A saved state
+// holds references of its own until ReleaseCustomResourceStates.
+struct CustomResourceSavedState {
+	CustomResource *custom_resource;
+	ID3D11Resource *resource;
+	ID3D11View *view;
+	ID3D11Device *device;
+	UINT stride;
+	UINT offset;
+	UINT buf_size;
+	DXGI_FORMAT format;
+	bool is_null;
+};
+typedef std::vector<CustomResourceSavedState> CustomResourceUndoLog;
+extern CustomResourceUndoLog *custom_resource_undo_log;
+// While set as well, the custom resources assigned by commands that only the
+// presentation pass runs, like variable_keep_log
+extern std::vector<CustomResource*> *custom_resource_keep_log;
+void SaveCustomResourceForUndo(CustomResource *custom_resource);
+CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource);
+void RestoreCustomResource(const CustomResourceSavedState &state);
+void ReleaseCustomResourceStates(CustomResourceUndoLog &log);
 
 // Lookups of spatial pools outside the cell of any slot: given the slot of a
 // nearby cell, given none within the radius, and how many of those had one
@@ -2475,7 +2536,14 @@ private:
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,
-		bool post);
+		bool post, const CommandListFrame *frame = nullptr,
+		CommandListPass pass = CommandListPass::NORMAL);
+// Whether every command the list runs, through the command lists it calls,
+// has frame_state set. first_other is given the first command found without.
+bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **first_other = nullptr);
+// The local variables of the list and of the command lists and custom shaders
+// it calls into, which live in those lists rather than command_list_globals
+void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals);
 
 // An assignment that changes nothing while what it assigns to has the value
 // already

@@ -124,17 +124,17 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::GetDevice(REFIID riid, void *
 
 HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Close()
 {
-	if (mDraws) {
+	if (mDraws)
 		InterlockedAdd64(&dx12_stats.draws, mDraws);
-		InterlockedAdd64(&dx12_game_draws, mDraws);
-	}
 	if (mDispatches)
 		InterlockedAdd64(&dx12_stats.dispatches, mDispatches);
 	InterlockedIncrement64(&dx12_stats.lists_closed);
-	mDraws = mDispatches = 0;
 	Dx12FlushFastDraws(this);
 
 	HRESULT hr = mOrig->Close();
+	if (SUCCEEDED(hr))
+		mRecordedDraws = mDraws + mBundleDraws;
+	mDraws = mDispatches = 0;
 	Dx12LogCloseFailure(mOrig, hr);
 	return hr;
 }
@@ -161,6 +161,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 		return hr;
 
 	mDraws = mDispatches = mFastDraws = 0;
+	mRecordedDraws = mBundleDraws = 0;
 	mResets++;
 	Dx12ResetCmdState(&mState, pInitialState);
 	ForgetInfo();
@@ -251,7 +252,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStruc
 	mOrig->BuildRaytracingAccelerationStructure(pDesc, NumPostbuildInfoDescs, pPostbuildInfoDescs);
 }
 
-// The draws of a bundle were counted when the bundle was recorded.
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandList *pCommandList)
 {
 	ID3D12GraphicsCommandList *orig = Dx12Unwrap<Dx12GraphicsCommandList>(pCommandList);
@@ -260,6 +260,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 	if (orig != pCommandList) {
 		Dx12GraphicsCommandList *bundle = static_cast<Dx12GraphicsCommandList*>(pCommandList);
 
+		mBundleDraws += bundle->mRecordedDraws;
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);
 		bundle->mQueue = mQueue;

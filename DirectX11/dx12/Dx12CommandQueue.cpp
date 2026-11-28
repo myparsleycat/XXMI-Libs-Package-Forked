@@ -166,7 +166,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	std::vector<Dx12BufferUpload> buffer_uploads, buffers_on_cpu;
 	ID3D12CommandList *upload_list = NULL;
 	void *upload_context = NULL;
-	UINT64 needed = 0, order;
+	UINT64 needed = 0, order, draws = 0;
 	INT64 hash_ticks = 0;
 	size_t upload_count;
 	bool buffer_writes = false, locked;
@@ -200,6 +200,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		// resources in are the ones they have, as far as anything
 		// executed later is concerned
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+		draws += proxy->mRecordedDraws;
 		for (const Dx12Transition &transition : proxy->mTransitions)
 			Dx12ApplyTransition(transition.resource, transition.subresource, transition.state);
 		if (!proxy->mBufferWrites.empty())
@@ -272,6 +273,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			mOrig->ExecuteCommandLists(NumCommandLists, lists);
 		}
 	}
+	if (draws)
+		mDevice->mSubmittedDraws.fetch_add(draws, std::memory_order_relaxed);
 	if (upload_context)
 		Dx12UploadHashesSubmitted(mOrig, upload_context);
 	if (locked)

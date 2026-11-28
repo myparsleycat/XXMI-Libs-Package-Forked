@@ -1013,7 +1013,7 @@ static void update_reaches()
 	}
 	pending_reaches.erase(pending_reaches.begin(), pending_reaches.begin() + done);
 
-	if (dx12_frame & 255)
+	if (G->frame_no & 255)
 		return;
 	if (pending_reaches.empty()) {
 		for (ID3D12Resource *readback : spare_readbacks)
@@ -1908,7 +1908,7 @@ void Dx12ScopeDispatched(bool recorded)
 			continue;
 		entry->standin_valid = true;
 		entry->standin_drawn = false;
-		entry->standin_frame = dx12_frame;
+		entry->standin_frame = G->frame_no;
 		entry->standin_scope = scope_serial;
 	}
 	standins_pending.clear();
@@ -2323,13 +2323,13 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 		}
 	}
 
-	if (!entry->standin_valid || entry->standin_drawn || entry->standin_frame != dx12_frame) {
+	if (!entry->standin_valid || entry->standin_drawn || entry->standin_frame != G->frame_no) {
 		dx12_shim->shim_context->ClearUnorderedAccessViewUint(entry->standin_uav, clear);
 		// Nothing of a mod is in it until the dispatch is recorded,
 		// see Dx12ScopeDispatched
 		entry->standin_valid = false;
 		entry->standin_drawn = false;
-		entry->standin_frame = dx12_frame;
+		entry->standin_frame = G->frame_no;
 	}
 	standins_pending.push_back(entry);
 	return entry->standin_uav;
@@ -3801,7 +3801,7 @@ static void note_skin_candidate(const SkinDispatch *skin, uint32_t weights_hash)
 	// Not to grow without end on a game that skins to ever new places
 	if (skin_noted.size() >= 4096)
 		return;
-	skin_noted[skin->output_va] = { output_hash, weights_hash, skin->source_va, skin->weights_va, dx12_frame };
+	skin_noted[skin->output_va] = { output_hash, weights_hash, skin->source_va, skin->weights_va, G->frame_no };
 	va_filter_add(skin_noted_filter, &skin_noted_live, skin->output_va);
 }
 
@@ -3932,7 +3932,7 @@ static void expire_skin_candidates()
 	bool expired = false;
 
 	for (auto i = skin_noted.begin(); i != skin_noted.end();) {
-		if (dx12_frame - i->second.frame > SKIN_CONFIRM_FRAMES) {
+		if (G->frame_no - i->second.frame > SKIN_CONFIRM_FRAMES) {
 			if (skin_rejected.size() < 4096)
 				skin_rejected.insert({ i->first, i->second.weights_hash });
 			i = skin_noted.erase(i);
@@ -4236,7 +4236,7 @@ static void skin_draw(UINT vertices)
 		return;
 
 	output = &skin_outputs[skin->output_va];
-	if (output->written_frame != dx12_frame) {
+	if (output->written_frame != G->frame_no) {
 		std::swap(output->buffer, output->spare);
 		std::swap(output->bytes, output->spare_bytes);
 		output->list = NULL;
@@ -4307,7 +4307,7 @@ static void skin_draw(UINT vertices)
 	output->weights_count = skin->count;
 	output->weights_stride = skin->weight_stride;
 	output->frame = dx12_frame;
-	output->written_frame = dx12_frame;
+	output->written_frame = G->frame_no;
 	output->game = skin->output;
 	output->stamp = Dx12FindBufferStamp(skin->output_va);
 	output->list = scope->list;
@@ -7002,7 +7002,7 @@ static void link_shader_regex()
 	}
 }
 
-void Dx12DrawPathFramePresented()
+void Dx12DrawPathFrameEnded()
 {
 	bool all = G->hunting == HUNTING_MODE_ENABLED && !dx12_mods_disabled;
 	LARGE_INTEGER frequency;
@@ -7021,7 +7021,7 @@ void Dx12DrawPathFramePresented()
 	// Of the frame that ended, whose count the engine has reset
 	InterlockedExchange(&fast_draws_pending, 0);
 
-	if (G->dx12_dump_hashes && !(dx12_frame % 300)) {
+	if (G->dx12_dump_hashes && !(G->frame_no % 300)) {
 		Dx12DumpNote("Frame %u, since the last of these lines: the engine saw %u draws and skipped %u, mods drew %u times and dispatched %u; "
 			"vertex buffers newly matched %u, constant buffer lookups matched %u, index reach worked out %u, failed %u, pending %Iu; "
 			"%Iu shaders linked to ShaderRegex, %Iu ShaderOverride hashes; %u submissions of our own list\n",
@@ -7104,7 +7104,7 @@ void Dx12DrawPathFramePresented()
 	// overrides off, but hunting carries on
 	dx12_draw_path_active = all || (!dx12_mods_disabled && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
 
-	if (!(dx12_frame & 255)) {
+	if (!(G->frame_no & 255)) {
 		forget_unused_published();
 		forget_unused_skin_outputs();
 	}

@@ -13,7 +13,6 @@
 #include "UploadHashReadback.h"
 
 Dx12Stats dx12_stats;
-volatile LONG64 dx12_game_draws;
 Dx12Memory dx12_memory;
 volatile UINT dx12_frame;
 volatile UINT dx12_raytracing_frame;

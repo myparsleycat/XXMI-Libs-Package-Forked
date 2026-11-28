@@ -23,6 +23,8 @@
 #include "../dx12/Bridge.h"
 #include "../dx12/DeviceRemoved.h"
 #include "../dx12/DrawPath.h"
+#include "../dx12/FrameBoundary.h"
+#include "../dx12/PresentTimeline.h"
 #include "../dx12/ShimContext.h"
 #include "../dx12/ShimDevice.h"
 #include "../dx12/ShimObjects.h"
@@ -3871,6 +3873,8 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 	Dx12ShimUnlock();
 }
 
+static void reset_frame_submission();
+
 void VkModsForgetDevice(VkDevice device)
 {
 	// Before the lock of dx12/Bridge.h, as VkModsRetirePipelineObject
@@ -3920,6 +3924,7 @@ void VkModsForgetDevice(VkDevice device)
 		}
 		mirror_blocks.clear();
 		forget_unused_constants(true);
+		reset_frame_submission();
 		mods_device = NULL;
 		mods_device_key = NULL;
 	}
@@ -4719,6 +4724,7 @@ struct CmdState {
 	// Draws recorded to it, or to those it executes, that were shown to the
 	// engine
 	unsigned shown;
+	unsigned draws;
 	// From the first such draw on, what mods were given may be read when
 	// it is executed, which is of first_frame or later. See VkModsSubmitted.
 	UINT first_frame;
@@ -4800,11 +4806,19 @@ static CmdState* known_cmd_state(VkCommandBuffer cmd)
 	return state;
 }
 
-unsigned VkModsCommandsShown(VkCommandBuffer cmd)
+void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws)
+{
+	cmd_state(cmd)->draws += draws;
+}
+
+unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws)
 {
 	CmdState *state = known_cmd_state(cmd);
 
-	return state ? state->shown : 0;
+	if (!state)
+		return 0;
+	render_draws += state->draws;
+	return state->shown;
 }
 
 static void make_pending(CmdState *state, UINT first_frame);
@@ -4819,6 +4833,7 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 		if (!secondary)
 			continue;
 		primary->shown += secondary->shown;
+		primary->draws += secondary->draws;
 		if (secondary->index_writes && !secondary->index_writes->empty()) {
 			if (!primary->index_writes)
 				primary->index_writes = new std::vector<IndexWrite>();
@@ -4846,70 +4861,94 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 static bool frames_by_submission;
 // A submission is of another frame than the last only after a present
 static bool frame_presented;
-static UINT presents_without_frame;
 static DWORD submit_thread;
-// The draws shown to the engine that the last submission of submit_thread
-// had. Frame generation presents from a thread of its own, and an overlay
-// that draws over every picture presented records and submits there: a draw
-// or two that the engine may well be shown, but no frame of the game. A
-// submission of another thread with fewer is taken for such.
-static unsigned submit_draws;
-static uint64_t frame_ticks;
-// More than frame generation makes of one frame of the game
-const UINT PRESENTS_WITHOUT_FRAME_MAX = 16;
+// The draws of submit_thread's submissions in the frame counted last, and in
+// the one before. Frame generation presents from a thread of its own, and it
+// and an overlay that draws over every picture presented record and submit
+// there: a few draws, but no frame of the game. A submission of another thread
+// with no more than a frame of the game has is taken for such. A game that
+// submits a frame in parts has small parts, which a single one would not tell,
+// and often has only the last signal a semaphore.
+static unsigned owner_frame_draws;
+static unsigned owner_last_frame_draws;
+static RenderFrameStamp rendered_frame;
+static RenderFrameStamp present_ready_frame;
+static uint64_t last_render_submit;
 // A game that goes on drawing with nothing presented, as after its device was
-// lost, would otherwise keep all that was given out for mods since: frames
-// are counted by its submissions alone then, this many to a frame
-const UINT SUBMITS_WITHOUT_PRESENT_MAX = 4;
-static UINT submits_without_present;
-// Frame generation presents pictures of its own between those of the game,
-// and [Present] runs for each. A mod that draws there what it found among the
-// game's draws and then forgets that with "post" draws on one picture of the
-// frame only: a menu of it flickers. The others repeat [Present] as it ran
-// for the first (dx12/PresentPass.cpp).
-static bool counted_since_present;
-static bool present_had_frame;
-static UINT present_repeats;
-// As many pictures as frame generation adds to one frame of the game
-const UINT PRESENT_REPEATS_MAX = 3;
-
+// lost, would otherwise keep all that was given out for mods since: a frame
+// is counted by time then. Counting by submissions would split the frames of
+// a game that submits many times per frame, and what is kept for mods for a
+// number of frames would be set free while the GPU still reads it.
+const uint64_t UNPRESENTED_FRAME_TICKS = PresentTimeline::RECENT_TICKS;
 static void frame_over();
 
-bool VkModsFrameSubmitted(unsigned draws)
+static void reset_frame_submission()
+{
+	frames_by_submission = false;
+	frame_presented = false;
+	submit_thread = 0;
+	owner_frame_draws = 0;
+	owner_last_frame_draws = 0;
+	present_ready_frame = {};
+}
+
+bool VkModsFrameSubmitted(VkQueue queue, unsigned draws, bool signals, bool shown)
 {
 	DWORD thread = GetCurrentThreadId();
 	bool counted = false;
 
 	Dx12ShimLock();
-	if (dx12_shim && frames_by_submission && thread != submit_thread && draws < submit_draws) {
+	if (!mods_device || queue_families.find(queue) == queue_families.end()) {
+		Dx12ShimUnlock();
+		return false;
+	}
+	const uint64_t now = GetSystemTicks();
+	const bool recent_owner = submit_thread && PresentTimeline::IsRecent(now, last_render_submit);
+	if (recent_owner && thread != submit_thread
+	    && draws <= (owner_frame_draws > owner_last_frame_draws ? owner_frame_draws : owner_last_frame_draws)) {
 		stats.overlay_submits++;
-	} else if (dx12_shim) {
+	} else if (!signals && !shown) {
+		// Present layers can submit overlay draws on the game's own thread
+		// and queue, as separate work without its render-finished
+		// semaphore: no start of a frame. The parts of a frame before the
+		// engine is shown any of its draws look the same, and only they
+		// tell how many draws the game's frame has then.
+		if (thread == submit_thread) {
+			owner_frame_draws += draws;
+		} else if (!recent_owner) {
+			submit_thread = thread;
+			owner_frame_draws = draws;
+		}
+		stats.overlay_submits++;
+	} else {
 		bool presented = frame_presented;
 
-		if (presented || ++submits_without_present >= SUBMITS_WITHOUT_PRESENT_MAX) {
+		if (dx12_shim && (presented || !frames_by_submission || now - rendered_frame.ticks >= UNPRESENTED_FRAME_TICKS)) {
 			counted = true;
-			uint64_t now = GetSystemTicks();
 
 			frame_presented = false;
-			submits_without_present = 0;
-			if (!presented) {
+			if (!presented && frames_by_submission) {
 				stats.frames_unpresented++;
 				frame_over();
 			}
 			// frame_time goes with FRAME_NUMBER: a spatial pool lets an
 			// object move further between its frames the longer they take
-			if (frames_by_submission)
-				G->gFrameTime = (now - frame_ticks) / 1'000'000.0f;
-			frame_ticks = now;
+			if (frames_by_submission && rendered_frame.number)
+				G->gFrameTime = (now - rendered_frame.ticks) / 1'000'000.0f;
+			rendered_frame = {rendered_frame.number + 1, now};
 			G->frame_no++;
 			mods_frame++;
 			stats.frames_counted++;
-			counted_since_present = true;
+			owner_last_frame_draws = owner_frame_draws;
+			owner_frame_draws = draws;
+		} else if (thread == submit_thread) {
+			owner_frame_draws += draws;
+		} else {
+			owner_frame_draws = draws;
 		}
-		frames_by_submission = true;
-		presents_without_frame = 0;
+		frames_by_submission = dx12_shim != nullptr;
+		last_render_submit = now;
 		submit_thread = thread;
-		submit_draws = draws;
 		stats.frame_submits++;
 	}
 	Dx12ShimUnlock();
@@ -5086,30 +5125,28 @@ bool VkModsHaveDevice()
 	return mods_device != NULL;
 }
 
-bool VkModsCountFrames()
+bool VkModsCountsFrames()
 {
-	if (!frames_by_submission)
+	return mods_device && !device_lost && frames_by_submission;
+}
+
+bool VkModsFramesBySubmission(uint64_t ticks)
+{
+	if (!VkModsCountsFrames())
 		return false;
-	if (++presents_without_frame > PRESENTS_WITHOUT_FRAME_MAX) {
-		frames_by_submission = false;
+	if (!PresentTimeline::IsRecent(ticks, last_render_submit)) {
+		reset_frame_submission();
 		return false;
 	}
 	return true;
 }
 
-bool VkModsRepeatPresent()
+void VkModsLatencyMarker(VkDevice device, uint64_t present_id)
 {
-	// A present with no frame of the game since one that had is frame
-	// generation's. Without frames for longer the game draws nothing the
-	// engine is shown, and [Present] runs as usual.
-	if (frames_by_submission && present_had_frame && !counted_since_present && present_repeats < PRESENT_REPEATS_MAX) {
-		present_repeats++;
-		return true;
-	}
-	present_had_frame = counted_since_present;
-	counted_since_present = false;
-	present_repeats = 0;
-	return false;
+	Dx12ShimLock();
+	if (device == mods_device)
+		Dx12FrameBoundary(FrameBoundarySource::VULKAN_LATENCY_MARKER, present_id);
+	Dx12ShimUnlock();
 }
 
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline)
@@ -8452,10 +8489,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	CmdState *state;
 	SlowReason reason;
 
-	if (!draw_path_active)
-		return false;
 	state = cmd_state(cmd);
-	if (!state->pipeline || !pipeline_wanted(state->pipeline))
+	state->draws++;
+	if (!draw_path_active || !state->pipeline || !pipeline_wanted(state->pipeline))
 		return false;
 	if (draw_is_boring(state->pipeline, state, indexed, count, first, &reason)) {
 		if (timed && ++uncounted == 256) {
@@ -8727,9 +8763,9 @@ static void report()
 		stats.slow[SLOW_SETTINGS], stats.slow[SLOW_LISTS], stats.slow[SLOW_INDEX_COUNT], stats.slow[SLOW_CONSTANTS],
 		(unsigned)InterlockedExchange(&fast_draws, 0), (unsigned)InterlockedExchange(&quiet_draws, 0));
 	VkDumpNote("  Frames: %u presents of the game's device, %u of them on another thread than its draws were submitted on; "
-		"%u submissions with draws the engine was shown, %u frames counted by them (%u with nothing presented since the "
-		"last; FRAME_NUMBER %u, %s), %u more of another "
-		"thread with fewer such draws not counted; %u other submissions while something was yet to be brought for the draws\n",
+		"%u render submissions, %u frames counted by them (%u with nothing presented since the "
+		"last; FRAME_NUMBER %u, %s), %u submissions excluded from frame counting; "
+		"%u other submissions while something was yet to be brought for the draws\n",
 		stats.presents, stats.presents_apart, stats.frame_submits, stats.frames_counted, stats.frames_unpresented, G->frame_no,
 		frames_by_submission ? "counted by the submissions" : "counted by the presents of the D3D12 device",
 		stats.overlay_submits, (unsigned)InterlockedExchange(&submits_apart, 0));
@@ -8781,6 +8817,7 @@ void VkModsPresent(VkQueue queue)
 	bool all;
 
 	Dx12ShimLock();
+	const bool frame_ended = !frames_by_submission || present_ready_frame.number != rendered_frame.number;
 	frame_presented = true;
 	if (!frames_by_submission)
 		mods_frame++;
@@ -8815,7 +8852,13 @@ void VkModsPresent(VkQueue queue)
 	// Whatever was recorded with them has been handed to a queue by now
 	finish_transfers(queue, NULL);
 	release_idle_readbacks();
-	frame_over();
+	if (frame_ended) {
+		if (frames_by_submission) {
+			present_ready_frame = rendered_frame;
+			Dx12FrameBoundary(FrameBoundarySource::VULKAN_PRESENT, present_ready_frame.number);
+		}
+		frame_over();
+	}
 	refresh_wanted();
 	// The configuration as it was read when the DLL was loaded
 	if (!wanted_index_counts)

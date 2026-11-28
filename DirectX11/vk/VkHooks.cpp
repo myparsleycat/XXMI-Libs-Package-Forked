@@ -68,6 +68,8 @@
 	X(CmdDrawIndexed) \
 	X(CmdDrawIndirect) \
 	X(CmdDrawIndexedIndirect) \
+	X(CmdDrawIndirectCount) \
+	X(CmdDrawIndexedIndirectCount) \
 	X(CmdDispatch) \
 	X(QueuePresentKHR)
 
@@ -84,6 +86,9 @@ struct VkDispatch {
 	void *volatile key;
 	VkDevice device;
 	VkFuncs next;
+	// VK_NV_low_latency2, which no export of the loader has: kept out of
+	// VK_DEVICE_FUNCS, whose functions are hooked at the exports as well
+	PFN_vkSetLatencyMarkerNV next_set_latency_marker;
 };
 
 static VkDispatch dispatch_tables[8];
@@ -798,6 +803,8 @@ static void VKAPI_CALL Hooked_vkCmdDrawIndexed(VkCommandBuffer cmd, uint32_t ind
 
 static void VKAPI_CALL Hooked_vkCmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
 {
+	if (vk_mods_active && draws)
+		VkModsRecordDraws(cmd, draws);
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "indirect", 0, draws, 0, 0);
 	next_CmdDrawIndirect(cmd)(cmd, buffer, offset, draws, stride);
@@ -805,9 +812,28 @@ static void VKAPI_CALL Hooked_vkCmdDrawIndirect(VkCommandBuffer cmd, VkBuffer bu
 
 static void VKAPI_CALL Hooked_vkCmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
 {
+	if (vk_mods_active && draws)
+		VkModsRecordDraws(cmd, draws);
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "indexed_indirect", 0, draws, 0, 0);
 	next_CmdDrawIndexedIndirect(cmd)(cmd, buffer, offset, draws, stride);
+}
+
+// The GPU decides how many of max_draws are drawn
+static void VKAPI_CALL Hooked_vkCmdDrawIndirectCount(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+		VkBuffer count_buffer, VkDeviceSize count_offset, uint32_t max_draws, uint32_t stride)
+{
+	if (vk_mods_active && max_draws)
+		VkModsRecordDraws(cmd, max_draws);
+	next_CmdDrawIndirectCount(cmd)(cmd, buffer, offset, count_buffer, count_offset, max_draws, stride);
+}
+
+static void VKAPI_CALL Hooked_vkCmdDrawIndexedIndirectCount(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
+		VkBuffer count_buffer, VkDeviceSize count_offset, uint32_t max_draws, uint32_t stride)
+{
+	if (vk_mods_active && max_draws)
+		VkModsRecordDraws(cmd, max_draws);
+	next_CmdDrawIndexedIndirectCount(cmd)(cmd, buffer, offset, count_buffer, count_offset, max_draws, stride);
 }
 
 static void VKAPI_CALL Hooked_vkCmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z)
@@ -882,8 +908,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	VkSubmitInfo waiting;
 	UINT64 value = 0;
-	unsigned shown = 0, draws;
-	bool counted = false;
+	unsigned shown = 0, render_draws = 0, draws;
+	bool signals_present = false;
 	uint32_t i, j;
 	VkResult result;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_SUBMIT);
@@ -891,55 +917,48 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	shown_cmds.clear();
 	if (vk_mods_active) {
 		for (i = 0; i < count; i++) {
+			signals_present |= submits[i].signalSemaphoreCount != 0;
 			for (j = 0; j < submits[i].commandBufferCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBuffers[j]);
-				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j]);
+				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j], render_draws);
 				if (draws)
 					shown_cmds.push_back(submits[i].pCommandBuffers[j]);
 				shown += draws;
 			}
 		}
-		if (shown)
-			counted = VkModsFrameSubmitted(shown);
 	}
-	if (vk_dump_active)
-		dump_submit(queue, count, submits, fence, shown, counted);
-	if (vk_mods_active) {
+	if (vk_mods_active)
 		semaphore = VkModsBeforeSubmit(queue, can_wait_for_fence(count, submits) ? &value : NULL, !!shown);
-	}
-	if (!semaphore) {
-		submits = VkGpuTimingSubmit(queue, count, submits);
-		{
-			Profiling::Spike::Scope::Paused driver(spike);
-			result = next_QueueSubmit(queue)(queue, count, submits, fence);
-		}
-		return submitted(queue, result, shown_cmds);
-	}
+	const VkSubmitInfo *driver_submits = submits;
+	if (semaphore) {
+		waiting = *submits;
+		semaphores.assign(submits->pWaitSemaphores, submits->pWaitSemaphores + submits->waitSemaphoreCount);
+		stages.assign(submits->pWaitDstStageMask, submits->pWaitDstStageMask + submits->waitSemaphoreCount);
+		values.assign(submits->waitSemaphoreCount, 0);
+		signals.assign(submits->signalSemaphoreCount, 0);
+		semaphores.push_back(semaphore);
+		stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		values.push_back(value);
 
-	waiting = *submits;
-	semaphores.assign(submits->pWaitSemaphores, submits->pWaitSemaphores + submits->waitSemaphoreCount);
-	stages.assign(submits->pWaitDstStageMask, submits->pWaitDstStageMask + submits->waitSemaphoreCount);
-	values.assign(submits->waitSemaphoreCount, 0);
-	signals.assign(submits->signalSemaphoreCount, 0);
-	semaphores.push_back(semaphore);
-	// Before anything of the command buffers
-	stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	values.push_back(value);
-
-	fences.pNext = submits->pNext;
-	fences.waitSemaphoreValuesCount = (uint32_t)values.size();
-	fences.pWaitSemaphoreValues = values.data();
-	fences.signalSemaphoreValuesCount = (uint32_t)signals.size();
-	fences.pSignalSemaphoreValues = signals.data();
-	waiting.pNext = &fences;
-	waiting.waitSemaphoreCount = (uint32_t)semaphores.size();
-	waiting.pWaitSemaphores = semaphores.data();
-	waiting.pWaitDstStageMask = stages.data();
-	submits = VkGpuTimingSubmit(queue, 1, &waiting);
+		fences.pNext = submits->pNext;
+		fences.waitSemaphoreValuesCount = (uint32_t)values.size();
+		fences.pWaitSemaphoreValues = values.data();
+		fences.signalSemaphoreValuesCount = (uint32_t)signals.size();
+		fences.pSignalSemaphoreValues = signals.data();
+		waiting.pNext = &fences;
+		waiting.waitSemaphoreCount = (uint32_t)semaphores.size();
+		waiting.pWaitSemaphores = semaphores.data();
+		waiting.pWaitDstStageMask = stages.data();
+		driver_submits = &waiting;
+	}
+	driver_submits = VkGpuTimingSubmit(queue, count, driver_submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
-		result = next_QueueSubmit(queue)(queue, 1, submits, fence);
+		result = next_QueueSubmit(queue)(queue, count, driver_submits, fence);
 	}
+	bool counted = result == VK_SUCCESS && render_draws && VkModsFrameSubmitted(queue, render_draws, signals_present, shown != 0);
+	if (vk_dump_active)
+		dump_submit(queue, count, submits, fence, shown, counted);
 	return submitted(queue, result, shown_cmds);
 }
 
@@ -947,7 +966,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 {
 	static thread_local std::vector<VkCommandBuffer> shown_cmds;
 	VkFrameEvent event = { "submit2", queue, 0, fence != VK_NULL_HANDLE, true, false, count };
-	unsigned draws;
+	unsigned draws, render_draws = 0;
+	bool signals_present = false;
 	uint32_t i, j;
 	VkResult result;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_SUBMIT);
@@ -955,16 +975,15 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	shown_cmds.clear();
 	if (vk_mods_active) {
 		for (i = 0; i < count; i++) {
+			signals_present |= submits[i].signalSemaphoreInfoCount != 0;
 			for (j = 0; j < submits[i].commandBufferInfoCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBufferInfos[j].commandBuffer);
-				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer);
+				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer, render_draws);
 				if (draws)
 					shown_cmds.push_back(submits[i].pCommandBufferInfos[j].commandBuffer);
 				event.shown += draws;
 			}
 		}
-		if (event.shown)
-			event.counted = VkModsFrameSubmitted(event.shown);
 	}
 	if (vk_dump_active) {
 		for (i = 0; i < count; i++) {
@@ -976,8 +995,6 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 			event.waits += submits[i].waitSemaphoreInfoCount;
 			event.signals += submits[i].signalSemaphoreInfoCount;
 		}
-		event.frame_no = G->frame_no;
-		VkDumpFrameEvent(&event);
 	}
 	if (vk_mods_active)
 		VkModsBeforeSubmit(queue, NULL, !!event.shown);
@@ -985,6 +1002,11 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
 		result = next_QueueSubmit2(queue)(queue, count, submits, fence);
+	}
+	event.counted = result == VK_SUCCESS && render_draws && VkModsFrameSubmitted(queue, render_draws, signals_present, event.shown != 0);
+	if (vk_dump_active) {
+		event.frame_no = G->frame_no;
+		VkDumpFrameEvent(&event);
 	}
 	return submitted(queue, result, shown_cmds);
 }
@@ -1274,6 +1296,16 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		next.CmdCopyBuffer2 = (PFN_vkCmdCopyBuffer2)get(device, "vkCmdCopyBuffer2KHR");
 	if (!next.CmdCopyImage2)
 		next.CmdCopyImage2 = (PFN_vkCmdCopyImage2)get(device, "vkCmdCopyImage2KHR");
+	// Before Vulkan 1.2
+	if (!next.CmdDrawIndirectCount)
+		next.CmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)get(device, "vkCmdDrawIndirectCountKHR");
+	if (!next.CmdDrawIndirectCount)
+		next.CmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)get(device, "vkCmdDrawIndirectCountAMD");
+	if (!next.CmdDrawIndexedIndirectCount)
+		next.CmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)get(device, "vkCmdDrawIndexedIndirectCountKHR");
+	if (!next.CmdDrawIndexedIndirectCount)
+		next.CmdDrawIndexedIndirectCount = (PFN_vkCmdDrawIndexedIndirectCount)get(device, "vkCmdDrawIndexedIndirectCountAMD");
+	PFN_vkSetLatencyMarkerNV set_latency_marker = (PFN_vkSetLatencyMarkerNV)get(device, "vkSetLatencyMarkerNV");
 
 	AcquireSRWLockExclusive(&dispatch_lock);
 
@@ -1284,6 +1316,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 	if (slot) {
 		slot->device = device;
 		slot->next = next;
+		slot->next_set_latency_marker = set_latency_marker;
 		MemoryBarrier();
 		// Whoever looks for it finds it complete
 		slot->key = *(void**)device;
@@ -1752,6 +1785,16 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 	return result;
 }
 
+static void VKAPI_CALL Hooked_vkSetLatencyMarkerNV(VkDevice device, VkSwapchainKHR swapchain, const VkSetLatencyMarkerInfoNV *info)
+{
+	const VkDispatch *dispatch = find_dispatch(device);
+
+	if (dispatch && dispatch->next_set_latency_marker)
+		dispatch->next_set_latency_marker(device, swapchain, info);
+	if (vk_mods_active && info && info->marker == VK_LATENCY_MARKER_PRESENT_START_NV)
+		VkModsLatencyMarker(device, info->presentID);
+}
+
 static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device, const char *name)
 {
 	PFN_vkVoidFunction real = fnOrigGetDeviceProcAddr(device, name);
@@ -1783,6 +1826,13 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 		return (PFN_vkVoidFunction)Hooked_vkUpdateDescriptorSetWithTemplate;
 	if (!strcmp(name, "vkQueueSubmit2KHR") && dispatch->next.QueueSubmit2)
 		return (PFN_vkVoidFunction)Hooked_vkQueueSubmit2;
+	if ((!strcmp(name, "vkCmdDrawIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndirectCountAMD")) && dispatch->next.CmdDrawIndirectCount)
+		return (PFN_vkVoidFunction)Hooked_vkCmdDrawIndirectCount;
+	if ((!strcmp(name, "vkCmdDrawIndexedIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndexedIndirectCountAMD"))
+	    && dispatch->next.CmdDrawIndexedIndirectCount)
+		return (PFN_vkVoidFunction)Hooked_vkCmdDrawIndexedIndirectCount;
+	if (!strcmp(name, "vkSetLatencyMarkerNV") && dispatch->next_set_latency_marker)
+		return (PFN_vkVoidFunction)Hooked_vkSetLatencyMarkerNV;
 	// And the name it has in Vulkan 1.4
 	if (!strcmp(name, "vkMapMemory2") && dispatch->next.MapMemory2KHR && real)
 		return (PFN_vkVoidFunction)Hooked_vkMapMemory2KHR;
