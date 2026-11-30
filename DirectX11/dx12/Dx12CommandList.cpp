@@ -41,6 +41,7 @@ Dx12GraphicsCommandList::Dx12GraphicsCommandList(Dx12Device *device, ID3D12Graph
 	mMemoEpoch(0)
 {
 	mVersion = Dx12QueryNewest(orig, list_iids, ARRAYSIZE(list_iids), (void**)&mOrig);
+	mBundle = orig->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE;
 	mDevice->AddRef();
 	Dx12ResetCmdState(&mState, NULL);
 	ForgetInfo();
@@ -162,6 +163,8 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 
 	mDraws = mDispatches = mFastDraws = 0;
 	mRecordedDraws = mBundleDraws = 0;
+	mBundleWrites.clear();
+	mBundleWritesUnknown = false;
 	mResets++;
 	Dx12ResetCmdState(&mState, pInitialState);
 	ForgetInfo();
@@ -216,7 +219,10 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 	if (Dx12DrawWanted(this) && Dx12Dispatch(this, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
 		return;
 	mOrig->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-	if (dx12_standins_live)
+	// A bundle's writes are when it is executed, see ExecuteBundle
+	if (mBundle)
+		Dx12BundleDispatched(this);
+	else if (dx12_standins_live)
 		Dx12GameDispatched(this);
 }
 
@@ -252,6 +258,56 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStruc
 	mOrig->BuildRaytracingAccelerationStructure(pDesc, NumPostbuildInfoDescs, pPostbuildInfoDescs);
 }
 
+static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSignature *signature);
+
+static void merge_root_arguments(Dx12RootArguments *list, const Dx12RootArguments *bundle)
+{
+	UINT64 set = bundle->set;
+	unsigned long i;
+
+	// A bundle starts with the list's signature, which it has as none
+	if (bundle->signature == list->signature && !bundle->switched)
+		set |= bundle->inherited;
+	else if (bundle->signature == list->signature)
+		list->set = 0;
+	else if (bundle->signature)
+		set_root_signature(list, bundle->signature);
+	list->set |= set;
+	while (_BitScanForward64(&i, set)) {
+		set &= set - 1;
+		list->values[i] = bundle->values[i];
+	}
+}
+
+// What a bundle sets is set on the list that executes it, once it has
+static void merge_bundle_state(Dx12CmdState *list, const Dx12CmdState *bundle)
+{
+	UINT slots = bundle->vertex_buffers_set;
+	unsigned long slot;
+
+	merge_root_arguments(&list->graphics, &bundle->graphics);
+	merge_root_arguments(&list->compute, &bundle->compute);
+	// Also the one it was created or reset with, which it executes with
+	if ((bundle->sets & DX12_SET_PIPELINE) || bundle->pipeline)
+		list->pipeline = bundle->pipeline;
+	while (_BitScanForward(&slot, slots)) {
+		slots &= slots - 1;
+		list->vertex_buffers[slot] = bundle->vertex_buffers[slot];
+	}
+	if (bundle->sets & DX12_SET_INDEX_BUFFER)
+		list->index_buffer = bundle->index_buffer;
+	if (bundle->sets & DX12_SET_TOPOLOGY)
+		list->topology = bundle->topology;
+	if (bundle->sets & DX12_SET_BLEND_FACTOR)
+		memcpy(list->blend_factor, bundle->blend_factor, sizeof(list->blend_factor));
+	if (bundle->sets & DX12_SET_STENCIL_REF) {
+		list->stencil_ref = bundle->stencil_ref;
+		list->back_stencil_ref = bundle->back_stencil_ref;
+	}
+	list->vertex_buffers_set |= bundle->vertex_buffers_set;
+	list->sets |= bundle->sets;
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandList *pCommandList)
 {
 	ID3D12GraphicsCommandList *orig = Dx12Unwrap<Dx12GraphicsCommandList>(pCommandList);
@@ -264,6 +320,9 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);
 		bundle->mQueue = mQueue;
+		merge_bundle_state(&mState, &bundle->mState);
+		if (dx12_standins_live && (bundle->mBundleWritesUnknown || !bundle->mBundleWrites.empty()))
+			Dx12BundleExecuted(bundle);
 	}
 	mOrig->ExecuteBundle(orig);
 }
@@ -378,6 +437,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPipelineState(ID3D12PipelineState *pPipelineState)
 {
 	mState.pipeline = pPipelineState;
+	mState.sets |= DX12_SET_PIPELINE;
 	mOrig->SetPipelineState(pPipelineState);
 }
 
@@ -385,6 +445,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPipelineState(ID3D12PipelineS
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPipelineState1(ID3D12StateObject *pStateObject)
 {
 	mState.pipeline = NULL;
+	mState.sets |= DX12_SET_PIPELINE;
 	mOrig->SetPipelineState1(pStateObject);
 }
 
@@ -394,6 +455,8 @@ static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSi
 {
 	if (arguments->signature == signature)
 		return;
+	arguments->inherited = arguments->signature ? 0 : arguments->set;
+	arguments->switched |= !!arguments->signature;
 	arguments->signature = signature;
 	arguments->set = 0;
 }
@@ -475,6 +538,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::IASetVertexBuffers(UINT StartSlo
 			mState.vertex_buffers[StartSlot + i] = pViews[i];
 		else
 			mState.vertex_buffers[StartSlot + i] = {};
+		mState.vertex_buffers_set |= 1u << (StartSlot + i);
 	}
 
 	mOrig->IASetVertexBuffers(StartSlot, NumViews, pViews);
@@ -486,6 +550,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::IASetIndexBuffer(const D3D12_IND
 		mState.index_buffer = *pView;
 	else
 		mState.index_buffer = {};
+	mState.sets |= DX12_SET_INDEX_BUFFER;
 
 	mOrig->IASetIndexBuffer(pView);
 }
@@ -493,6 +558,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::IASetIndexBuffer(const D3D12_IND
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY PrimitiveTopology)
 {
 	mState.topology = PrimitiveTopology;
+	mState.sets |= DX12_SET_TOPOLOGY;
 	mOrig->IASetPrimitiveTopology(PrimitiveTopology);
 }
 
@@ -523,6 +589,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetBlendFactor(const FLOAT Ble
 	// No factor stands for all ones
 	for (i = 0; i < 4; i++)
 		mState.blend_factor[i] = BlendFactor ? BlendFactor[i] : 1.0f;
+	mState.sets |= DX12_SET_BLEND_FACTOR;
 
 	mOrig->OMSetBlendFactor(BlendFactor);
 }
@@ -530,6 +597,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetBlendFactor(const FLOAT Ble
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetStencilRef(UINT StencilRef)
 {
 	mState.stencil_ref = mState.back_stencil_ref = StencilRef;
+	mState.sets |= DX12_SET_STENCIL_REF;
 	mOrig->OMSetStencilRef(StencilRef);
 }
 
@@ -537,6 +605,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetFrontAndBackStencilRef(UINT
 {
 	mState.stencil_ref = FrontStencilRef;
 	mState.back_stencil_ref = BackStencilRef;
+	mState.sets |= DX12_SET_STENCIL_REF;
 	mOrig->OMSetFrontAndBackStencilRef(FrontStencilRef, BackStencilRef);
 }
 

@@ -26,6 +26,7 @@ public:
 	Dx12Device *mDevice;
 	// Highest N of the ID3D12GraphicsCommandListN the original implements
 	int mVersion;
+	bool mBundle;
 	volatile LONG mRef;
 
 	// Since the last Reset. A list is recorded by one thread at a time.
@@ -33,6 +34,9 @@ public:
 	uint64_t mRecordedDraws = 0;
 	uint64_t mBundleDraws = 0;
 	UINT mDispatches;
+	// For a bundle, what its dispatches can write, see Dx12BundleDispatched
+	std::vector<ID3D12Resource*> mBundleWrites;
+	bool mBundleWritesUnknown = false;
 	// See Dx12FlushFastDraws
 	UINT mFastDraws;
 	// Counts the times the list was reset, to tell one recording of it

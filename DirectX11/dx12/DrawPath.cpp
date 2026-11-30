@@ -115,8 +115,9 @@ bool Dx12DrawPipelineWanted(Dx12GraphicsCommandList *list)
 	}
 
 	// Nothing of the mods goes on a list whose queue cannot be made to wait
-	// for it, see Dx12ShimQueueWaits
-	if (wanted && Dx12ShimQueueUnordered(list->mQueue))
+	// for it, see Dx12ShimQueueWaits. Nor on a bundle: it inherits root
+	// arguments the proxy does not see, and may not set heaps of its own.
+	if (wanted && (list->mBundle || Dx12ShimQueueUnordered(list->mQueue)))
 		wanted = false;
 
 	if (memo->pipeline == state) {
@@ -2310,37 +2311,62 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 	return entry->standin_uav;
 }
 
+static void forget_standins(UINT64 written_scope)
+{
+	for (auto &entry : published) {
+		if (entry.second.standin_scope != written_scope)
+			entry.second.standin_valid = false;
+	}
+}
+
+static void forget_standin(ID3D12Resource *resource, UINT64 written_scope)
+{
+	auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
+	if (found != published.end() && found->second.standin && found->second.standin_scope != written_scope)
+		found->second.standin_valid = false;
+}
+
+// Calls written for each buffer a dispatch on the list can write through the
+// UAVs its shader declares, or all of the compute root signature's where the
+// shader is not known. False where that cannot be told: no signature known,
+// or with own_state, a UAV the list did not set itself, as a bundle inherits
+// what the list that executes it set.
+template <typename Written>
+static bool dispatch_writes(Dx12GraphicsCommandList *list, bool own_state, Written written)
+{
+	const Dx12PipelineInfo *pipeline = Dx12ListPipeline(list);
+	const Dx12ShaderInfo *shader = pipeline ? pipeline->shaders[DX12_STAGE_CS] : NULL;
+	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, true);
+	UINT64 mask = shader && shader->reflected && !shader->unmasked ? shader->uav : ~0ull, offset;
+	Dx12RegisterLocation location;
+	Dx12DescriptorSlot view;
+	ID3D12Resource *resource;
+
+	if (!signature)
+		return false;
+	for (; mask; mask &= mask - 1) {
+		UINT slot = std::countr_zero(mask);
+		if (own_state && Dx12LocateRegister(signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &location)
+		    && !(list->mState.compute.set & (1ull << location.parameter)))
+			return false;
+		if (!Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view))
+			continue;
+		resource = view.resource;
+		if (!resource && (!view.offset || !Dx12FindBuffer(view.offset, &resource, &offset)))
+			continue;
+		written(resource);
+	}
+	return true;
+}
+
 // After a dispatch of the game that is on its list: what it wrote that no mod
 // wrote a buffer of ours for in the scope, if it had one, is the game's alone
 // from here on. Where there is no telling what it wrote, that goes for every
 // buffer.
 static void game_wrote_buffers(Dx12GraphicsCommandList *list, UINT64 written_scope)
 {
-	const Dx12PipelineInfo *pipeline = Dx12ListPipeline(list);
-	const Dx12ShaderInfo *shader = pipeline ? pipeline->shaders[DX12_STAGE_CS] : NULL;
-	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, true);
-	UINT64 mask = shader && shader->reflected && !shader->unmasked ? shader->uav : ~0ull, offset;
-	Dx12DescriptorSlot view;
-	ID3D12Resource *resource;
-
-	if (!signature) {
-		for (auto &entry : published) {
-			if (entry.second.standin_scope != written_scope)
-				entry.second.standin_valid = false;
-		}
-		return;
-	}
-	for (; mask; mask &= mask - 1) {
-		UINT slot = std::countr_zero(mask);
-		if (!Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view))
-			continue;
-		resource = view.resource;
-		if (!resource && (!view.offset || !Dx12FindBuffer(view.offset, &resource, &offset)))
-			continue;
-		auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
-		if (found != published.end() && found->second.standin && found->second.standin_scope != written_scope)
-			found->second.standin_valid = false;
-	}
+	if (!dispatch_writes(list, false, [&](ID3D12Resource *resource) { forget_standin(resource, written_scope); }))
+		forget_standins(written_scope);
 }
 
 void Dx12GameDispatched(Dx12GraphicsCommandList *list)
@@ -2349,6 +2375,32 @@ void Dx12GameDispatched(Dx12GraphicsCommandList *list)
 	// No scope of this dispatch has a number: 0 is none
 	if (dx12_standins_live)
 		game_wrote_buffers(list, 0);
+	Dx12ShimUnlock();
+}
+
+void Dx12BundleDispatched(Dx12GraphicsCommandList *bundle)
+{
+	// Only worked out while mods write buffers of the game's. If they
+	// start before the bundle is executed, it forgets them all.
+	if (!dx12_standins_live) {
+		bundle->mBundleWritesUnknown = true;
+		return;
+	}
+	Dx12ShimLock();
+	if (!dispatch_writes(bundle, true, [&](ID3D12Resource *resource) { bundle->mBundleWrites.push_back(resource); }))
+		bundle->mBundleWritesUnknown = true;
+	Dx12ShimUnlock();
+}
+
+void Dx12BundleExecuted(Dx12GraphicsCommandList *bundle)
+{
+	Dx12ShimLock();
+	if (dx12_standins_live && bundle->mBundleWritesUnknown) {
+		forget_standins(0);
+	} else if (dx12_standins_live) {
+		for (ID3D12Resource *resource : bundle->mBundleWrites)
+			forget_standin(resource, 0);
+	}
 	Dx12ShimUnlock();
 }
 

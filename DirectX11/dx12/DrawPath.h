@@ -107,6 +107,13 @@ void Dx12FlushFastDraws(Dx12GraphicsCommandList *list);
 // to be told of once it is on the list: it may write the game's again
 extern volatile UINT dx12_standins_live;
 void Dx12GameDispatched(Dx12GraphicsCommandList *list);
+// A bundle's dispatches write when it is executed. Dx12BundleDispatched after
+// each is recorded works out what it can write, from what the bundle set
+// itself; Dx12BundleExecuted, as the bundle is executed, has the buffers of
+// ours that stood in for those, or for all where that was not known, stand
+// in no longer.
+void Dx12BundleDispatched(Dx12GraphicsCommandList *bundle);
+void Dx12BundleExecuted(Dx12GraphicsCommandList *bundle);
 
 // Once per frame of the game (dx12/PresentPass.cpp), with the lock of Bridge.h
 // held

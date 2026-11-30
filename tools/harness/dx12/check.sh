@@ -72,6 +72,11 @@
 #          reserve of ours copy tables to the side heap, but not where the root
 #          signature lets shaders index the heap directly (harness.cpp
 #          direct-heap); with room the flag leaves the picture as it was
+#   bundle  test with the state of each draw set by a bundle (harness.cpp
+#          bundle), also with the pipeline state given to the bundle's Reset
+#          (bundle-initial): the list that executes it goes by what it set
+#   bundle-draws  the draws in the bundles too: the draw path leaves them
+#          alone, so test.ini changes nothing
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x run/harness.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
@@ -660,6 +665,34 @@ run_direct_heap() {
 	fi
 }
 
+run_bundle() {
+	local out status got mode
+	cp case/test.ini run/Mods/test.ini
+	for mode in bundle bundle-initial; do
+		out=$(cd run && timeout 50 ./harness.exe frames=900 test $mode dump=test-$mode.bmp 2>&1); status=$?
+		got=$(echo "$out" | watched)
+		if [ $status = 0 ] && [ "$got" = "$expect_test" ]; then
+			echo "$mode: OK ($got)"
+		else
+			echo "$mode: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"; ok=0
+		fi
+	done
+	rm -f run/Mods/test.ini
+}
+
+run_bundle_draws() {
+	local a b
+	cp case/test.ini run/Mods/test.ini
+	(cd run && timeout 55 ./harness.exe frames=900 test bundle-draws dump=bundle-draws-on.bmp >bundle-draws.log 2>&1); a=$?
+	rm -f run/Mods/test.ini
+	(cd run && timeout 55 ./harness.exe frames=900 test bundle-draws dump=bundle-draws-off.bmp >>bundle-draws.log 2>&1); b=$?
+	if [ "$a$b" = 00 ] && cmp -s run/bundle-draws-on.bmp run/bundle-draws-off.bmp; then
+		echo "bundle-draws: OK"
+	else
+		echo "bundle-draws: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
 run_dxil_sampler() {
 	local a b same debug="" frames=60 args="" name="dxil-${1:+$1-}sampler"
 	[ "${DX12_DEBUG:-0}" = 1 ] && debug=debug
@@ -1104,6 +1137,8 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	dxil-sampler-existing) run_dxil_sampler_existing ;;
 	custom-sampler-restore) run_custom_sampler_restore ;;
 	direct-heap) run_direct_heap ;;
+	bundle) run_bundle ;;
+	bundle-draws) run_bundle_draws ;;
 	*) sed -n '2,/^[^#]/{ /^[^#]/!p; }' "$here/check.sh"; exit 1 ;;
 	esac
 done

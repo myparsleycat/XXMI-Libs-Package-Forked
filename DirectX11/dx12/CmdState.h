@@ -20,6 +20,13 @@ struct Dx12RootArguments {
 	// GPU descriptor handle for a table, GPU virtual address for a root
 	// descriptor. Root constants are not recorded.
 	UINT64 values[DX12_MAX_ROOT_ARGUMENTS];
+	// Bits of set from before the first signature set on a bundle, which
+	// were set on the signature it inherited: still bound if the signature
+	// it sets is that one
+	UINT64 inherited;
+	// Whether a signature other than the first set was set, which leaves
+	// nothing bound from before
+	bool switched;
 };
 
 struct Dx12CmdState {
@@ -53,6 +60,20 @@ struct Dx12CmdState {
 	UINT stencil_ref;
 	// Other than stencil_ref only after OMSetFrontAndBackStencilRef
 	UINT back_stencil_ref;
+
+	// What was set since the last Reset, for ExecuteBundle: what a bundle
+	// sets stays set on the list that executes it. Root signatures and
+	// arguments go by signature and set.
+	UINT vertex_buffers_set;
+	UINT sets;
+};
+
+enum {
+	DX12_SET_PIPELINE = 1 << 0,
+	DX12_SET_INDEX_BUFFER = 1 << 1,
+	DX12_SET_TOPOLOGY = 1 << 2,
+	DX12_SET_BLEND_FACTOR = 1 << 3,
+	DX12_SET_STENCIL_REF = 1 << 4,
 };
 
 void Dx12ResetCmdState(Dx12CmdState *state, ID3D12PipelineState *pipeline);
