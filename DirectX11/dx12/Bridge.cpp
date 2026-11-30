@@ -1920,13 +1920,26 @@ static size_t free_allocator(std::vector<Allocator> *pool)
 	}
 	if (i == pool->size()) {
 		allocator.fence = 0;
-		// Recording to the allocator of an executing list is not an
-		// option, so there is nothing to fall back to
-		if (FAILED(shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator)))) {
-			Dx12LogInfo("*** Failed to create a command allocator\n");
-			DoubleBeepExit();
+		HRESULT hr = shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator));
+		if (SUCCEEDED(hr)) {
+			pool->push_back(allocator);
+		} else {
+			// Recording to the allocator of an executing list is not an
+			// option: the one the GPU gets to first is waited for. All
+			// of them were submitted: the list that records to this pool
+			// is not open.
+			Dx12LogInfo("*** Failed to create a command allocator (0x%x), waiting for the GPU to finish with one\n", hr);
+			size_t oldest = 0;
+			for (i = 1; i < pool->size(); i++) {
+				if ((*pool)[i].fence < (*pool)[oldest].fence)
+					oldest = i;
+			}
+			if (pool->empty() || FAILED(hr = wait_for_value((*pool)[oldest].fence, 10000, L"for a command allocator to be free"))) {
+				Dx12LogInfo("*** No command allocator to record to (0x%x)\n", hr);
+				return SIZE_MAX;
+			}
+			i = oldest;
 		}
-		pool->push_back(allocator);
 	}
 	(*pool)[i].allocator->Reset();
 	return i;
@@ -1939,6 +1952,9 @@ ID3D12GraphicsCommandList* Dx12ShimList()
 		return shim_list;
 
 	current_allocator = free_allocator(&allocators);
+	// Every caller records to the list it is given
+	if (current_allocator == SIZE_MAX)
+		DoubleBeepExit();
 	shim_list->Reset(allocators[current_allocator].allocator, NULL);
 	list_open = true;
 	bound_view_heap = NULL;
@@ -1954,6 +1970,8 @@ ID3D12GraphicsCommandList* Dx12ShimEarlyList()
 	// Which is what submits it
 	Dx12ShimList();
 	current_early_allocator = free_allocator(&early_allocators);
+	if (current_early_allocator == SIZE_MAX)
+		return NULL;
 	if (early_list) {
 		early_list->Reset(early_allocators[current_early_allocator].allocator, NULL);
 	} else if (FAILED(shim.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
