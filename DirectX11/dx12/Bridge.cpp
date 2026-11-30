@@ -18,6 +18,7 @@
 #include "ShimDevice.h"
 #include "ShimPipeline.h"
 #include "HashDump.h"
+#include "PresentPass.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
@@ -728,6 +729,16 @@ static bool prepare_transition(ShimResource *resource, bool write, bool overwrit
 {
 	if (resource->present_queue && resource->present_queue != shim.queue)
 		return false;
+	// Outside the present pass the game may have the buffer in any state,
+	// and nothing puts back what we leave it in before it is presented
+	if (resource->present_queue && !Dx12ShimPresentBufferUsable(resource)) {
+		static bool reported;
+		if (!reported) {
+			reported = true;
+			Dx12LogInfo("*** On D3D12 only the [Present] command lists can use a swap chain buffer, and only the one being presented; other uses are ignored\n");
+		}
+		return false;
+	}
 	if (!resource->resource || !Dx12ShimUseResource(resource)
 	    || (!resource->deferred_writes.empty() && !ShimApplyDeferredWrites(resource))
 	    || (resource->write_pending && !ShimFlushWrite(resource))) {

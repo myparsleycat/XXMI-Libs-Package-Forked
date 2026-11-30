@@ -32,6 +32,9 @@
 #   blend-stream  a custom shader's blend state on game pipelines made from
 #          pipeline state streams (harness.cpp stream) gives the picture it
 #          gives on pipelines made from descriptions
+#   bb-scope  a copy of bb in the command list of a game's draw (case/bb-scope.ini)
+#          records no barrier the D3D12 debug layer reports; needs the debug
+#          layer (Graphics Tools)
 #   side   a mod's per-draw copy on lists of a second direct queue whose
 #          earlier wait is for a fence only the CPU signals (harness.cpp side)
 #          gives the picture it gives on the swap chain's queue
@@ -716,6 +719,30 @@ run_blend_stream() {
 	fi
 }
 
+run_bb_scope() {
+	local status errors
+	cp run/d3dx.ini run/d3dx.ini.keep || { ok=0; return; }
+	cp case/bb-scope.ini run/Mods/bb-scope.ini || { ok=0; return; }
+	sed -i 's/^;\?dx12_debug_layer *=.*/dx12_debug_layer = 1/; s/^log_level *=.*/log_level = info/' run/d3dx.ini
+	rm -f run/d3d11_log.txt
+	(cd run && timeout 60 ./harness.exe frames=300 dump=bb-scope.bmp >bb-scope.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/bb-scope.log 2>/dev/null
+	rm -f run/Mods/bb-scope.ini
+	mv run/d3dx.ini.keep run/d3dx.ini
+	if [ $status != 0 ]; then
+		echo "bb-scope: FAILED (exit $status)"; ok=0; return
+	fi
+	if ! grep -q 'dx12_debug_layer: debug layer enabled' run/bb-scope.log 2>/dev/null; then
+		echo "bb-scope: FAILED, the D3D12 debug layer is not available (install Graphics Tools)"; ok=0; return
+	fi
+	errors=$(grep -c 'debug layer \(corruption\|error\)' run/bb-scope.log)
+	if [ "$errors" = 0 ]; then
+		echo "bb-scope: OK"
+	else
+		echo "bb-scope: FAILED ($errors debug layer errors or corruption messages, see run/bb-scope.log)"; ok=0
+	fi
+}
+
 run_side() {
 	local mod=run/Mods/mod/mod.ini name status one side nomod
 	cp "$mod" "$mod.side-backup" || { ok=0; return; }
@@ -940,6 +967,7 @@ for what in ${@:-test refetch fold move lowmip filter present}; do
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;
 	blend-stream) run_blend_stream ;;
+	bb-scope) run_bb_scope ;;
 	side) run_side ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
