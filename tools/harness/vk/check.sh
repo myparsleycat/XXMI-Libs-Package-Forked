@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2]: the checks of the Vulkan side, in the
+# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2] [submits]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -33,6 +33,13 @@
 #          vkCmdBindVertexBuffers and vkCmdBindIndexBuffer. Needs Vulkan
 #          1.3, VK_EXT_extended_dynamic_state and VK_KHR_maintenance5, and
 #          fails naming what the device lacks
+#   submits test_gpuvb, a mesh from a vertex buffer a compute shader of the mod
+#          wrote, drawn by 2 submissions that are both recorded before the
+#          first is submitted (--record-ahead): the pixels have to be those of
+#          2 submissions recorded one after the other and unlike those of a
+#          run without the DLL, and the second submission has to be counted as
+#          reading a copy handed to the D3D12 device before it. How often it
+#          had to wait for that copy depends on the GPU and is only printed.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 ok=1
@@ -214,7 +221,27 @@ run_bind2() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
-for what in ${@:-tests fg upload lowmip filter bind2}; do
+run_submits() {
+	local background want got counts after waited
+	cp ../case/tests/test_gpuvb.ini Mods/test.ini
+	# The counts are logged every 300 frames
+	background=$(CHECK_FRAMES=310 picture --pool --submits 2 --nodll)
+	want=$(CHECK_FRAMES=310 picture --pool --submits 2)
+	got=$(CHECK_FRAMES=310 picture --pool --submits 2 --record-ahead)
+	counts=$(sed -n 's/.*D3D12 device before them: \([0-9]*\), \([0-9]*\) of them waited.*/\1 \2/p' d3d11_log.txt |
+		awk '{a += $1; w += $2} END {print a + 0, w + 0}')
+	after=${counts% *}
+	waited=${counts#* }
+	if [ "$want" = "$got" ] && [ "$got" != "$background" ] && echo "$got" | grep -q "^middle.*exit 0$" && [ "$after" -gt 0 ]; then
+		echo "same  submits --record-ahead: $got, read earlier copies $after times, waited for them $waited times"
+	else
+		echo "DIFF  submits --record-ahead: want [$want] got [$got] without the DLL [$background], read earlier copies $after times"
+		ok=0
+	fi
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+for what in ${@:-tests fg upload lowmip filter bind2 submits}; do
 	case $what in
 	tests) run_tests ;;
 	fg) run_fg ;;
@@ -222,6 +249,7 @@ for what in ${@:-tests fg upload lowmip filter bind2}; do
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
 	bind2) run_bind2 ;;
+	submits) run_submits ;;
 	*) sed -n '2,20p' "$0"; exit 1 ;;
 	esac
 done

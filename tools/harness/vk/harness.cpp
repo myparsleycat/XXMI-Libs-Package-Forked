@@ -7,7 +7,7 @@
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
 //               [--rewrite] [--bonetick] [--unmapped | --map2 | --gpufilled]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
-//               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts]]
+//               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
 //               [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--cbring N] [--bind2 | --vb2] [--tail]
@@ -167,6 +167,9 @@ int main(int argc, char **argv)
 	// --unsignalled-parts: only the last of those signals a semaphore and
 	// only the first waits for one, the others go by the order of the queue
 	bool unsignalled_parts = false;
+	// --record-ahead: all of those are recorded before the first is
+	// submitted, as an engine recording on several threads does
+	bool record_ahead = false;
 	// --unmapped: the memory the texture is filled through is unmapped before
 	// the copy is recorded, as the game does for many of its textures
 	bool unmapped = false;
@@ -284,6 +287,8 @@ int main(int argc, char **argv)
 			submits = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--unsignalled-parts"))
 			unsignalled_parts = true;
+		else if (!strcmp(argv[i], "--record-ahead"))
+			record_ahead = true;
 		else if (!strcmp(argv[i], "--reload") && i + 1 < argc)
 			reload = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
@@ -1405,15 +1410,19 @@ int main(int argc, char **argv)
 			}
 			CHECK(vk.EndCommandBuffer(part_cmd));
 
-			VkSubmitInfo part_submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-			part_submit.waitSemaphoreCount = first_part || !unsignalled_parts ? 1 : 0;
-			part_submit.pWaitSemaphores = first_part ? &acquired : &chain[submission - 1];
-			part_submit.pWaitDstStageMask = &wait_stage;
-			part_submit.commandBufferCount = 1;
-			part_submit.pCommandBuffers = &part_cmd;
-			part_submit.signalSemaphoreCount = last_part || !unsignalled_parts ? 1 : 0;
-			part_submit.pSignalSemaphores = last_part ? &rendered : &chain[submission];
-			CHECK(vk.QueueSubmit(queue, 1, &part_submit, VK_NULL_HANDLE));
+			if (record_ahead && !last_part)
+				continue;
+			for (int part = record_ahead ? 0 : submission; part <= submission; part++) {
+				VkSubmitInfo part_submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+				part_submit.waitSemaphoreCount = part == 0 || !unsignalled_parts ? 1 : 0;
+				part_submit.pWaitSemaphores = part == 0 ? &acquired : &chain[part - 1];
+				part_submit.pWaitDstStageMask = &wait_stage;
+				part_submit.commandBufferCount = 1;
+				part_submit.pCommandBuffers = &frame_cmds[part];
+				part_submit.signalSemaphoreCount = part == submits - 1 || !unsignalled_parts ? 1 : 0;
+				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
+				CHECK(vk.QueueSubmit(queue, 1, &part_submit, VK_NULL_HANDLE));
+			}
 		}
 		// What the presents of frame generation submit
 		pass_begin.renderPass = pass;

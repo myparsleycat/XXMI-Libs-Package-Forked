@@ -80,6 +80,9 @@ static struct {
 	unsigned brought, brought_from_gpu, sets_made, submits_waited;
 	// Submissions that had the GPU wait for the D3D12 device, not the thread
 	unsigned submits_chained;
+	// Submissions reading copies handed to the D3D12 device before them, and
+	// those of them that waited for the copies
+	unsigned submits_after_copies, submits_rewaited;
 	UINT64 brought_bytes, submit_ticks;
 	// Of those from the GPU, what never left it, see shared_buffers
 	unsigned shared;
@@ -2276,6 +2279,8 @@ struct Mirror {
 	UINT frame;
 	// The last a draw had it
 	UINT used;
+	// The value the D3D12 fence reaches once the copy to the shared buffer is done
+	UINT64 fence;
 };
 
 struct RetiredMirror {
@@ -2413,6 +2418,7 @@ static const BYTE* buffer_contents(const ShimResource *resource)
 
 static bool transfer_from_gpu(ShimResource *resource, UINT64 offset, UINT64 bytes, BYTE *dst);
 static bool share_from_gpu(ShimResource *resource, UINT64 offset, UINT64 bytes, UINT64 reach, VkBuffer *buffer, VkDeviceSize *at);
+static void reads_shim(UINT64 fence);
 
 // Vertices a shader of the mod wrote are only where that left them, and are
 // copied from there like what a shader of the game is to read (see below)
@@ -2432,6 +2438,8 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 	if (found != mirrors.end()) {
 		if (found->second.version == resource->version && (!found->second.shared || found->second.frame == mods_frame)) {
 			found->second.used = mods_frame;
+			if (found->second.shared)
+				reads_shim(found->second.fence);
 			return &found->second;
 		}
 		// The command buffers recorded so far draw what it held then
@@ -2446,6 +2454,8 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 		mirror.shared = true;
 		mirror.frame = mods_frame;
 		mirror.used = mods_frame;
+		mirror.fence = Dx12ShimPendingFence();
+		reads_shim(mirror.fence);
 		resource->mirrored = true;
 		stats.mirrored++;
 		stats.mirrored_from_gpu++;
@@ -3158,11 +3168,45 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 	return semaphore;
 }
 
-VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown)
+// The D3D12 fence value that the copies to shared buffers are known to be done
+// by, so that submissions reading no later ones need not take the lock. Read
+// without it, written with it.
+static volatile UINT64 copies_reached;
+
+// With the lock of dx12/Bridge.h held: for command buffers recorded before
+// another submission had finish_transfers hand the copies they read to the
+// D3D12 device. The wait of that submission does not order them.
+static VkSemaphore wait_for_earlier_copies(UINT64 needed, UINT64 *value)
 {
 	VkSemaphore semaphore;
+	UINT64 signalled;
 
-	if (!transfers_pending)
+	stats.submits_rewaited++;
+	Dx12ShimFence(&signalled);
+	if (signalled < needed) {
+		Dx12ShimSubmit();
+		Dx12ShimFence(&signalled);
+	}
+	if (value) {
+		semaphore = shim_semaphore(Dx12ShimFence(NULL));
+		if (semaphore) {
+			// Less than needed only for a value of a device before
+			*value = min(needed, signalled);
+			chained_value = *value;
+			return semaphore;
+		}
+	}
+	if (SUCCEEDED(Dx12ShimWait(needed, L"for copies a Vulkan submission reads")) && needed > copies_reached)
+		copies_reached = needed;
+	return VK_NULL_HANDLE;
+}
+
+VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed)
+{
+	VkSemaphore semaphore;
+	UINT64 signalled;
+
+	if (!transfers_pending && needed <= copies_reached)
 		return VK_NULL_HANDLE;
 	// Frame generation submits work of its own while the game records, to
 	// a queue of its own: the wait would be that submission's, and the
@@ -3173,7 +3217,15 @@ VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown)
 	}
 
 	Dx12ShimLock();
+	if (needed && dx12_shim && (Dx12ShimFence(&signalled), needed <= signalled))
+		stats.submits_after_copies++;
 	semaphore = finish_transfers(queue, value);
+	if (!semaphore && needed && dx12_shim) {
+		if (!Dx12ShimFenceReached(needed))
+			semaphore = wait_for_earlier_copies(needed, value);
+		else if (needed > copies_reached)
+			copies_reached = needed;
+	}
 	Dx12ShimUnlock();
 	return semaphore;
 }
@@ -3188,6 +3240,9 @@ struct Brought {
 	// ShimResource::version of the contents
 	UINT64 version;
 	ModBuffer buffer;
+	// The value the D3D12 fence reaches once the copy to a shared buffer is done, 0 if
+	// the contents are not in one
+	UINT64 fence;
 };
 
 // Those of this frame, by resource, offset and size: a mesh is drawn in parts
@@ -3217,8 +3272,11 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 	auto found = brought.find(key);
 	if (found != brought.end() && found->second.version == resource->version) {
 		*buffer = found->second.buffer;
+		if (found->second.fence)
+			reads_shim(found->second.fence);
 		return true;
 	}
+	UINT64 fence = 0;
 
 	reach = max(reach, bytes);
 	buffer->range = reach;
@@ -3228,6 +3286,8 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 		data = NULL;
 	if (!data && share_from_gpu(resource, offset, bytes, reach, &buffer->buffer, &buffer->offset)) {
 		stats.brought_from_gpu++;
+		fence = Dx12ShimPendingFence();
+		reads_shim(fence);
 	} else {
 		dst = transient_bytes(bytes, reach, &buffer->buffer, &buffer->offset);
 		if (!dst)
@@ -3244,7 +3304,7 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 	stats.brought_bytes += bytes;
 
 	resource->mirrored = true;
-	brought[key] = { resource->version, *buffer };
+	brought[key] = { resource->version, *buffer, fence };
 	return true;
 }
 
@@ -3928,6 +3988,7 @@ void VkModsForgetDevice(VkDevice device)
 		destroy_shim_semaphores();
 		destroy_fences();
 		copies_pending = false;
+		copies_reached = 0;
 		destroy_mod_sets();
 		destroy_variants(true);
 		// What is still to be copied would be copied to memory that goes
@@ -4768,6 +4829,9 @@ struct CmdState {
 	// engine
 	unsigned shown;
 	unsigned draws;
+	// The D3D12 fence value of the copies to shared buffers its draws read,
+	// 0 for none
+	UINT64 shim_fence;
 	// From the first such draw on, what mods were given may be read when
 	// it is executed, which is of first_frame or later. See VkModsSubmitted.
 	UINT first_frame;
@@ -4854,13 +4918,14 @@ void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws)
 	cmd_state(cmd)->draws += draws;
 }
 
-unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws)
+unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws, UINT64 &shim_fence)
 {
 	CmdState *state = known_cmd_state(cmd);
 
 	if (!state)
 		return 0;
 	render_draws += state->draws;
+	shim_fence = max(shim_fence, state->shim_fence);
 	return state->shown;
 }
 
@@ -4877,6 +4942,7 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 			continue;
 		primary->shown += secondary->shown;
 		primary->draws += secondary->draws;
+		primary->shim_fence = max(primary->shim_fence, secondary->shim_fence);
 		if (secondary->index_writes && !secondary->index_writes->empty()) {
 			if (!primary->index_writes)
 				primary->index_writes = new std::vector<IndexWrite>();
@@ -6169,6 +6235,8 @@ const UINT SCOPE_SRVS = 32;
 struct Scope {
 	VkCommandBuffer cmd;
 	CmdState state;
+	// The state of cmd itself, of which state is a copy
+	CmdState *recorded;
 	bool indexed;
 	// The index buffer once the engine has asked for it
 	PublishedBuffer *ib;
@@ -6286,6 +6354,13 @@ static Checkpoint* checkpoint(VkCommandBuffer cmd, const char *what)
 }
 
 static Scope *scope;
+
+// What the command buffer of the draw reads was copied there by the D3D12
+// device up to the fence value
+static void reads_shim(UINT64 fence)
+{
+	scope->recorded->shim_fence = max(scope->recorded->shim_fence, fence);
+}
 
 bool VkInDrawScope()
 {
@@ -8631,6 +8706,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	opened.cmd = cmd;
 	opened.state = *state;
+	opened.recorded = state;
 	opened.indexed = indexed;
 	opened.ib = NULL;
 	opened.vbs_changed = 0;
@@ -8813,6 +8889,8 @@ static void report()
 		stats.brought, stats.brought_bytes >> 10, stats.brought_from_gpu, stats.shared, stats.shared_bytes >> 10,
 		stats.submits_waited, stats.submit_ticks * per_frame, stats.submits_chained, stats.sets_made, mod_sets.size(),
 		held >> 20, held_shared >> 20, stats.shared_over_budget, stats.shared_tight);
+	VkDumpNote("  Submissions reading copies handed to the D3D12 device before them: %u, %u of them waited for the copies\n",
+		stats.submits_after_copies, stats.submits_rewaited);
 	VkDumpNote("  Of the time in the engine, per frame: %.2f ms telling it what the game has bound, %.2f ms bringing what the mods "
 		"draw with to the game's device, %.2f ms recording their draws; %u draws had no mod skip or draw anything\n",
 		stats.part_ticks[TIMED_ANSWERS] * per_frame, stats.part_ticks[TIMED_MOD_DRAWS] * per_frame,

@@ -1018,7 +1018,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	VkD3D12FenceSubmitInfoKHR fences = { VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR };
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	VkSubmitInfo waiting;
-	UINT64 value = 0;
+	UINT64 value = 0, needed = 0;
 	unsigned shown = 0, render_draws = 0, draws;
 	bool signals_present = false;
 	uint32_t i, j;
@@ -1031,7 +1031,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 			signals_present |= submits[i].signalSemaphoreCount != 0;
 			for (j = 0; j < submits[i].commandBufferCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBuffers[j]);
-				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j], render_draws);
+				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j], render_draws, needed);
 				if (draws)
 					shown_cmds.push_back(submits[i].pCommandBuffers[j]);
 				shown += draws;
@@ -1039,7 +1039,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 		}
 	}
 	if (vk_mods_active)
-		semaphore = VkModsBeforeSubmit(queue, can_wait_for_fence(count, submits) ? &value : NULL, !!shown);
+		semaphore = VkModsBeforeSubmit(queue, can_wait_for_fence(count, submits) ? &value : NULL, !!shown, needed);
 	const VkSubmitInfo *driver_submits = submits;
 	if (semaphore) {
 		waiting = *submits;
@@ -1078,6 +1078,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	static thread_local std::vector<VkCommandBuffer> shown_cmds;
 	VkFrameEvent event = { "submit2", queue, 0, fence != VK_NULL_HANDLE, true, false, count };
 	unsigned draws, render_draws = 0;
+	UINT64 needed = 0;
 	bool signals_present = false;
 	uint32_t i, j;
 	VkResult result;
@@ -1089,7 +1090,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 			signals_present |= submits[i].signalSemaphoreInfoCount != 0;
 			for (j = 0; j < submits[i].commandBufferInfoCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBufferInfos[j].commandBuffer);
-				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer, render_draws);
+				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer, render_draws, needed);
 				if (draws)
 					shown_cmds.push_back(submits[i].pCommandBufferInfos[j].commandBuffer);
 				event.shown += draws;
@@ -1108,7 +1109,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 		}
 	}
 	if (vk_mods_active)
-		VkModsBeforeSubmit(queue, NULL, !!event.shown);
+		VkModsBeforeSubmit(queue, NULL, !!event.shown, needed);
 	submits = VkGpuTimingSubmit2(queue, count, submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);

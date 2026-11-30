@@ -224,15 +224,17 @@ void VkModsBindShaders(VkCommandBuffer cmd, uint32_t count, const VkShaderStageF
 // and not before. Nothing is waited for here in that case.
 //
 // shown is whether any of the command buffers has draws the engine was shown,
-// see VkModsCommandsShown: no other submission is one to wait.
-VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown);
+// see VkModsCommandsShown: no other submission is one to wait. needed is the
+// highest shim_fence VkModsCommandsShown gave for them.
+VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed);
 
 // Draws recorded to the command buffer that VkModsDraw does not see: the
 // indirect ones, at most as many as the call may make
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws);
 // How many draws of the command buffer the engine was shown. render_draws is
-// given all draws recorded to it.
-unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws);
+// given all draws recorded to it, shim_fence the D3D12 fence value of the
+// copies its draws read if that is higher.
+unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws, UINT64 &shim_fence);
 // After a submission with draws was handed to the queue: draws is all of
 // them, signals whether it signals a semaphore, shown whether the engine was
 // shown any. The game's frames, which the engine counts by, are told from
