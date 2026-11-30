@@ -646,7 +646,21 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	// A part of a pipeline only has to have valid pointers for what it is of
 	bool has_shaders = !library || (library->flags & (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT
 		| VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT));
-	const VkPipelineVertexInputStateCreateInfo *input = library ? NULL : info->pVertexInputState;
+	// What a pipeline linked from libraries is created with leaves out what
+	// the libraries have
+	const VkPipelineLibraryCreateInfoKHR *linked = (const VkPipelineLibraryCreateInfoKHR*)
+		find_in_chain(info->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
+	const VkPipelineCreateFlags2CreateInfoKHR *flags2 = (const VkPipelineCreateFlags2CreateInfoKHR*)
+		find_in_chain(info->pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+	// Its draws read descriptors from buffers, not from the sets a draw of a
+	// mod is given
+	const bool descriptor_buffer = flags2 ? !!(flags2->flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT)
+		: !!(info->flags & VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+	const VkPipelineVertexInputStateCreateInfo *input = linked
+		|| (library && !(library->flags & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT))
+		? NULL : info->pVertexInputState;
+	// The library a linked pipeline has its vertex bindings from
+	const Pipeline *vertex_part = NULL;
 	UINT64 shaders[DX12_STAGE_COUNT] = {};
 	ShaderLayout *layouts[DX12_STAGE_COUNT] = {};
 	const char *entries[DX12_STAGE_COUNT] = {};
@@ -655,7 +669,7 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	uint32_t i;
 	int stage;
 
-	if (!library) {
+	if (!library && !linked) {
 		recipe = std::make_shared<PipelineRecipe>();
 		if (!keep_recipe(recipe.get(), info))
 			recipe.reset();
@@ -702,6 +716,21 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		}
 	}
 
+	for (i = 0; linked && linked->pLibraries && i < linked->libraryCount; i++) {
+		auto part = pipelines.find(linked->pLibraries[i]);
+		if (part == pipelines.end())
+			continue;
+		if (!vertex_part && part->second->vbs_known)
+			vertex_part = part->second;
+		for (stage = 0; stage < DX12_STAGE_COUNT; stage++) {
+			if (shaders[stage] || !part->second->shaders[stage])
+				continue;
+			shaders[stage] = part->second->shaders[stage];
+			layouts[stage] = part->second->layouts[stage];
+			entries[stage] = part->second->entries[stage].c_str();
+		}
+	}
+
 	if (spare_pipelines.empty()) {
 		entry = new Pipeline();
 	} else {
@@ -716,7 +745,7 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		if (info->pStages[i].module)
 			entry->modules.push_back(info->pStages[i].module);
 	}
-	entry->can_modify = true;
+	entry->can_modify = !descriptor_buffer;
 	entry->recipe = recipe;
 	memcpy(entry->shaders, shaders, sizeof(shaders));
 	memcpy(entry->layouts, layouts, sizeof(layouts));
@@ -743,6 +772,12 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		entry->vb_strides[binding->binding] = binding->stride;
 	}
 	entry->vbs_known = !!input;
+	if (vertex_part) {
+		entry->vbs = vertex_part->vbs;
+		entry->vbs_per_instance = vertex_part->vbs_per_instance;
+		memcpy(entry->vb_strides, vertex_part->vb_strides, sizeof(entry->vb_strides));
+		entry->vbs_known = true;
+	}
 	InterlockedExchange(&entry->filter.generation, 0);
 	entry->generation = 0;
 	entry->wanted = false;
@@ -4199,6 +4234,8 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 // Of a template for updating a set, the entries that are for buffers or for
 // textures
 static std::unordered_map<VkDescriptorUpdateTemplate, std::shared_ptr<const std::vector<VkDescriptorUpdateTemplateEntry>>> update_templates;
+// Of a template for push descriptors, the bind point it pushes them for
+static std::unordered_map<VkDescriptorUpdateTemplate, VkPipelineBindPoint> push_template_bind_points;
 
 void VkModsUpdateTemplate(VkDescriptorUpdateTemplate handle, const VkDescriptorUpdateTemplateCreateInfo *info)
 {
@@ -4214,6 +4251,10 @@ void VkModsUpdateTemplate(VkDescriptorUpdateTemplate handle, const VkDescriptorU
 
 	AcquireSRWLockExclusive(&descriptor_lock);
 	update_templates[handle] = entries;
+	if (info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR)
+		push_template_bind_points[handle] = info->pipelineBindPoint;
+	else
+		push_template_bind_points.erase(handle);
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
 
@@ -4712,6 +4753,8 @@ struct CmdState {
 	VkIndexType index_type;
 	VkBuffer vbs[MAX_VBS];
 	VkDeviceSize vb_offsets[MAX_VBS];
+	// The slots the game bound, null buffers included
+	UINT vbs_bound;
 	// By set number, and the offsets each was bound with for its dynamic
 	// buffers
 	VkDescriptorSet sets[MAX_SETS];
@@ -5173,6 +5216,7 @@ void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count
 	for (i = 0; i < count && first + i < MAX_VBS; i++) {
 		state->vbs[first + i] = buffers[i];
 		state->vb_offsets[first + i] = offsets[i];
+		state->vbs_bound |= 1u << (first + i);
 	}
 }
 
@@ -5236,6 +5280,56 @@ void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 
 	if (locked)
 		ReleaseSRWLockShared(&descriptor_lock);
+}
+
+// Pushed descriptors are in no set, so no set like the game's can be made for
+// a draw of a mod, and the set bound before at the number is not the game's
+// any more: binding it again after the draws of mods would replace them
+void VkModsPushDescriptors(VkCommandBuffer cmd, VkPipelineLayout layout, uint32_t set)
+{
+	CmdState *state;
+	UINT64 layout_epoch = 0;
+
+	if (set >= MAX_SETS)
+		return;
+	if (has_retired_layouts) {
+		AcquireSRWLockShared(&registry_lock);
+		auto retired = retired_layout_epochs.find(layout);
+		layout_epoch = retired != retired_layout_epochs.end() ? retired->second : 0;
+		ReleaseSRWLockShared(&registry_lock);
+	}
+	state = cmd_state(cmd);
+	state->sets[set] = VK_NULL_HANDLE;
+	state->layouts[set] = layout;
+	state->layout_epochs[set] = layout_epoch;
+	state->dynamic_count[set] = 0;
+}
+
+void VkModsPushDescriptorsWithTemplate(VkCommandBuffer cmd, VkDescriptorUpdateTemplate update_template, VkPipelineLayout layout,
+		uint32_t set)
+{
+	AcquireSRWLockShared(&descriptor_lock);
+	auto found = push_template_bind_points.find(update_template);
+	// One not seen made could be for any bind point
+	const bool graphics = found == push_template_bind_points.end() || found->second == VK_PIPELINE_BIND_POINT_GRAPHICS;
+	ReleaseSRWLockShared(&descriptor_lock);
+
+	if (graphics)
+		VkModsPushDescriptors(cmd, layout, set);
+}
+
+// Binding shader objects for a stage of the graphics bind point takes the
+// bound pipeline away, and draws with them are not shown to the engine
+void VkModsBindShaders(VkCommandBuffer cmd, uint32_t count, const VkShaderStageFlagBits *stages)
+{
+	uint32_t i;
+
+	for (i = 0; stages && i < count; i++) {
+		if (stages[i] & VK_MODS_GRAPHICS_STAGES) {
+			cmd_state(cmd)->pipeline = NULL;
+			return;
+		}
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -6778,7 +6872,9 @@ static void bind_vbs(const ModDraw *draw)
 		const VkDeviceSize offset = replaced ? draw->vb_offsets[slot] : game.vb_offsets[slot];
 
 		slots &= slots - 1;
-		if (!buffer || (scope->vbs[slot] == buffer && scope->vb_offsets[slot] == offset))
+		// A null buffer the game bound needs its nullDescriptor feature,
+		// which it then has
+		if ((!buffer && !(game.vbs_bound & bit)) || (scope->vbs[slot] == buffer && scope->vb_offsets[slot] == offset))
 			continue;
 		scope->vbs[slot] = buffer;
 		scope->vb_offsets[slot] = offset;

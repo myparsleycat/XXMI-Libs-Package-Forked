@@ -10,7 +10,7 @@
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts]]
 //               [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N]
+//               [--frames N [--min-seconds N]] [--cbring N] [--bind2 | --vb2] [--tail]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
@@ -51,7 +51,7 @@
 	X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
 	X(GetPhysicalDeviceMemoryProperties) X(CreateDevice) X(GetDeviceProcAddr) X(CreateWin32SurfaceKHR) \
 	X(DestroySurfaceKHR) X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
-	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceProperties)
+	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
 
 #define DEVICE_FUNCS(X) \
 	X(DestroyDevice) X(GetDeviceQueue) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) \
@@ -172,6 +172,13 @@ int main(int argc, char **argv)
 	bool unmapped = false;
 	// --map2: that memory is mapped with vkMapMemory2KHR and stays mapped
 	bool map2 = false;
+	// --bind2: the mesh is bound with vkCmdBindVertexBuffers2EXT and
+	// vkCmdBindIndexBuffer2KHR (Vulkan 1.3, VK_EXT_extended_dynamic_state
+	// and VK_KHR_maintenance5); --vb2: only its vertex buffer that way
+	bool bind2 = false, vb2 = false;
+	// --tail: after the draws of the mesh, its first 3 indices are drawn
+	// with the vertex and index buffers still bound
+	bool tail = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
 	// the copy to the texture; the CPU never maps it
 	bool gpufilled = false;
@@ -255,6 +262,12 @@ int main(int argc, char **argv)
 			unmapped = true;
 		else if (!strcmp(argv[i], "--map2"))
 			map2 = true;
+		else if (!strcmp(argv[i], "--bind2"))
+			bind2 = vb2 = true;
+		else if (!strcmp(argv[i], "--vb2"))
+			vb2 = true;
+		else if (!strcmp(argv[i], "--tail"))
+			tail = true;
 		else if (!strcmp(argv[i], "--gpufilled"))
 			gpufilled = true;
 		else if (!strcmp(argv[i], "--lowmip"))
@@ -393,7 +406,7 @@ int main(int argc, char **argv)
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	VkInstanceCreateInfo instance_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	VkInstance instance;
-	app.apiVersion = VK_API_VERSION_1_1;
+	app.apiVersion = vb2 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
 	instance_info.pApplicationInfo = &app;
 	instance_info.enabledExtensionCount = ARRAYSIZE(instance_extensions);
 	instance_info.ppEnabledExtensionNames = instance_extensions;
@@ -452,6 +465,32 @@ int main(int argc, char **argv)
 		device_extensions.resize(1);
 	if (map2)
 		device_extensions.push_back(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+	VkPhysicalDeviceExtendedDynamicStateFeaturesEXT dynamic_state_features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+	VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5_features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
+	if (vb2) {
+		const char *wanted[] = { VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_KHR_MAINTENANCE_5_EXTENSION_NAME };
+		std::vector<VkExtensionProperties> available;
+		uint32_t available_count = 0;
+
+		if (properties.apiVersion < VK_API_VERSION_1_3) {
+			printf("FAILED the device lacks Vulkan 1.3\n");
+			return 1;
+		}
+		CHECK(vk.EnumerateDeviceExtensionProperties(physical, NULL, &available_count, NULL));
+		available.resize(available_count);
+		CHECK(vk.EnumerateDeviceExtensionProperties(physical, NULL, &available_count, available.data()));
+		for (const char *name : wanted) {
+			if (std::none_of(available.begin(), available.begin() + available_count,
+					[name](const VkExtensionProperties &found) { return !strcmp(found.extensionName, name); })) {
+				printf("FAILED the device lacks %s\n", name);
+				return 1;
+			}
+			device_extensions.push_back(name);
+		}
+		dynamic_state_features.extendedDynamicState = VK_TRUE;
+		dynamic_state_features.pNext = &maintenance5_features;
+		maintenance5_features.maintenance5 = VK_TRUE;
+	}
 	float priority = 1;
 	VkDeviceQueueCreateInfo queue_info = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
 	VkDeviceCreateInfo device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
@@ -462,6 +501,8 @@ int main(int argc, char **argv)
 	device_info.pQueueCreateInfos = &queue_info;
 	device_info.enabledExtensionCount = (uint32_t)device_extensions.size();
 	device_info.ppEnabledExtensionNames = device_extensions.data();
+	if (vb2)
+		device_info.pNext = &dynamic_state_features;
 	CHECK(vk.CreateDevice(physical, &device_info, NULL, &device));
 
 	if (instance_path) {
@@ -476,6 +517,16 @@ int main(int argc, char **argv)
 #define X(name) if (!vk.name) { printf("FAILED no vk" #name "\n"); return 1; }
 	DEVICE_FUNCS(X)
 #undef X
+	PFN_vkCmdBindVertexBuffers2EXT bind_vertex_buffers2 = NULL;
+	PFN_vkCmdBindIndexBuffer2KHR bind_index_buffer2 = NULL;
+	if (vb2) {
+		bind_vertex_buffers2 = (PFN_vkCmdBindVertexBuffers2EXT)vk.GetDeviceProcAddr(device, "vkCmdBindVertexBuffers2EXT");
+		bind_index_buffer2 = (PFN_vkCmdBindIndexBuffer2KHR)vk.GetDeviceProcAddr(device, "vkCmdBindIndexBuffer2KHR");
+		if (!bind_vertex_buffers2 || !bind_index_buffer2) {
+			printf("FAILED no vkCmdBindVertexBuffers2EXT or vkCmdBindIndexBuffer2KHR\n");
+			return 1;
+		}
+	}
 
 	VkQueue queue;
 	vk.GetDeviceQueue(device, family, 0, &queue);
@@ -1314,15 +1365,21 @@ int main(int argc, char **argv)
 			vk.CmdSetViewport(part_cmd, 0, 1, &viewport);
 			vk.CmdSetScissor(part_cmd, 0, 1, &scissor);
 			vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
-			if (pool_path) {
-				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &pool_buffer, &pool_vb);
-				vk.CmdBindIndexBuffer(part_cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);
-			} else {
-				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &vb, &zero);
-				vk.CmdBindIndexBuffer(part_cmd, ib, 0, VK_INDEX_TYPE_UINT16);
-			}
+			const VkBuffer mesh_vb = pool_path ? pool_buffer : vb, mesh_ib = pool_path ? pool_buffer : ib;
+			const VkDeviceSize mesh_vb_offset = pool_path ? pool_vb : zero, mesh_ib_offset = pool_path ? pool_ib : zero;
+			const VkDeviceSize vb_size = sizeof(vertices);
+			if (vb2)
+				bind_vertex_buffers2(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset, &vb_size, NULL);
+			else
+				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset);
+			if (bind2)
+				bind_index_buffer2(part_cmd, mesh_ib, mesh_ib_offset, sizeof(indices), VK_INDEX_TYPE_UINT16);
+			else
+				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset, VK_INDEX_TYPE_UINT16);
 			for (int n = 0; n < draws; n++)
 				vk.CmdDrawIndexed(part_cmd, 6, 1, 0, 0, 0);
+			if (tail)
+				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);
 			vk.CmdEndRenderPass(part_cmd);
 			if (last_part && last) {
 				VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };

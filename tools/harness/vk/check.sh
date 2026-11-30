@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter]: the checks of the Vulkan side, in the
+# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -26,6 +26,13 @@
 #          and filter_identity (@FilterTest) have to show the game's texture
 #          as filter_base does; filter_leak, which binds the mod's texture,
 #          has to differ from it
+#   bind2  test_plain with --tail (a draw of 3 indices after the one the mod
+#          replaces, which has to find the game's buffers bound again),
+#          the mesh bound with vkCmdBindVertexBuffers2EXT (--vb2) and also
+#          vkCmdBindIndexBuffer2KHR (--bind2): the pixels have to be those of
+#          vkCmdBindVertexBuffers and vkCmdBindIndexBuffer. Needs Vulkan
+#          1.3, VK_EXT_extended_dynamic_state and VK_KHR_maintenance5, and
+#          fails naming what the device lacks
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 ok=1
@@ -187,13 +194,34 @@ run_filter() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
-for what in ${@:-tests fg upload lowmip filter}; do
+run_bind2() {
+	local want got how
+	cp ../case/tests/test_plain.ini Mods/test.ini
+	want=$(picture --tail)
+	for how in --vb2 --bind2; do
+		got=$(picture --tail $how)
+		if echo "$got" | grep -q "FAILED the device lacks"; then
+			echo "bind2: FAILED, $(echo "$got" | grep -o "the device lacks [^ ]*")"
+			ok=0
+			break
+		elif [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*exit 0$"; then
+			echo "same  bind2 $how: $got"
+		else
+			echo "DIFF  bind2 $how: want [$want] got [$got]"
+			ok=0
+		fi
+	done
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+for what in ${@:-tests fg upload lowmip filter bind2}; do
 	case $what in
 	tests) run_tests ;;
 	fg) run_fg ;;
 	upload) run_upload ;;
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
+	bind2) run_bind2 ;;
 	*) sed -n '2,20p' "$0"; exit 1 ;;
 	esac
 done
