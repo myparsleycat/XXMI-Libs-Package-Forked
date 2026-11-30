@@ -135,6 +135,9 @@ struct ShimResource {
 	// rewritten between draws correct whatever order command lists are
 	// executed in.
 	bool cpu_only;
+	// The D3D11 ByteWidth of a buffer of ours. 0 when not known: textures,
+	// buffers of the game.
+	UINT byte_width;
 	// Contents as last written through Map or UpdateSubresource. Always
 	// there for cpu_only buffers, otherwise only for what the engine may
 	// map: subresource 0 with tightly packed rows.

@@ -17,7 +17,9 @@ public:
 
 // Copy CPU memory into a resource of ours. For a texture the data is one
 // whole subresource with rows row_pitch apart. A resource that is evicted and
-// cannot be made resident now keeps the write in deferred_writes.
+// cannot be made resident now keeps the write in deferred_writes. A buffer
+// write that covers byte_width has a rename for it skip copying the old
+// contents.
 bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UINT64 size, bool allow_defer = true);
 // Gives a buffer that only had its contents in CPU memory a resource with
 // those contents, for the GPU to write to

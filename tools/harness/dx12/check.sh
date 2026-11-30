@@ -1,7 +1,7 @@
 #!/bin/bash
-# check.sh [test] [refetch] [fold] [move] [lowmip] [filter] [present] [ref]: the checks of the
-# D3D12 shim, in the run folder setup.sh makes (default: test refetch fold move lowmip filter
-# present).
+# check.sh [test] [refetch] [fold] [move] [lowmip] [filter] [present] [rename] [ref]: the checks
+# of the D3D12 shim, in the run folder setup.sh makes (default: test refetch fold move lowmip
+# filter present rename).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
@@ -38,6 +38,9 @@
 #   side   a mod's per-draw copy on lists of a second direct queue whose
 #          earlier wait is for a fence only the CPU signals (harness.cpp side)
 #          gives the picture it gives on the swap chain's queue
+#   rename  the mod's vertex buffer copied whole from a constant buffer at
+#          every draw, which a game list still uses from the draw before: the
+#          picture has to be that of the mod without the copies, with renames
 #   ref    the pictures of test and of the mod in case/Mods against those of
 #          the ref folder (setup.sh ref <older d3d11.dll>)
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
@@ -767,6 +770,48 @@ run_side() {
 	fi
 }
 
+run_rename() {
+	local mod=run/Mods/mod/mod.ini name status renamed one rename nomod
+	cp "$mod" "$mod.rename-backup" || { ok=0; return; }
+	for name in one rename nomod; do
+		if [ $name = rename ]; then
+			# The source has its contents in CPU memory (a constant buffer),
+			# the copy a D3D12 resource. One copy line, run again after the
+			# draw: it writes the buffer the game's list uses for that draw.
+			sed -n '/^\[ResourceModPositions\]/,/^$/p' "$mod" | sed '/^$/d; s/^\[ResourceModPositions\]/[ResourceRenameSource]/' >> "$mod"
+			printf 'bind_flags = vertex_buffer constant_buffer\n\n[ResourceRenamed]\nbind_flags = vertex_buffer\n\n' >> "$mod"
+			printf '[CommandListRename]\nResourceRenamed = copy ResourceRenameSource\n' >> "$mod"
+			sed -i 's/^vb0 = ResourceModPositions$/run = CommandListRename\nvb0 = ResourceRenamed/; s/^drawindexed = auto$/drawindexed = auto\nrun = CommandListRename/' "$mod"
+		fi
+		[ $name = nomod ] && sed -i 's/^hash = .*/hash = 00000000/' "$mod"
+		# The count of renames is in dx12_report.txt, which only the hash
+		# dump writes
+		if [ $name = rename ]; then
+			cp run/d3dx.ini run/d3dx.ini.rename-backup || { mv "$mod.rename-backup" "$mod"; ok=0; return; }
+			sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+			rm -f run/dx12_report.txt
+		fi
+		(cd run && timeout 60 ./harness.exe frames=600 dump=rename-$name.bmp >rename-$name.out 2>&1)
+		status=$?
+		[ $name = rename ] && mv run/d3dx.ini.rename-backup run/d3dx.ini
+		if [ $status != 0 ]; then
+			mv "$mod.rename-backup" "$mod"; echo "rename: FAILED ($name: exit $status)"; ok=0; return
+		fi
+		printf -v "$name" '%s' "$(sed -n 's/^picture checksum //p' run/rename-$name.out)"
+		[ $name = rename ] && renamed=$(grep -o '[0-9]* times a resource of a mod' run/dx12_report.txt 2>/dev/null \
+			| awk '{ n += $1 } END { print n + 0 }')
+	done
+	mv "$mod.rename-backup" "$mod"
+	if [[ "$one" =~ ^[0-9a-f]+$ && "$nomod" =~ ^[0-9a-f]+$ ]] && [ "$one" = "$rename" ] && [ "$one" != "$nomod" ] \
+	   && [ "${renamed:-0}" -gt 0 ]; then
+		echo "rename: OK ($renamed renames)"
+	elif [ "${renamed:-0}" = 0 ]; then
+		echo "rename: FAILED, nothing renamed (pictures: mod $one, with the copies $rename, without the mod $nomod)"; ok=0
+	else
+		echo "rename: FAILED (mod: $one, with the copies: $rename, without the mod: $nomod, $renamed renames)"; ok=0
+	fi
+}
+
 present_prepare() {
 	# The mod of case/present.ini on the mesh, the log on for the counts,
 	# fake_nvapi for markers=1
@@ -954,7 +999,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test refetch fold move lowmip filter present}; do
+for what in ${@:-test refetch fold move lowmip filter present rename}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	refetch) run_refetch ;;
@@ -969,6 +1014,7 @@ for what in ${@:-test refetch fold move lowmip filter present}; do
 	blend-stream) run_blend_stream ;;
 	bb-scope) run_bb_scope ;;
 	side) run_side ;;
+	rename) run_rename ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
 	dxil-iniparams) run_dxil_iniparams '' ;;

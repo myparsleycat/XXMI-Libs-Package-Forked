@@ -140,6 +140,8 @@ bool ShimApplyDeferredWrites(ShimResource *resource)
 
 bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UINT64 size, bool allow_defer)
 {
+	// Past byte_width is the padding to 256 bytes, which has no D3D11 contents
+	const bool whole = resource->byte_width && !offset && size >= resource->byte_width;
 	ID3D12Resource *upload_buffer;
 	UINT64 upload_offset;
 	BYTE *upload;
@@ -155,7 +157,7 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 		memcpy(upload, data, size);
 	}
 
-	if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COPY_DEST)) {
+	if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COPY_DEST, whole)) {
 		if (!allow_defer)
 			return false;
 		const BYTE *bytes = static_cast<const BYTE*>(data);
@@ -549,6 +551,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDes
 		buffer->mDesc.StructureByteStride = 0;
 	r = &buffer->r;
 	r->dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
+	r->byte_width = pDesc->ByteWidth;
 
 	r->cpu_only = !Dx12ShimBufferDesc(*pDesc, &desc);
 
