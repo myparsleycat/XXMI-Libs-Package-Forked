@@ -89,7 +89,9 @@ FamilyTiming* family_timing(uint32_t index)
 		return found->second.usable ? &found->second : NULL;
 
 	FamilyTiming *family = &families[index];
-	if (index >= family_properties.size() || !family_properties[index].timestampValidBits)
+	// A command buffer of a transfer-only family cannot reset queries
+	if (index >= family_properties.size() || !family_properties[index].timestampValidBits
+	    || !(family_properties[index].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
 		return NULL;
 	uint32_t bits = family_properties[index].timestampValidBits;
 	family->valid_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
