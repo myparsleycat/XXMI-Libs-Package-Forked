@@ -28,7 +28,8 @@ struct Dx12ResourceInfo {
 
 	// The state the executed command lists left the whole resource in, or
 	// DX12_STATE_UNKNOWN: subresources in different states, enhanced
-	// barriers, or a resource created with a layout.
+	// barriers, or a resource created with a layout. COMMON for one D3D12
+	// takes back to it after each execution, see decays in ResourceTracker.cpp.
 	LONG state;
 	// The same for subresource 0 alone, which is known more often: a
 	// texture whose mips were transitioned one by one has no state above

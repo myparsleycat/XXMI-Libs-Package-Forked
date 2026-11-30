@@ -538,52 +538,33 @@ static void reach_ring_free()
 	reach_ring.FreeOldest();
 }
 
-// The barriers that let a list of ours copy from a buffer of the game and
-// leave it as the game expects it. False if it is in no state to be read, or
-// evicted.
-static bool reach_barrier(ID3D12Resource *resource, D3D12_RESOURCE_BARRIER *barrier, bool *needed)
+// Whether a list of ours can copy from a buffer of the game, which it does
+// without a barrier: the buffer is in COMMON for our lists (see decays in
+// ResourceTracker.cpp), which the copy promotes from, or in upload memory,
+// which is always in a state to be read. False for readback memory, a state
+// not known, or a buffer the game has evicted.
+static bool reach_readable(ID3D12Resource *resource)
 {
 	Dx12ResourceInfo info;
 
 	if (!Dx12GetResourceInfo(resource, &info) || info.state == DX12_STATE_UNKNOWN)
 		return false;
-	if (info.state & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+	if (info.state && !(info.state & D3D12_RESOURCE_STATE_COPY_SOURCE))
 		return false;
-	if (!Dx12ShimReadGameResource(resource))
-		return false;
-
-	// From the common state D3D12 promotes a buffer by itself
-	*needed = info.state && !(info.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
-	*barrier = {};
-	barrier->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier->Transition.pResource = resource;
-	barrier->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-	barrier->Transition.StateBefore = (D3D12_RESOURCE_STATES)info.state;
-	barrier->Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-	return true;
+	return Dx12ShimReadGameResource(resource);
 }
 
 static bool start_reach(const ReachKey *key, VertexReach *reach, UINT64 vb_bytes)
 {
 	D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
-	D3D12_RESOURCE_BARRIER barriers[2];
 	D3D12_RESOURCE_DESC desc = {};
 	ID3D12GraphicsCommandList *list;
 	ID3D12Resource *destination;
-	bool needed[2] = {};
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_REACH, L"start, bytes", vb_bytes);
-	UINT count = 0, i;
+	UINT i;
 
-	if (!reach_barrier(key->vb, &barriers[0], &needed[0]))
+	if (!reach_readable(key->vb) || (key->ib != key->vb && !reach_readable(key->ib)))
 		return false;
-	if (needed[0])
-		count = 1;
-	if (key->ib != key->vb) {
-		if (!reach_barrier(key->ib, &barriers[count], &needed[1]))
-			return false;
-		if (needed[1])
-			count++;
-	}
 
 	reach->in_ring = reach_ring_alloc(key->ib_bytes + vb_bytes, &reach->readback_offset);
 	if (reach->in_ring) {
@@ -612,14 +593,8 @@ static bool start_reach(const ReachKey *key, VertexReach *reach, UINT64 vb_bytes
 	}
 
 	list = Dx12ShimList();
-	if (count)
-		list->ResourceBarrier(count, barriers);
 	list->CopyBufferRegion(destination, reach->readback_offset, key->ib, key->ib_offset, key->ib_bytes);
 	list->CopyBufferRegion(destination, reach->readback_offset + key->ib_bytes, key->vb, key->vb_offset, vb_bytes);
-	for (i = 0; i < count; i++)
-		std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
-	if (count)
-		list->ResourceBarrier(count, barriers);
 	// The game may be rid of its buffers before our list is executed, if
 	// it drops the list that draws with them
 	Dx12ShimDeferRelease(key->ib);
@@ -4347,14 +4322,13 @@ static std::unordered_set<UINT64> skin_dumped;
 static void dump_skin_source(const SkinDispatch *skin, UINT64 shader)
 {
 	D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
-	D3D12_RESOURCE_BARRIER barrier;
 	D3D12_RESOURCE_DESC desc = {};
 	ID3D12GraphicsCommandList *list;
 	Dx12BufferHash hash = {}, weights_hash = {};
 	ID3D12Resource *resource, *weights;
 	UINT64 offset, weights_offset;
 	SkinDump dump = {};
-	bool needed, hashed, weights_hashed;
+	bool hashed, weights_hashed;
 
 	if (skin_dumped.size() >= 600 || !skin_dumped.insert(skin->source_va ^ (UINT64)skin->count << 48).second)
 		return;
@@ -4372,7 +4346,7 @@ static void dump_skin_source(const SkinDispatch *skin, UINT64 shader)
 		weights_hash.bytes, weights_hashed ? "" : ", not uploaded as one");
 
 	dump.bytes = (UINT64)skin->count * skin->stride;
-	if (skin_dumps.size() >= 16 || dump.bytes > (16 << 20) || !reach_barrier(resource, &barrier, &needed))
+	if (skin_dumps.size() >= 16 || dump.bytes > (16 << 20) || !reach_readable(resource))
 		return;
 
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -4387,13 +4361,7 @@ static void dump_skin_source(const SkinDispatch *skin, UINT64 shader)
 		return;
 
 	list = Dx12ShimList();
-	if (needed)
-		list->ResourceBarrier(1, &barrier);
 	list->CopyBufferRegion(dump.readback, 0, resource, offset, dump.bytes);
-	if (needed) {
-		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-		list->ResourceBarrier(1, &barrier);
-	}
 	// As in start_reach
 	Dx12ShimDeferRelease(resource);
 

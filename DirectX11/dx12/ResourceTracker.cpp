@@ -222,6 +222,18 @@ static void resource_destroyed(void *object)
 		Dx12ForgetBufferHashes(resource);
 }
 
+// D3D12 takes a buffer, and a texture made for simultaneous access, back to
+// COMMON once the ExecuteCommandLists it was used in is done on the GPU, and
+// a buffer is made in COMMON whatever the state asked for. Our lists are
+// executed by calls of their own, so for them that is the state it is in.
+// Upload and readback memory keep the one state they are made with.
+static bool decays(const Dx12ResourceInfo &info)
+{
+	return info.heap_type != D3D12_HEAP_TYPE_UPLOAD && info.heap_type != D3D12_HEAP_TYPE_READBACK
+		&& (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+		 || (info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+}
+
 void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state)
 {
 	ID3D12Resource *resource = NULL;
@@ -235,8 +247,6 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state)
 		return;
 
 	info.desc = resource->GetDesc();
-	info.state = initial_state;
-	info.top_state = initial_state;
 	info.serial = InterlockedIncrement64(&resource_serial);
 	// Fails for reserved resources, which have no heap of their own
 	if (SUCCEEDED(resource->GetHeapProperties(&heap, NULL))) {
@@ -248,6 +258,9 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state)
 	}
 	if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 		info.va = resource->GetGPUVirtualAddress();
+	if (initial_state != DX12_STATE_UNKNOWN && decays(info) && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		initial_state = D3D12_RESOURCE_STATE_COMMON;
+	info.state = info.top_state = initial_state;
 
 	shard = shard_of(resource);
 	AcquireSRWLockExclusive(&shard->lock);
@@ -435,6 +448,12 @@ void Dx12ApplyTransition(ID3D12Resource *resource, UINT subresource, LONG state)
 	auto i = shard->resources.find(resource);
 	if (i != shard->resources.end()) {
 		const D3D12_RESOURCE_DESC *desc = &i->second.desc;
+
+		// All of it, whichever subresource the transition was for
+		if (state != DX12_STATE_UNKNOWN && decays(i->second)) {
+			state = D3D12_RESOURCE_STATE_COMMON;
+			subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		}
 
 		if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || !subresource)
 			InterlockedExchange(&i->second.top_state, state);

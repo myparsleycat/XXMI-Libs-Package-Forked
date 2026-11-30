@@ -1,9 +1,11 @@
 #!/bin/bash
-# check.sh [test] [refetch] [fold] [move] [lowmip] [filter] [present] [rename] [ref]: the checks
-# of the D3D12 shim, in the run folder setup.sh makes (default: test refetch fold move lowmip
-# filter present rename).
+# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [filter] [present] [rename] [ref]: the
+# checks of the D3D12 shim, in the run folder setup.sh makes (default: test decay refetch fold
+# move lowmip filter present rename).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
+#   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
+#          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
 #   fold   conditions on targets in a list of a game's draw: which meshes each
 #          form leaves hidden
@@ -104,6 +106,30 @@ run_test() {
 	else
 		echo "test: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
 		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
+		ok=0
+	fi
+}
+
+run_decay() {
+	local out status got reaches known failed
+	cp run/d3dx.ini run/d3dx.ini.decay-backup || { ok=0; return; }
+	cp case/test.ini run/Mods/test.ini
+	# The counts of index reaches are in dx12_report.txt, which only the
+	# hash dump writes
+	sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+	rm -f run/dx12_report.txt
+	out=$(cd run && timeout 60 ./harness.exe frames=900 test decay dump=test-decay.bmp 2>&1); status=$?
+	mv run/d3dx.ini.decay-backup run/d3dx.ini
+	rm -f run/Mods/test.ini
+	got=$(echo "$out" | watched)
+	reaches=$(grep -o 'index reach worked out [0-9]*, failed [0-9]*' run/dx12_report.txt 2>/dev/null \
+		| awk '{ known += $5; failed += $7 } END { print known + 0, failed + 0 }')
+	read known failed <<< "$reaches"
+	if [ $status = 0 ] && [ "$got" = "$expect_test" ] && [ "${known:-0}" -gt 0 ] && [ "${failed:-1}" = 0 ]; then
+		echo "decay: OK ($known index reaches worked out)"
+	else
+		echo "decay: FAILED (exit $status, index reaches worked out ${known:-?}, failed ${failed:-?})"
+		echo "  expected: $expect_test"; echo "  got:      $got"
 		ok=0
 	fi
 }
@@ -999,9 +1025,10 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test refetch fold move lowmip filter present rename}; do
+for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	case $what in
 	test) run_test; run_null_ib ;;
+	decay) run_decay ;;
 	refetch) run_refetch ;;
 	fold) run_fold ;;
 	move) run_move ;;
