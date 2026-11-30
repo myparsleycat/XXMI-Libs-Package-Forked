@@ -11,6 +11,7 @@
 //             [dxil] [no-srv] [rootconst] [debug] [threads=1] [rereach=K] [contend] [generated=N]
 //             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
+//             [direct-heap]
 //             [scene=file [slot=vb0] [appear=N]]
 // Prints the median frame time of the frames after the first 300.
 //   dump=file.bmp  the last frame as a picture and its checksum
@@ -34,6 +35,8 @@
 //   upload-queue=copy  the copies of planes, streaming and buffers on a copy queue
 //   dxil           the game's shaders compiled to DXIL (dxcompiler.dll next to it)
 //   rootconst      root constants in the root signature
+//   direct-heap    the root signature 1.1 with CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+//                  which the shaders do not use
 //   threads=1      passes after the first recorded on a thread of their own
 //   generated=N    N more presents after each frame's, without draws, as frame
 //                  generation adds, from frame GENERATED_FROM on: the present
@@ -518,6 +521,7 @@ static bool root_constants;
 static bool root_signature_11;
 static bool root_signature_12;
 static bool root_signature_gap;
+static bool direct_heap;
 static bool root_uav;
 static bool game_shader_uav;
 static bool game_shader_uav_space1;
@@ -955,6 +959,8 @@ static void create_pipelines()
 	signature.NumStaticSamplers = 1;
 	signature.pStaticSamplers = &sampler;
 	signature.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	if (direct_heap)
+		signature.Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
 	if (root_signature_11) {
 		D3D12_DESCRIPTOR_RANGE1 ranges1[3] = {};
 		UINT range_count = root_signature_gap ? 2 : 1;
@@ -1560,6 +1566,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
 		else if (!strcmp(argv[a], "rootsig12")) root_signature_11 = root_signature_12 = true;
 		else if (!strcmp(argv[a], "rootsig11-gap")) root_signature_11 = root_signature_gap = true;
+		else if (!strcmp(argv[a], "direct-heap")) root_signature_11 = direct_heap = true;
 		else if (!strcmp(argv[a], "game-uav-root")) root_uav = true;
 		else if (!strcmp(argv[a], "game-shader-uav")) { root_uav = true; game_shader_uav = true; }
 		else if (!strcmp(argv[a], "game-shader-uav-space1")) { root_uav = true; game_shader_uav = game_shader_uav_space1 = true; }

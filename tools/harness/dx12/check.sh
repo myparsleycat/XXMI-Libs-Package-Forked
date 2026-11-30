@@ -68,6 +68,10 @@
 #   dxbc-converted-pipeline  run a converted DXBC shader with a DXIL vertex shader
 #   dxbc-patch-conversion  reassemble a modified DXBC shader and execute its DXIL
 #   dxil-legacy  report unsupported legacy assembly patterns once per group
+#   direct-heap  the mod draws of case/Mods in a heap without room for a
+#          reserve of ours copy tables to the side heap, but not where the root
+#          signature lets shaders index the heap directly (harness.cpp
+#          direct-heap); with room the flag leaves the picture as it was
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x run/harness.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
@@ -623,6 +627,39 @@ run_dxil_existing_space_uav_blocked() {
 	fi
 }
 
+run_direct_heap() {
+	local run args status=() copies=() same differ i=0 n
+	cp run/d3dx.ini run/d3dx.ini.direct-heap-backup || { ok=0; return; }
+	# The mod draws and the notes are in dx12_report.txt
+	sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+	# side: no reserve fits, so the side heap; reserve: the flag with a heap
+	# that has room for the reserve; direct: the flag without
+	for run in side reserve direct; do
+		case $run in
+		side) args="rootsig11 heap=1000000" ;;
+		reserve) args="direct-heap" ;;
+		direct) args="direct-heap heap=1000000" ;;
+		esac
+		rm -f run/dx12_report.txt
+		(cd run && timeout 35 ./harness.exe $args frames=60 dump=direct-heap-$run.bmp >direct-heap-$run.log 2>&1)
+		status[$i]=$?
+		n=$(grep -c 'tables in our heap' run/dx12_report.txt 2>/dev/null)
+		copies[$i]=${n:-0}
+		rm -f run/direct-heap-$run-report.txt
+		cp run/dx12_report.txt run/direct-heap-$run-report.txt 2>/dev/null
+		i=$((i + 1))
+	done
+	mv run/d3dx.ini.direct-heap-backup run/d3dx.ini
+	cmp -s run/direct-heap-side.bmp run/direct-heap-reserve.bmp; same=$?
+	cmp -s run/direct-heap-side.bmp run/direct-heap-direct.bmp; differ=$?
+	if [ "${status[*]}" = "0 0 0" ] && [ "${copies[0]}" -gt 0 ] && [ "${copies[2]}" = 0 ] && [ $same = 0 ] && [ $differ = 1 ] \
+	   && grep -q 'index the descriptor heap directly' run/direct-heap-direct-report.txt; then
+		echo "direct-heap: OK (${copies[0]} mod draws with tables in the side heap without the flag, none with it)"
+	else
+		echo "direct-heap: FAILED (exit ${status[*]}; mod draws with tables in the side heap ${copies[*]}; reserve picture $same, flagged picture $differ)"; ok=0
+	fi
+}
+
 run_dxil_sampler() {
 	local a b same debug="" frames=60 args="" name="dxil-${1:+$1-}sampler"
 	[ "${DX12_DEBUG:-0}" = 1 ] && debug=debug
@@ -1066,6 +1103,7 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	dxil-sampler-switch) run_dxil_sampler_states switch ;;
 	dxil-sampler-existing) run_dxil_sampler_existing ;;
 	custom-sampler-restore) run_custom_sampler_restore ;;
+	direct-heap) run_direct_heap ;;
 	*) sed -n '2,/^[^#]/{ /^[^#]/!p; }' "$here/check.sh"; exit 1 ;;
 	esac
 done

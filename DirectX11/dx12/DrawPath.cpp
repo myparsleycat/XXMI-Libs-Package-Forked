@@ -2797,6 +2797,16 @@ static bool prepare_side_tables()
 	bool found = !heap && game->heap_count == (game->sampler_heap ? 1u : 0u);
 	size_t i, count = 0, heap_count = game->heap_count;
 
+	// Its shaders may index whatever heap is set, which the game's own draw
+	// in the scope would then read in place of the game's
+	if (signature && (signature->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)) {
+		static bool directly_indexed;
+
+		log_once(&directly_indexed, "A mod replaces something the game binds through a descriptor table of a root signature "
+			"whose shaders can index the descriptor heap directly, and the game's heap has no room of ours. Ignored.");
+		scope->side_impossible = true;
+		return false;
+	}
 	if (signature)
 		count = min(signature->parameters.size(), (size_t)DX12_MAX_ROOT_ARGUMENTS);
 

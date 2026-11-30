@@ -499,11 +499,13 @@ bool Dx12GameHasDxilShaders()
 static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 {
 	UINT32 version, count, offset, type, visibility, payload, range_count, range_offset, i, j;
-	UINT32 next_offset;
+	UINT32 next_offset, signature_flags;
 	size_t pos, range_size;
 
-	if (!read32(rts, 0, &version) || !read32(rts, 4, &count) || !read32(rts, 8, &offset) || count > 64)
+	if (!read32(rts, 0, &version) || !read32(rts, 4, &count) || !read32(rts, 8, &offset) || !read32(rts, 20, &signature_flags)
+	    || count > 64)
 		return false;
+	info->flags = (D3D12_ROOT_SIGNATURE_FLAGS)signature_flags;
 	range_size = version >= 2 ? 24 : 20;
 
 	info->parameters.resize(count);
