@@ -44,7 +44,7 @@ filename = wallpaper.mp4
 
 `type = Video` is not supported in [pool](../pools/declaration.md) (`[Pool...]`) sections. The keys of other resource types, such as `format`, `width` or `data`, are ignored.
 
-The first use waits up to three seconds in total for the decoder to open the file and prepare a frame. If the file is still opening, the binding is null until a later use finds the video ready to create its texture. Once the texture exists, it holds zeros until a decoded frame is ready to copy. A file that cannot be opened or fails to decode before its first frame is shown leaves the resource null. If decoding fails after playback starts, the texture keeps the last frame shown. The log records the failure.
+The first use waits up to three seconds in total for the decoder to open the file and prepare a frame. If the file is still opening, the binding is null until a later use finds the video ready to create its texture. Once the texture exists, it holds zeros until a decoded frame is ready to copy. A failure before the first frame leaves the binding null and allows up to two non-blocking retries on later uses, at least one second after the initial failure and four seconds after the first retry fails. If decoding fails after playback starts, the texture keeps the last frame shown. The log records the failure.
 
 ## Binding
 

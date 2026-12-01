@@ -317,6 +317,7 @@ struct VideoStream {
 
 	// The engine's side
 	CustomResource *owner = nullptr;
+	bool retry_opening = false;
 	ComPtr<ID3D11Texture2D> texture;
 	ComPtr<ID3D11ShaderResourceView> view;
 	ID3D11Device *device = nullptr;
@@ -469,14 +470,14 @@ private:
 	// frame itself until run() reads on from it
 	LONGLONG base_time = 0;
 	INT64 duration_hint = 0;
-	ComPtr<IMFSample> first_sample;
 	// MF_PD_DURATION as the source gives it, 0 if unknown
 	LONGLONG source_duration = 0;
+	ComPtr<IMFSample> first_sample;
 	UINT64 fence_value = 0;
 	bool reported_decoder = false;
 	bool reported_size = false;
-
 	HRESULT seek_error = S_OK;
+
 	bool set_output_type();
 	bool read_type();
 	bool read_first_sample();
@@ -1595,6 +1596,21 @@ VideoStream *detach_stream(VideoStream *s, bool reopen)
 	return s;
 }
 
+VideoStream *retry_failed_stream(VideoStream *s)
+{
+	CustomResource *resource = s->owner;
+	constexpr unsigned delays[] = {1, 4};
+	if (resource->video_retries >= std::size(delays)) {
+		LogInfo("Video texture %S: decoder retries exhausted, null until configuration reload\n", s->path.c_str());
+		return detach_stream(s, false);
+	}
+
+	const unsigned delay = delays[resource->video_retries];
+	resource->video_retry_due = VideoClockTime::now() + std::chrono::seconds(delay);
+	LogInfo("Video texture %S: retry %u in %u s\n", s->path.c_str(), resource->video_retries + 1, delay);
+	return detach_stream(s, true);
+}
+
 bool use(VideoStream *s, ID3D11DeviceContext *context, float time, unsigned frame_number)
 {
 	std::unique_lock<std::mutex> lock(s->mutex);
@@ -1639,7 +1655,14 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 	VideoStream *s = resource->video;
 	const bool first_use = !s;
 	const auto now = VideoClockTime::now();
-	const auto deadline = first_use ? now + frame_wait : now;
+	const bool retry = resource->video_retry_due != VideoClockTime::time_point{};
+	if (retry && now < resource->video_retry_due)
+		return nullptr;
+	if (retry) {
+		resource->video_retry_due = {};
+		++resource->video_retries;
+	}
+	const auto deadline = first_use && !retry ? now + frame_wait : now;
 	const bool shim = dx12_shim && device == static_cast<ID3D11Device*>(dx12_shim->shim_device);
 	const bool deferred = !shim && context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE;
 	LUID luid;
@@ -1659,6 +1682,7 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 		stream->shim = shim;
 		stream->adapter = luid;
 		stream->owner = resource;
+		stream->retry_opening = retry;
 		stream->refreshed_frame = frame_number;
 		stream->target = stream->uses_time() ? time_position(time) : 0;
 		stream->last_used = G->frame_no.load(std::memory_order_relaxed);
@@ -1675,6 +1699,9 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 	}
 
 	s->initial_bind_flags = (D3D11_BIND_FLAG)(s->initial_bind_flags | bind_flags);
+	if (retry)
+		return nullptr;
+
 	VideoStream::Status status;
 	{
 		std::unique_lock<std::mutex> lock(s->mutex);
@@ -1690,8 +1717,8 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 			LogInfo("Video texture %S: still opening after 3 s, null until the file opens\n", s->path.c_str());
 		return nullptr;
 	}
-	if (status == VideoStream::Status::FAILED || !open_shared(s, device))
-		return detach_stream(s, false);
+	if (status == VideoStream::Status::FAILED || (!s->started && !open_shared(s, device)))
+		return retry_failed_stream(s);
 
 	desc.Width = s->width;
 	desc.Height = s->height;
@@ -1703,7 +1730,7 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE
 		| ((s->initial_bind_flags | resource->bind_flags) & D3D11_BIND_RENDER_TARGET);
-	HRESULT hr = deferred ? S_OK : device->CreateTexture2D(&desc, NULL, &texture);
+	HRESULT hr = deferred || s->retry_opening ? S_OK : device->CreateTexture2D(&desc, NULL, &texture);
 	bool timed_out = false;
 	if (SUCCEEDED(hr)) {
 		std::unique_lock<std::mutex> lock(s->mutex);
@@ -1712,13 +1739,19 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 
 		if (s->reopen || failed_before_first_frame(s))
 			hr = E_FAIL;
-		else if (index < 0)
+		else if (index < 0) {
+			if (s->retry_opening)
+				return nullptr;
 			timed_out = true;
-		else if (deferred) {
+		} else if (deferred) {
 			hr = initialize_deferred_texture(s, device, desc, index, texture);
 		} else {
-			s->texture = texture.Get();
-			copy_frame(s, context, index);
+			if (s->retry_opening)
+				hr = device->CreateTexture2D(&desc, NULL, &texture);
+			if (SUCCEEDED(hr)) {
+				s->texture = texture.Get();
+				copy_frame(s, context, index);
+			}
 		}
 	}
 	if (timed_out) {
@@ -1739,8 +1772,10 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 		reopen = s->reopen;
 		failed = failed_before_first_frame(s);
 	}
-	if (reopen || failed)
-		return detach_stream(s, reopen);
+	if (reopen)
+		return detach_stream(s, true);
+	if (failed)
+		return retry_failed_stream(s);
 	if (FAILED(hr)) {
 		LogOverlay(LOG_WARNING, "Video textures: initializing the texture failed for %S: 0x%x\n", s->path.c_str(), hr);
 		return detach_stream(s, false);
@@ -1781,7 +1816,7 @@ void VideoResolveBinding(const VideoStream *stream, ID3D11Resource *&texture, ID
 VideoStream *VideoRefresh(CustomResource *resource, ID3D11DeviceContext *context, float time, unsigned frame_number)
 {
 	if (!resource->is_null && VideoOwnsTexture(resource) && !use(resource->video, context, time, frame_number))
-		return detach_stream(resource->video, false);
+		return retry_failed_stream(resource->video);
 	return nullptr;
 }
 
@@ -1834,7 +1869,7 @@ void VideoFrameEnd(ID3D11DeviceContext *immediate)
 				if (keep)
 					unlist_deferred(s);
 				else
-					released.push_back(detach_stream(s, false));
+					released.push_back(retry_failed_stream(s));
 			}
 		}
 	}

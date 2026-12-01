@@ -247,7 +247,9 @@ returns and the replacement video plays.
 
 `bash run.sh "" 60 bframes` first binds eight resources at staggered times and
 checks playback and loop seeks with `bframes.mp4`, whose edit list skips the
-B-frame composition delay.
+B-frame composition delay. `bash run.sh "" 60 retry` copies in a missing video
+after its first open fails and checks the retry delay, decoded colour and
+100 ms present limit.
 
 `build_state.bat` and `bin/state.exe` check the production clock and frame
 wait against controlled frame numbers and a deadline with part of its budget

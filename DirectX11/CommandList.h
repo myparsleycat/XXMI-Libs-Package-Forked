@@ -3,6 +3,7 @@
 #include <memory>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 #include <forward_list>
@@ -833,6 +834,8 @@ public:
 	VideoSettings video_settings;
 	VideoStream *video = nullptr;
 	bool video_binding_overridden = false;
+	unsigned video_retries = 0;
+	std::chrono::steady_clock::time_point video_retry_due = {};
 	SRWLOCK video_mutex = SRWLOCK_INIT;
 
 	CustomResource();

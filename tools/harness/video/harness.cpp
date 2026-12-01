@@ -12,8 +12,10 @@
 // run folder) samples a video texture into a second buffer.
 //
 // bframes checks first use and loop seeks with the MP4 composition delay.
+// retry checks that a missing video plays after the file appears and times
+// presents while waiting for the retry.
 //
-//   harness.exe <run folder> [frames | opening | reload-opening | bframes]
+//   harness.exe <run folder> [frames | opening | reload-opening | bframes | retry]
 //
 // Exits with 2 when a check fails, 1 when the DLL or D3D11 fails.
 
@@ -372,21 +374,65 @@ static int check_bframes(const std::string &folder, IDXGISwapChain *swap, ID3D11
 	return failures ? 2 : 0;
 }
 
+static int check_retry(const std::string &folder, IDXGISwapChain *swap, ID3D11DeviceContext *ctx,
+		ID3D11UnorderedAccessView *uav, ID3D11Buffer *buf, ID3D11Buffer *staging)
+{
+	const std::string log = folder + "\\d3d11_log.txt";
+	const std::string late = folder + "\\late.mp4";
+	const ULONGLONG first_deadline = GetTickCount64() + 5000;
+	std::string failure;
+	VideoSample first;
+	do {
+		first = sample_videos(swap, ctx, uav, buf, staging);
+		read_video_failure(log, "late.mp4", "opening the file", failure);
+	} while (failure.empty() && GetTickCount64() < first_deadline);
+
+	const bool failed = !failure.empty() && first.data[17][0] == 0;
+	expect("first use of the missing video fails and returns a null binding", failed);
+	if (!failed)
+		return 2;
+	if (!CopyFileA((folder + "\\frames.mp4").c_str(), late.c_str(), TRUE)) {
+		printf("could not copy the retry video: %lu\n", GetLastError());
+		return 1;
+	}
+
+	const ULONGLONG copied = GetTickCount64();
+	bool decoded = false;
+	bool bound_early = false;
+	double longest = 0;
+	constexpr ULONGLONG earliest = 900;
+	do {
+		const auto sample = sample_videos(swap, ctx, uav, buf, staging);
+		longest = max(longest, sample.milliseconds);
+		bound_early |= GetTickCount64() - copied < earliest && sample.data[17][0] != 0;
+		decoded = sample.data[17][0] == 128 && frame_colour(sample.data[0], video_frame(sample.data[0]));
+		if (!decoded)
+			Sleep(20);
+	} while (!decoded && GetTickCount64() < copied + 3000);
+	const auto elapsed = GetTickCount64() - copied;
+	printf("retry: %llu ms since the file was copied, longest present %.1f ms\n", elapsed, longest);
+	expect("the binding stays null before the first retry is due", !bound_early);
+	expect("the first retry binds the new file and shows a frame colour", decoded && elapsed >= earliest && elapsed <= 3000);
+	expect("no present takes longer than 100 ms while waiting for the retry", longest <= 100);
+	return failures ? 2 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("harness.exe <run folder> [frames | opening | reload-opening | bframes]\n");
+		printf("harness.exe <run folder> [frames | opening | reload-opening | bframes | retry]\n");
 		return 1;
 	}
 	const bool reload_opening = argc > 2 && !strcmp(argv[2], "reload-opening");
 	const bool opening = reload_opening || (argc > 2 && !strcmp(argv[2], "opening"));
 	const bool bframes = argc > 2 && !strcmp(argv[2], "bframes");
+	const bool retry = argc > 2 && !strcmp(argv[2], "retry");
 	int frames = argc > 2 ? atoi(argv[2]) : 40;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	ID3DBlob *probe_code;
 	CHECK(D3DCompile(probe_shader, sizeof(probe_shader) - 1, "probe", NULL, NULL, "main", "cs_5_0", 0, 0, &probe_code, NULL));
-	if (!opening && !bframes && !write_probe_hash(argv[1], shader_hash(probe_code->GetBufferPointer(), probe_code->GetBufferSize()))) {
+	if (!opening && !bframes && !retry && !write_probe_hash(argv[1], shader_hash(probe_code->GetBufferPointer(), probe_code->GetBufferSize()))) {
 		printf("cannot write the probe shader's hash into %s\\d3dx.ini\n", argv[1]);
 		return 1;
 	}
@@ -448,6 +494,8 @@ int main(int argc, char **argv)
 		return check_opening(argv[1], swap, ctx, uav, buf, buf_staging, reload_opening);
 	if (bframes)
 		return check_bframes(argv[1], swap, ctx, uav, buf, buf_staging);
+	if (retry)
+		return check_retry(argv[1], swap, ctx, uav, buf, buf_staging);
 
 	ID3D11Buffer *dbuf, *dbuf_staging;
 	ID3D11UnorderedAccessView *duav;

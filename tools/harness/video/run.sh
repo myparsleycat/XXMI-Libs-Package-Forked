@@ -1,5 +1,5 @@
 #!/bin/bash
-# run.sh [<d3d11.dll>] [frames] [hook|opening|reload-opening|bframes]: a fresh run folder with the DLL (by
+# run.sh [<d3d11.dll>] [frames] [hook|opening|reload-opening|bframes|retry]: a fresh run folder with the DLL (by
 # default x64/Release/d3d11.dll) and case/, then the harness, which exits with
 # 2 on a failed check. hook has the DLL hook the immediate context instead
 # of wrapping it. The other modes run individual video checks.
@@ -13,7 +13,7 @@ argument=${2:-60}
 if [ "$3" = opening ] || [ "$3" = reload-opening ]; then
 	dir=bin/run-opening
 	argument=$3
-elif [ "$3" = bframes ]; then
+elif [ "$3" = bframes ] || [ "$3" = retry ]; then
 	dir=bin/run-$3
 	argument=$3
 fi
@@ -27,7 +27,7 @@ if [ "$argument" = opening ] || [ "$argument" = reload-opening ]; then
 		sed -i 's/^config_initialization_delay = -1/config_initialization_delay = 6/' "$dir/d3dx.ini" || exit 1
 	fi
 fi
-if [ "$argument" = bframes ]; then
+if [ "$argument" = bframes ] || [ "$argument" = retry ]; then
 	cp "case/$argument.ini" "$dir/d3dx.ini" || exit 1
 fi
 if [ "$3" = hook ]; then
