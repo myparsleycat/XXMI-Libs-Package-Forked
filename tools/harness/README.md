@@ -249,7 +249,9 @@ returns and the replacement video plays.
 checks playback and loop seeks with `bframes.mp4`, whose edit list skips the
 B-frame composition delay. `bash run.sh "" 60 retry` copies in a missing video
 after its first open fails and checks the retry delay, decoded colour and
-100 ms present limit.
+100 ms present limit. `bash run.sh "" 60 speed` checks fractional and integer
+playback rates with the frame-number clock, double speed with the time clock,
+25x playback without `sync` and the warnings for out-of-range values.
 
 `build_state.bat` and `bin/state.exe` check the production clock and frame
 wait against controlled frame numbers and a deadline with part of its budget

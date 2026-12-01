@@ -4247,6 +4247,14 @@ static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *s
 
 	custom_resource->override_color_space = GetIniEnumClass(section, L"color_space", CustomColorSpace::SRGB, NULL, CustomColorSpaceNames);
 	settings->loop = GetIniBool(section, L"loop", true, NULL);
+	settings->speed = GetIniFloat(section, L"speed", 1.0f, NULL);
+	if (!std::isfinite(settings->speed) || settings->speed <= 0) {
+		settings->speed = 1.0;
+		IniWarningW(L"speed must be greater than 0, using 1\n - [%ls]\n", section);
+	} else if (settings->speed > 100) {
+		settings->speed = 100.0;
+		IniWarningW(L"speed is at most 100, using 100\n - [%ls]\n", section);
+	}
 	settings->clock = GetIniEnumClass(section, L"clock", VideoClock::TIME, NULL, VideoClockNames);
 	settings->alpha = GetIniEnumClass(section, L"alpha", VideoAlpha::NONE, NULL, VideoAlphaNames);
 	pause = GetIniInt(section, L"pause_unused_frames", 30, NULL);

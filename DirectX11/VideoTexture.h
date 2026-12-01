@@ -39,6 +39,7 @@ static EnumName_t<const wchar_t *, VideoAlpha> VideoAlphaNames[] = {
 
 struct VideoSettings {
 	bool loop = true;
+	double speed = 1.0;
 	VideoClock clock = VideoClock::TIME;
 	VideoAlpha alpha = VideoAlpha::NONE;
 	unsigned pause_unused_frames = 30;

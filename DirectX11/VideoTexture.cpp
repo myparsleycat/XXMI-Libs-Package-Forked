@@ -334,6 +334,7 @@ struct VideoStream {
 	INT64 shown_until = -1;
 	bool has_shown_frame = false;
 	unsigned refreshed_frame = 0;
+	double frame_clock = 0;
 	// A use on a deferred context, copied in on the immediate context by
 	// VideoFrameEnd
 	bool pending = false;
@@ -425,9 +426,9 @@ int ready_slot(VideoStream *s, INT64 target)
 	return best;
 }
 
-INT64 time_position(float time)
+INT64 time_position(float time, double speed)
 {
-	return (INT64)(max((double)time, 0.0) * TICKS_PER_SECOND);
+	return (INT64)(max((double)time, 0.0) * speed * TICKS_PER_SECOND);
 }
 
 bool advance_target(VideoStream *s, float time, unsigned frame_number)
@@ -439,7 +440,12 @@ bool advance_target(VideoStream *s, float time, unsigned frame_number)
 
 	const INT64 target = s->target;
 	s->refreshed_frame = frame_number;
-	s->target = s->uses_time() ? max(target, time_position(time)) : target + delta;
+	if (s->uses_time()) {
+		s->target = max(target, time_position(time, s->settings.speed));
+	} else {
+		s->frame_clock += delta * s->settings.speed;
+		s->target = (INT64)s->frame_clock;
+	}
 	s->last_used = G->frame_no.load(std::memory_order_relaxed);
 	return true;
 }
@@ -477,6 +483,7 @@ private:
 	bool reported_decoder = false;
 	bool reported_size = false;
 	HRESULT seek_error = S_OK;
+	INT64 seek_offset = 0;
 
 	bool set_output_type();
 	bool read_type();
@@ -821,7 +828,8 @@ bool Decoder::open()
 
 	s->width = visible_width;
 	s->height = s->settings.alpha == VideoAlpha::STACKED ? visible_height / 2 : visible_height;
-	s->seek_distance = max((INT64)8, (INT64)(s->fps_num / s->fps_den / 2));
+	s->seek_distance = (INT64)ceil(max((INT64)8, (INT64)(s->fps_num / s->fps_den / 2))
+			* max(1.0, s->settings.speed));
 	if (!s->width || !s->height) {
 		fail("reading the video size", E_FAIL);
 		return false;
@@ -852,6 +860,7 @@ bool Decoder::seek_to(INT64 offset)
 	if (FAILED(seek_error))
 		return false;
 
+	seek_offset = max((INT64)0, position.hVal.QuadPart - base_time);
 	first_sample.Reset();
 	return true;
 }
@@ -1120,7 +1129,7 @@ void Decoder::run_time()
 	auto seek = [&](INT64 position) {
 		if (!seek_to(position))
 			return false;
-		seek_at = position;
+		seek_at = seek_offset;
 		seek_undershoot = 0;
 		measure_undershoot = false;
 		last_pts = 0;
@@ -1684,7 +1693,7 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 		stream->owner = resource;
 		stream->retry_opening = retry;
 		stream->refreshed_frame = frame_number;
-		stream->target = stream->uses_time() ? time_position(time) : 0;
+		stream->target = stream->uses_time() ? time_position(time, stream->settings.speed) : 0;
 		stream->last_used = G->frame_no.load(std::memory_order_relaxed);
 		stream->thread = CreateThread(NULL, 0, video_worker, stream.get(), 0, NULL);
 		if (!stream->thread) {

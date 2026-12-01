@@ -15,7 +15,7 @@
 // retry checks that a missing video plays after the file appears and times
 // presents while waiting for the retry.
 //
-//   harness.exe <run folder> [frames | opening | reload-opening | bframes | retry]
+//   harness.exe <run folder> [frames | opening | reload-opening | bframes | retry | speed]
 //
 // Exits with 2 when a check fails, 1 when the DLL or D3D11 fails.
 
@@ -417,22 +417,88 @@ static int check_retry(const std::string &folder, IDXGISwapChain *swap, ID3D11De
 	return failures ? 2 : 0;
 }
 
+static int check_speed(const std::string &folder, IDXGISwapChain *swap, ID3D11DeviceContext *ctx,
+		ID3D11UnorderedAccessView *uav, ID3D11Buffer *buf, ID3D11Buffer *staging)
+{
+	constexpr int presents = 60, fast_warmup = 5;
+	constexpr std::array min_step = {0, 1, 2}, max_step = {1, 2, 2};
+	std::array<int, 3> previous = {};
+	std::array<int, 3> next_step = {};
+	std::array<bool, 3> cadence = {true, true, true};
+	bool valid_colours = true, time_ok = true;
+	int fast_previous = -1, fast_advances = 0;
+	for (int frame = 0; frame < presents; frame++) {
+		if (frame)
+			Sleep(25);
+		const auto sample = sample_videos(swap, ctx, uav, buf, staging);
+		if (frame < 2)
+			continue;
+
+		for (size_t i = 0; i < previous.size(); i++) {
+			const int shown = video_frame(sample.data[i]);
+			valid_colours &= frame_colour(sample.data[i], shown);
+			if (frame > 2) {
+				const int step = (shown - previous[i] + 30) % 30;
+				if (frame == 3)
+					cadence[i] &= step >= min_step[i] && step <= max_step[i];
+				else
+					cadence[i] &= step == next_step[i];
+				next_step[i] = min_step[i] + max_step[i] - step;
+			}
+			previous[i] = shown;
+		}
+
+		const float time = sample.data[16][0];
+		const int time_frame = (int)floorf(fmodf(time * 2, 1.0f) * 30);
+		time_ok &= frame_colour(sample.data[3], time_frame)
+				|| frame_colour(sample.data[3], (time_frame + 29) % 30)
+				|| frame_colour(sample.data[3], (time_frame + 1) % 30);
+
+		const int fast_shown = video_frame(sample.data[4]);
+		if (frame >= fast_warmup && fast_shown != fast_previous && frame_colour(sample.data[4], fast_shown))
+			fast_advances++;
+		fast_previous = fast_shown;
+	}
+	expect("frame_number clock with speed = 0.5 shows each sample for two frames", cadence[0]);
+	expect("frame_number clock with speed = 1.5 alternates advancing by one and two samples", cadence[1]);
+	expect("frame_number clock with speed = 2 advances by two samples per frame", cadence[2]);
+	expect("all frame_number speed samples have valid frame colours", valid_colours);
+	expect("time clock with speed = 2 follows twice the game time, looping", time_ok);
+	constexpr int counted_presents = presents - fast_warmup;
+	printf("speed = 25: %d/%d presents advanced\n", fast_advances, counted_presents);
+	expect("frame_number clock with speed = 25 and sync = 0 keeps advancing", fast_advances * 5 >= counted_presents * 4);
+
+	bool warned_zero = false, warned_limit = false;
+	if (FILE *log = fopen((folder + "\\d3d11_log.txt").c_str(), "r")) {
+		char line[4096];
+		while (fgets(line, sizeof(line), log)) {
+			warned_zero |= strstr(line, "speed must be greater than 0, using 1") != nullptr;
+			warned_limit |= strstr(line, "speed is at most 100, using 100") != nullptr;
+		}
+		fclose(log);
+	}
+	expect("speed = 0 logs a warning and uses 1", warned_zero);
+	expect("speed = 1000 logs a warning and uses 100", warned_limit);
+	return failures ? 2 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("harness.exe <run folder> [frames | opening | reload-opening | bframes | retry]\n");
+		printf("harness.exe <run folder> [frames | opening | reload-opening | bframes | retry | speed]\n");
 		return 1;
 	}
 	const bool reload_opening = argc > 2 && !strcmp(argv[2], "reload-opening");
 	const bool opening = reload_opening || (argc > 2 && !strcmp(argv[2], "opening"));
 	const bool bframes = argc > 2 && !strcmp(argv[2], "bframes");
 	const bool retry = argc > 2 && !strcmp(argv[2], "retry");
+	const bool speed = argc > 2 && !strcmp(argv[2], "speed");
 	int frames = argc > 2 ? atoi(argv[2]) : 40;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	ID3DBlob *probe_code;
 	CHECK(D3DCompile(probe_shader, sizeof(probe_shader) - 1, "probe", NULL, NULL, "main", "cs_5_0", 0, 0, &probe_code, NULL));
-	if (!opening && !bframes && !retry && !write_probe_hash(argv[1], shader_hash(probe_code->GetBufferPointer(), probe_code->GetBufferSize()))) {
+	if (!opening && !bframes && !retry && !speed && !write_probe_hash(argv[1], shader_hash(probe_code->GetBufferPointer(), probe_code->GetBufferSize()))) {
 		printf("cannot write the probe shader's hash into %s\\d3dx.ini\n", argv[1]);
 		return 1;
 	}
@@ -496,6 +562,8 @@ int main(int argc, char **argv)
 		return check_bframes(argv[1], swap, ctx, uav, buf, buf_staging);
 	if (retry)
 		return check_retry(argv[1], swap, ctx, uav, buf, buf_staging);
+	if (speed)
+		return check_speed(argv[1], swap, ctx, uav, buf, buf_staging);
 
 	ID3D11Buffer *dbuf, *dbuf_staging;
 	ID3D11UnorderedAccessView *duav;

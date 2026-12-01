@@ -19,6 +19,7 @@ filename = wallpaper.mp4
 | `filename` | the video file, relative to the ini | required |
 | `clock` | `time`, `frame_number` | `time` |
 | `loop` | `0`, `1` | `1` |
+| `speed` | a number greater than 0, at most `100` | `1` |
 | `alpha` | `none`, `stacked` | `none` |
 | `color_space` | `sRGB`, `Linear` | `sRGB` |
 | `pause_unused_frames` | number of frames, at least `1` | `30` |
@@ -30,6 +31,8 @@ filename = wallpaper.mp4
 * `frame_number`: advances one video sample per game frame, starting at the resource's first use. When use resumes, playback advances by the elapsed game frames.
 
 `loop = 0` holds the last frame once the clock passes it. Repeating playback uses the video track's end time with `time` and its decoded sample count with `frame_number`.
+
+`speed` multiplies the playback rate. With `time`, the video position is the time since the game started multiplied by `speed`. With `frame_number`, each game frame advances `speed` video samples, and fractional advances accumulate.
 
 `alpha`:
 

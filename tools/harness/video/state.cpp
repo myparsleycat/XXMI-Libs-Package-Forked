@@ -35,6 +35,7 @@ struct VideoStream {
 	bool time = false, shim = true, pending = false, reopen = false, stop = false, has_shown_frame = true;
 	struct {
 		bool sync = false;
+		double speed = 1.0;
 	} settings;
 	enum class Status { OPEN, FAILED } status = Status::OPEN;
 	struct {
@@ -43,6 +44,7 @@ struct VideoStream {
 	INT64 shown = -1, shown_until = -1;
 	unsigned refreshed_frame = 0;
 	unsigned first_frame_number = 0;
+	double frame_clock = 0;
 	INT64 target = 0;
 	unsigned last_used = 0;
 	std::wstring path;
