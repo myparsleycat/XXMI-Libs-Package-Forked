@@ -11,7 +11,9 @@
 // where [ShaderOverrideDeferredProbe] (its hash is written into d3dx.ini of the
 // run folder) samples a video texture into a second buffer.
 //
-//   harness.exe <run folder> [frames | opening | reload-opening]
+// bframes checks first use and loop seeks with the MP4 composition delay.
+//
+//   harness.exe <run folder> [frames | opening | reload-opening | bframes]
 //
 // Exits with 2 when a check fails, 1 when the DLL or D3D11 fails.
 
@@ -288,20 +290,103 @@ static int check_opening(const char *folder, IDXGISwapChain *swap, ID3D11DeviceC
 	return failures ? 2 : 0;
 }
 
+struct VideoSample {
+	float data[18][4];
+	double milliseconds;
+};
+
+static VideoSample sample_videos(IDXGISwapChain *swap, ID3D11DeviceContext *ctx,
+		ID3D11UnorderedAccessView *uav, ID3D11Buffer *buf, ID3D11Buffer *staging)
+{
+	const UINT clear[4] = { 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000 };
+	ctx->ClearUnorderedAccessViewUint(uav, clear);
+	ctx->CSSetUnorderedAccessViews(0, 1, &uav, NULL);
+	LARGE_INTEGER frequency, start, end;
+	QueryPerformanceFrequency(&frequency);
+	QueryPerformanceCounter(&start);
+	CHECK(swap->Present(0, 0));
+	QueryPerformanceCounter(&end);
+	ID3D11UnorderedAccessView *none = nullptr;
+	ctx->CSSetUnorderedAccessViews(0, 1, &none, NULL);
+	ctx->CopyResource(staging, buf);
+	D3D11_MAPPED_SUBRESOURCE map;
+	CHECK(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map));
+	VideoSample sample;
+	memcpy(sample.data, map.pData, sizeof(sample.data));
+	sample.milliseconds = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+	ctx->Unmap(staging, 0);
+	return sample;
+}
+
+static bool read_video_failure(const std::string &log, const char *file, const char *operation, std::string &failure)
+{
+	FILE *f = fopen(log.c_str(), "r");
+	if (!f)
+		return false;
+	char line[4096];
+	while (fgets(line, sizeof(line), f)) {
+		if (strstr(line, operation) && strstr(line, "failed for") && strstr(line, file)) {
+			failure = line;
+			break;
+		}
+	}
+	fclose(f);
+	return true;
+}
+
+static int check_bframes(const std::string &folder, IDXGISwapChain *swap, ID3D11DeviceContext *ctx,
+		ID3D11UnorderedAccessView *uav, ID3D11Buffer *buf, ID3D11Buffer *staging)
+{
+	constexpr std::array starts = {0.10f, 0.40f, 0.70f, 1.00f, 1.30f, 1.60f, 1.90f, 2.20f};
+	std::array<bool, starts.size()> decoded = {};
+	const ULONGLONG deadline = GetTickCount64() + 8000;
+	ULONGLONG loop_probe = 0;
+	while (GetTickCount64() < deadline) {
+		const auto sample = sample_videos(swap, ctx, uav, buf, staging);
+		const float time = sample.data[16][0], elapsed = sample.data[16][1];
+		for (size_t i = 0; i < starts.size(); i++) {
+			if (elapsed < starts[i] || elapsed > starts[i] + 0.9f)
+				continue;
+			for (int n = 0; n < 4; n++)
+				decoded[i] |= colour(sample.data[i], (64 * n + 4) / 255.0f, (251 - 64 * n) / 255.0f, 128 / 255.0f, 1);
+		}
+		if (loop_probe && GetTickCount64() >= loop_probe + 700)
+			break;
+		if (!loop_probe && elapsed >= 3.15f) {
+			// Skip to the second half of a later cycle so active decoders seek across a loop.
+			Sleep((DWORD)((floorf(time) + 1.75f - time) * 1000));
+			loop_probe = GetTickCount64();
+		} else {
+			Sleep(20);
+		}
+	}
+	for (size_t i = 0; i < starts.size(); i++) {
+		const auto name = "B-frame video " + std::to_string(i) + " binds and shows a frame colour within 900 ms";
+		expect(name.c_str(), decoded[i]);
+	}
+	std::string failure;
+	const bool logged = read_video_failure(folder + "\\d3d11_log.txt", "bframes.mp4", "seeking", failure);
+	if (!failure.empty())
+		printf("%s", failure.c_str());
+	expect("B-frame playback crosses the skipped loop without a seek failure", loop_probe && logged && failure.empty());
+	return failures ? 2 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("harness.exe <run folder> [frames | opening | reload-opening]\n");
+		printf("harness.exe <run folder> [frames | opening | reload-opening | bframes]\n");
 		return 1;
 	}
 	const bool reload_opening = argc > 2 && !strcmp(argv[2], "reload-opening");
 	const bool opening = reload_opening || (argc > 2 && !strcmp(argv[2], "opening"));
+	const bool bframes = argc > 2 && !strcmp(argv[2], "bframes");
 	int frames = argc > 2 ? atoi(argv[2]) : 40;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	ID3DBlob *probe_code;
 	CHECK(D3DCompile(probe_shader, sizeof(probe_shader) - 1, "probe", NULL, NULL, "main", "cs_5_0", 0, 0, &probe_code, NULL));
-	if (!opening && !write_probe_hash(argv[1], shader_hash(probe_code->GetBufferPointer(), probe_code->GetBufferSize()))) {
+	if (!opening && !bframes && !write_probe_hash(argv[1], shader_hash(probe_code->GetBufferPointer(), probe_code->GetBufferSize()))) {
 		printf("cannot write the probe shader's hash into %s\\d3dx.ini\n", argv[1]);
 		return 1;
 	}
@@ -361,6 +446,8 @@ int main(int argc, char **argv)
 	CHECK(dev->CreateUnorderedAccessView(buf, &ud, &uav));
 	if (opening)
 		return check_opening(argv[1], swap, ctx, uav, buf, buf_staging, reload_opening);
+	if (bframes)
+		return check_bframes(argv[1], swap, ctx, uav, buf, buf_staging);
 
 	ID3D11Buffer *dbuf, *dbuf_staging;
 	ID3D11UnorderedAccessView *duav;

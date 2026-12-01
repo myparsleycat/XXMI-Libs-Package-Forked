@@ -9,6 +9,8 @@
 # to 10.033 s, then shows red.
 # tail.mp4 extends the last sample of frames.mp4 to 3 s. ordinal.mp4
 # omits sample 3 without closing its timestamp gap.
+# bframes.mp4 has four colours at 4 fps, with two B-frames and an MP4 edit
+# list that skips the half-second composition delay.
 cd "$(dirname "$0")/case" || exit 1
 encode="-c:v libx264 -preset veryslow -crf 8 -g 10 -bf 0 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"
 ffmpeg -v error -y -f lavfi -i "color=c=black:s=128x128:r=30:d=1,format=gbrp,geq=r='8*N+4':g='251-8*N':b='128'" \
@@ -21,6 +23,8 @@ ffmpeg -v error -y -f lavfi -i "color=c=black:s=128x128:r=30:d=20,format=gbrp,ge
 	-vf "select='not(between(t,0.25,10))',scale=out_color_matrix=bt709:out_range=tv" -fps_mode vfr $encode gap.mp4 || exit 1
 ffmpeg -v error -y -i frames.mp4 -c copy -bsf:v "setts=duration='if(eq(N,29),DURATION*61,DURATION)'" tail.mp4 || exit 1
 ffmpeg -v error -y -i frames.mp4 -vf "select='not(eq(n,3))'" -fps_mode vfr $encode ordinal.mp4 || exit 1
+ffmpeg -v error -y -f lavfi -i "color=c=black:s=128x128:r=4:d=1,format=gbrp,geq=r='64*N+4':g='251-64*N':b='128'" \
+	-vf "scale=out_color_matrix=bt709:out_range=tv" $encode -bf 2 -b_strategy 0 -sc_threshold 0 -use_editlist 1 bframes.mp4 || exit 1
 ffmpeg -v error -y -f lavfi -i 'color=c=red:s=3840x2160:r=30:d=0.35' \
 	-c:v libx264 -preset ultrafast -g 10 -bf 0 -pix_fmt yuv420p concurrent.mp4 || exit 1
-ls -l frames.mp4 stacked.mp4 audio.mp4 offset.mkv gap.mp4 tail.mp4 ordinal.mp4 concurrent.mp4
+ls -l frames.mp4 stacked.mp4 audio.mp4 offset.mkv gap.mp4 tail.mp4 ordinal.mp4 bframes.mp4 concurrent.mp4

@@ -470,10 +470,13 @@ private:
 	LONGLONG base_time = 0;
 	INT64 duration_hint = 0;
 	ComPtr<IMFSample> first_sample;
+	// MF_PD_DURATION as the source gives it, 0 if unknown
+	LONGLONG source_duration = 0;
 	UINT64 fence_value = 0;
 	bool reported_decoder = false;
 	bool reported_size = false;
 
+	HRESULT seek_error = S_OK;
 	bool set_output_type();
 	bool read_type();
 	bool read_first_sample();
@@ -805,7 +808,10 @@ bool Decoder::open()
 	    && duration.vt == VT_UI8) {
 		LONGLONG length = (LONGLONG)duration.uhVal.QuadPart;
 
-		// Some sources give the duration without the start offset
+		source_duration = length;
+		// Matroska gives the end time, start offset included. MP4 gives the length, so this is
+		// short by base_time for B-frame files and long by the offset of an empty edit, which MF
+		// leaves out of the timestamps. It only bounds seeks until the first end of stream.
 		if (length > base_time)
 			length -= base_time;
 		duration_hint = max(length, (LONGLONG)0);
@@ -834,7 +840,15 @@ bool Decoder::seek_to(INT64 offset)
 	PropVariantInit(&position);
 	position.vt = VT_I8;
 	position.hVal.QuadPart = base_time + offset;
-	if (FAILED(reader->SetCurrentPosition(GUID_NULL, position)))
+	seek_error = reader->SetCurrentPosition(GUID_NULL, position);
+	// An MP4 edit list that hides the B-frame delay gives an MF_PD_DURATION shorter than the
+	// timestamps of the last frames, which start at base_time, and positions past it are refused.
+	// An earlier position lands on the same or an earlier keyframe.
+	if (seek_error == MF_E_INVALID_POSITION && source_duration > 0 && position.hVal.QuadPart >= source_duration) {
+		position.hVal.QuadPart = source_duration - 1;
+		seek_error = reader->SetCurrentPosition(GUID_NULL, position);
+	}
+	if (FAILED(seek_error))
 		return false;
 
 	first_sample.Reset();
@@ -1034,7 +1048,7 @@ void Decoder::run_frames()
 		}
 		if (restart) {
 			if (!seek_to(0)) {
-				fail("seeking to the start of the video", E_FAIL);
+				fail("seeking to the start of the video", seek_error);
 				return;
 			}
 			ordinal = 0;
@@ -1069,7 +1083,7 @@ void Decoder::run_frames()
 			const INT64 target = playback_target(s);
 			cycle = max(cycle + ordinal, target - target % ordinal);
 			if (!seek_to(0)) {
-				fail("seeking to the next loop", E_FAIL);
+				fail("seeking to the next loop", seek_error);
 				return;
 			}
 			ordinal = 0;
@@ -1161,7 +1175,7 @@ void Decoder::run_time()
 			if (rewind)
 				position = limit ? min(target - wanted_cycle, limit - 1) : 0;
 			if (!seek(position)) {
-				fail("seeking to the requested time", E_FAIL);
+				fail("seeking to the requested time", seek_error);
 				return;
 			}
 			cycle = wanted_cycle;
@@ -1189,7 +1203,7 @@ void Decoder::run_time()
 			if (!last_sample && seek_at && cycle + pts > clock) {
 				if (seek_earlier())
 					continue;
-				fail("seeking to a sample at the requested time", E_FAIL);
+				fail("seeking to a sample at the requested time", FAILED(seek_error) ? seek_error : E_FAIL);
 				return;
 			}
 			if (measure_undershoot) {
@@ -1232,7 +1246,7 @@ void Decoder::run_time()
 		if (s->settings.loop) {
 			const INT64 next_cycle = max(cycle + duration, target - target % duration);
 			if (!seek(max(target - next_cycle, (INT64)0))) {
-				fail("seeking to the next loop", E_FAIL);
+				fail("seeking to the next loop", seek_error);
 				return;
 			}
 			cycle = next_cycle;

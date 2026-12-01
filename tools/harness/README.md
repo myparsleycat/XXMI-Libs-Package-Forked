@@ -245,6 +245,10 @@ after unlocking the file. `bash run.sh "" 60 reload-opening` changes the
 configuration while the file is still blocked and checks that the reload
 returns and the replacement video plays.
 
+`bash run.sh "" 60 bframes` first binds eight resources at staggered times and
+checks playback and loop seeks with `bframes.mp4`, whose edit list skips the
+B-frame composition delay.
+
 `build_state.bat` and `bin/state.exe` check the production clock and frame
 wait against controlled frame numbers and a deadline with part of its budget
 already spent. Pass an earlier `VideoTexture.cpp` path to `build_state.bat`
