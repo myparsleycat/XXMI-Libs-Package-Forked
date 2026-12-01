@@ -206,8 +206,7 @@ int main(int argc, char **argv)
 	// --rewrite: halfway through, the indices in the pool are written in
 	// another order, which is other indices with another hash for the same draw
 	bool rewrite = false;
-	// --bonetick: the first bone of the pool is another every frame, the
-	// last of which is printed, for the picture to be checked against
+	// The red and green channels on separate pages identify the frame each SRV read.
 	bool bonetick = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
@@ -1023,6 +1022,11 @@ int main(int argc, char **argv)
 	VkDescriptorBufferInfo bones_info = { pool_buffer, 16384, 8 << 20 };
 	VkWriteDescriptorSet bones_write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 	memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
+	float *range_bone = (float*)((char*)pool_mapped + 16384 + 4096);
+	range_bone[0] = 0;
+	range_bone[1] = 0.75f;
+	range_bone[2] = 0;
+	range_bone[3] = 1;
 	bones_write.dstSet = descriptor_set;
 	bones_write.dstBinding = 2;
 	bones_write.descriptorCount = 1;
@@ -1253,7 +1257,7 @@ int main(int argc, char **argv)
 	ULONGLONG start = GetTickCount64();
 	unsigned frames = 0;
 	LARGE_INTEGER frequency, before, after;
-	std::vector<double> recording_ms;
+	std::vector<double> recording_ms, queue_submit_ms;
 	// The CPU time of the thread, which leaves out its waits for the GPU
 	ULONG64 cycles_before, cycles_after;
 	std::vector<ULONG64> cycles;
@@ -1274,6 +1278,7 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
 	for (bool last = false; !last;) {
+		LONGLONG submit_ticks = 0;
 		ULONGLONG elapsed = GetTickCount64() - start;
 		last = frame_limit ? frames + 1 >= frame_limit && elapsed >= min_seconds * 1000 : elapsed >= seconds * 1000;
 		int in_window = appear && frames >= 120 ? (int)((frames - 120) % appear) : -1;
@@ -1308,8 +1313,10 @@ int main(int argc, char **argv)
 			rewrite = false;
 			printf("rewritten at frame %u\n", frames);
 		}
-		if (bonetick && pool_path)
+		if (bonetick && pool_path) {
 			((float*)((char*)pool_mapped + 16384))[0] = (float)(frames % 200 + 20) / 255.0f;
+			range_bone[1] = (float)(235 - frames % 200) / 255.0f;
+		}
 		if (cbring) {
 			memset((char*)pool_mapped + 2048 + constants_offset, 0, sizeof(constants));
 			constants_offset = 4096 + (frames % cbring) * 256;
@@ -1421,7 +1428,11 @@ int main(int argc, char **argv)
 				part_submit.pCommandBuffers = &frame_cmds[part];
 				part_submit.signalSemaphoreCount = part == submits - 1 || !unsignalled_parts ? 1 : 0;
 				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
+				LARGE_INTEGER submit_start, submit_end;
+				QueryPerformanceCounter(&submit_start);
 				CHECK(vk.QueueSubmit(queue, 1, &part_submit, VK_NULL_HANDLE));
+				QueryPerformanceCounter(&submit_end);
+				submit_ticks += submit_end.QuadPart - submit_start.QuadPart;
 			}
 		}
 		// What the presents of frame generation submit
@@ -1437,6 +1448,7 @@ int main(int argc, char **argv)
 		// Not the first frames, which have everything made
 		if (frames >= 30) {
 			recording_ms.push_back((double)(after.QuadPart - before.QuadPart) * 1000 / frequency.QuadPart);
+			queue_submit_ms.push_back((double)submit_ticks * 1000 / frequency.QuadPart);
 			cycles.push_back(cycles_after - cycles_before);
 		}
 
@@ -1527,8 +1539,10 @@ int main(int argc, char **argv)
 		printf("last bone: %u\n", (frames - 1) % 200 + 20);
 	if (!recording_ms.empty()) {
 		std::sort(recording_ms.begin(), recording_ms.end());
+		std::sort(queue_submit_ms.begin(), queue_submit_ms.end());
 		std::sort(cycles.begin(), cycles.end());
 		printf("recording and submitting: %.3f ms a frame (median)\n", recording_ms[recording_ms.size() / 2]);
+		printf("vkQueueSubmit: %.3f ms a frame (median)\n", queue_submit_ms[queue_submit_ms.size() / 2]);
 		printf("recording and submitting: %.3f million cycles of the thread a frame (median)\n", cycles[cycles.size() / 2] / 1e6);
 	}
 

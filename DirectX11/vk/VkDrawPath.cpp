@@ -1353,9 +1353,8 @@ static PublishedBuffer* publish_buffer(VkBuffer buffer, UINT bind_flags)
 // as long as the game keeps drawing with that.
 //
 // Most that are asked about are only asked how large they are, and reading
-// all of them took longer than everything else. So the contents are read when
-// something wants them: by the engine a page at a time (a lazy data cache),
-// and by the shim all of it (ShimReadShadow). Once a frame at most: the game
+// all of them took longer than everything else. The engine and the shim read
+// the pages needed by each request. Once a frame at most: the game
 // is taken to have written what a draw reads before recording the draw, and
 // not to write there again before the frame is done.
 
@@ -1550,24 +1549,23 @@ static bool start_copy_workers()
 	return started;
 }
 
-// Has the job done for all from 0 to count, by as many threads as there are,
-// each for a multiple of unit
-static void run_in_parts(CopyJob job, void *context, size_t count, size_t unit)
+// Splits [first, first + count) at multiples of unit relative to first.
+static void run_in_parts(CopyJob job, void *context, size_t count, size_t unit, size_t first = 0)
 {
 	size_t part = count / COPY_THREADS / unit * unit, i;
 
 	if (!part || !start_copy_workers()) {
-		job(context, 0, count);
+		job(context, first, first + count);
 		return;
 	}
 	for (i = 0; i < COPY_THREADS - 1; i++) {
 		copy_workers[i].job = job;
 		copy_workers[i].context = context;
-		copy_workers[i].from = i * part;
-		copy_workers[i].to = (i + 1) * part;
+		copy_workers[i].from = first + i * part;
+		copy_workers[i].to = first + (i + 1) * part;
 		SetEvent(copy_workers[i].start);
 	}
-	job(context, i * part, count);
+	job(context, first + i * part, first + count);
 	for (CopyWorker &worker : copy_workers)
 		WaitForSingleObject(worker.done, INFINITE);
 }
@@ -1904,7 +1902,7 @@ void VkScopeFinishRefresh(const ShimResource *resource)
 	finish_refresh_of(resource);
 }
 
-bool VkScopeUploadShadow(ShimResource *resource)
+bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
 {
 	auto found = constants_sources.find(resource);
 	UINT64 start_ticks = G->vk_dump_hashes ? ticks() : 0, read_ticks = 0;
@@ -1922,23 +1920,40 @@ bool VkScopeUploadShadow(ShimResource *resource)
 	source = &found->second;
 	bytes = (UINT)min((UINT64)std::get<2>(source->key), min((UINT64)resource->shadow.size(), resource->desc.Width));
 	pages = (bytes + SHADOW_PAGE - 1) / SHADOW_PAGE;
+	UINT first_page = 0, end_page = pages;
+	if (srv && srv->desc12.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+		const auto &desc = srv->desc12.srv;
+		UINT stride = desc.Buffer.StructureByteStride ? desc.Buffer.StructureByteStride : dxgi_format_size(desc.Format);
+		if (stride) {
+			UINT64 begin = min(desc.Buffer.FirstElement * stride, (UINT64)bytes);
+			UINT64 end = min(begin + (UINT64)desc.Buffer.NumElements * stride, (UINT64)bytes);
+			first_page = (UINT)(begin / SHADOW_PAGE);
+			end_page = begin == end ? first_page : (UINT)((end + SHADOW_PAGE - 1) / SHADOW_PAGE);
+		}
+	}
+	const bool partial = first_page != 0 || end_page != pages;
+	const UINT blocks_per_page = std::get<3>(source->key) ? 1 : SHADOW_PAGE / 256;
+	const UINT first_block = first_page * blocks_per_page;
+	const UINT end_block = min(end_page * blocks_per_page, (UINT)source->pages.size());
 	const std::vector<bool> *read = &source->pages;
 	left = source->pages_left;
+	if (partial && left)
+		left = (UINT)std::count(read->begin() + first_block, read->begin() + end_block, false);
+	const UINT unread_blocks = left;
 	// What was read of constants is in blocks of 256 bytes: here a page is
 	// read once all of its blocks are, and the rest of it is compared
-	if (!std::get<3>(source->key) && left) {
-		const UINT blocks = SHADOW_PAGE / 256;
+	if (blocks_per_page > 1 && left) {
 		whole_pages.assign(pages, true);
-		for (page = 0; page < source->pages.size() && page / blocks < pages; page++)
-			whole_pages[page / blocks] = whole_pages[page / blocks] && source->pages[page];
-		left = (UINT)std::count(whole_pages.begin(), whole_pages.end(), false);
+		for (UINT block = first_block; block < end_block; block++)
+			whole_pages[block / blocks_per_page] = whole_pages[block / blocks_per_page] && source->pages[block];
+		left = (UINT)std::count(whole_pages.begin() + first_page, whole_pages.begin() + end_page, false);
 		read = &whole_pages;
 	}
 	// All of it the first time. Sized as VkScopeFillShadow marks it.
 	if (source->stale.empty())
 		source->stale.assign((std::get<2>(source->key) + SHADOW_PAGE - 1) / SHADOW_PAGE, 1);
 
-	if (left && refresh_later(resource, source, *read, bytes, pages)) {
+	if (left && !partial && refresh_later(resource, source, *read, bytes, pages)) {
 		stats.refreshed_apart++;
 		stats.constants_read++;
 		stats.constants_bytes += (UINT64)left * SHADOW_PAGE;
@@ -1953,40 +1968,42 @@ bool VkScopeUploadShadow(ShimResource *resource)
 		refresh = { resource->shadow.data(), mapped_bytes(std::get<0>(source->key), std::get<1>(source->key), bytes),
 			bytes, read, source->stale.data() };
 		if (!refresh.data) {
-			for (page = 0; page < pages; page++) {
+			for (page = first_page; page < end_page; page++) {
 				if ((*read)[page])
 					continue;
 				memset(refresh.shadow + page * SHADOW_PAGE, 0, min(SHADOW_PAGE, bytes - page * SHADOW_PAGE));
 				source->stale[page] = 1;
 			}
-		} else if (bytes >= COPY_THREAD_BYTES * 2) {
-			run_in_parts(refresh_job, &refresh, pages, 1);
+		} else if ((end_page - first_page) * (UINT64)SHADOW_PAGE >= COPY_THREAD_BYTES * 2) {
+			run_in_parts(refresh_job, &refresh, end_page - first_page, 1, first_page);
 		} else {
-			refresh_job(&refresh, 0, pages);
+			refresh_job(&refresh, first_page, end_page);
 		}
 		ReleaseSRWLockShared(&memory_lock);
 
 		stats.constants_read++;
 		stats.constants_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.compared_bytes += (UINT64)left * SHADOW_PAGE;
-		source->pages.assign(source->pages.size(), true);
-		source->pages_left = 0;
+		std::fill(source->pages.begin() + first_block, source->pages.begin() + end_block, true);
+		source->pages_left -= unread_blocks;
 		if (start_ticks) {
 			read_ticks = ticks();
 			stats.constants_ticks += read_ticks - start_ticks;
 		}
 	}
-	resource->shadow_pending = false;
+	resource->shadow_pending = source->pages_left != 0;
+	// Pages outside this view can still need uploading even after a CPU read filled them.
+	resource->upload_pending = partial;
 
 	{
 		Profiling::Spike::Scope upload_spike(Profiling::Spike::VK_REFRESH_UPLOAD);
-		for (page = 0; page < pages;) {
+		for (page = first_page; page < end_page;) {
 			if (!source->stale[page]) {
 				page++;
 				continue;
 			}
 			first = last = page;
-			for (; page < pages && page - first < UPLOAD_RUN_PAGES && page - last <= UPLOAD_GAP_PAGES; page++) {
+			for (; page < end_page && page - first < UPLOAD_RUN_PAGES && page - last <= UPLOAD_GAP_PAGES; page++) {
 				if (source->stale[page])
 					last = page;
 			}
@@ -1994,8 +2011,10 @@ bool VkScopeUploadShadow(ShimResource *resource)
 			start = first * SHADOW_PAGE;
 			size = min(page * SHADOW_PAGE, bytes) - start;
 			// The rest is left for the next time it is asked for
-			if (!ShimWriteBuffer(resource, start, resource->shadow.data() + start, size))
+			if (!ShimWriteBuffer(resource, start, resource->shadow.data() + start, size)) {
+				resource->upload_pending = true;
 				break;
+			}
 			upload_spike.add_bytes(size);
 			memset(&source->stale[first], 0, page - first);
 			stats.uploaded_bytes += size;

@@ -119,6 +119,10 @@ their existing duration defaults.
 
 - `check.sh tests`: draws every `case/tests/test_*.ini` and `bench_*.ini`
   with `run` and with `ref`. The pixels and the picture checksum have to match.
+  `test_srv_ranges.ini` reads a 4 KiB SRV at offset 4096, then an 8 KiB SRV
+  at offset 0 in the same frame. Each page supplies a different colour channel
+  that changes with `--bonetick`. This case captures frame 100 in both runs
+  so that the expected channel values are fixed.
 - `check.sh fg`: runs every `fg_*.ini` with frame generation
   (`--generated 1`). The mod's triangle has to be on screen at the end.
 - `check.sh lowmip`: draws `case/tests/lowmip_texhash.ini` with `--lowmip`,
@@ -139,6 +143,9 @@ also switches a namespaced mod variable ON/OFF/ON to check summary boundaries,
 checks that the `spike_log_command_detail` self times add up to the command list
 execution, then disables spike logging to check that no log is created. Prepare an isolated
 folder with `vk/setup.sh` first; the check restores its ini files.
+The SRV range case compares 8192 bytes per frame across both views. The
+`vkQueueSubmit` timing sums the elapsed time inside the scene's submit calls per frame
+and reports the median after the first 30 frames.
 
 `vk/build_shadow.bat` and `vk/bin/shadow.exe --bounded` check the production
 shadow fill, publication reset and CPU buffer uploads with isolated readers and

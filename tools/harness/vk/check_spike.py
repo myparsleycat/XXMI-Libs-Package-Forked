@@ -43,6 +43,17 @@ def main():
     try:
         subprocess.run([sys.executable, str(maker), str(ini), *settings,
                         "Logging.spike_log_threshold=1000"], check=True)
+        ranges = template.with_name("test_srv_ranges.ini")
+        mod.write_bytes(ranges.read_bytes())
+        run(folder, 11)
+        summary = log.read_text(encoding="utf-8-sig").rsplit("summary of ", 1)[-1]
+        frames = re.search(r"with mods on: (\d+) frames", summary)
+        read = re.search(r"reading and comparing shadow pages[^\n]*\n\s+bytes/frame: render ([\d.]+), other ([\d.]+)", summary)
+        require(frames and read, "Missing SRV range byte summary")
+        compared = sum(map(float, read.groups()))
+        require(abs(compared - 8192) <= 2 * 8192 / int(frames[1]) + 0.1,
+                f"Overlapping 4 KiB and 8 KiB SRVs compared {compared} bytes per frame, expected 8192")
+        log.rename(folder / "spike-srv-ranges.txt")
         mod.write_text("namespace = SpikeTest\n" + template.read_text(encoding="utf-8") + """
 [Constants]
 global $test_started = -1

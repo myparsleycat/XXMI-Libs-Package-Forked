@@ -50,6 +50,7 @@ void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_
 
 // A resource of the shim that is marked as mirrored is going
 struct ShimResource;
+struct ShimView;
 void VkScopeForgetResource(ShimResource *resource);
 // That much of the shadow of a resource that is marked as shadow_pending is
 // about to be read. The version of the resource changes if that had the
@@ -58,7 +59,7 @@ void VkScopeFillShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 // The resource of one that is marked as upload_pending is about to be read by
 // a list of the shim, and is given what the game has there by now. False if
 // the contents are not from here.
-bool VkScopeUploadShadow(ShimResource *resource);
+bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv);
 // Before the shadow of a resource is written: what the above has threads of
 // its own fill in is waited for
 void VkScopeFinishRefresh(const ShimResource *resource);

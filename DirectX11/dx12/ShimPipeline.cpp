@@ -386,7 +386,7 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 	ShimView *view = ShimViewOf(srv);
 
 	if (view && view->resource->resource)
-		ShimUploadShadow(view->resource);
+		ShimUploadShadow(view->resource, view);
 	if (!view || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], shader->srv_buffer[slot], handle)
 			&& (!view || !ShimNotReady(view->resource));

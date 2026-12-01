@@ -73,19 +73,23 @@ picture() {
 run_tests() {
 	[ -f ../ref/d3d11.dll ] || { echo "tests: FAILED, no ref folder: setup.sh ref <older d3d11.dll>"; ok=0; return; }
 	mv d3d11.dll d3d11.dll.new || { echo "tests: FAILED, cannot set the DLL of run aside"; ok=0; return; }
-	local ini name want got
+	local ini name want got args
 	for ini in ../case/tests/test_*.ini ../case/tests/bench_*.ini; do
 		[ -f "$ini" ] || { echo "tests: FAILED, no test inis in case/tests"; ok=0; break; }
 		name=$(basename "$ini" .ini)
+		args=(--pool)
+		if [ "$name" = test_srv_ranges ]; then
+			args+=(--bonetick --frames 100 --min-seconds 0)
+		fi
 		cp "$ini" Mods/test.ini
 		cp ../ref/d3d11.dll d3d11.dll || { echo "tests: FAILED, cannot put the DLL of ref in place"; ok=0; break; }
-		want=$(picture --pool)
+		want=$(picture "${args[@]}")
 		if [ -f "../case/tests/$name.want" ] && ! echo "$want" | grep -Eqf "../case/tests/$name.want"; then
 			echo "FAILED $name: reference does not match $name.want: $want"
 			ok=0
 		fi
 		cp d3d11.dll.new d3d11.dll || { echo "tests: FAILED, cannot put the DLL of run back"; ok=0; break; }
-		got=$(picture --pool)
+		got=$(picture "${args[@]}")
 		if [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&! echo "$got" | grep -q FAILED; then
 			echo "same  $name: $got"
 		else

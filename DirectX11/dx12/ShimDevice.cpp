@@ -497,13 +497,13 @@ bool ShimBufferToGpu(ShimResource *resource)
 	return ShimWriteBuffer(resource, 0, resource->shadow.data(), resource->shadow.size());
 }
 
-void ShimUploadShadow(ShimResource *resource)
+void ShimUploadShadow(ShimResource *resource, const ShimView *srv)
 {
 	if (!resource->upload_pending)
 		return;
 
 	resource->upload_pending = false;
-	if (VkScopeUploadShadow(resource))
+	if (VkScopeUploadShadow(resource, srv))
 		return;
 	ShimReadShadow(resource);
 	ShimWriteBuffer(resource, 0, resource->shadow.data(), min((UINT64)resource->shadow.size(), resource->desc.Width));
