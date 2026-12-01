@@ -10,11 +10,9 @@ class Dx12GraphicsCommandList;
 
 // The GPU half of dx12_defer_upload_hash, see Dx12TextureUpload and
 // Dx12BufferUpload. A list of ours goes first in the game's own
-// ExecuteCommandLists on the game's queue and copies what the deferred uploads
-// of the lists read out of their upload buffers into readback memory. Being on
-// the same queue ahead of the game's lists, it runs while the game still keeps
-// those buffers alive, resident and unchanged. The hashes are taken from that
-// memory once our fence says so.
+// ExecuteCommandLists on the game's queue, while the game still keeps the
+// sources alive, resident and unchanged. The readback holds either the upload
+// bytes or block CRCs followed by the remaining bytes.
 
 // With Dx12QueueLock of the queue held, for the proxies about to be executed
 // for the first time that have deferred texture uploads and the deferred

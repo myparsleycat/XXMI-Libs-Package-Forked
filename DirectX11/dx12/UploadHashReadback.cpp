@@ -6,6 +6,7 @@
 
 #include "Dx12CommandList.h"
 #include "ReadbackRing.h"
+#include "UploadHashGpu.h"
 #include "ResourceTracker.h"
 #include "TextureHash.h"
 #include "../profiling.h"
@@ -15,21 +16,20 @@ static const GUID QueueGoneGuid = { 0x8b3e5c1a, 0x2f47, 0x4d6b, { 0x9a, 0x10, 0x
 
 // A queue starts with one ring of this size and gets more while the copies in
 // flight do not fit, up to RINGS_MAX_BYTES for all queues together (queues
-// making one at the same time can go one ring past it). Only beyond that is an
-// upload hashed on the CPU, which is what the deferral is there to avoid.
+// making one at the same time can go one ring past it).
 static const UINT64 RING_BYTES = 64 << 20;
 static const UINT64 RINGS_MAX_BYTES = 512 << 20;
 // Rings that went unused for this long are released, the last one of a queue
 // after longer, as making one again holds up the execution that needs it
 static const ULONGLONG SPARE_RING_IDLE_MS = 30000;
 static const ULONGLONG LAST_RING_IDLE_MS = 300000;
-// Hashing at a present stops once it took this long, after one upload at the
-// least, so that a burst of uploads is spread over a few frames
+// Shared across queues, including partially hashed uploads.
 static const double FINISH_BUDGET_MS = 1.0;
 
 // A texture upload, or a buffer upload if buffer
 struct PendingUpload {
 	bool buffer;
+	UINT64 gpu_bytes;
 	Dx12TextureUpload texture;
 	Dx12BufferUpload buffer_upload;
 	Dx12ReadbackRing *ring;
@@ -86,6 +86,8 @@ struct QueueHashes {
 	// the fence gets to after their earlier executions
 	std::deque<std::pair<ID3D12GraphicsCommandList*, UINT64>> retired_lists;
 
+	Dx12UploadHashGpu gpu;
+	bool tables_recorded, tables_submitted;
 	std::vector<Dx12ReadbackRing*> rings;
 
 	std::deque<PendingUpload> pending;
@@ -181,35 +183,49 @@ static void destroy_context(QueueHashes *q)
 	delete q;
 }
 
-// Takes the hash of a copy the GPU has got through
-static void hash_copy(const PendingUpload *p)
+static bool hash_copy(PendingUpload *p, LONG64 deadline, UINT64 *done)
 {
+	const BYTE *data = p->ring->data + p->at;
+	if (p->gpu_bytes) {
+		uint32_t crc = Dx12UploadHashPipeline::finish(data, p->gpu_bytes, p->buffer ? p->buffer_upload.crc : p->texture.crc);
+		if (p->buffer)
+			Dx12BufferHashDone(&p->buffer_upload, &crc);
+		else {
+			InterlockedAdd64(&dx12_texture_stats.hashed_bytes, p->gpu_bytes);
+			InterlockedIncrement64(&dx12_texture_stats.hashed);
+			Dx12TextureHashDone(p->texture.texture, p->texture.serial, p->texture.generation, &crc);
+		}
+		*done += Dx12UploadHashPipeline::readback_size(p->gpu_bytes);
+		return true;
+	}
 	if (p->buffer) {
-		Dx12BufferUpload upload = p->buffer_upload;
-		UINT64 done = 0;
-
-		Dx12HashUploadBytes(p->ring->data + p->at, upload.bytes - upload.hashed, &done, &upload.crc, false, false);
-		Dx12BufferHashDone(&upload, &upload.crc);
-		return;
+		Dx12BufferUpload &upload = p->buffer_upload;
+		UINT64 bytes = 0;
+		bool complete = Dx12HashUploadBytes(data, upload.bytes - upload.hashed, &bytes, &upload.crc, false, false, deadline);
+		upload.hashed += bytes;
+		p->at += bytes;
+		*done += bytes;
+		if (complete)
+			Dx12BufferHashDone(&upload, &upload.crc);
+		return complete;
 	}
 
-	Dx12TextureUpload upload = p->texture;
-
-	Dx12HashTextureRows(p->ring->data + p->at, &upload, false, false);
-	Dx12TextureHashDone(upload.texture, upload.serial, upload.generation, &upload.crc);
+	Dx12TextureUpload &upload = p->texture;
+	UINT64 row_start = Dx12TextureUploadStart(&upload);
+	size_t hashed = upload.hashed;
+	bool complete = Dx12HashTextureRows(data, &upload, false, false, deadline);
+	*done += upload.hashed - hashed;
+	if (complete)
+		Dx12TextureHashDone(upload.texture, upload.serial, upload.generation, &upload.crc);
+	else
+		p->at += Dx12TextureUploadStart(&upload) - row_start;
+	return complete;
 }
 
-// With the context's lock held: gives back the space of the oldest copy once
-// its hash is taken, and returns the bytes it read
-static UINT64 free_oldest(QueueHashes *q)
+static void free_oldest(QueueHashes *q)
 {
-	PendingUpload &p = q->pending.front();
-	UINT64 span = upload_span(&p);
-
-	p.ring->FreeOldest();
+	q->pending.front().ring->FreeOldest();
 	q->pending.pop_front();
-
-	return span;
 }
 
 static Dx12ReadbackRing* existing_ring_alloc(QueueHashes *q, UINT64 bytes, UINT64 *at)
@@ -248,8 +264,8 @@ static Dx12ReadbackRing* ring_alloc(QueueHashes *q, UINT64 bytes, UINT64 *at)
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_UPLOAD_HASH_FINISH, L"to make room, bytes");
 
 		while (!ring && !q->pending.empty() && q->pending.front().fence <= completed) {
-			hash_copy(&q->pending.front());
-			done += free_oldest(q);
+			hash_copy(&q->pending.front(), 0, &done);
+			free_oldest(q);
 			ring = existing_ring_alloc(q, bytes, at);
 		}
 		spike.add_bytes(done);
@@ -313,12 +329,13 @@ static bool open_list(QueueHashes *q)
 	}
 
 	q->recording = allocator;
+	q->tables_recorded = false;
 	return true;
 }
 
 // With the context's lock held, which it is again on return: takes the hashes
 // of the copies the GPU has got through until QueryPerformanceCounter reaches
-// deadline, after the first upload of the present (*any). Each is hashed
+// deadline, with at least one chunk per present. Each upload is hashed
 // without the lock, so that an execution on the queue does not wait for it,
 // and keeps its space in the ring until then. An execution waiting for the
 // room hashes the rest itself. False if the device was removed, when none of
@@ -347,28 +364,54 @@ static bool finish(QueueHashes *q, LONG64 deadline, bool *any)
 		p = q->pending.front();
 		q->finishing = true;
 		ReleaseSRWLockExclusive(&q->lock);
-		hash_copy(&p);
+		bool complete = hash_copy(&p, deadline, &done);
 		AcquireSRWLockExclusive(&q->lock);
 		q->finishing = false;
 		WakeAllConditionVariable(&q->finished);
-		done += free_oldest(q);
 		*any = true;
+		if (!complete) {
+			q->pending.front() = p;
+			break;
+		}
+		free_oldest(q);
 	}
 	spike.add_bytes(done);
 
 	return true;
 }
 
-// With the context's lock held and the list open: records the GPU copy of the
-// upload, false if there is no room for it
+// With the context's lock held and the list open. A raw SRV can read ordinary
+// upload memory in GENERIC_READ; other heap types need their own state tracking.
 static bool copy_upload(QueueHashes *q, PendingUpload *p)
 {
 	UINT64 span = upload_span(p);
-
-	p->ring = ring_alloc(q, span, &p->at);
+	UINT64 start = upload_start(p);
+	UINT64 column = p->buffer ? 0 : p->texture.hashed % p->texture.row_bytes;
+	UINT64 bytes = span - column;
+	ID3D12Resource *source = upload_buffer(p);
+	const Dx12UploadHashPipeline *pipeline = nullptr;
+	if (q->type != D3D12_COMMAND_LIST_TYPE_COPY && bytes >= (4u << 20)
+	    && bytes / Dx12UploadHashPipeline::BLOCK_BYTES <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
+	    && (start + column) % D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT == 0
+	    && (p->buffer || p->texture.row_bytes == p->texture.row_pitch)) {
+		Dx12ResourceInfo info;
+		if (Dx12GetResourceInfo(source, &info) && info.heap_type == D3D12_HEAP_TYPE_UPLOAD
+		    && !(info.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+			pipeline = q->gpu.ready(q->device);
+	}
+	p->gpu_bytes = pipeline ? bytes : 0;
+	p->ring = ring_alloc(q, pipeline ? Dx12UploadHashPipeline::readback_size(bytes) : span, &p->at);
 	if (!p->ring)
 		return false;
-	q->list->CopyBufferRegion(p->ring->resource, p->at, upload_buffer(p), upload_start(p), span);
+	if (pipeline) {
+		if (!q->tables_submitted && !q->tables_recorded) {
+			pipeline->upload_tables(q->list);
+			q->tables_recorded = true;
+		}
+		pipeline->record(q->list, source, start + column, bytes, p->ring->resource, p->at);
+	} else {
+		q->list->CopyBufferRegion(p->ring->resource, p->at, source, start, span);
+	}
 	p->fence = q->signalled + 1;
 	q->pending.push_back(*p);
 	return true;
@@ -460,6 +503,7 @@ void Dx12UploadHashesSubmitted(ID3D12CommandQueue *queue, void *context)
 	QueueHashes *q = (QueueHashes*)context;
 
 	AcquireSRWLockExclusive(&q->lock);
+	q->tables_submitted |= q->tables_recorded;
 	q->signalled++;
 	queue->Signal(q->fence, q->signalled);
 	q->allocators.push_back({ q->recording, q->signalled });
@@ -489,7 +533,7 @@ static bool idle(QueueHashes *q)
 {
 	UINT64 completed = q->fence ? q->fence->GetCompletedValue() : 0;
 
-	return q->pending.empty() && !q->recording
+	return q->pending.empty() && !q->recording && !q->gpu.starting()
 		&& (q->allocators.empty() || q->allocators.back().second <= completed);
 }
 

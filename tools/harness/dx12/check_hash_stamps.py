@@ -31,14 +31,16 @@ def main():
         + source_between(tracker, "// The buffers found before"),
         encoding="utf-8",
     )
-    (build / "texture.inc").write_text(
-        source_between(
-            source("TextureHash.cpp"),
-            "static const double AT_ONCE_BUDGET_MS",
-            "// With the hash of a pending texture",
-        ),
-        encoding="utf-8",
+    texture = source_between(
+        source("TextureHash.cpp"),
+        "static const double AT_ONCE_BUDGET_MS",
+        "// With the hash of a pending texture",
     )
+    if args.baseline:
+        # Older implementations finish readbacks in one call and have no deadline parameter.
+        texture = texture.replace("bool write_combined, bool budgeted)\n{",
+                                  "bool write_combined, bool budgeted, LONG64)\n{")
+    (build / "texture.inc").write_text(texture, encoding="utf-8")
     (build / "dred.inc").write_text(
         source_between(source("DeviceRemoved.cpp"), "static void note_game_buffer(", "static void note_allocations("),
         encoding="utf-8",

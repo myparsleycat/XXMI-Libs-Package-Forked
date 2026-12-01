@@ -157,6 +157,17 @@ static UINT32 at_once_spend(UINT frame, LONG64 ticks)
 	return (UINT32)spent;
 }
 
+static const size_t READBACK_STEP_BYTES = 256 << 10;
+
+static bool deadline_reached(LONG64 deadline)
+{
+	if (!deadline)
+		return false;
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	return now.QuadPart >= deadline;
+}
+
 // Measures hashing at record time against the frame's budget, if budgeted
 struct AtOnceTimer {
 	bool budgeted;
@@ -215,10 +226,11 @@ UINT64 Dx12TextureUploadSpan(const Dx12TextureUpload *upload)
 	return (UINT64)upload->row_pitch * (last - first) + (total - last * upload->row_bytes);
 }
 
-bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write_combined, bool budgeted)
+bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write_combined, bool budgeted, LONG64 deadline)
 {
 	const size_t total = hash_bytes(upload), padding = upload->row_pitch - upload->row_bytes;
 	const size_t start = upload->hashed;
+	const size_t step_bytes = budgeted ? AT_ONCE_TEXTURE_STEP_BYTES : READBACK_STEP_BYTES;
 	size_t column = start % upload->row_bytes, step = 0;
 	UINT rows = 0;
 	AtOnceTimer timer(budgeted);
@@ -229,8 +241,8 @@ bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write
 
 		if (padding)
 			count = min(count, upload->row_bytes - column);
-		if (budgeted)
-			count = min(count, AT_ONCE_TEXTURE_STEP_BYTES - step);
+		if (budgeted || deadline)
+			count = min(count, step_bytes - step);
 		upload->crc = crc_step(upload->crc, data, count, write_combined);
 		upload->hashed += count;
 		data += count;
@@ -244,10 +256,10 @@ bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write
 			}
 		}
 
-		if (budgeted) {
+		if (budgeted || deadline) {
 			step += count;
-			if (step == AT_ONCE_TEXTURE_STEP_BYTES || rows == AT_ONCE_TEXTURE_STEP_ROWS || upload->hashed == total) {
-				if (timer.spent())
+			if (step == step_bytes || rows == AT_ONCE_TEXTURE_STEP_ROWS || upload->hashed == total) {
+				if (timer.spent() || deadline_reached(deadline))
 					break;
 				step = 0;
 				rows = 0;
@@ -262,16 +274,18 @@ bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write
 	return complete;
 }
 
-bool Dx12HashUploadBytes(const BYTE *data, UINT64 total, UINT64 *hashed, uint32_t *crc, bool write_combined, bool budgeted)
+bool Dx12HashUploadBytes(const BYTE *data, UINT64 total, UINT64 *hashed, uint32_t *crc, bool write_combined, bool budgeted, LONG64 deadline)
 {
 	AtOnceTimer timer(budgeted);
 	size_t count;
 
 	while (*hashed < total) {
-		count = (size_t)min(total - *hashed, budgeted ? (UINT64)AT_ONCE_STEP_BYTES : (UINT64)SIZE_MAX);
+		count = (size_t)min(total - *hashed, (UINT64)SIZE_MAX);
+		if (budgeted || deadline)
+			count = min(count, budgeted ? AT_ONCE_STEP_BYTES : READBACK_STEP_BYTES);
 		*crc = crc_step(*crc, data + *hashed, count, write_combined);
 		*hashed += count;
-		if (timer.spent() && *hashed < total)
+		if ((timer.spent() || deadline_reached(deadline)) && *hashed < total)
 			return false;
 	}
 	return true;

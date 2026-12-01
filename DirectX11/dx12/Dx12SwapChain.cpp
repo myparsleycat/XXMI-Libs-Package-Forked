@@ -21,12 +21,8 @@ static const IID *const swap_chain_iids[] = {
 static bool hardware_adapter(IDXGISwapChain *swap_chain, LUID luid)
 {
 	Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-	Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-	DXGI_ADAPTER_DESC1 desc;
-
 	return SUCCEEDED(swap_chain->GetParent(IID_PPV_ARGS(&factory)))
-		&& SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))
-		&& SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+		&& Dx12IsHardwareAdapter(factory.Get(), luid);
 }
 
 Dx12SwapChain::Dx12SwapChain(Dx12CommandQueue *queue, IDXGISwapChain *orig) :

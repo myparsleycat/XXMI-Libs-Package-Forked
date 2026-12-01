@@ -75,15 +75,15 @@ UINT64 Dx12TextureUploadSpan(const Dx12TextureUpload *upload);
 // Carries on hashing the upload from data, which holds what the upload buffer
 // does from Dx12TextureUploadStart on. write_combined for the upload heap
 // itself, false for a copy in cached memory. budgeted stops once the frame has
-// spent its budget for hashing at record time. True once all of it is hashed,
-// when crc is the hash.
-bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write_combined, bool budgeted);
+// spent its budget for hashing at record time. A nonzero QPC deadline bounds
+// work on a readback. On a partial result, resume at the new row start.
+bool Dx12HashTextureRows(const BYTE *data, Dx12TextureUpload *upload, bool write_combined, bool budgeted, LONG64 deadline = 0);
 // The same budget for buffer uploads (BufferHash.cpp): whether the frame has
 // any of it left, and hashing total bytes from data on from *hashed, carrying
 // on from *crc, which stops when budgeted and it runs out. True once all of it
 // is hashed.
 bool Dx12HashBudgetLeft();
-bool Dx12HashUploadBytes(const BYTE *data, UINT64 total, UINT64 *hashed, uint32_t *crc, bool write_combined, bool budgeted);
+bool Dx12HashUploadBytes(const BYTE *data, UINT64 total, UINT64 *hashed, uint32_t *crc, bool write_combined, bool budgeted, LONG64 deadline = 0);
 // Hashes the upload from the upload buffer, which has to be alive and hold
 // what the copy reads: when the list is executed and no GPU copy can be made
 void Dx12HashTextureUploadNow(const Dx12TextureUpload *upload);

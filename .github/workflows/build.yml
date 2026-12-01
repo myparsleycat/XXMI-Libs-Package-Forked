@@ -33,6 +33,10 @@ jobs:
         -property:Platform=${{ matrix.platform }}
         -verbosity:minimal
 
+    - name: Check D3D12 upload hashing on WARP
+      if: matrix.platform == 'x64'
+      run: ./tools/harness/dx12/check_upload_hash.bat
+
     - name: Run CPU regression checks
       if: matrix.platform == 'x64'
       shell: pwsh

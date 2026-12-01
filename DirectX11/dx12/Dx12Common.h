@@ -4,11 +4,20 @@
 
 #include <d3d12.h>
 #include <dxgi1_5.h>
+#include <wrl/client.h>
 
 #include "log.h"
 
 #define Dx12LogInfo(fmt, ...) LogInfo("[DX12] " fmt, __VA_ARGS__)
 #define Dx12LogDebug(fmt, ...) LogDebug("[DX12] " fmt, __VA_ARGS__)
+
+inline bool Dx12IsHardwareAdapter(IDXGIFactory4 *factory, LUID luid)
+{
+	Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+	DXGI_ADAPTER_DESC1 desc;
+	return SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))
+		&& SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+}
 
 // The D3D12 objects the game sees are proxies: COM objects of our own that
 // derive from the newest version of the interface in the SDK and forward to

@@ -256,7 +256,7 @@ uint32_t Dx12Crc32cWriteCombined(uint32_t crc, const BYTE *data, size_t bytes)
 #undef QueryPerformanceFrequency
 #undef QueryPerformanceCounter
 
-static void test_texture_rows(UINT row_bytes, UINT pitch, size_t pause_at, UINT rows = 53)
+static void test_texture_rows(UINT row_bytes, UINT pitch, size_t pause_at, UINT rows = 53, bool slice_readback = false)
 {
 	const size_t limit = (rows - 1) * row_bytes + min(row_bytes, 19u);
 	std::vector<BYTE> data(rows * pitch, 0xff), packed(limit);
@@ -286,7 +286,18 @@ static void test_texture_rows(UINT row_bytes, UINT pitch, size_t pause_at, UINT 
 		assert(dx12_texture_stats.hashed == finished_before);
 		const UINT64 offset = Dx12TextureUploadStart(&upload);
 		std::vector<BYTE> readback(data.data() + offset, data.data() + offset + Dx12TextureUploadSpan(&upload));
-		assert(Dx12HashTextureRows(readback.data(), &upload, false, false));
+		if (slice_readback) {
+			const LONG64 expired = 1;
+			assert(!Dx12HashTextureRows(readback.data(), &upload, false, false, expired));
+			while (upload.hashed < limit) {
+				const size_t before = upload.hashed;
+				const BYTE *row = readback.data() + (Dx12TextureUploadStart(&upload) - offset);
+				bool done = Dx12HashTextureRows(row, &upload, false, false, expired);
+				assert(upload.hashed > before && done == (upload.hashed == limit));
+			}
+		} else {
+			assert(Dx12HashTextureRows(readback.data(), &upload, false, false));
+		}
 	} else {
 		const size_t chunks = (limit + 16383) / 16384;
 		assert(clock_calls == chunks + 1);
@@ -315,7 +326,7 @@ int main(int argc, char **argv)
 		assert(!strcmp(argv[1], "texture"));
 		test_texture_rows(1024, 1024, 0);
 		test_texture_rows(1000, 1024, 0);
-		test_texture_rows(1000, 1024, 16 * 1024);
+		test_texture_rows(1000, 1024, 16 * 1024, 1000, true);
 		test_texture_rows(1000, 1000, 16 * 1024);
 	}
 	printf("%s: OK\n", argv[1]);

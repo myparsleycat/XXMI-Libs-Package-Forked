@@ -60,6 +60,17 @@
     <ClCompile Include="dx12\PipelineRegistry.cpp" />
     <ClCompile Include="dx12\ResourceTracker.cpp" />
     <ClCompile Include="dx12\TextureHash.cpp" />
+    <ClCompile Include="dx12\UploadHashGpu.cpp">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClInclude Include="dx12\UploadHashGpu.h" />
+    <FxCompile Include="dx12\UploadHash.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)UploadHashShader.h</HeaderFileOutput>
+      <VariableName>upload_hash_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
     <ClCompile Include="dx12\UploadHashReadback.cpp" />
     <ClCompile Include="dx12\ReadbackRing.cpp" />
     <ClCompile Include="dx12\Dx12DescriptorHeap.cpp" />
