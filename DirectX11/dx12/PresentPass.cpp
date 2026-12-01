@@ -491,6 +491,13 @@ static void boundary_pass(uint64_t ticks)
 
 void Dx12FrameBoundary(FrameBoundarySource source, uint64_t id)
 {
+	// A D3D11 game can make a D3D12 device before its first present, which
+	// hooks the Reflex markers it then sets. HackerSwapChain::RunFrameActions
+	// runs [Present] and counts its frames, so a boundary here would count
+	// each frame twice.
+	if (Dx12IsD3D11Game())
+		return;
+
 	const uint64_t ticks = GetSystemTicks();
 
 	if (source != FrameBoundarySource::VULKAN_PRESENT) {
