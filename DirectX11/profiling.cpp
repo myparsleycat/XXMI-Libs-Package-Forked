@@ -52,6 +52,8 @@ namespace Profiling {
 	unsigned skipped_draw_calls;
 	unsigned max_executions_per_frame_exceeded;
 	unsigned iniparams_updates;
+	unsigned video_frames_shown;
+	unsigned video_frames_late;
 }
 
 static LARGE_INTEGER profiling_start_time;
@@ -304,6 +306,8 @@ static void update_txt_summary(LARGE_INTEGER collection_duration, LARGE_INTEGER 
 			    L"     Injected draw/dispatch calls: %4u/frame\n"
 			    L"               Skipped draw calls: %4u/frame (Cost saving)\n"
 			    L"max_executions_per_frame exceeded: %4u/frame (Cost saving)\n"
+			    L"       Video texture frames shown: %4u/frame\n"
+			    L"        Video texture frames late: %4u/frame\n"
 			    ,
 			    Profiling::iniparams_updates / frames, G->iniParams.size() * sizeof(DirectX::XMFLOAT4),
 			    Profiling::resource_full_copies / frames,
@@ -318,7 +322,9 @@ static void update_txt_summary(LARGE_INTEGER collection_duration, LARGE_INTEGER 
 			    Profiling::max_copies_per_frame_exceeded / frames,
 			    Profiling::injected_draw_calls / frames,
 			    Profiling::skipped_draw_calls / frames,
-			    Profiling::max_executions_per_frame_exceeded / frames
+			    Profiling::max_executions_per_frame_exceeded / frames,
+			    Profiling::video_frames_shown / frames,
+			    Profiling::video_frames_late / frames
 	);
 	Profiling::text += buf;
 
@@ -527,6 +533,8 @@ void Profiling::clear()
 	skipped_draw_calls = 0;
 	max_executions_per_frame_exceeded = 0;
 	iniparams_updates = 0;
+	video_frames_shown = 0;
+	video_frames_late = 0;
 
 	start_frame_no = G->frame_no;
 	QueryPerformanceCounter(&profiling_start_time);
@@ -570,6 +578,7 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 	L"Vulkan: our part of vkQueuePresentKHR by the game",
 	L"creating mod resources and views on use",
 	L"creating CustomShader objects on first use",
+	L"video textures: opening a video and waiting for a decoded frame",
 	L"shader creation: the driver's part",
 	L"ShaderRegex",
 	L"ShaderRegex: reading the cache files",
@@ -658,6 +667,8 @@ static const struct {
 	{L"injected draw calls", &Profiling::injected_draw_calls},
 	{L"skipped draw calls", &Profiling::skipped_draw_calls},
 	{L"IniParams updates", &Profiling::iniparams_updates},
+	{L"video texture frames shown", &Profiling::video_frames_shown},
+	{L"video texture frames late", &Profiling::video_frames_late},
 };
 static unsigned spike_counters_prev[ARRAYSIZE(spike_counters)];
 
@@ -1152,11 +1163,12 @@ void Profiling::Spike::frame(bool mods_disabled)
 		return;
 	}
 
-	spike_slow_frames[spike_slow_frames_next++ % ARRAYSIZE(spike_slow_frames)] = G->frame_no;
+	unsigned frame_no = G->frame_no.load(std::memory_order_relaxed);
+	spike_slow_frames[spike_slow_frames_next++ % ARRAYSIZE(spike_slow_frames)] = frame_no;
 	GetLocalTime(&time);
 	fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] frame %u: %.2fms (recent average %.2fms)%ls\n",
 			time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
-			G->frame_no, frame_ms, spike_average_ms, mods_disabled ? L", mods OFF" : L"");
+			frame_no, frame_ms, spike_average_ms, mods_disabled ? L", mods OFF" : L"");
 
 	INT64 accounted = 0;
 	for (int i = 0; i < FIRST_NESTED; i++)

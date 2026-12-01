@@ -2090,6 +2090,7 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 }
 
 static void ParseResourceSamplerState(CustomResource *custom_resource, const wchar_t *section);
+static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *section);
 
 static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix)
 {
@@ -2138,6 +2139,16 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 				custom_resource->filename.clear();
 			}
 			ParseResourceSamplerState(custom_resource, section_name);
+			return custom_resource;
+		}
+	}
+
+	if (custom_resource->override_type == CustomResourceType::VIDEO) {
+		if (resource_id_suffix) {
+			IniWarningW(L"type = Video is only supported in [Resource] sections\n - [%ls]\n", section_name);
+			custom_resource->override_type = CustomResourceType::INVALID;
+		} else {
+			ParseResourceVideo(custom_resource, section_name);
 			return custom_resource;
 		}
 	}
@@ -4226,6 +4237,23 @@ static const wchar_t *const TextureAddressModes[] = {
 	L"MIRROR_ONCE",
 };
 
+static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *section)
+{
+	VideoSettings *settings = &custom_resource->video_settings;
+	int pause;
+
+	if (custom_resource->filename.empty())
+		IniWarningW(L"type = Video needs a filename\n - [%ls]\n", section);
+
+	custom_resource->override_color_space = GetIniEnumClass(section, L"color_space", CustomColorSpace::SRGB, NULL, CustomColorSpaceNames);
+	settings->loop = GetIniBool(section, L"loop", true, NULL);
+	settings->clock = GetIniEnumClass(section, L"clock", VideoClock::TIME, NULL, VideoClockNames);
+	settings->alpha = GetIniEnumClass(section, L"alpha", VideoAlpha::NONE, NULL, VideoAlphaNames);
+	pause = GetIniInt(section, L"pause_unused_frames", 30, NULL);
+	settings->pause_unused_frames = pause < 1 ? 1 : pause;
+	settings->sync = GetIniBool(section, L"sync", false, NULL);
+}
+
 static void ParseResourceSamplerState(CustomResource *custom_resource, const wchar_t *section)
 {
 	D3D11_TEXTURE_ADDRESS_MODE address;
@@ -5658,7 +5686,7 @@ static void WriteUserConfigWithTicket(const std::string &text, unsigned ticket)
 // appended back to the file separately.
 bool SavePersistentSettings(bool force)
 {
-	G->gSettingsSaveTime = G->gTime;
+	G->gSettingsSaveTime = G->gTime.load(std::memory_order_relaxed);
 
 	std::lock_guard<std::mutex> guard(user_config_write_lock);
 
@@ -5718,7 +5746,7 @@ static DWORD WINAPI UserConfigSaveThread(void *param)
 // the variables are consistent, and written on a thread of its own:
 void SavePersistentSettingsInBackground()
 {
-	G->gSettingsSaveTime = G->gTime;
+	G->gSettingsSaveTime = G->gTime.load(std::memory_order_relaxed);
 
 	bool retry = user_config_save_failed.exchange(false);
 	if (!G->user_config_dirty && !retry)

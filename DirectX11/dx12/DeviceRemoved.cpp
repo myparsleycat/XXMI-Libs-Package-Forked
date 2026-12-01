@@ -153,7 +153,7 @@ static void note_removed(ID3D12Device *device, HRESULT reason)
 		return;
 
 	Dx12ReportNote("*** Frame %u (FRAME_NUMBER %u): the D3D12 device has been removed, reason 0x%x\n",
-		dx12_frame, G->frame_no, reason);
+		dx12_frame, G->frame_no.load(std::memory_order_relaxed), reason);
 	if (Dx12ShimProcessMemory(&memory)) {
 		Dx12ReportNote("  GPU memory: %llu of the %llu MB budget in use; mods have %llu MB, of which %d resources of %llu MB are evicted\n",
 			memory.CurrentUsage >> 20, memory.Budget >> 20,
@@ -202,7 +202,7 @@ static DWORD WINAPI watch_thread(void *param)
 			presented_time = now;
 		} else if (now - presented_time >= seconds * 1000ull) {
 			Dx12ReportNote("*** Frame %u (FRAME_NUMBER %u): nothing presented for %u s with the game's window in front\n",
-				presented, G->frame_no, (UINT)((now - presented_time) / 1000));
+				presented, G->frame_no.load(std::memory_order_relaxed), (UINT)((now - presented_time) / 1000));
 			write_minidump(NULL);
 			dumped = true;
 		}

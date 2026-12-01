@@ -16,6 +16,7 @@
 #include "ResourceHash.h"
 #include "HackerInputLayout.h"
 #include "ResourceLoading.h"
+#include "VideoTexture.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -572,6 +573,7 @@ enum class CustomResourceType {
 	TEXTURE3D,
 	CUBE,
 	SAMPLER_STATE,
+	VIDEO,
 };
 static EnumName_t<const wchar_t *, CustomResourceType> CustomResourceTypeNames[] = {
 	// Use the same names as HLSL here since they are what shaderhackers
@@ -595,6 +597,8 @@ static EnumName_t<const wchar_t *, CustomResourceType> CustomResourceTypeNames[]
 	{L"RWTexture3D", CustomResourceType::TEXTURE3D},
 	// Not a resource, only for the *-s# slots:
 	{L"SamplerState", CustomResourceType::SAMPLER_STATE},
+	// A Texture2D the frames of a video file are played into:
+	{L"Video", CustomResourceType::VIDEO},
 
 	{NULL, CustomResourceType::INVALID} // End of list marker
 };
@@ -825,6 +829,12 @@ public:
 	// Only for override_type SAMPLER_STATE
 	std::unique_ptr<CustomSamplerState> sampler;
 
+	// Only for override_type VIDEO
+	VideoSettings video_settings;
+	VideoStream *video = nullptr;
+	bool video_binding_overridden = false;
+	SRWLOCK video_mutex = SRWLOCK_INIT;
+
 	CustomResource();
 	~CustomResource();
 
@@ -839,6 +849,8 @@ public:
 	void OverrideTexDesc(D3D11_TEXTURE3D_DESC *desc);
 	void OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride);
 	void ResetRuntimeState();
+	VideoStream *ResetVideoRuntimeState();
+	VideoResourceLock LockVideo();
 	void CopyMetadataFrom(const CustomResource& src);
 	void expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOrigContext1);
 
@@ -1034,10 +1046,13 @@ struct CustomResourceSavedState {
 	ID3D11View *view;
 	ID3D11Device *device;
 	UINT stride;
+	UINT source_stride;
 	UINT offset;
 	UINT buf_size;
 	DXGI_FORMAT format;
 	bool is_null;
+	bool video_texture;
+	bool video_binding_overridden;
 };
 typedef std::vector<CustomResourceSavedState> CustomResourceUndoLog;
 extern CustomResourceUndoLog *custom_resource_undo_log;
@@ -1424,7 +1439,8 @@ public:
 			UINT stride,
 			UINT offset,
 			DXGI_FORMAT format,
-			UINT buf_size);
+			UINT buf_size,
+			const UINT *source_stride = nullptr);
 
 	void FindTextureOverrides(
 			CommandListState *state,
@@ -1624,10 +1640,6 @@ public:
 	ResourcePool resource_pool;
 	ID3D11View *cached_view;
 
-	// Set by ShaderResourceBindBatch while it runs this operation: the
-	// resolved binding is handed back through here instead of being bound.
-	DeferredBinding *deferred = nullptr;
-
 	// The view this operation last failed to create with E_INVALIDARG. The
 	// same call for the same resource fails the same way, and a failed view
 	// creation costs microseconds in the runtime: a mod that binds a buffer
@@ -1644,10 +1656,11 @@ public:
 	ResourceCopyOperation();
 	~ResourceCopyOperation();
 
-	void CopyResourceToResource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size);
-	void CopyResourceToPool(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size);
+	void CopyResourceToResource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred = nullptr);
+	void CopyResourceToPool(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred = nullptr);
 
 	void run(CommandListState*) override;
+	virtual void RunWithBinding(CommandListState *state, DeferredBinding *deferred);
 	// Used by ShaderResourceFetchBatch, which fetched the source itself:
 	virtual void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view);
 	// The slot a batch groups this operation by.
@@ -1657,7 +1670,7 @@ public:
 	virtual bool IsBatchable() const { return true; }
 
 private:
-	void SetOrDeferResource(CommandListState* state, ID3D11Resource* res, ID3D11View* view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size);
+	void SetOrDeferResource(CommandListState* state, ID3D11Resource* res, ID3D11View* view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state) const;
 	bool RepeatsFailedView(CommandListState *state, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
 	void NoteFailedView(CommandListState *state, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
@@ -1722,7 +1735,7 @@ public:
 	// and an operation left out of a batch goes back in as the chain itself:
 	std::shared_ptr<CommandListCommand> source_if;
 
-	void run(CommandListState*) override;
+	void RunWithBinding(CommandListState *state, DeferredBinding *deferred) override;
 	void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view) override;
 	const ResourceCopyTarget& BatchTarget(BatchDirection direction) const override;
 

@@ -130,6 +130,9 @@ ID3D12GraphicsCommandList* Dx12ShimEarlyList();
 void Dx12ShimBeforeSubmit(void (*callback)());
 // Has the queue execute what was recorded, if anything
 void Dx12ShimSubmit();
+// Has the queue wait for the fence of another device to reach the value
+// before it executes the next submission that has anything recorded
+void Dx12ShimWaitFence(ID3D12Fence *fence, UINT64 value);
 // Waits for the submitted work to finish or returns a failure HRESULT. A wait
 // the queue is not known to get past is given up after a short time while
 // other threads are blocked on the lock.

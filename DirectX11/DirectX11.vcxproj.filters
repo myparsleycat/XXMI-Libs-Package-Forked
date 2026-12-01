@@ -79,6 +79,9 @@
     <ClCompile Include="CommandList.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
+    <ClCompile Include="VideoTexture.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
     <ClCompile Include="Override.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
@@ -232,6 +235,9 @@
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="CommandList.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="VideoTexture.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="Override.h">

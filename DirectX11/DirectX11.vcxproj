@@ -40,6 +40,7 @@
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
+    <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
     <ClCompile Include="DHash64Gpu.cpp" />
     <ClCompile Include="DLLMainHook.cpp" />
@@ -125,6 +126,7 @@
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
     <ClInclude Include="cursor.h" />
+    <ClInclude Include="VideoTexture.h" />
     <ClInclude Include="D3D11Wrapper.h" />
     <ClInclude Include="DHash64Gpu.h" />
     <ClInclude Include="DLLMainHook.h" />

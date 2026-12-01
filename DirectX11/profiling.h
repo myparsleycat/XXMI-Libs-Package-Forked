@@ -107,6 +107,10 @@ namespace Profiling {
 	extern unsigned skipped_draw_calls;
 	extern unsigned max_executions_per_frame_exceeded;
 	extern unsigned iniparams_updates;
+	extern unsigned video_frames_shown;
+	// Uses of a video texture where the frame of its clock was not decoded
+	// yet, so an earlier frame stayed
+	extern unsigned video_frames_late;
 
 	// Spike log: the performance monitor above averages over its interval,
 	// which hides a single slow frame. This instead keeps per-frame totals
@@ -142,6 +146,7 @@ namespace Profiling {
 			// Nested inside the above (or inside each other):
 			MOD_RESOURCE_ON_USE,
 			MOD_SHADER_ON_USE,
+			MOD_VIDEO_WAIT,
 			SHADER_CREATE_DRIVER,
 			SHADER_REGEX,
 			SHADER_REGEX_CACHE,

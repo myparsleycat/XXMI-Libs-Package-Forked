@@ -10,6 +10,8 @@
 #include <bit>
 #include <cstdio>
 #include <sstream>
+#include <utility>
+#include <wrl/client.h>
 #include "HackerDevice.h"
 #include "HackerContext.h"
 #include "Override.h"
@@ -52,11 +54,14 @@ unsigned pool_undo_epoch = 1;
 CustomResourceUndoLog *custom_resource_undo_log;
 std::vector<CustomResource*> *custom_resource_keep_log;
 
-CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource)
+static CustomResourceSavedState save_custom_resource_state(CustomResource *custom_resource)
 {
+	const bool video_texture = custom_resource->override_type == CustomResourceType::VIDEO
+		&& (!custom_resource->video_binding_overridden || VideoOwnsTexture(custom_resource));
 	CustomResourceSavedState state = { custom_resource, custom_resource->resource, custom_resource->view,
-		custom_resource->device, custom_resource->stride, custom_resource->offset, custom_resource->buf_size,
-		custom_resource->format, custom_resource->is_null };
+		custom_resource->device, custom_resource->stride, custom_resource->source_stride,
+		custom_resource->offset, custom_resource->buf_size,
+		custom_resource->format, custom_resource->is_null, video_texture, custom_resource->video_binding_overridden };
 	if (state.resource)
 		state.resource->AddRef();
 	if (state.view)
@@ -64,38 +69,63 @@ CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource
 	return state;
 }
 
-void SaveCustomResourceForUndo(CustomResource *custom_resource)
+CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource)
+{
+	auto video_lock = custom_resource->LockVideo();
+	return save_custom_resource_state(custom_resource);
+}
+
+static void save_custom_resource_for_undo(CustomResource *custom_resource)
 {
 	if (!custom_resource_undo_log || custom_resource->saved_in_undo_epoch == pool_undo_epoch)
 		return;
 	custom_resource->saved_in_undo_epoch = pool_undo_epoch;
-	custom_resource_undo_log->push_back(SaveCustomResourceState(custom_resource));
+	custom_resource_undo_log->push_back(save_custom_resource_state(custom_resource));
+}
+
+void SaveCustomResourceForUndo(CustomResource *custom_resource)
+{
+	auto video_lock = custom_resource->LockVideo();
+	save_custom_resource_for_undo(custom_resource);
 }
 
 void RestoreCustomResource(const CustomResourceSavedState &state)
 {
 	CustomResource *custom_resource = state.custom_resource;
+	auto video_lock = custom_resource->LockVideo();
 
-	if (custom_resource->view != state.view) {
+	ID3D11Resource *texture = state.resource;
+	ID3D11View *view = state.view;
+	ID3D11Device *device = state.device;
+	bool is_null = state.is_null;
+	if (state.video_texture) {
+		VideoResolveBinding(custom_resource->video, texture, view, device);
+		is_null = (state.video_binding_overridden && state.is_null) || (!texture && !view);
+	}
+	custom_resource->video_binding_overridden = state.video_binding_overridden;
+
+	if (custom_resource->view != view) {
 		if (custom_resource->view)
 			custom_resource->view->Release();
-		custom_resource->view = state.view;
-		if (custom_resource->view)
-			custom_resource->view->AddRef();
+		custom_resource->view = view;
+		if (view)
+			view->AddRef();
 	}
-	if (custom_resource->resource != state.resource) {
+	if (custom_resource->resource != texture) {
 		if (custom_resource->resource)
 			custom_resource->resource->Release();
-		custom_resource->resource = state.resource;
-		if (custom_resource->resource)
-			custom_resource->resource->AddRef();
+		custom_resource->resource = texture;
+		if (texture)
+			texture->AddRef();
 	}
-	custom_resource->device = state.device;
+	custom_resource->device = device;
 	custom_resource->stride = state.stride;
+	if (custom_resource->override_type == CustomResourceType::VIDEO)
+		custom_resource->source_stride = state.source_stride;
 	custom_resource->offset = state.offset;
 	custom_resource->buf_size = state.buf_size;
 	custom_resource->format = state.format;
-	custom_resource->is_null = state.is_null;
+	custom_resource->is_null = is_null;
 }
 
 void ReleaseCustomResourceStates(CustomResourceUndoLog &log)
@@ -112,7 +142,7 @@ std::unordered_set<CommandList*> command_lists_profiling;
 
 static unsigned limit_frame(const CommandListState *state)
 {
-	return state->frame && state->frame->limit_frame ? state->frame->limit_frame : G->frame_no;
+	return state->frame && state->frame->limit_frame ? state->frame->limit_frame : G->frame_no.load(std::memory_order_relaxed);
 }
 std::unordered_set<CommandListCommand*> command_lists_cmd_profiling;
 std::vector<std::shared_ptr<CommandList>> dynamically_allocated_command_lists;
@@ -3998,11 +4028,12 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 		case ResourceCopyTargetEvaluationMode::RESOURCE_SOURCE_STRIDE:
 		{
 			CustomResource* custom_resource = texture_filter_target.GetCustomResource(state);
-			if (custom_resource != nullptr)
+			if (custom_resource != nullptr) {
+				auto video_lock = custom_resource->LockVideo();
 				return (float)custom_resource->source_stride;
-			else
-				// Return -1 for ResourceCopyTarget with non-custom resource
-				return -1.0f;
+			}
+			// Return -1 for ResourceCopyTarget with non-custom resource
+			return -1.0f;
 		}
 
 		case ResourceCopyTargetEvaluationMode::POOL_INDEX:
@@ -4688,13 +4719,13 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::RES_HEIGHT:
 			return (float)G->mResolutionInfo.height;
 		case ParamOverrideType::TIME:
-			return state && state->frame ? state->frame->time : G->gTime;
+			return state && state->frame ? state->frame->time : G->gTime.load(std::memory_order_relaxed);
 		case ParamOverrideType::FRAME_TIME:
 			return state && state->frame ? state->frame->frame_time : G->gFrameTime;
 		case ParamOverrideType::FPS:
 			return G->gFPSCounter.GetFPS();
 		case ParamOverrideType::FRAME_NUMBER:
-			return (float)(state && state->frame ? state->frame->number : G->frame_no);
+			return (float)(state && state->frame ? state->frame->number : G->frame_no.load(std::memory_order_relaxed));
 		case ParamOverrideType::HUNTING:
 			return (float)G->hunting;
 		case ParamOverrideType::FRAME_ANALYSIS:
@@ -4871,7 +4902,7 @@ bool CommandListOperand::static_evaluate(float *ret, HackerDevice *device, bool 
 			return false;
 		case ParamOverrideType::TIME:
 			if (evaluate_variables) {
-				*ret = G->gTime;
+				*ret = G->gTime.load(std::memory_order_relaxed);
 				return true;
 			}
 			return false;
@@ -8020,6 +8051,12 @@ CustomResource::CustomResource() :
 
 CustomResource::~CustomResource()
 {
+	VideoStream *stream;
+	{
+		VideoResourceLock video_lock(!dx12_unloading && override_type == CustomResourceType::VIDEO ? &video_mutex : nullptr);
+		stream = std::exchange(video, nullptr);
+	}
+	VideoRelease(stream);
 	if (resource)
 		resource->Release();
 	if (view)
@@ -8128,6 +8165,10 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 	// If this custom resource has already been set through other means we
 	// won't overwrite it:
 	if (resource || view)
+		return;
+
+	// Made by VideoSubstantiate, which needs what the command list has
+	if (override_type == CustomResourceType::VIDEO)
 		return;
 
 	InterlockedIncrement((volatile LONG*)&Profiling::resources_created);
@@ -8755,6 +8796,18 @@ void CustomResource::ResetRuntimeState()
 
 	copies_this_frame = 0;
 	frame_no = 0;
+}
+
+VideoStream *CustomResource::ResetVideoRuntimeState()
+{
+	VideoStream *stream = std::exchange(video, nullptr);
+	ResetRuntimeState();
+	return stream;
+}
+
+VideoResourceLock CustomResource::LockVideo()
+{
+	return VideoResourceLock(override_type == CustomResourceType::VIDEO ? &video_mutex : nullptr);
 }
 
 void CustomResource::CopyMetadataFrom(const CustomResource& src)
@@ -12522,12 +12575,34 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 			if (!custom_resource)
 				return nullptr;
 
-			custom_resource->expire(mOrigDevice1, mOrigContext1);
+			const bool video = custom_resource->override_type == CustomResourceType::VIDEO;
+			if (!video)
+				custom_resource->expire(mOrigDevice1, mOrigContext1);
 
 			if (dst)
 				bind_flags = dst->BindFlags(state, &misc_flags);
 
-			custom_resource->Substantiate(mOrigDevice1, bind_flags, misc_flags);
+			std::unique_ptr<VideoStream, decltype(&VideoRelease)> expired(nullptr, VideoRelease), failed(nullptr, VideoRelease);
+			auto video_lock = custom_resource->LockVideo();
+			if (video) {
+				float time = state->frame ? state->frame->time : G->gTime.load(std::memory_order_relaxed);
+				unsigned frame_number = state->frame ? state->frame->number : G->frame_no.load(std::memory_order_relaxed);
+
+				if (custom_resource->video_binding_overridden) {
+					const bool substantiated = custom_resource->substantiated;
+					custom_resource->expire(mOrigDevice1, mOrigContext1);
+					custom_resource->substantiated = substantiated;
+				} else {
+					if (VideoOwnsTexture(custom_resource) && custom_resource->device != mOrigDevice1)
+						expired.reset(custom_resource->ResetVideoRuntimeState());
+					if (custom_resource->substantiated)
+						failed.reset(VideoRefresh(custom_resource, mOrigContext1, time, frame_number));
+					else
+						failed.reset(VideoSubstantiate(custom_resource, mOrigDevice1, mOrigContext1, bind_flags, time, frame_number));
+				}
+			} else {
+				custom_resource->Substantiate(mOrigDevice1, bind_flags, misc_flags);
+			}
 
 			if (stride)
 				*stride = custom_resource->stride;
@@ -12640,7 +12715,8 @@ void ResourceCopyTarget::SetResource(
 		UINT stride,
 		UINT offset,
 		DXGI_FORMAT format,
-		UINT buf_size)
+		UINT buf_size,
+		const UINT *source_stride)
 {
 	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
 	ID3D11Buffer *buf = NULL;
@@ -12841,13 +12917,16 @@ void ResourceCopyTarget::SetResource(
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
 	{
 		CustomResource* custom_resource = GetCustomResource(state, true);
+		auto video_lock = custom_resource->LockVideo();
 
 		if (custom_resource_undo_log) {
-			SaveCustomResourceForUndo(custom_resource);
+			save_custom_resource_for_undo(custom_resource);
 			if (custom_resource_keep_log && presentation_owned_depth)
 				custom_resource_keep_log->push_back(custom_resource);
 		}
 		custom_resource->stride = stride;
+		if (source_stride)
+			custom_resource->source_stride = *source_stride;
 		custom_resource->offset = offset;
 		custom_resource->format = format;
 		custom_resource->buf_size = buf_size;
@@ -12857,6 +12936,8 @@ void ResourceCopyTarget::SetResource(
 			// without throwing away the cache so we don't
 			// endlessly create & destroy temporary resources.
 			custom_resource->is_null = true;
+			if (custom_resource->override_type == CustomResourceType::VIDEO)
+				custom_resource->video_binding_overridden = true;
 			return;
 		}
 		custom_resource->is_null = false;
@@ -12882,6 +12963,8 @@ void ResourceCopyTarget::SetResource(
 			if (custom_resource->resource)
 				custom_resource->resource->AddRef();
 		}
+		if (custom_resource->override_type == CustomResourceType::VIDEO)
+			custom_resource->video_binding_overridden = !VideoOwnsTexture(custom_resource);
 		break;
 	}
 	case ResourceCopyTargetType::THIS_RESOURCE:
@@ -13256,8 +13339,10 @@ float ResourceCopyTarget::GetResourceFormat(CommandListState* state)
 			if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
 				custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
 				return (float)custom_resource->override_format;
-			if (custom_resource->format != DXGI_FORMAT_UNKNOWN)
-				return (float)custom_resource->format;
+			auto video_lock = custom_resource->LockVideo();
+			const DXGI_FORMAT format = custom_resource->format;
+			if (format != DXGI_FORMAT_UNKNOWN)
+				return (float)format;
 		} else {
 			// GetResource()'s CUSTOM_RESOURCE branch dereferences
 			// GetCustomResource() without a null check, so bail out for an
@@ -15349,7 +15434,7 @@ static ID3D11View* UsableRefView(ResourceCopyTarget *dst, CommandListState *stat
 }
 
 void ResourceCopyOperation::CopyResourceToResource(
-	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size
+	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
 )
 {
 	if (!src_resource) {
@@ -15360,12 +15445,16 @@ void ResourceCopyOperation::CopyResourceToResource(
 			// this will make errors more obvious if we copy
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
-			SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+			SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
 		}
 		return;
 	}
 
 	CustomResource* dst_custom_resource = nullptr;
+	bool video_destination = false;
+	UINT source_stride = 0;
+	Microsoft::WRL::ComPtr<ID3D11Resource> video_copy_resource;
+	Microsoft::WRL::ComPtr<ID3D11View> video_copy_view;
 
 	ID3D11Resource** pp_cached_resource = &cached_resource;
 	ID3D11Device** pp_cached_device = NULL;
@@ -15373,19 +15462,21 @@ void ResourceCopyOperation::CopyResourceToResource(
 	ID3D11View** pp_cached_view = &cached_view;
 
 	if (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		// If we're copying to a custom resource, use the resource &
-		// view in the CustomResource directly as the cache instead of
-		// the cache in the ResourceCopyOperation. This will reduce the
-		// number of extra resources we have floating around if copying
-		// something to a single custom resource from multiple shaders.
 		dst_custom_resource = dst.GetCustomResource(state, true);
-
-		pp_cached_resource = &dst_custom_resource->resource;
-		pp_cached_device = &dst_custom_resource->device;
 		p_resource_pool = &dst_custom_resource->resource_pool;
-		pp_cached_view = &dst_custom_resource->view;
+		video_destination = dst_custom_resource->override_type == CustomResourceType::VIDEO;
+		if (video_destination) {
+			// The published binding stays readable until the copy is recorded.
+			pp_cached_resource = video_copy_resource.GetAddressOf();
+			pp_cached_view = video_copy_view.GetAddressOf();
+		} else {
+			pp_cached_resource = &dst_custom_resource->resource;
+			pp_cached_device = &dst_custom_resource->device;
+			pp_cached_view = &dst_custom_resource->view;
+		}
 
 		if (dst_custom_resource->max_copies_per_frame) {
+			auto video_lock = dst_custom_resource->LockVideo();
 			const unsigned frame_no = limit_frame(state);
 			if (dst_custom_resource->frame_no != frame_no) {
 				dst_custom_resource->frame_no = frame_no;
@@ -15399,12 +15490,17 @@ void ResourceCopyOperation::CopyResourceToResource(
 
 		dst_custom_resource->OverrideOutOfBandInfo(&format, &stride);
 
+		source_stride = stride;
 		if (src.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
 			CustomResource* src_custom_resource = src.GetCustomResource(state);
-			dst_custom_resource->source_stride = src_custom_resource->source_stride > 0 ? src_custom_resource->source_stride : stride;
-		} else {
-			dst_custom_resource->source_stride = stride;
+			if (src_custom_resource) {
+				auto video_lock = src_custom_resource->LockVideo();
+				if (src_custom_resource->source_stride)
+					source_stride = src_custom_resource->source_stride;
+			}
 		}
+		if (!video_destination)
+			dst_custom_resource->source_stride = source_stride;
 	}
 
 	const D3D11_RESOURCE_DIMENSION src_dimension =
@@ -15512,6 +15608,14 @@ void ResourceCopyOperation::CopyResourceToResource(
 		}
 	}
 
+	if (video_destination && !dst_view) {
+		auto video_lock = dst_custom_resource->LockVideo();
+		if (dst_custom_resource->resource == dst_resource) {
+			video_copy_view = dst_custom_resource->view;
+			dst_view = video_copy_view.Get();
+		}
+	}
+
 	if (!dst_view) {
 		// A resource referenced to a t slot may well have had a view
 		// created for it before, by this operation or another, see
@@ -15558,7 +15662,10 @@ void ResourceCopyOperation::CopyResourceToResource(
 		buf_dst_size = 0;
 	}
 
-	SetOrDeferResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size);
+	if (video_destination && !deferred)
+		dst.SetResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size, &source_stride);
+	else
+		SetOrDeferResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size, deferred);
 
 	if (options & ResourceCopyOptions::SET_VIEWPORT)
 		SetViewportFromResource(state, dst_resource);
@@ -15573,7 +15680,7 @@ out_release:
 }
 
 void ResourceCopyOperation::CopyResourceToPool(
-	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size
+	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
 )
 {
 	// TODO: Implement a proper way to do the same without hacks.
@@ -15590,7 +15697,7 @@ void ResourceCopyOperation::CopyResourceToPool(
 		// Change target custom resource to one of the current pool slot.
 		dst.SetCustomResource(dst_resource);
 		// DST ResourceCopyTarget setup is complete, invoke CopyResourceToResource.
-		CopyResourceToResource(state, src_resource, src_view, stride, offset, format, buf_src_size);
+		CopyResourceToResource(state, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
 	}
 	// Restore original state of pool's ResourceCopyTarget object.
 	dst.type = ResourceCopyTargetType::POOL;
@@ -15599,7 +15706,8 @@ void ResourceCopyOperation::CopyResourceToPool(
 }
 
 void ResourceCopyOperation::SetOrDeferResource(CommandListState *state,
-		ID3D11Resource *res, ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size)
+		ID3D11Resource *res, ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size,
+		DeferredBinding *deferred)
 {
 	if (!deferred) {
 		dst.SetResource(state, res, view, stride, offset, format, buf_size);
@@ -15628,11 +15736,16 @@ void ResourceCopyOperation::RunWithSource(CommandListState *state, ID3D11Resourc
 
 void ResourceCopyOperation::run(CommandListState *state)
 {
+	RunWithBinding(state, nullptr);
+}
+
+void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBinding *deferred)
+{
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_COPY);
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 	if (src.type == ResourceCopyTargetType::EMPTY) {
-		SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+		SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
 		return;
 	}
 
@@ -15649,24 +15762,26 @@ void ResourceCopyOperation::run(CommandListState *state)
 	// reference kept for later draws would be to whatever that draw has in
 	// the slot, so the contents are copied instead.
 	const ResourceCopyOptions ini_options = options;
-	if (dx12_shim && src_resource && (options & ResourceCopyOptions::REFERENCE)
+	const bool copy_constants = dx12_shim && src_resource && (options & ResourceCopyOptions::REFERENCE)
 		&& src.type == ResourceCopyTargetType::CONSTANT_BUFFER
 		&& (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE || dst.type == ResourceCopyTargetType::POOL)
-		&& Dx12ShimIsGameConstants(src_resource))
+		&& Dx12ShimIsGameConstants(src_resource);
+	if (copy_constants)
 		options = (ResourceCopyOptions)(((int)options & ~(int)ResourceCopyOptions::REFERENCE) | (int)ResourceCopyOptions::COPY);
 
 	switch (dst.type)
 	{
 	case ResourceCopyTargetType::POOL:
-		CopyResourceToPool(state, src_resource, src_view, stride, offset, format, buf_src_size);
+		CopyResourceToPool(state, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
 		break;
 
 	default:
-		CopyResourceToResource(state, src_resource, src_view, stride, offset, format, buf_src_size);
+		CopyResourceToResource(state, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
 		break;
 	}
 
-	options = ini_options;
+	if (copy_constants)
+		options = ini_options;
 
 	if (src_view)
 		src_view->Release();
@@ -15728,9 +15843,7 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 	for (auto &op : operations) {
 		DeferredBinding binding;
 
-		op->deferred = &binding;
-		op->run(state);
-		op->deferred = NULL;
+		op->RunWithBinding(state, &binding);
 
 		if (!binding.assigned)
 			continue; // unless_null with a null source keeps the current binding
@@ -15970,7 +16083,7 @@ ConditionalSlotBranch* ConditionalSlotCopyOperation::MatchingBranch(CommandListS
 	return NULL;
 }
 
-void ConditionalSlotCopyOperation::run(CommandListState *state)
+void ConditionalSlotCopyOperation::RunWithBinding(CommandListState *state, DeferredBinding *deferred)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_BINDINGS);
 	ConditionalSlotBranch *branch = MatchingBranch(state);
@@ -15979,12 +16092,7 @@ void ConditionalSlotCopyOperation::run(CommandListState *state)
 		return;
 	}
 
-	// Hand our own deferred binding to whichever branch matched,
-	// and let its operation run with its own dst/src/options,
-	// exactly as if it had run standalone:
-	branch->op->deferred = deferred;
-	branch->op->run(state);
-	branch->op->deferred = NULL;
+	branch->op->RunWithBinding(state, deferred);
 }
 
 // Fetch direction:
@@ -17379,14 +17487,12 @@ void SlotRangeCopyOperation::BindSlotOp(CommandListState *state, SlotRangeBindin
 	SLOT_RANGE_LOG(state, "  %s = %s %S\n", slot_log_name(dst, slot).c_str(), copy_type_name(options), source ? source->name.c_str() : L"null");
 
 	op->src.SetCustomResource(source);
-	op->deferred = &binding;
 	// Same as ResourceCopyOperation::run() without the log line; its own
 	// lines are nested under the one above:
 	resource = op->src.GetResource(state, &src_view, &stride, &offset, &format, &buf_src_size, (options & ResourceCopyOptions::REFERENCE) ? &op->dst : NULL);
 	state->extra_indent += 2;
-	op->CopyResourceToResource(state, resource, src_view, stride, offset, format, buf_src_size);
+	op->CopyResourceToResource(state, resource, src_view, stride, offset, format, buf_src_size, &binding);
 	state->extra_indent -= 2;
-	op->deferred = NULL;
 	if (src_view)
 		src_view->Release();
 	if (resource)

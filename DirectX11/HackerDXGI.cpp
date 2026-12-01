@@ -271,7 +271,8 @@ void HackerSwapChain::RunFrameActions()
 	uint64_t system_tick_count = GetSystemTicks();
 
 	G->gFrameTime = (system_tick_count - G->gSystemTickCount) / 1'000'000.0f;
-	G->gTime = (system_tick_count - G->ticks_at_launch) / 1'000'000.0f;
+	const float elapsed = (system_tick_count - G->ticks_at_launch) / 1'000'000.0f;
+	G->gTime.store(elapsed, std::memory_order_relaxed);
 
 	G->gSystemTickCount = system_tick_count;
 
@@ -285,6 +286,7 @@ void HackerSwapChain::RunFrameActions()
 	// list after the present call in case we need to restore state or
 	// affect something at the start of the frame.
 	RunCommandList(mHackerDevice, mHackerContext, &G->present_command_list, NULL, false);
+	VideoFrameEnd(mHackerContext->GetPassThroughOrigContext1());
 
 	if (G->analyse_frame) {
 		// We don't allow hold to be changed mid-frame due to potential
@@ -326,11 +328,11 @@ void HackerSwapChain::RunFrameActions()
 	// This way resources will be loaded properly before modded object appear on screen and cause crash
 	if (G->gConfigInitialized) {
 		// Autosave persistent variables every gSettingsAutoSaveInterval seconds
-		if (G->gTime - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
+		if (elapsed - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
 			SavePersistentSettingsInBackground();
 	}
 	else {
-		if (G->gTime > G->gConfigInitializationDelay) {
+		if (elapsed > G->gConfigInitializationDelay) {
 			G->gConfigInitialized = true;
 			ReloadConfig(mHackerDevice);
 		}
@@ -354,7 +356,7 @@ void HackerSwapChain::RunFrameActions()
 	// reload. It doesn't really matter which side we do it on at the
 	// moment, but let's do it last, because logically it makes sense to be
 	// incremented when we call the original present call:
-	G->frame_no++;
+	G->frame_no.fetch_add(1, std::memory_order_relaxed);
 	mHackerContext->ResetCallCounters();
 	// The overlay and the desktop channel bind on the context directly:
 	mHackerContext->ForgetGameBindings();

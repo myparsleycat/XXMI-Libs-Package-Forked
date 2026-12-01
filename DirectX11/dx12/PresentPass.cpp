@@ -326,7 +326,7 @@ static bool back_buffer_used()
 
 static CommandListFrame command_list_frame()
 {
-	return {G->frame_no, G->gTime, G->gFrameTime};
+	return {G->frame_no, G->gTime.load(std::memory_order_relaxed), G->gFrameTime};
 }
 
 // What [Present] reads of the game's frame, taken at its boundary: the values
@@ -450,11 +450,11 @@ static void boundary_pass(uint64_t ticks)
 	if (!by_submission && last_boundary_ticks)
 		G->gFrameTime = (ticks - last_boundary_ticks) / 1'000'000.0f;
 	last_boundary_ticks = ticks;
-	G->gTime = (ticks - G->ticks_at_launch) / 1'000'000.0f;
+	G->gTime.store((ticks - G->ticks_at_launch) / 1'000'000.0f, std::memory_order_relaxed);
 
 	if (!dx12_shim || !presenting || presenting->Resizing()) {
 		if (!by_submission)
-			G->frame_no++;
+			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 		snapshot.number = 0;
 		return;
 	}
@@ -471,7 +471,7 @@ static void boundary_pass(uint64_t ticks)
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 			&snapshot.pre, CommandListPass::BOUNDARY);
 		if (!by_submission)
-			G->frame_no++;
+			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 		snapshot.post = command_list_frame();
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 			&snapshot.post, CommandListPass::BOUNDARY);
@@ -481,7 +481,7 @@ static void boundary_pass(uint64_t ticks)
 	} else {
 		snapshot.number = 0;
 		if (!by_submission)
-			G->frame_no++;
+			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	dx12_shim->hacker_context->ResetCallCounters();
@@ -733,6 +733,7 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 	}
 	last_frame_ticks = ticks;
 
+	VideoFrameEnd(nullptr);
 	if (G->gReloadConfigPending) {
 		config_changed();
 		ReloadConfig(device);
@@ -742,9 +743,9 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 	}
 
 	if (G->gConfigInitialized) {
-		if (G->gTime - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
+		if (G->gTime.load(std::memory_order_relaxed) - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
 			SavePersistentSettingsInBackground();
-	} else if (G->gTime > G->gConfigInitializationDelay) {
+	} else if (G->gTime.load(std::memory_order_relaxed) > G->gConfigInitializationDelay) {
 		G->gConfigInitialized = true;
 		config_changed();
 		ReloadConfig(device);
@@ -758,7 +759,7 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 
 	if (!external) {
 		if (!frames_by_submission)
-			G->frame_no++;
+			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 		dx12_shim->hacker_context->ResetCallCounters();
 	}
 
@@ -797,7 +798,7 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 		const bool new_frame = frame != PresentFrame::Repeat;
 		// The presentation pass runs post together with [Present]
 		pending_post = new_frame && !external;
-		G->gTime = (ticks - G->ticks_at_launch) / 1'000'000.0f;
+		G->gTime.store((ticks - G->ticks_at_launch) / 1'000'000.0f, std::memory_order_relaxed);
 		G->gSystemTickCount = ticks;
 		G->gFPSCounter.Update(ticks);
 		ReleaseIdleReadBuffers();

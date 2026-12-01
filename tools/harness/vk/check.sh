@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2] [submits]: the checks of the Vulkan side, in the
+# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2] [submits] [video]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -40,6 +40,10 @@
 #          run without the DLL, and the second submission has to be counted as
 #          reading a copy handed to the D3D12 device before it. How often it
 #          had to wait for that copy depends on the GPU and is only printed.
+#   video  filter_leak with its texture a type = Video one (../video/case/frames.mp4,
+#          frame_number clock without loop) has to show what a DDS of the colour
+#          of the video's last frame shows, and that has to differ from the
+#          picture of a DDS of the first frame's colour
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 ok=1
@@ -201,6 +205,37 @@ run_filter() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
+video_ini() {
+	# video_ini <lines>: filter_leak.ini with those lines in [ResourceTex]
+	python -I - ../case/tests/filter_leak.ini Mods/test.ini "$1" <<'EOF'
+import sys
+source, target, body = sys.argv[1:]
+text = open(source, encoding="utf-8").read()
+old = "[ResourceTex]\nfilename = tex_rgba.dds\n"
+assert old in text
+open(target, "w", encoding="utf-8").write(text.replace(old, "[ResourceTex]\n" + body))
+EOF
+}
+
+run_video() {
+	local video last first
+	if ! cp ../../video/case/frames.mp4 Mods/ || ! python -I ../../dx12/check_video.py dds Mods; then
+		echo "video: FAILED, the files could not be made"; ok=0; return
+	fi
+	video_ini $'type = Video\nfilename = frames.mp4\nclock = frame_number\nloop = 0\nsync = 1\ncolor_space = Linear\n' && video=$(picture --pool)
+	video_ini $'filename = video-last.dds\n' && last=$(picture --pool)
+	video_ini $'filename = video-first.dds\n' && first=$(picture --pool)
+	rm -f Mods/frames.mp4 Mods/video-last.dds Mods/video-first.dds
+	if [ "$last" = "$first" ] || ! echo "$last" | grep -q "^middle.*exit 0$"; then
+		echo "video: FAILED, no difference to tell: last [$last] first [$first]"; ok=0
+	elif [ "$video" = "$last" ]; then
+		echo "same  video: the last frame's colour"
+	else
+		echo "DIFF  video: want [$last], got [$video]"; ok=0
+	fi
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
 run_bind2() {
 	local want got how
 	cp ../case/tests/test_plain.ini Mods/test.ini
@@ -250,6 +285,7 @@ for what in ${@:-tests fg upload lowmip filter bind2 submits}; do
 	filter) run_filter ;;
 	bind2) run_bind2 ;;
 	submits) run_submits ;;
+	video) run_video ;;
 	*) sed -n '2,20p' "$0"; exit 1 ;;
 	esac
 done

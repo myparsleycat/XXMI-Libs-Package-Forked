@@ -5045,7 +5045,7 @@ bool VkModsFrameSubmitted(VkQueue queue, unsigned draws, bool signals, bool show
 			if (frames_by_submission && rendered_frame.number)
 				G->gFrameTime = (now - rendered_frame.ticks) / 1'000'000.0f;
 			rendered_frame = {rendered_frame.number + 1, now};
-			G->frame_no++;
+			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 			mods_frame++;
 			stats.frames_counted++;
 			owner_last_frame_draws = owner_frame_draws;
@@ -8940,7 +8940,8 @@ static void report()
 		"%u render submissions, %u frames counted by them (%u with nothing presented since the "
 		"last; FRAME_NUMBER %u, %s), %u submissions excluded from frame counting; "
 		"%u other submissions while something was yet to be brought for the draws\n",
-		stats.presents, stats.presents_apart, stats.frame_submits, stats.frames_counted, stats.frames_unpresented, G->frame_no,
+		stats.presents, stats.presents_apart, stats.frame_submits, stats.frames_counted, stats.frames_unpresented,
+		G->frame_no.load(std::memory_order_relaxed),
 		frames_by_submission ? "counted by the submissions" : "counted by the presents of the D3D12 device",
 		stats.overlay_submits, (unsigned)InterlockedExchange(&submits_apart, 0));
 	VkDumpNote("  What mods were given: the GPU was done with it %.1f frames after on average, by the fences after %llu submissions "
@@ -9334,7 +9335,7 @@ void VkModsDeviceLost(VkQueue queue)
 
 	Dx12ShimLock();
 	VkDumpNote("*** Frame %u (FRAME_NUMBER %u): the game's Vulkan device has been lost, which a call on queue %p returned. "
-		"Nothing is drawn for mods from here on.\n", vk_frame, G->frame_no, queue);
+		"Nothing is drawn for mods from here on.\n", vk_frame, G->frame_no.load(std::memory_order_relaxed), queue);
 	if (dx12_shim) {
 		UINT64 signalled;
 		ID3D12Fence *fence = Dx12ShimFence(&signalled);

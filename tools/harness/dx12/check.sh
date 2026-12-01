@@ -77,6 +77,9 @@
 #          (bundle-initial): the list that executes it goes by what it set
 #   bundle-draws  the draws in the bundles too: the draw path leaves them
 #          alone, so test.ini changes nothing
+#   video  the mod's mesh drawn with a type = Video texture (../video/case/frames.mp4,
+#          frame_number clock without loop) shows the colour of the video's last
+#          frame by frame 60, as a DDS of that colour does
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x run/harness.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
@@ -1075,6 +1078,52 @@ EOF
 	rm -f run/Mods/test.ini
 }
 
+video_picture() {
+	# video_picture <name> <resource>: the picture of frame 60 with the mod's
+	# mesh drawn with that texture, to run/video-<name>.bmp
+	local status debug=""
+	[ "${DX12_DEBUG:-0}" = 1 ] && debug=debug
+	sed -i "/^\[TextureOverrideMesh100\]/,/^\[/{ s/^ps-t0 = Resource[A-Za-z]*\$/ps-t0 = $2/; }" run/Mods/mod/mod.ini
+	rm -f run/d3d11_log.txt
+	(cd run && timeout 60 ./harness.exe frames=60 dump=video-$1.bmp $debug >video-$1.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/video-$1.log 2>/dev/null
+	return $status
+}
+
+run_video() {
+	local mod=run/Mods/mod/mod.ini fail="" result
+	cp "$mod" "$mod.video-backup" || { echo "video: FAILED to prepare the mod"; ok=0; return; }
+	cp ../video/case/frames.mp4 run/Mods/mod/ && python -I check_video.py dds run/Mods/mod || fail="the files could not be made"
+	cat >> "$mod" <<'EOF2'
+
+[ResourceVideoFrames]
+type = Video
+filename = frames.mp4
+clock = frame_number
+loop = 0
+sync = 1
+color_space = Linear
+
+[ResourceVideoLast]
+filename = video-last.dds
+
+[ResourceVideoFirst]
+filename = video-first.dds
+EOF2
+	if [ -z "$fail" ]; then
+		video_picture video ResourceVideoFrames && video_picture last ResourceVideoLast \
+			&& video_picture first ResourceVideoFirst || fail="a run failed, see run/video-*.out"
+	fi
+	[ -z "$fail" ] && { result=$(python -I check_video.py compare run/video-video.bmp run/video-last.bmp run/video-first.bmp) || fail="$result"; }
+	mv "$mod.video-backup" "$mod"
+	rm -f run/Mods/mod/frames.mp4 run/Mods/mod/video-last.dds run/Mods/mod/video-first.dds
+	if [ -z "$fail" ]; then
+		echo "video: OK ($result)"
+	else
+		echo "video: FAILED, $fail"; ok=0
+	fi
+}
+
 run_filter() {
 	local base leak got
 	base=$(filter_picture base "")
@@ -1139,6 +1188,7 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	direct-heap) run_direct_heap ;;
 	bundle) run_bundle ;;
 	bundle-draws) run_bundle_draws ;;
+	video) run_video ;;
 	*) sed -n '2,/^[^#]/{ /^[^#]/!p; }' "$here/check.sh"; exit 1 ;;
 	esac
 done

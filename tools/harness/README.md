@@ -44,6 +44,7 @@ rounds of the `cpu` commands.
 | `vk` | The Vulkan path: the test inis of `vk/case/tests` against an older DLL, `[Present]` on frame generation presents |
 | `skin` | D3D12 GPU skinning with character mods (`make_mod.py` modes), queue and device lifetimes with D3D11On12 |
 | `sampler` | `type = SamplerState` resources and `ps-s0` bindings on D3D11 |
+| `video` | `type = Video` resources on D3D11: frame stepping, looping, sRGB, stacked alpha, the time clock (`dx12 check.sh video` and `vk check.sh video` cover the other paths) |
 | `shader-scope` | Synthetic D3D11/D3D12 WARP checks for shader callback order, replacement draw ranges, and `CustomShader` scope |
 | `cpu` | The CPU work of the DLL on the configuration of an installed importer: call-for-call equality and frame time against a reference DLL |
 | `cpu/dx11/desktop` | The Nahida Desktop channel: the codec against the shared vectors and the pipe server with INI variables and the overlay on D3D11 |
@@ -219,6 +220,35 @@ and `copy cs-cb1->Region(256, 256)` of a constant buffer.
 To compare with a package DLL from before sampler slots, or with the upstream
 DLL, run `run.sh old` or `run.sh stock` with `XXMI_PACKAGES` set to the
 launcher's packages folder. The checks are expected to fail with those DLLs.
+
+### video
+
+Run `build.bat`, then `bash run.sh`. It makes `run` from `case/` and the DLL
+just built, and checks a texel of the video resources in every frame: the
+`frame_number` clock with `sync` showing the next frame each frame and
+looping, the same frames through an sRGB view, `alpha = stacked`, the `time`
+clock without `loop` holding the last frame, first binding in a timestamp gap
+with and without `sync`, a long final sample at the end of a timed loop,
+sample stepping across a timestamp gap, a file whose audio track is longer than its video,
+a Matroska file whose timestamps start at half a second and
+whose frame rate Media Foundation gives as half of it, a resource left unused
+for 20 frames, and two deferred contexts first binding the same video (the
+harness writes the hash of its probe shader into `run/d3dx.ini`).
+It also fails when a present takes over a second. `bash run.sh "" 60 hook`
+runs the same with `hook = immediate_context`. The shader also checks that a
+video assigned null before its first use has an empty binding and can later be
+assigned a texture. `make_videos.sh` generates the videos in `case/` with ffmpeg.
+
+`bash run.sh "" 60 opening` holds an oplock on the test video file and
+checks the first-use timeout, non-blocking uses while opening, and playback
+after unlocking the file. `bash run.sh "" 60 reload-opening` changes the
+configuration while the file is still blocked and checks that the reload
+returns and the replacement video plays.
+
+`build_state.bat` and `bin/state.exe` check the production clock and frame
+wait against controlled frame numbers and a deadline with part of its budget
+already spent. Pass an earlier `VideoTexture.cpp` path to `build_state.bat`
+to run the same assertions against it.
 
 ### cpu/dx11/desktop
 

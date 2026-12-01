@@ -2006,6 +2006,31 @@ void Dx12ShimBeforeSubmit(void (*callback)())
 	before_submit = callback;
 }
 
+// Fences of other devices the next submission waits for, see Dx12ShimWaitFence
+static std::vector<std::pair<ID3D12Fence*, UINT64>> fence_waits;
+
+void Dx12ShimWaitFence(ID3D12Fence *fence, UINT64 value)
+{
+	for (auto &wait : fence_waits) {
+		if (wait.first == fence) {
+			wait.second = max(wait.second, value);
+			return;
+		}
+	}
+	fence->AddRef();
+	fence_waits.push_back({ fence, value });
+}
+
+static void release_fence_waits(bool wait)
+{
+	for (auto &entry : fence_waits) {
+		if (wait)
+			shim.queue->Wait(entry.first, entry.second);
+		entry.first->Release();
+	}
+	fence_waits.clear();
+}
+
 void Dx12ShimSubmit()
 {
 	ID3D12CommandList *lists[2];
@@ -2053,8 +2078,10 @@ void Dx12ShimSubmit()
 			replace_list(&early_list, early_allocators[current_early_allocator].allocator, L"3DMigoto mods, early");
 		if (FAILED(shim_hr))
 			replace_list(&shim_list, allocators[current_allocator].allocator, L"3DMigoto mods");
+		release_fence_waits(false);
 	} else {
 		Dx12ShimResidencyWait(shim.queue);
+		release_fence_waits(true);
 		shim.queue->ExecuteCommandLists(count, lists);
 	}
 	signal_shim_queue(++fence_signalled);

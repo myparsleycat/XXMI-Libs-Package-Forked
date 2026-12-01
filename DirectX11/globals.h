@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11_1.h>
+#include <atomic>
 #include <ctime>
 #include <vector>
 #include <set>
@@ -455,7 +456,7 @@ struct Globals
 
 	uint64_t ticks_at_launch;
 	uint64_t gSystemTickCount;
-	float gTime;
+	std::atomic<float> gTime;
 	float gFrameTime;
 	float gSettingsSaveTime;
 
@@ -583,7 +584,7 @@ struct Globals
 	CommandList constants_command_list;
 	CommandList post_constants_command_list;
 	bool constants_run;
-	unsigned frame_no;
+	std::atomic<unsigned> frame_no;
 	HWND hWnd; // To translate mouse coordinates to the window
 	bool hide_cursor;
 	bool cursor_upscaling_bypass;
