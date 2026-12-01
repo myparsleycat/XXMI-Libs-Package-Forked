@@ -1138,11 +1138,28 @@ static LRESULT CALLBACK window_proc(HWND w, UINT message, WPARAM wp, LPARAM lp)
 	return DefWindowProcW(w, message, wp, lp);
 }
 
+static bool archive_closed_analysis(const wchar_t *destination)
+{
+	WIN32_FIND_DATAW entry;
+	HANDLE search = FindFirstFileW(L"FrameAnalysis-*", &entry);
+	if (search == INVALID_HANDLE_VALUE)
+		return false;
+	FindClose(search);
+	std::wstring path = std::wstring(entry.cFileName) + L"\\log.txt";
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE)
+		return false;
+	CloseHandle(file);
+	return MoveFileW(entry.cFileName, destination) != FALSE;
+}
+
 int main(int argc, char **argv)
 {
 	const char *scene = NULL;
 	int frames = 600, warmup = 120, chars = 8, first = 0, rotate = 0, scenery_count = 400, passes = 3, material_count = 48, ui_draws = 60;
 	int key_every = 6;
+	bool analysis_keys = false, log_markers = false;
+	bool warp = false;
 	bool check = false, nodll = false, profile = false, appear = false, profile_steady = false, newer = false, contracts = false;
 	unsigned text_first = 1, text_last = 0;
 
@@ -1161,6 +1178,9 @@ int main(int argc, char **argv)
 		else if (!strncmp(a, "keys=", 5)) key_every = atoi(a + 5);
 		else if (!strncmp(a, "text=", 5)) sscanf(a + 5, "%u-%u", &text_first, &text_last);
 		else if (!strcmp(a, "check")) check = true;
+		else if (!strcmp(a, "warp")) warp = true;
+		else if (!strcmp(a, "analysis-keys")) analysis_keys = log_markers = check = true;
+		else if (!strcmp(a, "log-markers")) log_markers = check = true;
 		else if (!strcmp(a, "verbose")) verbose = true;
 		else if (!strcmp(a, "nodll")) nodll = true;
 		else if (!strcmp(a, "profile")) profile = true;
@@ -1261,7 +1281,7 @@ int main(int argc, char **argv)
 	scd.Windowed = TRUE;
 	scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 	CreateFn create = (CreateFn)GetProcAddress(lib, "D3D11CreateDeviceAndSwapChain");
-	CHECK(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &level, 1, D3D11_SDK_VERSION, &scd, &swap, &dev, NULL, &ctx), "D3D11CreateDeviceAndSwapChain");
+	CHECK(create(NULL, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &level, 1, D3D11_SDK_VERSION, &scd, &swap, &dev, NULL, &ctx), "D3D11CreateDeviceAndSwapChain");
 
 	ID3D11Device5 *device5 = NULL;
 	ID3D11DeviceContext4 *context4 = NULL;
@@ -1401,13 +1421,31 @@ int main(int argc, char **argv)
 		}
 		frame_index = (UINT)f;
 		trace_note_frame((unsigned)f);
+		if (analysis_keys)
+			key_down[VK_F8] = f == 3 || f == 4 || f == 7 || f == 8;
+		if (log_markers)
+			ctx->OMSetBlendState(NULL, NULL, 900000 + f);
 		profiling = profile && f >= warmup && (!appear || (profile_steady ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1));
 		LARGE_INTEGER t0, t1, t2;
 		QueryPerformanceCounter(&t0);
 		frame(on_screen, passes, ui_draws);
+		if (log_markers)
+			ctx->OMSetBlendState(NULL, NULL, 910000 + f);
+		if (analysis_keys && (f == 6 || f == 10) &&
+		    !archive_closed_analysis(f == 6 ? L"capture-1" : L"capture-2")) {
+			printf("missing or open analysis log at frame %d (Win32 error %lu)\n", f, GetLastError());
+			return 1;
+		}
 		QueryPerformanceCounter(&t1);
 		profiling = false;
-		swap->Present(0, 0);
+		// The overlay renders capture paths and timestamps during Present.
+		if (log_markers)
+			trace_enable(false);
+		HRESULT present_result = swap->Present(0, 0);
+		if (log_markers) {
+			CHECK(present_result, "analysis replay Present");
+			trace_enable(true);
+		}
 		if (context4)
 			context4->Signal(fence, ++fence_value);
 		QueryPerformanceCounter(&t2);
@@ -1442,6 +1480,7 @@ int main(int argc, char **argv)
 	}
 
 	stop_profile();
+	CHECK(dev->GetDeviceRemovedReason(), "device health after replay");
 	printf("%d frames, %u draws a frame by the harness, %zu mods on screen of %zu, %zu scenery objects\n",
 		frames, draws_made / (unsigned)frames, on_screen.size(), objects.size(), scenery.size());
 	if (forge_failures)

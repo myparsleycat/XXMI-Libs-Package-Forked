@@ -90,6 +90,7 @@ class FrameAnalysisContext : public HackerContext
 private:
 	template <class ID3D11Shader>
 	void FrameAnalysisLogShaderHash(ID3D11Shader *shader);
+	bool ShouldLogFrameAnalysis() const;
 	void FrameAnalysisLogResourceHash(ID3D11Resource *resource, ID3D11View* view = nullptr);
 	void FrameAnalysisLogResource(int slot, const char *slot_name, ID3D11Resource *resource, ID3D11View* view = nullptr);
 	void FrameAnalysisLogResourceArray(UINT start, UINT len, ID3D11Resource *const *ppResources);

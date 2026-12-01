@@ -156,13 +156,16 @@ void FrameAnalysisContext::vFrameAnalysisLogW(const wchar_t* fmt, va_list ap)
 	vfwprintf(frame_analysis_log, fmt, ap);
 }
 
+bool FrameAnalysisContext::ShouldLogFrameAnalysis() const
+{
+	return G->analyse_frame || frame_analysis_log || gLogVerbosity >= LogVerbosity::DEBUG;
+}
+
 void FrameAnalysisContext::FrameAnalysisLog(const char *fmt, ...)
 {
 	va_list ap;
 
-	// Called for every call the game makes. With neither log wanting the
-	// line and no log file left to close there is nothing in it to do:
-	if (gLogVerbosity < LogVerbosity::DEBUG && !G->analyse_frame && !frame_analysis_log)
+	if (!ShouldLogFrameAnalysis())
 		return;
 
 	va_start(ap, fmt);
@@ -3130,9 +3133,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSSetConstantBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
 {
-	FrameAnalysisLog("VSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 
 	HackerContext::VSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
@@ -3149,9 +3154,11 @@ STDMETHODIMP FrameAnalysisContext::Map(THIS_
 		/* [annotation] */
 		__out D3D11_MAPPED_SUBRESOURCE *pMappedResource)
 {
-	FrameAnalysisLogNoNL("Map(pResource:0x%p, Subresource:%u, MapType:%u, MapFlags:%u, pMappedResource:0x%p)",
-			pResource, Subresource, MapType, MapFlags, pMappedResource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("Map(pResource:0x%p, Subresource:%u, MapType:%u, MapFlags:%u, pMappedResource:0x%p)",
+				pResource, Subresource, MapType, MapFlags, pMappedResource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	return HackerContext::Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
 }
@@ -3162,9 +3169,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::Unmap(THIS_
 		/* [annotation] */
 		__in  UINT Subresource)
 {
-	FrameAnalysisLogNoNL("Unmap(pResource:0x%p, Subresource:%u)",
-			pResource, Subresource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("Unmap(pResource:0x%p, Subresource:%u)",
+				pResource, Subresource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	HackerContext::Unmap(pResource, Subresource);
 
@@ -3180,9 +3189,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSSetConstantBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
 {
-	FrameAnalysisLog("PSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 
 	HackerContext::PSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
@@ -3191,8 +3202,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::IASetInputLayout(THIS_
 		/* [annotation] */
 		__in_opt ID3D11InputLayout *pInputLayout)
 {
-	FrameAnalysisLog("IASetInputLayout(pInputLayout:0x%p)\n",
-			pInputLayout);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("IASetInputLayout(pInputLayout:0x%p)\n",
+				pInputLayout);
 
 	HackerContext::IASetInputLayout(pInputLayout);
 }
@@ -3209,9 +3221,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::IASetVertexBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers)  const UINT *pOffsets)
 {
-	FrameAnalysisLog("IASetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
-			StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppVertexBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("IASetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
+				StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppVertexBuffers);
+	}
 
 	HackerContext::IASetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
 }
@@ -3224,9 +3238,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSSetConstantBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
 {
-	FrameAnalysisLog("GSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 
 	HackerContext::GSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
@@ -3240,17 +3256,20 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSSetShader(THIS_
 {
 	HackerContext::GSSetShader(pShader, ppClassInstances, NumClassInstances);
 
-	FrameAnalysisLogNoNL("GSSetShader(pShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-			pShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11GeometryShader>(pShader);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("GSSetShader(pShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
+				pShader, ppClassInstances, NumClassInstances);
+		FrameAnalysisLogShaderHash<ID3D11GeometryShader>(pShader);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::IASetPrimitiveTopology(THIS_
 		/* [annotation] */
 		__in D3D11_PRIMITIVE_TOPOLOGY Topology)
 {
-	FrameAnalysisLog("IASetPrimitiveTopology(Topology:%u)\n",
-			Topology);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("IASetPrimitiveTopology(Topology:%u)\n",
+				Topology);
 
 	HackerContext::IASetPrimitiveTopology(Topology);
 }
@@ -3263,9 +3282,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSSetSamplers(THIS_
 		/* [annotation] */
 		__in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
 {
-	FrameAnalysisLog("VSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 
 	HackerContext::VSSetSamplers(StartSlot, NumSamplers, ppSamplers);
 }
@@ -3278,9 +3299,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSSetSamplers(THIS_
 		/* [annotation] */
 		__in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
 {
-	FrameAnalysisLog("PSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 
 	HackerContext::PSSetSamplers(StartSlot, NumSamplers, ppSamplers);
 }
@@ -3289,8 +3312,10 @@ STDMETHODIMP_(void) FrameAnalysisContext::Begin(THIS_
 		/* [annotation] */
 		__in  ID3D11Asynchronous *pAsync)
 {
-	FrameAnalysisLogNoNL("Begin(pAsync:0x%p)", pAsync);
-	FrameAnalysisLogAsyncQuery(pAsync);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("Begin(pAsync:0x%p)", pAsync);
+		FrameAnalysisLogAsyncQuery(pAsync);
+	}
 
 	HackerContext::Begin(pAsync);
 }
@@ -3299,8 +3324,10 @@ STDMETHODIMP_(void) FrameAnalysisContext::End(THIS_
 		/* [annotation] */
 		__in  ID3D11Asynchronous *pAsync)
 {
-	FrameAnalysisLogNoNL("End(pAsync:0x%p)", pAsync);
-	FrameAnalysisLogAsyncQuery(pAsync);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("End(pAsync:0x%p)", pAsync);
+		FrameAnalysisLogAsyncQuery(pAsync);
+	}
 
 	HackerContext::End(pAsync);
 }
@@ -3317,11 +3344,13 @@ STDMETHODIMP FrameAnalysisContext::GetData(THIS_
 {
 	HRESULT ret = HackerContext::GetData(pAsync, pData, DataSize, GetDataFlags);
 
-	FrameAnalysisLogNoNL("GetData(pAsync:0x%p, pData:0x%p, DataSize:%u, GetDataFlags:%u) = %u",
-			pAsync, pData, DataSize, GetDataFlags, ret);
-	FrameAnalysisLogAsyncQuery(pAsync);
-	if (SUCCEEDED(ret))
-		FrameAnalysisLogData(pData, DataSize);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("GetData(pAsync:0x%p, pData:0x%p, DataSize:%u, GetDataFlags:%u) = %u",
+				pAsync, pData, DataSize, GetDataFlags, ret);
+		FrameAnalysisLogAsyncQuery(pAsync);
+		if (SUCCEEDED(ret))
+			FrameAnalysisLogData(pData, DataSize);
+	}
 
 	return ret;
 }
@@ -3332,9 +3361,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::SetPredication(THIS_
 		/* [annotation] */
 		__in  BOOL PredicateValue)
 {
-	FrameAnalysisLogNoNL("SetPredication(pPredicate:0x%p, PredicateValue:%s)",
-			pPredicate, PredicateValue ? "true" : "false");
-	FrameAnalysisLogAsyncQuery(pPredicate);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("SetPredication(pPredicate:0x%p, PredicateValue:%s)",
+				pPredicate, PredicateValue ? "true" : "false");
+		FrameAnalysisLogAsyncQuery(pPredicate);
+	}
 
 	return HackerContext::SetPredication(pPredicate, PredicateValue);
 }
@@ -3347,9 +3378,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSSetShaderResources(THIS_
 		/* [annotation] */
 		__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	FrameAnalysisLog("GSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 
 	HackerContext::GSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
@@ -3362,9 +3395,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSSetSamplers(THIS_
 		/* [annotation] */
 		__in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
 {
-	FrameAnalysisLog("GSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 
 	HackerContext::GSSetSamplers(StartSlot, NumSamplers, ppSamplers);
 }
@@ -3377,8 +3412,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMSetBlendState(THIS_
 		/* [annotation] */
 		__in  UINT SampleMask)
 {
-	FrameAnalysisLog("OMSetBlendState(pBlendState:0x%p, BlendFactor:0x%p, SampleMask:%u)\n",
-			pBlendState, BlendFactor, SampleMask); // Beware dereferencing optional BlendFactor
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("OMSetBlendState(pBlendState:0x%p, BlendFactor:0x%p, SampleMask:%u)\n",
+				pBlendState, BlendFactor, SampleMask); // Beware dereferencing optional BlendFactor
 
 	HackerContext::OMSetBlendState(pBlendState, BlendFactor, SampleMask);
 }
@@ -3389,8 +3425,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMSetDepthStencilState(THIS_
 		/* [annotation] */
 		__in  UINT StencilRef)
 {
-	FrameAnalysisLog("OMSetDepthStencilState(pDepthStencilState:0x%p, StencilRef:%u)\n",
-			pDepthStencilState, StencilRef);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("OMSetDepthStencilState(pDepthStencilState:0x%p, StencilRef:%u)\n",
+				pDepthStencilState, StencilRef);
 
 	HackerContext::OMSetDepthStencilState(pDepthStencilState, StencilRef);
 }
@@ -3403,9 +3440,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::SOSetTargets(THIS_
 		/* [annotation] */
 		__in_ecount_opt(NumBuffers)  const UINT *pOffsets)
 {
-	FrameAnalysisLog("SOSetTargets(NumBuffers:%u, ppSOTargets:0x%p, pOffsets:0x%p)\n",
-			NumBuffers, ppSOTargets, pOffsets);
-	FrameAnalysisLogResourceArray(0, NumBuffers, (ID3D11Resource *const *)ppSOTargets);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("SOSetTargets(NumBuffers:%u, ppSOTargets:0x%p, pOffsets:0x%p)\n",
+				NumBuffers, ppSOTargets, pOffsets);
+		FrameAnalysisLogResourceArray(0, NumBuffers, (ID3D11Resource *const *)ppSOTargets);
+	}
 
 	HackerContext::SOSetTargets(NumBuffers, ppSOTargets, pOffsets);
 }
@@ -3418,8 +3457,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::Dispatch(THIS_
 		/* [annotation] */
 		__in  UINT ThreadGroupCountZ)
 {
-	FrameAnalysisLog("Dispatch(ThreadGroupCountX:%u, ThreadGroupCountY:%u, ThreadGroupCountZ:%u)\n",
-			ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("Dispatch(ThreadGroupCountX:%u, ThreadGroupCountY:%u, ThreadGroupCountZ:%u)\n",
+				ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
 	HackerContext::Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
@@ -3435,9 +3475,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DispatchIndirect(THIS_
 		/* [annotation] */
 		__in  UINT AlignedByteOffsetForArgs)
 {
-	FrameAnalysisLogNoNL("DispatchIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
-			pBufferForArgs, AlignedByteOffsetForArgs);
-	FrameAnalysisLogResourceHash(pBufferForArgs);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("DispatchIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
+				pBufferForArgs, AlignedByteOffsetForArgs);
+		FrameAnalysisLogResourceHash(pBufferForArgs);
+	}
 
 	HackerContext::DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
@@ -3451,8 +3493,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::RSSetState(THIS_
 		/* [annotation] */
 		__in_opt  ID3D11RasterizerState *pRasterizerState)
 {
-	FrameAnalysisLog("RSSetState(pRasterizerState:0x%p)\n",
-			pRasterizerState);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("RSSetState(pRasterizerState:0x%p)\n",
+				pRasterizerState);
 
 	HackerContext::RSSetState(pRasterizerState);
 }
@@ -3463,8 +3506,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::RSSetViewports(THIS_
 		/* [annotation] */
 		__in_ecount_opt(NumViewports)  const D3D11_VIEWPORT *pViewports)
 {
-	FrameAnalysisLog("RSSetViewports(NumViewports:%u, pViewports:0x%p)\n",
-			NumViewports, pViewports);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("RSSetViewports(NumViewports:%u, pViewports:0x%p)\n",
+				NumViewports, pViewports);
 
 	HackerContext::RSSetViewports(NumViewports, pViewports);
 }
@@ -3475,8 +3519,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::RSSetScissorRects(THIS_
 		/* [annotation] */
 		__in_ecount_opt(NumRects)  const D3D11_RECT *pRects)
 {
-	FrameAnalysisLog("RSSetScissorRects(NumRects:%u, pRects:0x%p)\n",
-			NumRects, pRects);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("RSSetScissorRects(NumRects:%u, pRects:0x%p)\n",
+				NumRects, pRects);
 
 	HackerContext::RSSetScissorRects(NumRects, pRects);
 }
@@ -3499,10 +3544,12 @@ STDMETHODIMP_(void) FrameAnalysisContext::CopySubresourceRegion(THIS_
 		/* [annotation] */
 		__in_opt  const D3D11_BOX *pSrcBox)
 {
-	FrameAnalysisLog("CopySubresourceRegion(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p)\n",
-			pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CopySubresourceRegion(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p)\n",
+				pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
 
 	HackerContext::CopySubresourceRegion(pDstResource, DstSubresource, DstX, DstY, DstZ,
 			pSrcResource, SrcSubresource, pSrcBox);
@@ -3514,10 +3561,12 @@ STDMETHODIMP_(void) FrameAnalysisContext::CopyResource(THIS_
 		/* [annotation] */
 		__in  ID3D11Resource *pSrcResource)
 {
-	FrameAnalysisLog("CopyResource(pDstResource:0x%p, pSrcResource:0x%p)\n",
-			pDstResource, pSrcResource);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CopyResource(pDstResource:0x%p, pSrcResource:0x%p)\n",
+				pDstResource, pSrcResource);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
 
 	HackerContext::CopyResource(pDstResource, pSrcResource);
 }
@@ -3536,9 +3585,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::UpdateSubresource(THIS_
 		/* [annotation] */
 		__in  UINT SrcDepthPitch)
 {
-	FrameAnalysisLogNoNL("UpdateSubresource(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, SrcRowPitch:%u, SrcDepthPitch:%u)",
-			pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
-	FrameAnalysisLogResourceHash(pDstResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("UpdateSubresource(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, SrcRowPitch:%u, SrcDepthPitch:%u)",
+				pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+		FrameAnalysisLogResourceHash(pDstResource);
+	}
 
 	HackerContext::UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
 			SrcDepthPitch);
@@ -3555,10 +3606,12 @@ STDMETHODIMP_(void) FrameAnalysisContext::CopyStructureCount(THIS_
 		/* [annotation] */
 		__in  ID3D11UnorderedAccessView *pSrcView)
 {
-	FrameAnalysisLog("CopyStructureCount(pDstBuffer:0x%p, DstAlignedByteOffset:%u, pSrcView:0x%p)\n",
-			pDstBuffer, DstAlignedByteOffset, pSrcView);
-	FrameAnalysisLogView(-1, "Src", (ID3D11View*)pSrcView);
-	FrameAnalysisLogResource(-1, "Dst", pDstBuffer);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CopyStructureCount(pDstBuffer:0x%p, DstAlignedByteOffset:%u, pSrcView:0x%p)\n",
+				pDstBuffer, DstAlignedByteOffset, pSrcView);
+		FrameAnalysisLogView(-1, "Src", (ID3D11View*)pSrcView);
+		FrameAnalysisLogResource(-1, "Dst", pDstBuffer);
+	}
 
 	HackerContext::CopyStructureCount(pDstBuffer, DstAlignedByteOffset, pSrcView);
 }
@@ -3569,9 +3622,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::ClearUnorderedAccessViewUint(THIS_
 		/* [annotation] */
 		__in  const UINT Values[4])
 {
-	FrameAnalysisLog("ClearUnorderedAccessViewUint(pUnorderedAccessView:0x%p, Values:0x%p)\n",
-			pUnorderedAccessView, Values);
-	FrameAnalysisLogView(-1, "", pUnorderedAccessView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("ClearUnorderedAccessViewUint(pUnorderedAccessView:0x%p, Values:0x%p)\n",
+				pUnorderedAccessView, Values);
+		FrameAnalysisLogView(-1, "", pUnorderedAccessView);
+	}
 
 	HackerContext::ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
 }
@@ -3582,9 +3637,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::ClearUnorderedAccessViewFloat(THIS_
 		/* [annotation] */
 		__in  const FLOAT Values[4])
 {
-	FrameAnalysisLog("ClearUnorderedAccessViewFloat(pUnorderedAccessView:0x%p, Values:0x%p)\n",
-			pUnorderedAccessView, Values);
-	FrameAnalysisLogView(-1, "", pUnorderedAccessView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("ClearUnorderedAccessViewFloat(pUnorderedAccessView:0x%p, Values:0x%p)\n",
+				pUnorderedAccessView, Values);
+		FrameAnalysisLogView(-1, "", pUnorderedAccessView);
+	}
 
 	HackerContext::ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
 }
@@ -3599,9 +3656,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::ClearDepthStencilView(THIS_
 		/* [annotation] */
 		__in  UINT8 Stencil)
 {
-	FrameAnalysisLog("ClearDepthStencilView(pDepthStencilView:0x%p, ClearFlags:%u, Depth:%f, Stencil:%u)\n",
-			pDepthStencilView, ClearFlags, Depth, Stencil);
-	FrameAnalysisLogView(-1, "", pDepthStencilView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("ClearDepthStencilView(pDepthStencilView:0x%p, ClearFlags:%u, Depth:%f, Stencil:%u)\n",
+				pDepthStencilView, ClearFlags, Depth, Stencil);
+		FrameAnalysisLogView(-1, "", pDepthStencilView);
+	}
 
 	HackerContext::ClearDepthStencilView(pDepthStencilView, ClearFlags, Depth, Stencil);
 }
@@ -3610,9 +3669,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GenerateMips(THIS_
 		/* [annotation] */
 		__in  ID3D11ShaderResourceView *pShaderResourceView)
 {
-	FrameAnalysisLog("GenerateMips(pShaderResourceView:0x%p)\n",
-			pShaderResourceView);
-	FrameAnalysisLogView(-1, "", pShaderResourceView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GenerateMips(pShaderResourceView:0x%p)\n",
+				pShaderResourceView);
+		FrameAnalysisLogView(-1, "", pShaderResourceView);
+	}
 
 	HackerContext::GenerateMips(pShaderResourceView);
 }
@@ -3622,9 +3683,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::SetResourceMinLOD(THIS_
 		__in  ID3D11Resource *pResource,
 		FLOAT MinLOD)
 {
-	FrameAnalysisLogNoNL("SetResourceMinLOD(pResource:0x%p)",
-			pResource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("SetResourceMinLOD(pResource:0x%p)",
+				pResource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	HackerContext::SetResourceMinLOD(pResource, MinLOD);
 }
@@ -3635,9 +3698,11 @@ STDMETHODIMP_(FLOAT) FrameAnalysisContext::GetResourceMinLOD(THIS_
 {
 	FLOAT ret = HackerContext::GetResourceMinLOD(pResource);
 
-	FrameAnalysisLogNoNL("GetResourceMinLOD(pResource:0x%p) = %f",
-			pResource, ret);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("GetResourceMinLOD(pResource:0x%p) = %f",
+				pResource, ret);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 	return ret;
 }
 
@@ -3653,10 +3718,12 @@ STDMETHODIMP_(void) FrameAnalysisContext::ResolveSubresource(THIS_
 		/* [annotation] */
 		__in  DXGI_FORMAT Format)
 {
-	FrameAnalysisLog("ResolveSubresource(pDstResource:0x%p, DstSubresource:%u, pSrcResource:0x%p, SrcSubresource:%u, Format:%u)\n",
-			pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("ResolveSubresource(pDstResource:0x%p, DstSubresource:%u, pSrcResource:0x%p, SrcSubresource:%u, Format:%u)\n",
+				pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
 
 	HackerContext::ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
 }
@@ -3666,8 +3733,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::ExecuteCommandList(THIS_
 		__in  ID3D11CommandList *pCommandList,
 		BOOL RestoreContextState)
 {
-	FrameAnalysisLog("ExecuteCommandList(pCommandList:0x%p, RestoreContextState:%s)\n",
-			pCommandList, RestoreContextState ? "true" : "false");
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("ExecuteCommandList(pCommandList:0x%p, RestoreContextState:%s)\n",
+				pCommandList, RestoreContextState ? "true" : "false");
 
 	HackerContext::ExecuteCommandList(pCommandList, RestoreContextState);
 
@@ -3682,9 +3750,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSSetShaderResources(THIS_
 		/* [annotation] */
 		__in_ecount(NumViews)  ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	FrameAnalysisLog("HSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 
 	HackerContext::HSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
@@ -3696,9 +3766,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSSetShader(THIS_
 		__in_ecount_opt(NumClassInstances)  ID3D11ClassInstance *const *ppClassInstances,
 		UINT NumClassInstances)
 {
-	FrameAnalysisLogNoNL("HSSetShader(pHullShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-			pHullShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11HullShader>(pHullShader);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("HSSetShader(pHullShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
+				pHullShader, ppClassInstances, NumClassInstances);
+		FrameAnalysisLogShaderHash<ID3D11HullShader>(pHullShader);
+	}
 
 	HackerContext::HSSetShader(pHullShader, ppClassInstances, NumClassInstances);
 }
@@ -3711,9 +3783,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSSetSamplers(THIS_
 		/* [annotation] */
 		__in_ecount(NumSamplers)  ID3D11SamplerState *const *ppSamplers)
 {
-	FrameAnalysisLog("HSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 
 	HackerContext::HSSetSamplers(StartSlot, NumSamplers, ppSamplers);
 }
@@ -3726,9 +3800,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSSetConstantBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers)  ID3D11Buffer *const *ppConstantBuffers)
 {
-	FrameAnalysisLog("HSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 
 	HackerContext::HSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
@@ -3741,9 +3817,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSSetShaderResources(THIS_
 		/* [annotation] */
 		__in_ecount(NumViews)  ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	FrameAnalysisLog("DSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 
 	HackerContext::DSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
@@ -3755,9 +3833,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSSetShader(THIS_
 		__in_ecount_opt(NumClassInstances)  ID3D11ClassInstance *const *ppClassInstances,
 		UINT NumClassInstances)
 {
-	FrameAnalysisLogNoNL("DSSetShader(pDomainShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-			pDomainShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11DomainShader>(pDomainShader);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("DSSetShader(pDomainShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
+				pDomainShader, ppClassInstances, NumClassInstances);
+		FrameAnalysisLogShaderHash<ID3D11DomainShader>(pDomainShader);
+	}
 
 	HackerContext::DSSetShader(pDomainShader, ppClassInstances, NumClassInstances);
 }
@@ -3770,9 +3850,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSSetSamplers(THIS_
 		/* [annotation] */
 		__in_ecount(NumSamplers)  ID3D11SamplerState *const *ppSamplers)
 {
-	FrameAnalysisLog("DSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 
 	HackerContext::DSSetSamplers(StartSlot, NumSamplers, ppSamplers);
 }
@@ -3785,9 +3867,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSSetConstantBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers)  ID3D11Buffer *const *ppConstantBuffers)
 {
-	FrameAnalysisLog("DSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 
 	HackerContext::DSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
@@ -3800,9 +3884,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSSetShaderResources(THIS_
 		/* [annotation] */
 		__in_ecount(NumViews)  ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	FrameAnalysisLog("CSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 
 	HackerContext::CSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
@@ -3817,9 +3903,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSSetUnorderedAccessViews(THIS_
 		/* [annotation] */
 		__in_ecount(NumUAVs)  const UINT *pUAVInitialCounts)
 {
-	FrameAnalysisLog("CSSetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
-			StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
-	FrameAnalysisLogViewArray(StartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSSetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
+				StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
+		FrameAnalysisLogViewArray(StartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	}
 
 	HackerContext::CSSetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
 
@@ -3838,9 +3926,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSSetShader(THIS_
 		__in_ecount_opt(NumClassInstances)  ID3D11ClassInstance *const *ppClassInstances,
 		UINT NumClassInstances)
 {
-	FrameAnalysisLogNoNL("CSSetShader(pComputeShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-			pComputeShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11ComputeShader>(pComputeShader);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("CSSetShader(pComputeShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
+				pComputeShader, ppClassInstances, NumClassInstances);
+		FrameAnalysisLogShaderHash<ID3D11ComputeShader>(pComputeShader);
+	}
 
 	HackerContext::CSSetShader(pComputeShader, ppClassInstances, NumClassInstances);
 }
@@ -3853,9 +3943,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSSetSamplers(THIS_
 		/* [annotation] */
 		__in_ecount(NumSamplers)  ID3D11SamplerState *const *ppSamplers)
 {
-	FrameAnalysisLog("CSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 
 	HackerContext::CSSetSamplers(StartSlot, NumSamplers, ppSamplers);
 }
@@ -3868,9 +3960,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSSetConstantBuffers(THIS_
 		/* [annotation] */
 		__in_ecount(NumBuffers)  ID3D11Buffer *const *ppConstantBuffers)
 {
-	FrameAnalysisLog("CSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 
 	HackerContext::CSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 }
@@ -3885,9 +3979,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSGetConstantBuffers(THIS_
 {
 	HackerContext::VSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 
-	FrameAnalysisLog("VSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::PSGetShaderResources(THIS_
@@ -3900,9 +3996,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSGetShaderResources(THIS_
 {
 	HackerContext::PSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 
-	FrameAnalysisLog("PSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::PSGetShader(THIS_
@@ -3915,12 +4013,14 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSGetShader(THIS_
 {
 	HackerContext::PSGetShader(ppPixelShader, ppClassInstances, pNumClassInstances);
 
-	FrameAnalysisLogNoNL("PSGetShader(ppPixelShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-			ppPixelShader, ppClassInstances, pNumClassInstances);
-	if (ppPixelShader)
-		FrameAnalysisLogShaderHash<ID3D11PixelShader>(*ppPixelShader);
-	else
-		FrameAnalysisLog("\n");
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("PSGetShader(ppPixelShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
+				ppPixelShader, ppClassInstances, pNumClassInstances);
+		if (ppPixelShader)
+			FrameAnalysisLogShaderHash<ID3D11PixelShader>(*ppPixelShader);
+		else
+			FrameAnalysisLog("\n");
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::PSGetSamplers(THIS_
@@ -3933,9 +4033,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSGetSamplers(THIS_
 {
 	HackerContext::PSGetSamplers(StartSlot, NumSamplers, ppSamplers);
 
-	FrameAnalysisLog("PSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::VSGetShader(THIS_
@@ -3948,12 +4050,14 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSGetShader(THIS_
 {
 	HackerContext::VSGetShader(ppVertexShader, ppClassInstances, pNumClassInstances);
 
-	FrameAnalysisLogNoNL("VSGetShader(ppVertexShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-			ppVertexShader, ppClassInstances, pNumClassInstances);
-	if (ppVertexShader)
-		FrameAnalysisLogShaderHash<ID3D11VertexShader>(*ppVertexShader);
-	else
-		FrameAnalysisLog("\n");
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("VSGetShader(ppVertexShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
+				ppVertexShader, ppClassInstances, pNumClassInstances);
+		if (ppVertexShader)
+			FrameAnalysisLogShaderHash<ID3D11VertexShader>(*ppVertexShader);
+		else
+			FrameAnalysisLog("\n");
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::PSGetConstantBuffers(THIS_
@@ -3966,9 +4070,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSGetConstantBuffers(THIS_
 {
 	HackerContext::PSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 
-	FrameAnalysisLog("PSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::IAGetInputLayout(THIS_
@@ -3977,8 +4083,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::IAGetInputLayout(THIS_
 {
 	HackerContext::IAGetInputLayout(ppInputLayout);
 
-	FrameAnalysisLog("IAGetInputLayout(ppInputLayout:0x%p)\n",
-			ppInputLayout);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("IAGetInputLayout(ppInputLayout:0x%p)\n",
+				ppInputLayout);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::IAGetVertexBuffers(THIS_
@@ -3995,9 +4102,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::IAGetVertexBuffers(THIS_
 {
 	HackerContext::IAGetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
 
-	FrameAnalysisLog("IAGetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
-			StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppVertexBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("IAGetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
+				StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppVertexBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::IAGetIndexBuffer(THIS_
@@ -4010,8 +4119,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::IAGetIndexBuffer(THIS_
 {
 	HackerContext::IAGetIndexBuffer(pIndexBuffer, Format, Offset);
 
-	FrameAnalysisLog("IAGetIndexBuffer(pIndexBuffer:0x%p, Format:0x%p, Offset:0x%p)\n",
-			pIndexBuffer, Format, Offset);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("IAGetIndexBuffer(pIndexBuffer:0x%p, Format:0x%p, Offset:0x%p)\n",
+				pIndexBuffer, Format, Offset);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::GSGetConstantBuffers(THIS_
@@ -4024,9 +4134,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSGetConstantBuffers(THIS_
 {
 	HackerContext::GSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 
-	FrameAnalysisLog("GSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::GSGetShader(THIS_
@@ -4039,12 +4151,14 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSGetShader(THIS_
 {
 	HackerContext::GSGetShader(ppGeometryShader, ppClassInstances, pNumClassInstances);
 
-	FrameAnalysisLogNoNL("GSGetShader(ppGeometryShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-			ppGeometryShader, ppClassInstances, pNumClassInstances);
-	if (ppGeometryShader)
-		FrameAnalysisLogShaderHash<ID3D11GeometryShader>(*ppGeometryShader);
-	else
-		FrameAnalysisLog("\n");
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("GSGetShader(ppGeometryShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
+				ppGeometryShader, ppClassInstances, pNumClassInstances);
+		if (ppGeometryShader)
+			FrameAnalysisLogShaderHash<ID3D11GeometryShader>(*ppGeometryShader);
+		else
+			FrameAnalysisLog("\n");
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::IAGetPrimitiveTopology(THIS_
@@ -4053,8 +4167,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::IAGetPrimitiveTopology(THIS_
 {
 	HackerContext::IAGetPrimitiveTopology(pTopology);
 
-	FrameAnalysisLog("IAGetPrimitiveTopology(pTopology:0x%p)\n",
-			pTopology);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("IAGetPrimitiveTopology(pTopology:0x%p)\n",
+				pTopology);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::VSGetShaderResources(THIS_
@@ -4067,9 +4182,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSGetShaderResources(THIS_
 {
 	HackerContext::VSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 
-	FrameAnalysisLog("VSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::VSGetSamplers(THIS_
@@ -4082,9 +4199,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSGetSamplers(THIS_
 {
 	HackerContext::VSGetSamplers(StartSlot, NumSamplers, ppSamplers);
 
-	FrameAnalysisLog("VSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::GetPredication(THIS_
@@ -4095,9 +4214,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GetPredication(THIS_
 {
 	HackerContext::GetPredication(ppPredicate, pPredicateValue);
 
-	FrameAnalysisLogNoNL("GetPredication(ppPredicate:0x%p, pPredicateValue:0x%p)",
-			ppPredicate, pPredicateValue);
-	FrameAnalysisLogAsyncQuery(ppPredicate ? *ppPredicate : NULL);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("GetPredication(ppPredicate:0x%p, pPredicateValue:0x%p)",
+				ppPredicate, pPredicateValue);
+		FrameAnalysisLogAsyncQuery(ppPredicate ? *ppPredicate : NULL);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::GSGetShaderResources(THIS_
@@ -4110,9 +4231,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSGetShaderResources(THIS_
 {
 	HackerContext::GSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 
-	FrameAnalysisLog("GSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::GSGetSamplers(THIS_
@@ -4125,9 +4248,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::GSGetSamplers(THIS_
 {
 	HackerContext::GSGetSamplers(StartSlot, NumSamplers, ppSamplers);
 
-	FrameAnalysisLog("GSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::OMGetRenderTargets(THIS_
@@ -4140,11 +4265,13 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMGetRenderTargets(THIS_
 {
 	HackerContext::OMGetRenderTargets(NumViews, ppRenderTargetViews, ppDepthStencilView);
 
-	FrameAnalysisLog("OMGetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, ppDepthStencilView:0x%p)\n",
-			NumViews, ppRenderTargetViews, ppDepthStencilView);
-	FrameAnalysisLogViewArray(0, NumViews, (ID3D11View *const *)ppRenderTargetViews);
-	if (ppDepthStencilView)
-		FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("OMGetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, ppDepthStencilView:0x%p)\n",
+				NumViews, ppRenderTargetViews, ppDepthStencilView);
+		FrameAnalysisLogViewArray(0, NumViews, (ID3D11View *const *)ppRenderTargetViews);
+		if (ppDepthStencilView)
+			FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::OMGetRenderTargetsAndUnorderedAccessViews(THIS_
@@ -4164,13 +4291,15 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMGetRenderTargetsAndUnorderedAccessVi
 	HackerContext::OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, ppDepthStencilView,
 			UAVStartSlot, NumUAVs, ppUnorderedAccessViews);
 
-	FrameAnalysisLog("OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, ppDepthStencilView:0x%p, UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
-			NumRTVs, ppRenderTargetViews, ppDepthStencilView,
-			UAVStartSlot, NumUAVs, ppUnorderedAccessViews);
-	FrameAnalysisLogViewArray(0, NumRTVs, (ID3D11View *const *)ppRenderTargetViews);
-	if (ppDepthStencilView)
-		FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
-	FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, ppDepthStencilView:0x%p, UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
+				NumRTVs, ppRenderTargetViews, ppDepthStencilView,
+				UAVStartSlot, NumUAVs, ppUnorderedAccessViews);
+		FrameAnalysisLogViewArray(0, NumRTVs, (ID3D11View *const *)ppRenderTargetViews);
+		if (ppDepthStencilView)
+			FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
+		FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::OMGetBlendState(THIS_
@@ -4183,8 +4312,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMGetBlendState(THIS_
 {
 	HackerContext::OMGetBlendState(ppBlendState, BlendFactor, pSampleMask);
 
-	FrameAnalysisLog("OMGetBlendState(ppBlendState:0x%p, BlendFactor:0x%p, pSampleMask:0x%p)\n",
-			ppBlendState, BlendFactor, pSampleMask);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("OMGetBlendState(ppBlendState:0x%p, BlendFactor:0x%p, pSampleMask:0x%p)\n",
+				ppBlendState, BlendFactor, pSampleMask);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::OMGetDepthStencilState(THIS_
@@ -4195,8 +4325,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMGetDepthStencilState(THIS_
 {
 	HackerContext::OMGetDepthStencilState(ppDepthStencilState, pStencilRef);
 
-	FrameAnalysisLog("OMGetDepthStencilState(ppDepthStencilState:0x%p, pStencilRef:0x%p)\n",
-			ppDepthStencilState, pStencilRef);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("OMGetDepthStencilState(ppDepthStencilState:0x%p, pStencilRef:0x%p)\n",
+				ppDepthStencilState, pStencilRef);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::SOGetTargets(THIS_
@@ -4207,9 +4338,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::SOGetTargets(THIS_
 {
 	HackerContext::SOGetTargets(NumBuffers, ppSOTargets);
 
-	FrameAnalysisLog("SOGetTargets(NumBuffers:%u, ppSOTargets:0x%p)\n",
-			NumBuffers, ppSOTargets);
-	FrameAnalysisLogResourceArray(0, NumBuffers, (ID3D11Resource *const *)ppSOTargets);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("SOGetTargets(NumBuffers:%u, ppSOTargets:0x%p)\n",
+				NumBuffers, ppSOTargets);
+		FrameAnalysisLogResourceArray(0, NumBuffers, (ID3D11Resource *const *)ppSOTargets);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::RSGetState(THIS_
@@ -4218,8 +4351,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::RSGetState(THIS_
 {
 	HackerContext::RSGetState(ppRasterizerState);
 
-	FrameAnalysisLog("RSGetState(ppRasterizerState:0x%p)\n",
-			ppRasterizerState);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("RSGetState(ppRasterizerState:0x%p)\n",
+				ppRasterizerState);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::RSGetViewports(THIS_
@@ -4230,8 +4364,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::RSGetViewports(THIS_
 {
 	HackerContext::RSGetViewports(pNumViewports, pViewports);
 
-	FrameAnalysisLog("RSGetViewports(pNumViewports:0x%p, pViewports:0x%p)\n",
-			pNumViewports, pViewports);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("RSGetViewports(pNumViewports:0x%p, pViewports:0x%p)\n",
+				pNumViewports, pViewports);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::RSGetScissorRects(THIS_
@@ -4242,8 +4377,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::RSGetScissorRects(THIS_
 {
 	HackerContext::RSGetScissorRects(pNumRects, pRects);
 
-	FrameAnalysisLog("RSGetScissorRects(pNumRects:0x%p, pRects:0x%p)\n",
-			pNumRects, pRects);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("RSGetScissorRects(pNumRects:0x%p, pRects:0x%p)\n",
+				pNumRects, pRects);
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::HSGetShaderResources(THIS_
@@ -4256,9 +4392,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSGetShaderResources(THIS_
 {
 	HackerContext::HSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 
-	FrameAnalysisLog("HSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::HSGetShader(THIS_
@@ -4271,12 +4409,14 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSGetShader(THIS_
 {
 	HackerContext::HSGetShader(ppHullShader, ppClassInstances, pNumClassInstances);
 
-	FrameAnalysisLogNoNL("HSGetShader(ppHullShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-			ppHullShader, ppClassInstances, pNumClassInstances);
-	if (ppHullShader)
-		FrameAnalysisLogShaderHash<ID3D11HullShader>(*ppHullShader);
-	else
-		FrameAnalysisLog("\n");
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("HSGetShader(ppHullShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
+				ppHullShader, ppClassInstances, pNumClassInstances);
+		if (ppHullShader)
+			FrameAnalysisLogShaderHash<ID3D11HullShader>(*ppHullShader);
+		else
+			FrameAnalysisLog("\n");
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::HSGetSamplers(THIS_
@@ -4289,9 +4429,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSGetSamplers(THIS_
 {
 	HackerContext::HSGetSamplers(StartSlot, NumSamplers, ppSamplers);
 
-	FrameAnalysisLog("HSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::HSGetConstantBuffers(THIS_
@@ -4304,9 +4446,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::HSGetConstantBuffers(THIS_
 {
 	HackerContext::HSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 
-	FrameAnalysisLog("HSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::DSGetShaderResources(THIS_
@@ -4319,9 +4463,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSGetShaderResources(THIS_
 {
 	HackerContext::DSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 
-	FrameAnalysisLog("DSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::DSGetShader(THIS_
@@ -4334,12 +4480,14 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSGetShader(THIS_
 {
 	HackerContext::DSGetShader(ppDomainShader, ppClassInstances, pNumClassInstances);
 
-	FrameAnalysisLogNoNL("DSGetShader(ppDomainShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-			ppDomainShader, ppClassInstances, pNumClassInstances);
-	if (ppDomainShader)
-		FrameAnalysisLogShaderHash<ID3D11DomainShader>(*ppDomainShader);
-	else
-		FrameAnalysisLog("\n");
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("DSGetShader(ppDomainShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
+				ppDomainShader, ppClassInstances, pNumClassInstances);
+		if (ppDomainShader)
+			FrameAnalysisLogShaderHash<ID3D11DomainShader>(*ppDomainShader);
+		else
+			FrameAnalysisLog("\n");
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::DSGetSamplers(THIS_
@@ -4352,9 +4500,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSGetSamplers(THIS_
 {
 	HackerContext::DSGetSamplers(StartSlot, NumSamplers, ppSamplers);
 
-	FrameAnalysisLog("DSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::DSGetConstantBuffers(THIS_
@@ -4367,9 +4517,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DSGetConstantBuffers(THIS_
 {
 	HackerContext::DSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 
-	FrameAnalysisLog("DSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::CSGetShaderResources(THIS_
@@ -4382,9 +4534,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSGetShaderResources(THIS_
 {
 	HackerContext::CSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 
-	FrameAnalysisLog("CSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::CSGetUnorderedAccessViews(THIS_
@@ -4397,9 +4551,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSGetUnorderedAccessViews(THIS_
 {
 	HackerContext::CSGetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews);
 
-	FrameAnalysisLog("CSGetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
-			StartSlot, NumUAVs, ppUnorderedAccessViews);
-	FrameAnalysisLogViewArray(StartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSGetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
+				StartSlot, NumUAVs, ppUnorderedAccessViews);
+		FrameAnalysisLogViewArray(StartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::CSGetShader(THIS_
@@ -4412,12 +4568,14 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSGetShader(THIS_
 {
 	HackerContext::CSGetShader(ppComputeShader, ppClassInstances, pNumClassInstances);
 
-	FrameAnalysisLogNoNL("CSGetShader(ppComputeShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-			ppComputeShader, ppClassInstances, pNumClassInstances);
-	if (ppComputeShader)
-		FrameAnalysisLogShaderHash<ID3D11ComputeShader>(*ppComputeShader);
-	else
-		FrameAnalysisLog("\n");
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("CSGetShader(ppComputeShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
+				ppComputeShader, ppClassInstances, pNumClassInstances);
+		if (ppComputeShader)
+			FrameAnalysisLogShaderHash<ID3D11ComputeShader>(*ppComputeShader);
+		else
+			FrameAnalysisLog("\n");
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::CSGetSamplers(THIS_
@@ -4430,9 +4588,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSGetSamplers(THIS_
 {
 	HackerContext::CSGetSamplers(StartSlot, NumSamplers, ppSamplers);
 
-	FrameAnalysisLog("CSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
-			StartSlot, NumSamplers, ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n",
+				StartSlot, NumSamplers, ppSamplers);
+		FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::CSGetConstantBuffers(THIS_
@@ -4445,21 +4605,25 @@ STDMETHODIMP_(void) FrameAnalysisContext::CSGetConstantBuffers(THIS_
 {
 	HackerContext::CSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
 
-	FrameAnalysisLog("CSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::ClearState(THIS)
 {
-	FrameAnalysisLog("ClearState()\n");
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("ClearState()\n");
 
 	HackerContext::ClearState();
 }
 
 STDMETHODIMP_(void) FrameAnalysisContext::Flush(THIS)
 {
-	FrameAnalysisLog("Flush()\n");
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("Flush()\n");
 
 	HackerContext::Flush();
 }
@@ -4468,7 +4632,8 @@ STDMETHODIMP_(D3D11_DEVICE_CONTEXT_TYPE) FrameAnalysisContext::GetType(THIS)
 {
 	D3D11_DEVICE_CONTEXT_TYPE ret = HackerContext::GetType();
 
-	FrameAnalysisLog("GetType() = %u\n", ret);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("GetType() = %u\n", ret);
 	return ret;
 }
 
@@ -4476,7 +4641,8 @@ STDMETHODIMP_(UINT) FrameAnalysisContext::GetContextFlags(THIS)
 {
 	UINT ret = HackerContext::GetContextFlags();
 
-	FrameAnalysisLog("GetContextFlags() = %u\n", ret);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("GetContextFlags() = %u\n", ret);
 	return ret;
 }
 
@@ -4487,7 +4653,8 @@ STDMETHODIMP FrameAnalysisContext::FinishCommandList(THIS_
 {
 	HRESULT ret = HackerContext::FinishCommandList(RestoreDeferredContextState, ppCommandList);
 
-	FrameAnalysisLog("FinishCommandList(ppCommandList:0x%p -> 0x%p) = %u\n", ppCommandList, ppCommandList ? *ppCommandList : NULL, ret);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("FinishCommandList(ppCommandList:0x%p -> 0x%p) = %u\n", ppCommandList, ppCommandList ? *ppCommandList : NULL, ret);
 
 	if (ppCommandList)
 		finish_deferred_resources(*ppCommandList);
@@ -4502,9 +4669,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSSetShader(THIS_
 		__in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
 		UINT NumClassInstances)
 {
-	FrameAnalysisLogNoNL("VSSetShader(pVertexShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-			pVertexShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11VertexShader>(pVertexShader);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("VSSetShader(pVertexShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
+				pVertexShader, ppClassInstances, NumClassInstances);
+		FrameAnalysisLogShaderHash<ID3D11VertexShader>(pVertexShader);
+	}
 
 	HackerContext::VSSetShader(pVertexShader, ppClassInstances, NumClassInstances);
 }
@@ -4517,9 +4686,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSSetShaderResources(THIS_
 		/* [annotation] */
 		__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	FrameAnalysisLog("PSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 
 	HackerContext::PSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
@@ -4531,9 +4702,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::PSSetShader(THIS_
 		__in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
 		UINT NumClassInstances)
 {
-	FrameAnalysisLogNoNL("PSSetShader(pPixelShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-			pPixelShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11PixelShader>(pPixelShader);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("PSSetShader(pPixelShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
+				pPixelShader, ppClassInstances, NumClassInstances);
+		FrameAnalysisLogShaderHash<ID3D11PixelShader>(pPixelShader);
+	}
 
 	HackerContext::PSSetShader(pPixelShader, ppClassInstances, NumClassInstances);
 }
@@ -4546,8 +4719,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexed(THIS_
 		/* [annotation] */
 		__in  INT BaseVertexLocation)
 {
-	FrameAnalysisLog("DrawIndexed(IndexCount:%u, StartIndexLocation:%u, BaseVertexLocation:%u)\n",
-			IndexCount, StartIndexLocation, BaseVertexLocation);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("DrawIndexed(IndexCount:%u, StartIndexLocation:%u, BaseVertexLocation:%u)\n",
+				IndexCount, StartIndexLocation, BaseVertexLocation);
 
 	HackerContext::DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
 
@@ -4565,8 +4739,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::Draw(THIS_
 		/* [annotation] */
 		__in  UINT StartVertexLocation)
 {
-	FrameAnalysisLog("Draw(VertexCount:%u, StartVertexLocation:%u)\n",
-			VertexCount, StartVertexLocation);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("Draw(VertexCount:%u, StartVertexLocation:%u)\n",
+				VertexCount, StartVertexLocation);
 
 	HackerContext::Draw(VertexCount, StartVertexLocation);
 
@@ -4586,9 +4761,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::IASetIndexBuffer(THIS_
 		/* [annotation] */
 		__in  UINT Offset)
 {
-	FrameAnalysisLogNoNL("IASetIndexBuffer(pIndexBuffer:0x%p, Format:%u, Offset:%u)",
-			pIndexBuffer, Format, Offset);
-	FrameAnalysisLogResourceHash(pIndexBuffer);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("IASetIndexBuffer(pIndexBuffer:0x%p, Format:%u, Offset:%u)",
+				pIndexBuffer, Format, Offset);
+		FrameAnalysisLogResourceHash(pIndexBuffer);
+	}
 
 	HackerContext::IASetIndexBuffer(pIndexBuffer, Format, Offset);
 }
@@ -4605,8 +4782,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexedInstanced(THIS_
 		/* [annotation] */
 		__in  UINT StartInstanceLocation)
 {
-	FrameAnalysisLog("DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, BaseVertexLocation:%i, StartInstanceLocation:%u)\n",
-			IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, BaseVertexLocation:%i, StartInstanceLocation:%u)\n",
+				IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 
 	HackerContext::DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
 			BaseVertexLocation, StartInstanceLocation);
@@ -4629,8 +4807,9 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawInstanced(THIS_
 		/* [annotation] */
 		__in  UINT StartInstanceLocation)
 {
-	FrameAnalysisLog("DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, StartInstanceLocation:%u)\n",
-			VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, StartInstanceLocation:%u)\n",
+				VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 
 	HackerContext::DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 
@@ -4650,9 +4829,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::VSSetShaderResources(THIS_
 		/* [annotation] */
 		__in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	FrameAnalysisLog("VSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
-			StartSlot, NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n",
+				StartSlot, NumViews, ppShaderResourceViews);
+		FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
+	}
 
 	HackerContext::VSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
 }
@@ -4665,10 +4846,12 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMSetRenderTargets(THIS_
 		/* [annotation] */
 		__in_opt ID3D11DepthStencilView *pDepthStencilView)
 {
-	FrameAnalysisLog("OMSetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p)\n",
-			NumViews, ppRenderTargetViews, pDepthStencilView);
-	FrameAnalysisLogViewArray(0, NumViews, (ID3D11View *const *)ppRenderTargetViews);
-	FrameAnalysisLogView(-1, "D", pDepthStencilView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("OMSetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p)\n",
+				NumViews, ppRenderTargetViews, pDepthStencilView);
+		FrameAnalysisLogViewArray(0, NumViews, (ID3D11View *const *)ppRenderTargetViews);
+		FrameAnalysisLogView(-1, "D", pDepthStencilView);
+	}
 
 	HackerContext::OMSetRenderTargets(NumViews, ppRenderTargetViews, pDepthStencilView);
 
@@ -4696,13 +4879,15 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMSetRenderTargetsAndUnorderedAccessVi
 		/* [annotation] */
 		__in_ecount_opt(NumUAVs)  const UINT *pUAVInitialCounts)
 {
-	FrameAnalysisLog("OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p, UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
-			NumRTVs, ppRenderTargetViews, pDepthStencilView,
-			UAVStartSlot, NumUAVs, ppUnorderedAccessViews,
-			pUAVInitialCounts);
-	FrameAnalysisLogViewArray(0, NumRTVs, (ID3D11View *const *)ppRenderTargetViews);
-	FrameAnalysisLogView(-1, "D", pDepthStencilView);
-	FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p, UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
+				NumRTVs, ppRenderTargetViews, pDepthStencilView,
+				UAVStartSlot, NumUAVs, ppUnorderedAccessViews,
+				pUAVInitialCounts);
+		FrameAnalysisLogViewArray(0, NumRTVs, (ID3D11View *const *)ppRenderTargetViews);
+		FrameAnalysisLogView(-1, "D", pDepthStencilView);
+		FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	}
 
 	HackerContext::OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, pDepthStencilView,
 			UAVStartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
@@ -4728,7 +4913,8 @@ STDMETHODIMP_(void) FrameAnalysisContext::OMSetRenderTargetsAndUnorderedAccessVi
 
 STDMETHODIMP_(void) FrameAnalysisContext::DrawAuto(THIS)
 {
-	FrameAnalysisLog("DrawAuto()\n");
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("DrawAuto()\n");
 
 	HackerContext::DrawAuto();
 
@@ -4746,9 +4932,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexedInstancedIndirect(THIS_
 		/* [annotation] */
 		__in  UINT AlignedByteOffsetForArgs)
 {
-	FrameAnalysisLogNoNL("DrawIndexedInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
-			pBufferForArgs, AlignedByteOffsetForArgs);
-	FrameAnalysisLogResourceHash(pBufferForArgs);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("DrawIndexedInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
+				pBufferForArgs, AlignedByteOffsetForArgs);
+		FrameAnalysisLogResourceHash(pBufferForArgs);
+	}
 
 	HackerContext::DrawIndexedInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
@@ -4766,9 +4954,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawInstancedIndirect(THIS_
 		/* [annotation] */
 		__in  UINT AlignedByteOffsetForArgs)
 {
-	FrameAnalysisLogNoNL("DrawInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
-			pBufferForArgs, AlignedByteOffsetForArgs);
-	FrameAnalysisLogResourceHash(pBufferForArgs);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("DrawInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
+				pBufferForArgs, AlignedByteOffsetForArgs);
+		FrameAnalysisLogResourceHash(pBufferForArgs);
+	}
 
 	HackerContext::DrawInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
@@ -4786,9 +4976,11 @@ STDMETHODIMP_(void) FrameAnalysisContext::ClearRenderTargetView(THIS_
 		/* [annotation] */
 		__in  const FLOAT ColorRGBA[4])
 {
-	FrameAnalysisLog("ClearRenderTargetView(pRenderTargetView:0x%p, ColorRGBA:0x%p)\n",
-			pRenderTargetView, ColorRGBA);
-	FrameAnalysisLogView(-1, "", pRenderTargetView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("ClearRenderTargetView(pRenderTargetView:0x%p, ColorRGBA:0x%p)\n",
+				pRenderTargetView, ColorRGBA);
+		FrameAnalysisLogView(-1, "", pRenderTargetView);
+	}
 
 	HackerContext::ClearRenderTargetView(pRenderTargetView, ColorRGBA);
 }
@@ -4813,10 +5005,12 @@ void STDMETHODCALLTYPE FrameAnalysisContext::CopySubresourceRegion1(
 		/* [annotation] */
 		_In_  UINT CopyFlags)
 {
-	FrameAnalysisLog("CopySubresourceRegion1(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p, CopyFlags:%u)\n",
-			pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CopySubresourceRegion1(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p, CopyFlags:%u)\n",
+				pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
 
 	HackerContext::CopySubresourceRegion1(pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
 }
@@ -4837,9 +5031,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::UpdateSubresource1(
 		/* [annotation] */
 		_In_  UINT CopyFlags)
 {
-	FrameAnalysisLogNoNL("UpdateSubresource1(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, SrcRowPitch:%u, SrcDepthPitch:%u, CopyFlags:%u)",
-			pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
-	FrameAnalysisLogResourceHash(pDstResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("UpdateSubresource1(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, SrcRowPitch:%u, SrcDepthPitch:%u, CopyFlags:%u)",
+				pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
+		FrameAnalysisLogResourceHash(pDstResource);
+	}
 
 	HackerContext::UpdateSubresource1(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
 }
@@ -4848,9 +5044,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::DiscardResource(
 		/* [annotation] */
 		_In_  ID3D11Resource *pResource)
 {
-	FrameAnalysisLogNoNL("DiscardResource(pResource:0x%p)",
-			pResource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLogNoNL("DiscardResource(pResource:0x%p)",
+				pResource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	HackerContext::DiscardResource(pResource);
 }
@@ -4859,9 +5057,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::DiscardView(
 		/* [annotation] */
 		_In_  ID3D11View *pResourceView)
 {
-	FrameAnalysisLog("DiscardView(pResourceView:0x%p)\n",
-			pResourceView);
-	FrameAnalysisLogView(-1, "", pResourceView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DiscardView(pResourceView:0x%p)\n",
+				pResourceView);
+		FrameAnalysisLogView(-1, "", pResourceView);
+	}
 
 	HackerContext::DiscardView(pResourceView);
 }
@@ -4878,9 +5078,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::VSSetConstantBuffers1(
 		/* [annotation] */
 		_In_reads_opt_(NumBuffers)  const UINT *pNumConstants)
 {
-	FrameAnalysisLog("VSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers, pFirstConstant, pNumConstants);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers, pFirstConstant, pNumConstants);
+	}
 
 	HackerContext::VSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 }
@@ -4897,9 +5099,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::HSSetConstantBuffers1(
 		/* [annotation] */
 		_In_reads_opt_(NumBuffers)  const UINT *pNumConstants)
 {
-	FrameAnalysisLog("HSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	}
 
 	HackerContext::HSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 }
@@ -4916,9 +5120,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::DSSetConstantBuffers1(
 		/* [annotation] */
 		_In_reads_opt_(NumBuffers)  const UINT *pNumConstants)
 {
-	FrameAnalysisLog("DSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	}
 
 	HackerContext::DSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 }
@@ -4935,9 +5141,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::GSSetConstantBuffers1(
 		/* [annotation] */
 		_In_reads_opt_(NumBuffers)  const UINT *pNumConstants)
 {
-	FrameAnalysisLog("GSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	}
 
 	HackerContext::GSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 }
@@ -4954,9 +5162,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::PSSetConstantBuffers1(
 		/* [annotation] */
 		_In_reads_opt_(NumBuffers)  const UINT *pNumConstants)
 {
-	FrameAnalysisLog("PSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	}
 
 	HackerContext::PSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 }
@@ -4973,9 +5183,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::CSSetConstantBuffers1(
 		/* [annotation] */
 		_In_reads_opt_(NumBuffers)  const UINT *pNumConstants)
 {
-	FrameAnalysisLog("CSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource* const*)ppConstantBuffers, pFirstConstant, pNumConstants);
+	}
 
 	HackerContext::CSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 }
@@ -4994,9 +5206,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::VSGetConstantBuffers1(
 {
 	HackerContext::VSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 
-	FrameAnalysisLog("VSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("VSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 void STDMETHODCALLTYPE FrameAnalysisContext::HSGetConstantBuffers1(
@@ -5013,9 +5227,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::HSGetConstantBuffers1(
 {
 	HackerContext::HSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 
-	FrameAnalysisLog("HSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("HSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 void STDMETHODCALLTYPE FrameAnalysisContext::DSGetConstantBuffers1(
@@ -5032,9 +5248,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::DSGetConstantBuffers1(
 {
 	HackerContext::DSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 
-	FrameAnalysisLog("DSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 void STDMETHODCALLTYPE FrameAnalysisContext::GSGetConstantBuffers1(
@@ -5051,9 +5269,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::GSGetConstantBuffers1(
 {
 	HackerContext::GSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 
-	FrameAnalysisLog("GSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("GSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 void STDMETHODCALLTYPE FrameAnalysisContext::PSGetConstantBuffers1(
@@ -5070,9 +5290,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::PSGetConstantBuffers1(
 {
 	HackerContext::PSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 
-	FrameAnalysisLog("PSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("PSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 void STDMETHODCALLTYPE FrameAnalysisContext::CSGetConstantBuffers1(
@@ -5089,9 +5311,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::CSGetConstantBuffers1(
 {
 	HackerContext::CSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
 
-	FrameAnalysisLog("CSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
-			StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("CSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n",
+				StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
+	}
 }
 
 void STDMETHODCALLTYPE FrameAnalysisContext::SwapDeviceContextState(
@@ -5100,8 +5324,9 @@ void STDMETHODCALLTYPE FrameAnalysisContext::SwapDeviceContextState(
 		/* [annotation] */
 		_Out_opt_  ID3DDeviceContextState **ppPreviousState)
 {
-	FrameAnalysisLog("SwapDeviceContextState(pState:0x%p, ppPreviousState:0x%p)\n",
-			pState, ppPreviousState);
+	if (ShouldLogFrameAnalysis())
+		FrameAnalysisLog("SwapDeviceContextState(pState:0x%p, ppPreviousState:0x%p)\n",
+				pState, ppPreviousState);
 
 	HackerContext::SwapDeviceContextState(pState, ppPreviousState);
 }
@@ -5115,9 +5340,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::ClearView(
 		_In_reads_opt_(NumRects)  const D3D11_RECT *pRect,
 		UINT NumRects)
 {
-	FrameAnalysisLog("ClearView(pView:0x%p, Color:0x%p, pRect:0x%p)\n",
-			pView, Color, pRect);
-	FrameAnalysisLogView(-1, "", pView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("ClearView(pView:0x%p, Color:0x%p, pRect:0x%p)\n",
+				pView, Color, pRect);
+		FrameAnalysisLogView(-1, "", pView);
+	}
 
 	HackerContext::ClearView(pView, Color, pRect, NumRects);
 }
@@ -5129,9 +5356,11 @@ void STDMETHODCALLTYPE FrameAnalysisContext::DiscardView1(
 		_In_reads_opt_(NumRects)  const D3D11_RECT *pRects,
 		UINT NumRects)
 {
-	FrameAnalysisLog("DiscardView1(pResourceView:0x%p, pRects:0x%p)\n",
-			pResourceView, pRects);
-	FrameAnalysisLogView(-1, "", pResourceView);
+	if (ShouldLogFrameAnalysis()) {
+		FrameAnalysisLog("DiscardView1(pResourceView:0x%p, pRects:0x%p)\n",
+				pResourceView, pRects);
+		FrameAnalysisLogView(-1, "", pResourceView);
+	}
 
 	HackerContext::DiscardView1(pResourceView, pRects, NumRects);
 }
