@@ -453,7 +453,8 @@ static bool renumber_ids(std::string *text, std::string *why)
 				ids[key] = next++;
 			at = (std::max)(at + 1, end);
 		}
-		ids["n" + std::to_string(next)] = next++;
+		unsigned entry_block = next++;
+		ids["n" + std::to_string(entry_block)] = entry_block;
 		for (size_t line = first + 1; line < last; line++) {
 			size_t label = lines[line].find("; <label>:");
 			if (label != std::string::npos) {
