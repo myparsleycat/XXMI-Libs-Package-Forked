@@ -101,6 +101,7 @@ public:
 	ResourceCopyTarget *this_target;
 	ID3D11Resource **resource;
 	ID3D11View *view;
+	bool view_resource_pending = false;
 	std::vector<InputLayoutElementOverride*> input_layout_overrides;
 
 	// TODO: Cursor info and resources would be better off being cached
@@ -1258,6 +1259,8 @@ struct MemberArg
 	MemberArg& operator=(MemberArg&&) noexcept;
 
 	Type type = Type::None;
+	float constant_value = 0.0f;
+	const float *variable = nullptr;
 
 	unique_ptr<CommandListExpression> expression;
 
@@ -1471,8 +1474,7 @@ public:
 	float GetResourceSpatialHash(CommandListState* state);
 	float GetResourceConstant(CommandListState* state, bool as_float);
 	float GetResourceFormat(CommandListState* state);
-	float GetResourceWidth(CommandListState* state);
-	float GetResourceHeight(CommandListState* state);
+	float GetResourceExtent(CommandListState* state);
 	float GetResourceArray(CommandListState* state);
 	float GetResourceMips(CommandListState* state);
 	float GetResourceHammingDistance(CommandListState* state);

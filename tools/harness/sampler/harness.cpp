@@ -332,6 +332,10 @@ int main(int argc, char **argv)
 			expect("batch guard clears the assigned texture", !guarded[4]);
 			for (auto *view : guarded)
 				if (view) view->Release();
+			expect("bound texture width and height", cs[11][0] == 9 && cs[11][1] == 8);
+			expect("custom resource width and height overrides", cs[11][2] == 4 && cs[11][3] == 7);
+			expect("a buffer has no texture dimensions", cs[12][0] == -4 && cs[12][1] == -4);
+			expect("missing pool element dimensions", cs[12][2] == -2 && cs[12][3] == -2);
 			expect("ps-s0 linear clamp samples 0.7", close_to(px[0][0], 0.7f));
 			// The game's point/wrap sampler would give texel 0 there
 			expect("ps-s1 point clamp samples 1.0 at u = 1.2", close_to(px[1][0], 1.0f));

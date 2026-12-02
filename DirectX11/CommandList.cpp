@@ -622,6 +622,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.call_info = call_info;
 	state.resource = resource;
 	state.view = view;
+	state.view_resource_pending = view != nullptr;
 	state.post = post;
 	state.frame = frame;
 	state.pass = pass;
@@ -664,14 +665,8 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 		bool post)
 {
 	ID3D11Resource *res = NULL;
-
-	// Don't pay for the view->GetResource() round trip (and the release
-	// below) when there is nothing to run - see RunCommandListComplete():
 	if (command_list->ResolveCommandList()->commands.empty())
 		return;
-
-	if (view)
-		view->GetResource(&res);
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 			NULL, &res, view, post);
@@ -3994,10 +3989,8 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 			return texture_filter_target.GetResourceFormat(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH:
-			return texture_filter_target.GetResourceWidth(state);
-
 		case ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT:
-			return texture_filter_target.GetResourceHeight(state);
+			return texture_filter_target.GetResourceExtent(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY:
 			return texture_filter_target.GetResourceArray(state);
@@ -9913,7 +9906,7 @@ float MemberArg::GetValue(CommandListState* state)
 	if (expression)
 		return expression->evaluate(state);
 
-	return 0.0f;
+	return variable ? *variable : constant_value;
 }
 
 const std::wstring& MemberArg::GetString() const
@@ -10079,8 +10072,16 @@ bool SyntaxTarget::ParseMemberArguments(
 			if (!args.GetExpression(&expression))
 				return false;
 
-			member_args[i].expression = std::move(expression);
-			member_args[i].type = member.args[i];
+			const CommandListOperand *operand = expression->evaluatable->as_operand;
+			MemberArg number;
+			number.type = member.args[i];
+			if (operand && operand->type == ParamOverrideType::VALUE)
+				number.constant_value = operand->val;
+			else if (operand && operand->type == ParamOverrideType::VARIABLE)
+				number.variable = operand->var_ftarget;
+			else
+				number.expression = std::move(expression);
+			member_args[i] = std::move(number);
 			break;
 		}
 
@@ -12667,6 +12668,10 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 			return state->this_target->GetResource(state, view, stride, offset, format, buf_size);
 
 		if (state->resource) {
+			if (state->view_resource_pending) {
+				state->view->GetResource(state->resource);
+				state->view_resource_pending = false;
+			}
 			if (state->view)
 				state->view->AddRef();
 			*view = state->view;
@@ -12958,6 +12963,7 @@ void ResourceCopyTarget::SetResource(
 			return state->this_target->SetResource(state, res, view, stride, offset, format, buf_size);
 
 		if (state->resource) {
+			state->view_resource_pending = false;
 			if (*state->resource)
 				(*state->resource)->Release();
 			*state->resource = res;
@@ -13377,7 +13383,7 @@ float ResourceCopyTarget::GetResourceFormat(CommandListState* state)
 // Returns the requested extent (0 = width, 1 = height) of a texture resource,
 // or NOT_A_TEXTURE for buffers. Uses the resource description, so for texture
 // arrays / mip-level SRVs this is the full resource dimension, not the view's.
-static float GetResourceExtent(ID3D11Resource* resource, int extent)
+static float GetTextureExtent(ID3D11Resource* resource, bool width)
 {
 	D3D11_RESOURCE_DIMENSION dimension;
 	resource->GetType(&dimension);
@@ -13386,87 +13392,39 @@ static float GetResourceExtent(ID3D11Resource* resource, int extent)
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
 			D3D11_TEXTURE1D_DESC desc;
 			static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
-			return (extent == 0) ? (float)desc.Width : 1.0f;
+			return width ? (float)desc.Width : 1.0f;
 		}
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
 			D3D11_TEXTURE2D_DESC desc;
 			static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
-			return (extent == 0) ? (float)desc.Width : (float)desc.Height;
+			return width ? (float)desc.Width : (float)desc.Height;
 		}
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
 			D3D11_TEXTURE3D_DESC desc;
 			static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
-			return (extent == 0) ? (float)desc.Width : (float)desc.Height;
+			return width ? (float)desc.Width : (float)desc.Height;
 		}
 	}
 
 	return ResourcePropertyResult::NOT_A_TEXTURE;
 }
 
-float ResourceCopyTarget::GetResourceWidth(CommandListState* state)
+float ResourceCopyTarget::GetResourceExtent(CommandListState* state)
 {
+	const bool width = evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH;
 	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			if (custom_resource->override_width != -1)
-				return (float)custom_resource->override_width;
-		} else {
-			// GetResource()'s CUSTOM_RESOURCE branch dereferences
-			// GetCustomResource() without a null check, so bail out for an
-			// unassigned pool resource instead of falling through.
+		CustomResource *custom = GetCustomResource(state);
+		if (!custom)
 			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		}
+		int extent = width ? custom->override_width : custom->override_height;
+		if (extent != -1)
+			return (float)extent;
 	}
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
-
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-		ret = GetResourceExtent(resource, 0);
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
-}
-
-float ResourceCopyTarget::GetResourceHeight(CommandListState* state)
-{
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			if (custom_resource->override_height != -1)
-				return (float)custom_resource->override_height;
-		} else {
-			// GetResource()'s CUSTOM_RESOURCE branch dereferences
-			// GetCustomResource() without a null check, so bail out for an
-			// unassigned pool resource instead of falling through.
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		}
-	}
-
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
-
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-		ret = GetResourceExtent(resource, 1);
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+	Microsoft::WRL::ComPtr<ID3D11View> view;
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	resource.Attach(GetResource(state, view.GetAddressOf(), nullptr, nullptr, nullptr, nullptr));
+	return resource ? GetTextureExtent(resource.Get(), width) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
 }
 
 // Returns the array dimension of a texture resource, or NOT_A_TEXTURE for buffers.
