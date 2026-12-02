@@ -82,3 +82,5 @@ bool VkModsHaveDevice();
 // For GetRegionHash. False if the buffer is not one of the above, and the
 // hash is the engine's to work out.
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash);
+
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending);

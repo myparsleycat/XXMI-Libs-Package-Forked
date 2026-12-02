@@ -24,9 +24,12 @@ struct Dx12DescriptorSlot {
 	// A key for ResourceTracker.h, the resource may be gone. NULL for a
 	// CBV, which is created from an address.
 	ID3D12Resource *resource;
-	// CBV: GPU virtual address. Buffer SRV and UAV: first element.
-	UINT64 offset;
-	// CBV: bytes. Buffer SRV and UAV: number of elements.
+	// CBV: GPU virtual address. Buffer SRV/UAV: first element.
+	union {
+		UINT64 offset;
+		struct { UINT first_mip, component_mapping; } texture;
+	};
+	// CBV: bytes. Buffer SRV/UAV: element count. Texture2D SRV: mip count.
 	UINT32 size;
 	// DXGI_FORMAT of the view, 0 if it was created without a description
 	UINT16 format;

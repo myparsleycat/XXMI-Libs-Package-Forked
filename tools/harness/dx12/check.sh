@@ -1070,11 +1070,11 @@ text = open(source, encoding="utf-8").read()
 old = "hash = b090e28e\nhandling = skip\n"
 assert old in text
 text = text.replace(old, "hash = b090e28e\n" + body, 1)
-text += "\n[ResourceFilterTex]\nfilename = mod/test.dds\n\n[FilterTest]\nmatch_dhash = 1042084108210420\n"
+text += "\n[ResourceFilterTex]\nfilename = mod/test.dds\n\n[FilterTest]\nmatch_dhash = 1042084108210420\n\n[FilterTexture40]\nmatch_format = R8G8B8A8_UNORM\nmatch_confidence = 1\nmatch_dhash = 000100ff003fffff\n"
 open(target, "w", encoding="utf-8").write(text)
 EOF
 	[ $? = 0 ] || return
-	(cd run && ./harness.exe frames=900 test dump=filter-$1.bmp 2>&1) | grep "^picture checksum"
+	(cd run && ./harness.exe frames=${3:-900} test ${4:-} dump=filter-$1.bmp 2>&1) | grep "^picture checksum"
 	rm -f run/Mods/test.ini
 }
 
@@ -1132,6 +1132,54 @@ run_filter() {
 	if [ -z "$base" ] || [ "$base" = "$leak" ]; then
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0; return
 	fi
+	local direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
+" 240)
+	got=$(filter_picture dhash "if ps-t0->HammingDistance(FilterTexture40) == 0
+    ps-t[FilterTexture40] = ref ResourceFilterTex
+endif
+" 240)
+	if [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$(filter_picture original "" 240)" ]; then
+		echo "filter: OK (matched texture 40)"
+	else
+		echo "filter: FAILED, texture 40: want [$direct], got [$got]"; ok=0
+	fi
+	local ini=run/d3dx.ini
+	cp "$ini" "$ini.dhash" || { ok=0; return; }
+	sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' "$ini"
+	for fixture in bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
+		local digest=3c3c3c3c3c3c3c3c
+		[ "$fixture" = bc7-mip ] && digest=000700010000ffff
+		case "$fixture" in bc5-tiles|bc5-refresh) digest=000000000000ffff ;; esac
+		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterCompressed) == 0
+    ps-t0 = ResourceFilterTex
+endif
+
+[FilterCompressed]
+match_dhash = $digest
+" 240 "$fixture")
+		local replaced=$(filter_picture "$fixture-replaced" "ps-t0 = ResourceFilterTex
+" 240 "$fixture")
+		local original=$(filter_picture "$fixture-original" "" 240 "$fixture")
+		if [ -n "$original" ] && [ "$matched" = "$replaced" ] && [ "$original" != "$replaced" ]; then
+			echo "filter: OK ($fixture)"
+		else
+			echo "filter: FAILED, $fixture original [$original], want [$replaced], got [$matched]"; ok=0
+		fi
+	done
+	for fixture in bc5-region-partial bc5-partial bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
+		local partial=$(filter_picture partial "if ps-t1->HammingDistance(FilterTest) == -1
+    ps-t0 = ResourceFilterTex
+endif
+" 240 "$fixture")
+		local partial_direct=$(filter_picture partial-direct "ps-t0 = ResourceFilterTex
+" 240 "$fixture")
+		if [ -n "$partial" ] && [ "$partial" = "$partial_direct" ]; then
+			echo "filter: OK ($fixture has unknown distance)"
+		else
+			echo "filter: FAILED, $fixture: want [$partial_direct], got [$partial]"; ok=0
+		fi
+	done
+	mv "$ini.dhash" "$ini"
 	got=$(filter_picture restore "run = SnapshotInitialTextures
 ps-t0 = ResourceFilterTex
 ps-t[FilterTest] = ref ResourceFilterTex

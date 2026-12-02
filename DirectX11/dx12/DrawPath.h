@@ -160,6 +160,7 @@ bool Dx12FilterOnlyChecks(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_o
 // For the shim context. All but the first are only for while a scope is open,
 // and what they return is not referenced.
 bool Dx12InDrawScope();
+Dx12GraphicsCommandList *Dx12DHashCommandList();
 
 // Four bytes of the game's constant buffer at the register, read on the CPU
 // while the call is recorded. False unless the buffer is in upload memory, the

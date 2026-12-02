@@ -1,5 +1,8 @@
 #pragma once
 
+#include "TextureDHash.h"
+#include "../DHashRect.h"
+
 #include <vector>
 
 #include "BufferHash.h"
@@ -27,6 +30,7 @@ public:
 	// Highest N of the ID3D12GraphicsCommandListN the original implements
 	int mVersion;
 	bool mBundle;
+	bool mCopyList;
 	volatile LONG mRef;
 
 	// Since the last Reset. A list is recorded by one thread at a time.
@@ -114,6 +118,19 @@ public:
 	// Uploads to textures whose hash is worked out when the list is first
 	// executed, see Dx12TextureUpload
 	std::vector<Dx12TextureUpload> mTextureUploads;
+	std::vector<Dx12DHashRequest> mDHashRequests;
+	bool mDHashAliasingBarrier = false;
+	void DHashAliasingBarrier();
+	struct TextureWrite {
+		ID3D12Resource *resource;
+		UINT mip;
+		DHashRect dst;
+		ID3D12Resource *copy_source = nullptr;
+		UINT src_mip = 0;
+		DHashRect src{};
+	};
+	void RecordTextureWrite(const TextureWrite &write);
+	std::vector<TextureWrite> mDHashWrites;
 
 	Dx12GraphicsCommandList(Dx12Device *device, ID3D12GraphicsCommandList *orig);
 

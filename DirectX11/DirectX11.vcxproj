@@ -42,7 +42,19 @@
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
-    <ClCompile Include="DHash64Gpu.cpp" />
+    <ClCompile Include="DHash64Gpu.cpp">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <FxCompile Include="DHash64.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)DHash64Dx11.h</HeaderFileOutput>
+      <VariableName>dhash_dx11</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <ClCompile Include="dx12\TextureDHash.cpp">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="DLLMainHook.cpp" />
     <ClCompile Include="desktop\Channel.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
@@ -94,6 +106,9 @@
     <ClCompile Include="vk\SpirvPatchCache.cpp" />
     <ClCompile Include="vk\SpirvTools.cpp" />
     <ClCompile Include="vk\VkDrawPath.cpp" />
+    <ClCompile Include="vk\VkTextureDHash.cpp">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="vk\VkDump.cpp" />
     <ClCompile Include="vk\VkGpuTiming.cpp" />
     <ClCompile Include="vk\VkHooks.cpp" />
@@ -451,6 +466,12 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
+  <Target Name="CompileTextureDHashSpirv" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)vk\DHash64.spv;$(ProjectDir)..\tools\build-dhash-spirv.py" Outputs="$(IntDir)DHash64Spv.h">
+    <Exec Command="python &quot;$(ProjectDir)..\tools\build-dhash-spirv.py&quot; &quot;$(IntDir)DHash64Spv.h&quot;" />
+  </Target>
+  <Target Name="CompileTextureDHashDxil" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl" Outputs="$(IntDir)DHash64Dx12.h">
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)DHash64Dx12.h&quot; -Vn dhash_dx12 &quot;$(ProjectDir)DHash64.hlsl&quot;" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

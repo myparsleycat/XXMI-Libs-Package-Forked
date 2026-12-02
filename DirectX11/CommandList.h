@@ -311,7 +311,7 @@ struct InitialTexturesSnapshot
 
 	// What the filters of this draw compare, looked up once per slot: the
 	// format first, the dHash only once a filter's format lets it count.
-	enum class SlotDhash : uint8_t { UNKNOWN, FORMAT_ONLY, NONE, KNOWN };
+	enum class SlotDhash : uint8_t { UNKNOWN, FORMAT_ONLY, NONE, PENDING, KNOWN };
 	std::array<SlotDhash, SLOT_COUNT> dhash_state{};
 	std::array<uint64_t, SLOT_COUNT> dhash{};
 	std::array<DXGI_FORMAT, SLOT_COUNT> srv_format{};

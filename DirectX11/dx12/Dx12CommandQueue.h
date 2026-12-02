@@ -15,6 +15,9 @@ public:
 	volatile LONG mRef;
 	// Lives as long as the original, see Tie
 	bool mTied;
+	bool mCopyQueue;
+	// Keep the game submission and its deferred texture reads ahead of the next game signal or wait.
+	SRWLOCK mSubmissionLock = SRWLOCK_INIT;
 
 	Dx12CommandQueue(Dx12Device *device, ID3D12CommandQueue *orig);
 	// See Dx12KeepGone

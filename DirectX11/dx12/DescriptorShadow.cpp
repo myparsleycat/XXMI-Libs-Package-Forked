@@ -36,12 +36,23 @@ void Dx12ShadowShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_R
 		size = desc->Buffer.NumElements;
 	}
 
+	if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+		size = desc->Texture2D.MipLevels;
+	}
+
 	if (resource && desc && (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE
 	    || desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY))
 		Dx12MarkCubeTexture(resource);
 
 	write_slot(dest, DX12_VIEW_SRV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, offset, size);
+	if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+		if (auto *slot = Dx12SlotsFromCpuHandle(dest, 1)) {
+			slot->texture.first_mip = desc->Texture2D.MostDetailedMip;
+			slot->texture.component_mapping = desc->Texture2D.PlaneSlice || desc->Texture2D.ResourceMinLODClamp != 0
+				? 0 : desc->Shader4ComponentMapping;
+		}
+	}
 }
 
 void Dx12ShadowUnorderedAccessView(ID3D12Resource *resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)

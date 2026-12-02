@@ -11073,6 +11073,7 @@ void InitialTexturesSnapshot::SnapshotInitialTextures(CommandListState* state)
 		first_srv_slot = 0;
 		last_srv_slot = SLOT_COUNT - 1;
 		state->mOrigContext1->PSGetShaderResources(0, SLOT_COUNT, initial_textures.data());
+		ResetMatches();
 		return;
 	}
 
@@ -11211,6 +11212,7 @@ unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter
 	using SlotDhash = InitialTexturesSnapshot::SlotDhash;
 
 	unsigned best_distance = 65;
+	bool pending = false;
 
 	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot)
 	{
@@ -11238,16 +11240,17 @@ unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter
 			ID3D11Resource* initial_resource = nullptr;
 			initial_srv->GetResource(&initial_resource);
 
-			bool has_dhash = false;
+			bool has_dhash = false, waiting = false;
 			if (initial_resource)
 			{
-				has_dhash = GetDhash(state->mHackerContext, initial_resource, G->dhash_mip_size, G->dhash_allow_rehash, snapshot.dhash[slot], initial_srv);
+				has_dhash = GetDhash(state->mHackerContext, initial_resource, G->dhash_mip_size, G->dhash_allow_rehash, snapshot.dhash[slot], initial_srv, &waiting);
 				initial_resource->Release();
 			}
 
-			snapshot.dhash_state[slot] = has_dhash ? SlotDhash::KNOWN : SlotDhash::NONE;
+			snapshot.dhash_state[slot] = has_dhash ? SlotDhash::KNOWN : waiting ? SlotDhash::PENDING : SlotDhash::NONE;
 		}
 
+		pending |= snapshot.dhash_state[slot] == SlotDhash::PENDING;
 		// A failed dHash calculation makes this slot ineligible for matching.
 		if (snapshot.dhash_state[slot] != SlotDhash::KNOWN)
 			continue;
@@ -11262,7 +11265,7 @@ unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter
 			best_distance = distance;
 	}
 
-	return best_distance;
+	return pending && best_distance != 0 ? 65 : best_distance;
 }
 
 // Replace the initial SRVs whose distance equals the best distance found for the current filter,

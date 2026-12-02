@@ -1,0 +1,17 @@
+#pragma once
+
+#include <cstring>
+
+// Mip zero is black. In the BC5 mip, red drops from 255 to 0 halfway
+// across each row and green is 64. The BC7 mode 6 endpoints both encode
+// RGBA=(128,64,32,254), which yields a different hash through an sRGB view.
+inline void fill_dhash_block(void *dst, bool bc7, unsigned mip)
+{
+	static constexpr unsigned char bc5_levels[2][16] = {
+		{}, {255, 0, 0x40, 0x02, 0x24, 0x40, 0x02, 0x24, 64, 64}
+	};
+	static constexpr unsigned char bc7_levels[2][16] = {
+		{0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, {0x40, 0x20, 0x10, 0x04, 0x82, 0x40, 0xfe, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	};
+	std::memcpy(dst, bc7 ? bc7_levels[mip] : bc5_levels[mip], 16);
+}

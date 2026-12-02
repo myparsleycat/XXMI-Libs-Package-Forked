@@ -1,4 +1,5 @@
 #include "VkDrawPath.h"
+#include "VkTextureDHash.h"
 
 #include <immintrin.h>
 
@@ -4098,7 +4099,7 @@ struct SetBinding {
 	// among those that are bound with an offset
 	UINT first, first_dynamic;
 	// A texture a shader samples, and its first among those of the set
-	bool image;
+	bool image, update_after_bind;
 	UINT first_image;
 };
 
@@ -4117,11 +4118,16 @@ struct SetBuffer {
 	VkDeviceSize offset, range;
 };
 
+struct SetImage {
+	VkImageView view{};
+	VkImageLayout layout{};
+};
+
 struct DescriptorSet {
 	std::shared_ptr<const DescriptorLayout> layout;
 	VkDescriptorSetLayout layout_handle;
 	std::vector<SetBuffer> buffers;
-	std::vector<VkImageView> images;
+	std::vector<SetImage> images;
 	// Counts the times it was allocated or written
 	UINT64 generation;
 };
@@ -4132,7 +4138,7 @@ static VkImageView bound_image(const DescriptorSet *set, UINT binding)
 	if (!set || binding >= set->layout->bindings.size())
 		return VK_NULL_HANDLE;
 	const SetBinding &bound = set->layout->bindings[binding];
-	return bound.image && bound.count ? set->images[bound.first_image] : VK_NULL_HANDLE;
+	return bound.image && bound.count ? set->images[bound.first_image].view : VK_NULL_HANDLE;
 }
 
 static SRWLOCK descriptor_lock = SRWLOCK_INIT;
@@ -4187,6 +4193,7 @@ void VkModsSetLayout(VkDescriptorSetLayout handle, const VkDescriptorSetLayoutCr
 		binding = &layout->bindings[described->binding];
 		binding->buffer = is_buffer_descriptor(described->descriptorType);
 		binding->image = is_image_descriptor(described->descriptorType);
+		binding->update_after_bind = flags && i < flags->bindingCount && (flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
 		binding->dynamic = described->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
 			|| described->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 		binding->fixed = described->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER && described->pImmutableSamplers;
@@ -4251,7 +4258,7 @@ void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescri
 		(*slot)->layout_handle = info->pSetLayouts[i];
 		(*slot)->generation++;
 		(*slot)->buffers.assign((*slot)->layout ? (*slot)->layout->buffers : 0, SetBuffer{});
-		(*slot)->images.assign((*slot)->layout ? (*slot)->layout->images : 0, VK_NULL_HANDLE);
+		(*slot)->images.assign((*slot)->layout ? (*slot)->layout->images : 0, SetImage{});
 	}
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
@@ -4260,7 +4267,7 @@ void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescri
 // after the one it started at. With descriptor_lock held. False past the last
 // of the set; buffer is NULL for one that is no buffer, image for one that is
 // no texture.
-static bool next_descriptor(DescriptorSet *set, uint32_t *binding, uint32_t *element, SetBuffer **buffer, VkImageView **image)
+static bool next_descriptor(DescriptorSet *set, uint32_t *binding, uint32_t *element, SetBuffer **buffer, SetImage **image)
 {
 	const std::vector<SetBinding> &bindings = set->layout->bindings;
 
@@ -4288,7 +4295,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 {
 	uint32_t i, j, binding, element, src_binding, src_element;
 	SetBuffer *buffer, *src_buffer;
-	VkImageView *image, *src_image;
+	SetImage *image, *src_image;
 	DescriptorSet *set, *src;
 	bool any = copy_count != 0;
 
@@ -4314,7 +4321,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 			if (buffer && buffers)
 				*buffer = { write->pBufferInfo[j].buffer, write->pBufferInfo[j].offset, write->pBufferInfo[j].range };
 			if (image && images)
-				*image = write->pImageInfo[j].imageView;
+				*image = {write->pImageInfo[j].imageView, write->pImageInfo[j].imageLayout};
 		}
 	}
 
@@ -4373,7 +4380,7 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 {
 	uint32_t j, binding, element;
 	DescriptorSet *set;
-	VkImageView *image;
+	SetImage *image;
 	SetBuffer *buffer;
 
 	if (!data)
@@ -4399,7 +4406,7 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 
 					*buffer = { info->buffer, info->offset, info->range };
 				} else if (image && !buffers) {
-					*image = ((const VkDescriptorImageInfo*)at)->imageView;
+					*image = {((const VkDescriptorImageInfo*)at)->imageView, ((const VkDescriptorImageInfo*)at)->imageLayout};
 				}
 			}
 		}
@@ -4542,6 +4549,11 @@ void VkModsImageView(VkImageView view, const VkImageViewCreateInfo *info)
 	if (game_images.count(info->image)) {
 		images_changing();
 		game_views[view] = info->image;
+		for (const auto &format : game_formats)
+			if (format.vk == info->format) {
+				VkDHashViewCreated(view, *info, format.dxgi);
+				break;
+			}
 		images_changed();
 	}
 	ReleaseSRWLockExclusive(&image_lock);
@@ -6760,6 +6772,36 @@ static VkImageView game_texture_view(const SpirvBinding *slot)
 	return bound;
 }
 
+bool VkDHashBindingMatches(VkDescriptorSet handle, UINT binding, VkImageView view, VkImageLayout *layout)
+{
+	AcquireSRWLockShared(&descriptor_lock);
+	const auto *set = find_set(handle);
+	bool matches = bound_image(set, binding) == view && !set->layout->bindings[binding].update_after_bind;
+	if (matches)
+		*layout = set->images[set->layout->bindings[binding].first_image].layout;
+	ReleaseSRWLockShared(&descriptor_lock);
+	return matches;
+}
+
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending)
+{
+	if (!scope || !view)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+	if (FAILED(view->QueryInterface(IID_PPV_ARGS(&srv))))
+		return false;
+	auto binding = static_cast<ShimShaderResourceView*>(srv.Get())->dhash_view.lock();
+	if (!binding)
+		return false;
+	auto *shader = scope->state.pipeline->layouts[DX12_STAGE_PS];
+	for (UINT slot = 0; shader && slot < shader->views.size() && slot < SCOPE_SRVS; ++slot) {
+		const auto &v = shader->views[slot];
+		if (scope->srvs[DX12_STAGE_PS][slot] == srv.Get() && v.set < MAX_SETS)
+			return VkDHashQuery(binding, scope->cmd, scope->state.sets[v.set], v.binding, preferred, rehash, hash, pending);
+	}
+	return VkDHashQuery(binding, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, preferred, rehash, hash, pending);
+}
+
 static GameImage* original_texture(VkImageView bound)
 {
 	if (!bound)
@@ -6780,6 +6822,10 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 {
 	if (!scope || slot >= SCOPE_SRVS)
 		return DXGI_FORMAT_UNKNOWN;
+	if (G->track_texture_subresources) {
+		auto *srv = static_cast<ShimShaderResourceView*>(VkScopeShaderResource(DX12_STAGE_PS, slot));
+		return srv ? srv->mDesc.Format : DXGI_FORMAT_UNKNOWN;
+	}
 	const UINT bit = 1u << slot;
 	if (scope->original_formats_asked & bit)
 		return scope->original_formats[slot];
@@ -6812,7 +6858,7 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 
 void VkScopePrefetchShaderResources(int stage, UINT slots)
 {
-	if (!scope || stage != DX12_STAGE_PS)
+	if (G->track_texture_subresources || !scope || stage != DX12_STAGE_PS)
 		return;
 	slots &= ~scope->srvs_asked[stage];
 	if (!slots || !(slots & (slots - 1)))
@@ -6888,6 +6934,12 @@ ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot)
 	// before it, a storage buffer, which is where one is what moves a mesh.
 	if (stage == DX12_STAGE_PS) {
 		if (view->kind == SPIRV_TEXTURE || view->kind == SPIRV_TEXTURE_SAMPLER) {
+			if (G->track_texture_subresources) {
+				VkImageView native = game_texture_view(view);
+				auto *original = static_cast<ShimShaderResourceView*>(shown_texture(native));
+				scope->srvs[stage][slot] = VkDHashPublishedView(native, original);
+				return scope->srvs[stage][slot];
+			}
 			scope->srvs[stage][slot] = (scope->original_formats_asked & (1u << slot))
 				? shown_texture(scope->original_images[slot]) : shown_texture(game_texture_view(view));
 			stats.textures_shown += !!scope->srvs[stage][slot];
@@ -7339,7 +7391,7 @@ static void describe_game_view(const SpirvBinding *slot, char *text, size_t size
 	DescriptorSet *set = find_set(game->sets[slot->set]);
 	if (set && slot->binding < set->layout->bindings.size() && set->layout->bindings[slot->binding].image
 	    && set->layout->bindings[slot->binding].count)
-		bound = set->images[set->layout->bindings[slot->binding].first_image];
+		bound = set->images[set->layout->bindings[slot->binding].first_image].view;
 	ReleaseSRWLockShared(&descriptor_lock);
 	if (!bound)
 		return;

@@ -10,6 +10,7 @@
 #include "profiling.h"
 #include "overlay.h"
 #include "vk/VkScope.h"
+#include "dx12/TextureDHash.h"
 
 #include <DirectXTex.h>
 
@@ -3696,12 +3697,21 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 // layout, a context that cannot read it back, or a failed computation. Once a
 // dHash was computed, a rehash that fails or finds no fitting mip returns true
 // with that earlier dHash.
-bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view)
+bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view, bool *pending)
 {
 	out_hash = 0;
-
-	if (!context || !resource || context->IsDx12ShimContext())
+	if (pending)
+		*pending = false;
+	if (!context || !resource)
 		return false;
+	if (context->IsDx12ShimContext()) {
+		bool waiting = false;
+		bool known = VkInDrawScope() ? VkScopeTextureDHash(view, prefer_mip_size, rehash_updated_mip, out_hash, waiting)
+			: Dx12GetTextureDHash(resource, view, prefer_mip_size, rehash_updated_mip, out_hash, waiting);
+		if (pending)
+			*pending = waiting;
+		return known;
+	}
 
 	D3D11_RESOURCE_DIMENSION dimension;
 	resource->GetType(&dimension);

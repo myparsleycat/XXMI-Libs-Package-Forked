@@ -17,10 +17,12 @@
 // used as a key, never dereferenced.
 
 const LONG DX12_STATE_UNKNOWN = -1;
+const LONG DX12_STATE_COPY_ACCESS = -2;
 
 struct Dx12ResourceInfo {
 	D3D12_RESOURCE_DESC desc;
 	D3D12_HEAP_TYPE heap_type;
+	bool placed;
 	// Whether Map can be expected to work
 	bool cpu_accessible;
 	// Buffers only
@@ -83,7 +85,8 @@ bool Dx12IsGone(const void *object);
 
 // For the device's Create*Resource methods, on success. ppvResource is what
 // the game asked for, which may be nothing at all.
-void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state);
+enum class Dx12DHashTracking { none, committed, placed };
+void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking);
 
 bool Dx12GetResourceInfo(ID3D12Resource *resource, Dx12ResourceInfo *info);
 
@@ -127,7 +130,7 @@ void Dx12TakeExpiredEvictions(ULONGLONG read_before, bool (*reached)(UINT64 fenc
 
 // For a transition barrier of a command list that is being executed.
 // subresource is as in D3D12_RESOURCE_TRANSITION_BARRIER.
-void Dx12ApplyTransition(ID3D12Resource *resource, UINT subresource, LONG state);
+void Dx12ApplyTransition(ID3D12Resource *resource, UINT subresource, LONG state, bool copy_queue);
 
 // Supersedes a hash that is still pending
 void Dx12SetTextureDataHash(ID3D12Resource *resource, bool has_data_hash, uint32_t data_hash);
@@ -160,3 +163,9 @@ UINT64 Dx12FindBufferStamp(UINT64 va);
 // addresses as one: they only go up
 const UINT DX12_VA_STAMP_COUNTERS = 3;
 void Dx12FindBufferStampCounters(UINT64 va, const volatile LONG64 *counters[DX12_VA_STAMP_COUNTERS]);
+
+struct DHashRect;
+void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12Resource *src, UINT src_mip, DHashRect src_area);
+void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src);
+bool Dx12DHashMip(ID3D12Resource *resource, UINT64 serial, UINT preferred, UINT64 after, UINT first, UINT count,
+	UINT *level, UINT64 *generation, LONG *state, UINT64 *invalidated = nullptr, UINT64 *upload_version = nullptr);

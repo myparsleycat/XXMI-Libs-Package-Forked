@@ -1,4 +1,6 @@
 #include "ResourceTracker.h"
+#include "../TextureDHash.h"
+
 
 #include <map>
 #include <unordered_map>
@@ -96,6 +98,11 @@ bool Dx12IsGone(const void *object)
 }
 
 struct ResourceShard {
+	struct DHashMipStates {
+		DHashMipHistory history;
+		std::array<LONG, 16> states;
+	};
+	std::unordered_map<ID3D12Resource*, DHashMipStates> mips;
 	SRWLOCK lock;
 	std::unordered_map<ID3D12Resource*, Dx12ResourceInfo> resources;
 };
@@ -204,6 +211,7 @@ static void resource_destroyed(void *object)
 	if (i != shard->resources.end()) {
 		va = i->second.va;
 		readback = i->second.heap_type == D3D12_HEAP_TYPE_READBACK;
+		shard->mips.erase(resource);
 		shard->resources.erase(i);
 	}
 	InterlockedIncrement64(texture_stamp(resource));
@@ -234,7 +242,7 @@ static bool decays(const Dx12ResourceInfo &info)
 		 || (info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
 }
 
-void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state)
+void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking = Dx12DHashTracking::none)
 {
 	ID3D12Resource *resource = NULL;
 	D3D12_HEAP_PROPERTIES heap = {};
@@ -247,6 +255,7 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state)
 		return;
 
 	info.desc = resource->GetDesc();
+	info.placed = tracking == Dx12DHashTracking::placed;
 	info.serial = InterlockedIncrement64(&resource_serial);
 	// Fails for reserved resources, which have no heap of their own
 	if (SUCCEEDED(resource->GetHeapProperties(&heap, NULL))) {
@@ -265,6 +274,13 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state)
 	shard = shard_of(resource);
 	AcquireSRWLockExclusive(&shard->lock);
 	shard->resources[resource] = info;
+	shard->mips.erase(resource);
+	if (tracking != Dx12DHashTracking::none && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+	    && info.desc.DepthOrArraySize == 1 && info.desc.SampleDesc.Count == 1
+	    && !(info.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+		shard->mips[resource].states.fill(info.state);
+	}
 	InterlockedIncrement64(texture_stamp(resource));
 	ReleaseSRWLockExclusive(&shard->lock);
 
@@ -440,7 +456,7 @@ void Dx12TakeExpiredEvictions(ULONGLONG read_before, bool (*reached)(UINT64 fenc
 	}
 }
 
-void Dx12ApplyTransition(ID3D12Resource *resource, UINT subresource, LONG state)
+void Dx12ApplyTransition(ID3D12Resource *resource, UINT subresource, LONG state, bool copy_queue)
 {
 	ResourceShard *shard = shard_of(resource);
 
@@ -449,8 +465,34 @@ void Dx12ApplyTransition(ID3D12Resource *resource, UINT subresource, LONG state)
 	if (i != shard->resources.end()) {
 		const D3D12_RESOURCE_DESC *desc = &i->second.desc;
 
-		// All of it, whichever subresource the transition was for
-		if (state != DX12_STATE_UNKNOWN && decays(i->second)) {
+		if (state == DX12_STATE_COPY_ACCESS) {
+			auto mips = shard->mips.find(resource);
+			if (mips != shard->mips.end()) {
+				for (unsigned mip = 0; mip < mips->second.states.size(); ++mip) {
+					auto &current = mips->second.states[mip];
+					if ((subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || mip == subresource)
+					    && current != DX12_STATE_UNKNOWN)
+						InterlockedExchange(&current, D3D12_RESOURCE_STATE_COMMON);
+				}
+			}
+			ReleaseSRWLockShared(&shard->lock);
+			return;
+		}
+		if (copy_queue && state != DX12_STATE_UNKNOWN && i->second.heap_type != D3D12_HEAP_TYPE_UPLOAD
+		    && i->second.heap_type != D3D12_HEAP_TYPE_READBACK)
+			state = D3D12_RESOURCE_STATE_COMMON;
+		const bool decay = state != DX12_STATE_UNKNOWN && decays(i->second);
+		auto mips = shard->mips.find(resource);
+		if (mips != shard->mips.end()) {
+			LONG after = decay ? D3D12_RESOURCE_STATE_COMMON : state;
+			if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+				for (auto &current : mips->second.states)
+					InterlockedExchange(&current, after);
+			else if (subresource < mips->second.states.size())
+				InterlockedExchange(&mips->second.states[subresource], after);
+		}
+
+		if (decay) {
 			state = D3D12_RESOURCE_STATE_COMMON;
 			subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 		}
@@ -639,4 +681,75 @@ bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset)
 	}
 
 	return found;
+}
+
+static DHashMipHistory copy_mip_history(ID3D12Resource *src)
+{
+	auto *shard = shard_of(src);
+	AcquireSRWLockShared(&shard->lock);
+	auto it = shard->mips.find(src);
+	DHashMipHistory history;
+	if (it != shard->mips.end())
+		history = it->second.history;
+	ReleaseSRWLockShared(&shard->lock);
+	return history;
+}
+
+void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12Resource *src, UINT src_mip, DHashRect src_area)
+{
+	auto source = src ? copy_mip_history(src) : DHashMipHistory{};
+	auto *shard = shard_of(resource);
+	AcquireSRWLockExclusive(&shard->lock);
+	auto found = shard->mips.find(resource);
+	if (found != shard->mips.end()) {
+		auto &history = found->second.history;
+		const auto &desc = shard->resources.at(resource).desc;
+		history.update(mip, DHashMipHistory::bounds(UINT(desc.Width), desc.Height, mip), dst,
+			history.generation + 1, &source, src_mip, src ? &src_area : nullptr);
+	}
+	ReleaseSRWLockExclusive(&shard->lock);
+}
+
+void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src)
+{
+	auto copied = copy_mip_history(src);
+	auto *dest = shard_of(dst);
+	AcquireSRWLockExclusive(&dest->lock);
+	auto found = dest->mips.find(dst);
+	if (found != dest->mips.end()) {
+		auto &history = found->second.history;
+		++history.generation;
+		history.partial = std::move(copied.partial);
+		for (size_t mip = 0; mip < history.written.size(); ++mip) {
+			if (history.written[mip] && !copied.written[mip])
+				history.invalidated[mip] = history.generation;
+			history.written[mip] = copied.written[mip] ? history.generation : 0;
+		}
+	}
+	ReleaseSRWLockExclusive(&dest->lock);
+}
+
+bool Dx12DHashMip(ID3D12Resource *resource, UINT64 serial, UINT preferred, UINT64 after, UINT first, UINT count,
+	UINT *level, UINT64 *generation, LONG *state, UINT64 *invalidated, UINT64 *upload_version)
+{
+	auto *shard = shard_of(resource);
+	AcquireSRWLockShared(&shard->lock);
+	auto found = shard->mips.find(resource);
+	int mip = -1;
+	if (found != shard->mips.end()) {
+		const auto &info = shard->resources.at(resource);
+		if (info.serial == serial) {
+			const auto &history = found->second.history;
+			mip = history.select((UINT)info.desc.Width, info.desc.Height, info.desc.MipLevels, preferred, after, first, count);
+			if (mip >= 0) {
+				*level = mip;
+				*state = found->second.states[mip];
+				*generation = history.written[mip];
+				if (invalidated) *invalidated = history.invalidated[mip];
+				if (upload_version) *upload_version = history.generation;
+			}
+		}
+	}
+	ReleaseSRWLockShared(&shard->lock);
+	return mip >= 0;
 }

@@ -1,3 +1,4 @@
+#include "../Globals.h"
 #include "Dx12Device.h"
 
 #include <vector>
@@ -479,7 +480,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource(const D3D12_HEAP_P
 	HRESULT hr = mOrig->CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, InitialResourceState);
+		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
 	return hr;
 }
 
@@ -488,7 +489,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource1(const D3D12_HEAP_
 	HRESULT hr = mOrig->CreateCommittedResource1(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, InitialResourceState);
+		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
 	return hr;
 }
 
@@ -497,7 +498,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource2(const D3D12_HEAP_
 	HRESULT hr = mOrig->CreateCommittedResource2(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, InitialResourceState);
+		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
 	return hr;
 }
 
@@ -508,7 +509,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource3(const D3D12_HEAP_
 	HRESULT hr = mOrig->CreateCommittedResource3(pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, DX12_STATE_UNKNOWN);
+		Dx12TrackResource(riidResource, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::committed);
 	return hr;
 }
 
@@ -517,7 +518,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource(ID3D12Heap *pHeap, UI
 	HRESULT hr = mOrig->CreatePlacedResource(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed);
 	return hr;
 }
 
@@ -526,7 +527,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource1(ID3D12Heap *pHeap, U
 	HRESULT hr = mOrig->CreatePlacedResource1(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed);
 	return hr;
 }
 
@@ -535,7 +536,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource2(ID3D12Heap *pHeap, U
 	HRESULT hr = mOrig->CreatePlacedResource2(pHeap, HeapOffset, pDesc, InitialLayout, pOptimizedClearValue, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN);
+		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::placed);
 	return hr;
 }
 
@@ -544,7 +545,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource(const D3D12_RESOURC
 	HRESULT hr = mOrig->CreateReservedResource(pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::none);
 	return hr;
 }
 
@@ -553,7 +554,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource1(const D3D12_RESOUR
 	HRESULT hr = mOrig->CreateReservedResource1(pDesc, InitialState, pOptimizedClearValue, pProtectedSession, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::none);
 	return hr;
 }
 
@@ -562,7 +563,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource2(const D3D12_RESOUR
 	HRESULT hr = mOrig->CreateReservedResource2(pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN);
+		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::none);
 	return hr;
 }
 

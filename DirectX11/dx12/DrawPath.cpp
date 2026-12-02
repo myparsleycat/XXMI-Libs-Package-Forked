@@ -1064,6 +1064,9 @@ static Published* publish_resource(ID3D12Resource *resource)
 	memo->entry = entry;
 	memo->remembered = false;
 
+	if (entry->resource && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+	    && static_cast<ShimTexture2D*>(entry->resource)->dhash_serial != info.serial)
+		release_published(entry);
 	if (entry->resource && !memcmp(&entry->desc, &info.desc, sizeof(info.desc))) {
 		if (entry->has_data_hash == info.has_data_hash && entry->data_hash == info.data_hash
 		    && entry->hash_pending == info.hash_pending && entry->config == config_generation)
@@ -1071,6 +1074,12 @@ static Published* publish_resource(ID3D12Resource *resource)
 	} else {
 		release_published(entry);
 		entry->resource = new_game_texture(&info, &desc2d);
+		if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+			auto *texture = static_cast<ShimTexture2D*>(entry->resource);
+			texture->dhash_source = resource;
+			texture->dhash_serial = info.serial;
+			texture->dhash_placed = info.placed;
+		}
 		entry->desc = info.desc;
 	}
 
@@ -1844,6 +1853,11 @@ static void log_once(bool *reported, const char *message)
 // What follows also answers for a draw of a Vulkan game (vk/VkDrawPath),
 // which has no scope here: the engine and the shim context do not know the
 // difference.
+Dx12GraphicsCommandList *Dx12DHashCommandList()
+{
+	return scope ? scope->list : nullptr;
+}
+
 bool Dx12InDrawScope()
 {
 	return scope || VkInDrawScope();
@@ -2143,13 +2157,22 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	if (!entry)
 		return NULL;
 	remember_texture(view.resource, entry);
+	if (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		view.format = entry->desc.Format;
+		view.dimension = entry->desc.DepthOrArraySize == 1 ? D3D12_SRV_DIMENSION_TEXTURE2D : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+		view.texture = {0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+		view.size = entry->desc.MipLevels;
+	}
 
 	// The entry outlives the game's resource where its address passes on to
 	// another of the same description, a normal map to a colour texture
 	// for one, which differ in nothing but the format of their views. A
 	// mod that picks its textures by that format has to see this view's.
 	ShimShaderResourceView *srv = static_cast<ShimShaderResourceView*>(entry->srv);
-	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension)) {
+	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension
+	    || (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && (srv->mDesc.Texture2D.MostDetailedMip != view.texture.first_mip
+		|| srv->dhash_component_mapping != view.texture.component_mapping
+		|| srv->mDesc.Texture2D.MipLevels != view.size)))) {
 		entry->srv->Release();
 		entry->srv = NULL;
 	}
@@ -2159,6 +2182,11 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		srv->mDesc.Format = (DXGI_FORMAT)view.format;
 		// D3D12_SRV_DIMENSION has the values of D3D11_SRV_DIMENSION
 		srv->mDesc.ViewDimension = (D3D11_SRV_DIMENSION)view.dimension;
+		if (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+			srv->dhash_component_mapping = view.texture.component_mapping;
+			srv->mDesc.Texture2D.MostDetailedMip = view.texture.first_mip;
+			srv->mDesc.Texture2D.MipLevels = view.size;
+		}
 		srv->v.format = (DXGI_FORMAT)view.format;
 		entry->srv = srv;
 	}

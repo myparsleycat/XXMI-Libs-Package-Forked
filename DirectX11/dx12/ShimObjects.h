@@ -298,6 +298,10 @@ class ShimTexture2D final : public ShimResourceObject<ID3D11Texture2D>
 {
 public:
 	D3D11_TEXTURE2D_DESC mDesc;
+	ID3D12Resource *dhash_source = nullptr;
+	UINT64 dhash_serial = 0;
+	bool dhash_placed = false;
+	std::shared_ptr<struct Dx12TextureDHashCache> dhash_cache;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11Resource), &__uuidof(ID3D11Texture2D))
 	void STDMETHODCALLTYPE GetDesc(D3D11_TEXTURE2D_DESC *pDesc) override
@@ -411,6 +415,8 @@ class ShimShaderResourceView final : public ShimViewObject<ID3D11ShaderResourceV
 {
 public:
 	D3D11_SHADER_RESOURCE_VIEW_DESC mDesc;
+	UINT dhash_component_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	std::weak_ptr<struct VkDHashView> dhash_view;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11View), &__uuidof(ID3D11ShaderResourceView))
 	void STDMETHODCALLTYPE GetDesc(D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc) override

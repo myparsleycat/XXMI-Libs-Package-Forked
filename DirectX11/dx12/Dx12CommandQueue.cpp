@@ -1,3 +1,4 @@
+#include "../Globals.h"
 #include "Dx12CommandQueue.h"
 
 #include <algorithm>
@@ -21,7 +22,8 @@ Dx12CommandQueue::Dx12CommandQueue(Dx12Device *device, ID3D12CommandQueue *orig)
 	mOrig(orig),
 	mDevice(device),
 	mRef(1),
-	mTied(false)
+	mTied(false),
+	mCopyQueue(orig->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_COPY)
 {
 	mOrig->AddRef();
 	mDevice->AddRef();
@@ -201,8 +203,6 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		// executed later is concerned
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 		draws += proxy->mRecordedDraws;
-		for (const Dx12Transition &transition : proxy->mTransitions)
-			Dx12ApplyTransition(transition.resource, transition.subresource, transition.state);
 		if (!proxy->mBufferWrites.empty())
 			buffer_writes = true;
 		// The list keeps what it pinned, for being executed again:
@@ -239,6 +239,18 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	if (!pins.empty())
 		Dx12ShimResidencyWait(mOrig);
 
+	const bool track_dhash = G->track_texture_subresources;
+	if (track_dhash) {
+		Dx12ShimLock();
+		AcquireSRWLockExclusive(&mSubmissionLock);
+	}
+	for (i = 0; i < NumCommandLists; ++i) {
+		if (lists[i] == ppCommandLists[i])
+			continue;
+		auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+		for (const Dx12Transition &transition : proxy->mTransitions)
+			Dx12ApplyTransition(transition.resource, transition.subresource, transition.state, mCopyQueue);
+	}
 	locked = buffer_writes || !texture_uploads.empty();
 	if (locked)
 		Dx12QueueLock(mOrig);
@@ -273,12 +285,38 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			mOrig->ExecuteCommandLists(NumCommandLists, lists);
 		}
 	}
+	std::vector<Dx12DHashRequest> requests;
+	if (track_dhash) {
+		for (i = 0; i < NumCommandLists; ++i) {
+			if (lists[i] == ppCommandLists[i]) {
+				requests.clear();
+				continue;
+			}
+			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+			if (proxy->mDHashAliasingBarrier)
+				std::erase_if(requests, [](const auto &r) { return r.placed; });
+			for (const auto &write : proxy->mDHashWrites) {
+				std::erase_if(requests, [&](const auto &r) { return r.overlaps(write.resource, write.mip); });
+				if (write.mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+					Dx12DHashCopied(write.resource, write.copy_source);
+				else
+					Dx12DHashWritten(write.resource, write.mip, write.dst, write.copy_source, write.src_mip, write.src);
+			}
+			requests.insert(requests.end(), proxy->mDHashRequests.begin(), proxy->mDHashRequests.end());
+		}
+	}
 	if (draws)
 		mDevice->mSubmittedDraws.fetch_add(draws, std::memory_order_relaxed);
 	if (upload_context)
 		Dx12UploadHashesSubmitted(mOrig, upload_context);
 	if (locked)
 		Dx12QueueUnlock(mOrig);
+
+	if (track_dhash) {
+		Dx12SubmitTextureDHashes(mOrig, requests);
+		ReleaseSRWLockExclusive(&mSubmissionLock);
+		Dx12ShimUnlock();
+	}
 
 	hash_on_cpu(&on_cpu, false, &dx12_texture_stats.deferred_on_cpu, Dx12HashTextureUploadNow);
 	hash_on_cpu(&buffers_on_cpu, false, &dx12_buffer_stats.deferred_on_cpu, Dx12HashBufferUploadNow);
@@ -616,6 +654,9 @@ bool Dx12QueueAfter(ID3D12CommandQueue *queue, ID3D12CommandQueue *writer, UINT6
 HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Signal(ID3D12Fence *pFence, UINT64 Value)
 {
 	HRESULT hr;
+	const bool track_dhash = G->track_texture_subresources;
+	if (track_dhash)
+		AcquireSRWLockExclusive(&mSubmissionLock);
 
 	Dx12QueueLock(mOrig);
 	hr = mOrig->Signal(pFence, Value);
@@ -625,12 +666,20 @@ HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Signal(ID3D12Fence *pFence, UINT64 V
 	if (SUCCEEDED(hr) && pFence)
 		Dx12QueueSignalled(mOrig, pFence, Value);
 	Dx12QueueUnlock(mOrig);
+	if (track_dhash)
+		ReleaseSRWLockExclusive(&mSubmissionLock);
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Value)
 {
-	return Dx12QueueWait(mOrig, pFence, Value);
+	const bool track_dhash = G->track_texture_subresources;
+	if (track_dhash)
+		AcquireSRWLockExclusive(&mSubmissionLock);
+	HRESULT hr = Dx12QueueWait(mOrig, pFence, Value);
+	if (track_dhash)
+		ReleaseSRWLockExclusive(&mSubmissionLock);
+	return hr;
 }
 
 #include "generated/Dx12CommandQueue.fwd.inl"

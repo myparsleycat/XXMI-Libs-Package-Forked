@@ -195,6 +195,45 @@ run_filter() {
 	if [ "$base" = "$leak" ] || ! echo "$base" | grep -q "^middle.*exit 0$"; then
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0
 	else
+		sed -e 's/match_dhash = 1042084108210420/match_dhash = ffffffffffffffff/' \
+		    -e 's/^    ps-t0 = ResourceTex$/    if ps-t0->HammingDistance(FilterTest) == 0\n        ps-t[FilterTest] = ref ResourceTex\n    endif/' \
+		    ../case/tests/filter_leak.ini > Mods/test.ini
+		got=$(picture --pool)
+		if [ "$got" = "$leak" ]; then
+			echo "filter: OK (matched the white game texture)"
+		else
+			echo "filter: FAILED, white texture: want [$leak], got [$got]"; ok=0
+		fi
+		cp d3dx.ini d3dx.ini.dhash || { ok=0; return; }
+		sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' d3dx.ini
+		for fixture in bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-discard bc5-inline bc5-submit2 bc5-khr-instance bc5-block-copy bc5-mip-order; do
+			[ "$fixture" = bc5-mip-order ] && sed -i '/^\[Rendering\]/a dhash_mip_size = 4' d3dx.ini
+			local digest=3c3c3c3c3c3c3c3c
+			[ "$fixture" = bc7-mip ] && digest=000700010000ffff
+			case "$fixture" in bc5-tiles|bc5-refresh|bc5-inline) digest=000000000000ffff ;; esac
+			sed -e "s/match_dhash = 1042084108210420/match_dhash = $digest/" \
+			    -e 's/^    ps-t0 = ResourceTex$/    if ps-t0->HammingDistance(FilterTest) == 0\n        ps-t[FilterTest] = ref ResourceTex\n    endif/' \
+			    ../case/tests/filter_leak.ini > Mods/test.ini
+			got=$(picture --pool "--$fixture")
+			cp ../case/tests/filter_base.ini Mods/test.ini
+			local original=$(picture --pool "--$fixture")
+			if [ "$got" = "$leak" ] && [ "$original" != "$leak" ]; then
+				echo "filter: OK ($fixture)"
+			else
+				echo "filter: FAILED, $fixture original [$original], want [$leak], got [$got]"; ok=0
+			fi
+		done
+		sed 's/^    ps-t0 = ResourceTex$/    if ps-t0->HammingDistance(FilterTest) == -1\n        ps-t0 = ResourceTex\n    endif/' \
+			../case/tests/filter_leak.ini > Mods/test.ini
+		for fixture in bc5-discard-mip bc5-partial bc5-stage; do
+			got=$(picture --pool "--$fixture")
+			if [ "$got" = "$leak" ]; then
+				echo "filter: OK ($fixture has unknown distance)"
+			else
+				echo "filter: FAILED, $fixture: want [$leak], got [$got]"; ok=0
+			fi
+		done
+		mv d3dx.ini.dhash d3dx.ini
 		for name in filter_restore filter_identity; do
 			cp ../case/tests/$name.ini Mods/test.ini
 			got=$(picture --pool)

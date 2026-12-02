@@ -5,6 +5,7 @@
 
 #include "VkCommon.h"
 #include "VkDrawPath.h"
+#include "VkTextureDHash.h"
 #include "VkDump.h"
 #include "VkGpuTiming.h"
 
@@ -50,6 +51,21 @@
 	X(CmdCopyBufferToImage) \
 	X(CmdCopyImage) \
 	X(CmdCopyImage2) \
+	X(AllocateCommandBuffers) \
+	X(FreeCommandBuffers) \
+	X(ResetCommandBuffer) \
+	X(ResetCommandPool) \
+	X(DestroyCommandPool) \
+	X(CmdBlitImage) \
+	X(CmdBlitImage2) \
+	X(CmdResolveImage) \
+	X(CmdResolveImage2) \
+	X(CmdClearColorImage) \
+	X(CmdPipelineBarrier) \
+	X(CmdPipelineBarrier2) \
+	X(CmdCopyBufferToImage2) \
+	X(CmdWaitEvents) \
+	X(CmdWaitEvents2) \
 	X(CmdUpdateBuffer) \
 	X(CmdFillBuffer) \
 	X(CmdBindPipeline) \
@@ -72,6 +88,8 @@
 	X(CmdBindShadersEXT) \
 	X(QueueSubmit) \
 	X(QueueSubmit2) \
+	X(QueueWaitIdle) \
+	X(DeviceWaitIdle) \
 	X(CmdDraw) \
 	X(CmdDrawIndexed) \
 	X(CmdDrawIndirect) \
@@ -112,6 +130,7 @@ volatile UINT vk_frame;
 static PFN_vkCreateInstance fnOrigCreateInstance;
 static PFN_vkCreateDevice fnOrigCreateDevice;
 static PFN_vkGetDeviceProcAddr fnOrigGetDeviceProcAddr;
+static PFN_vkGetInstanceProcAddr fnOrigGetInstanceProcAddr;
 // The instance has a messenger of ours for VkModsAddressBinding
 static bool binding_messenger;
 
@@ -157,6 +176,7 @@ static void VKAPI_CALL Hooked_vkDestroyDevice(VkDevice device, const VkAllocatio
 			}
 		}
 		ReleaseSRWLockExclusive(&dispatch_lock);
+		VkDHashForgetDevice(device);
 		VkModsForgetDevice(device);
 		VkGpuTimingForgetDevice(device);
 		AcquireSRWLockExclusive(&retained_lock);
@@ -168,12 +188,29 @@ static void VKAPI_CALL Hooked_vkDestroyDevice(VkDevice device, const VkAllocatio
 	next(device, allocator);
 }
 
+static VkResult VKAPI_CALL Hooked_vkQueueWaitIdle(VkQueue queue)
+{
+	VkResult result = next_QueueWaitIdle(queue)(queue);
+	if (vk_mods_active && result == VK_SUCCESS && G->track_texture_subresources)
+		VkDHashIdle(VK_NULL_HANDLE, queue);
+	return result;
+}
+
+static VkResult VKAPI_CALL Hooked_vkDeviceWaitIdle(VkDevice device)
+{
+	VkResult result = next_DeviceWaitIdle(device)(device);
+	if (vk_mods_active && result == VK_SUCCESS && G->track_texture_subresources)
+		VkDHashIdle(device, VK_NULL_HANDLE);
+	return result;
+}
+
 static void VKAPI_CALL Hooked_vkGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue *queue)
 {
 	next_GetDeviceQueue(device)(device, family, index, queue);
 	if (vk_mods_active && queue && *queue) {
 		VkModsQueue(device, *queue, family);
 		VkGpuTimingQueue(device, *queue, family);
+		VkDHashQueue(device, *queue, family);
 	}
 }
 
@@ -183,6 +220,8 @@ static void VKAPI_CALL Hooked_vkGetDeviceQueue2(VkDevice device, const VkDeviceQ
 	if (vk_mods_active && info && queue && *queue) {
 		VkModsQueue(device, *queue, info->queueFamilyIndex);
 		VkGpuTimingQueue(device, *queue, info->queueFamilyIndex);
+		if (!info->flags)
+			VkDHashQueue(device, *queue, info->queueFamilyIndex);
 	}
 }
 
@@ -498,8 +537,10 @@ static VkResult VKAPI_CALL Hooked_vkBeginCommandBuffer(VkCommandBuffer cmd, cons
 		Profiling::Spike::Scope::Paused driver(spike);
 		result = next_BeginCommandBuffer(cmd)(cmd, info);
 	}
-	if (vk_mods_active && result == VK_SUCCESS)
+	if (vk_mods_active && result == VK_SUCCESS) {
+		VkDHashBegin(cmd);
 		VkModsCommandsBegun(cmd);
+	}
 	return result;
 }
 
@@ -508,8 +549,10 @@ static void VKAPI_CALL Hooked_vkCmdExecuteCommands(VkCommandBuffer cmd, uint32_t
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
 
-		if (vk_mods_active)
+		if (vk_mods_active) {
+			VkDHashExecute(cmd, count, cmds);
 			VkModsExecuteCommands(cmd, count, cmds);
+		}
 	}
 	next_CmdExecuteCommands(cmd)(cmd, count, cmds);
 }
@@ -521,6 +564,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateImage(VkDevice device, const VkImageCr
 
 	if (result == VK_SUCCESS && image && *image && vk_mods_active) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
+		VkDHashImage(device, *image, *info);
 		VkModsImageCreated(*image, info);
 	}
 	return result;
@@ -543,8 +587,10 @@ static void VKAPI_CALL Hooked_vkDestroyImageView(VkDevice device, VkImageView vi
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
 
-		if (view && vk_mods_active)
+		if (view && vk_mods_active) {
+			VkDHashForgetView(view);
 			VkModsForgetImageView(view);
+		}
 	}
 	next_DestroyImageView(device)(device, view, allocator);
 }
@@ -554,10 +600,163 @@ static void VKAPI_CALL Hooked_vkDestroyImage(VkDevice device, VkImage image, con
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
 
-		if (image && vk_mods_active)
+		if (image && vk_mods_active) {
+			VkDHashForgetImage(image);
 			VkModsForgetImage(image);
+		}
 	}
 	next_DestroyImage(device)(device, image, allocator);
+}
+
+static VkResult VKAPI_CALL Hooked_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *cmds)
+{
+	VkResult result = next_AllocateCommandBuffers(device)(device, info, cmds);
+	if (vk_mods_active && result == VK_SUCCESS)
+		VkDHashAllocated(info->commandPool, info->commandBufferCount, cmds);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds)
+{
+	if (vk_mods_active && count)
+		VkDHashFree(pool, count, cmds);
+	next_FreeCommandBuffers(device)(device, pool, count, cmds);
+}
+
+static VkResult VKAPI_CALL Hooked_vkResetCommandBuffer(VkCommandBuffer cmd, VkCommandBufferResetFlags flags)
+{
+	VkResult result = next_ResetCommandBuffer(cmd)(cmd, flags);
+	if (vk_mods_active && result == VK_SUCCESS)
+		VkDHashBegin(cmd);
+	return result;
+}
+
+static VkResult VKAPI_CALL Hooked_vkResetCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
+{
+	VkResult result = next_ResetCommandPool(device)(device, pool, flags);
+	if (vk_mods_active && result == VK_SUCCESS)
+		VkDHashResetPool(pool, false);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks *allocator)
+{
+	if (vk_mods_active)
+		VkDHashResetPool(pool, true);
+	next_DestroyCommandPool(device)(device, pool, allocator);
+}
+
+static void VKAPI_CALL Hooked_vkCmdClearColorImage(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
+	const VkClearColorValue *color, uint32_t count, const VkImageSubresourceRange *ranges)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto &range = ranges[i];
+			for (uint32_t mip = range.baseMipLevel; mip < 16 && mip - range.baseMipLevel < range.levelCount; ++mip)
+				VkDHashChange(cmd, image, mip);
+		}
+	next_CmdClearColorImage(cmd)(cmd, image, layout, color, count, ranges);
+}
+
+static DHashRect transfer_rect(VkOffset3D offset, VkExtent3D extent)
+{
+	return {uint32_t(offset.x), uint32_t(offset.y), uint32_t(offset.x) + extent.width, uint32_t(offset.y) + extent.height};
+}
+
+static DHashRect blit_rect(const VkOffset3D (&offsets)[2])
+{
+	return {uint32_t((std::min)(offsets[0].x, offsets[1].x)), uint32_t((std::min)(offsets[0].y, offsets[1].y)),
+		uint32_t((std::max)(offsets[0].x, offsets[1].x)), uint32_t((std::max)(offsets[0].y, offsets[1].y))};
+}
+
+static void VKAPI_CALL Hooked_vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+	VkImageLayout dst_layout, uint32_t count, const VkImageBlit *regions, VkFilter filter)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < count; ++i)
+			VkDHashChange(cmd, dst, regions[i].dstSubresource.mipLevel,
+				blit_rect(regions[i].dstOffsets), src, regions[i].srcSubresource.mipLevel);
+	next_CmdBlitImage(cmd)(cmd, src, src_layout, dst, dst_layout, count, regions, filter);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBlitImage2(VkCommandBuffer cmd, const VkBlitImageInfo2 *info)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < info->regionCount; ++i)
+			VkDHashChange(cmd, info->dstImage, info->pRegions[i].dstSubresource.mipLevel,
+				blit_rect(info->pRegions[i].dstOffsets), info->srcImage, info->pRegions[i].srcSubresource.mipLevel);
+	next_CmdBlitImage2(cmd)(cmd, info);
+}
+
+static void VKAPI_CALL Hooked_vkCmdResolveImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+	VkImageLayout dst_layout, uint32_t count, const VkImageResolve *regions)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < count; ++i)
+			VkDHashChange(cmd, dst, regions[i].dstSubresource.mipLevel,
+				transfer_rect(regions[i].dstOffset, regions[i].extent));
+	next_CmdResolveImage(cmd)(cmd, src, src_layout, dst, dst_layout, count, regions);
+}
+
+static void VKAPI_CALL Hooked_vkCmdResolveImage2(VkCommandBuffer cmd, const VkResolveImageInfo2 *info)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < info->regionCount; ++i)
+			VkDHashChange(cmd, info->dstImage, info->pRegions[i].dstSubresource.mipLevel,
+				transfer_rect(info->pRegions[i].dstOffset, info->pRegions[i].extent));
+	next_CmdResolveImage2(cmd)(cmd, info);
+}
+
+static void dhash_barriers(VkCommandBuffer cmd, const VkDependencyInfo &info)
+{
+	for (uint32_t i = 0; i < info.imageMemoryBarrierCount; ++i) {
+		const auto &b = info.pImageMemoryBarriers[i];
+		VkDHashBarrier(cmd, b.image, b.subresourceRange, b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && b.oldLayout != b.newLayout);
+	}
+}
+
+static void VKAPI_CALL Hooked_vkCmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+	VkDependencyFlags flags, uint32_t n, const VkMemoryBarrier *memory, uint32_t b, const VkBufferMemoryBarrier *buffers,
+	uint32_t count, const VkImageMemoryBarrier *images)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < count; ++i)
+			VkDHashBarrier(cmd, images[i].image, images[i].subresourceRange, images[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+	next_CmdPipelineBarrier(cmd)(cmd, src, dst, flags, n, memory, b, buffers, count, images);
+}
+
+static void VKAPI_CALL Hooked_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *info)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		dhash_barriers(cmd, *info);
+	next_CmdPipelineBarrier2(cmd)(cmd, info);
+}
+
+static void VKAPI_CALL Hooked_vkCmdWaitEvents(VkCommandBuffer cmd, uint32_t events, const VkEvent *list,
+	VkPipelineStageFlags src, VkPipelineStageFlags dst, uint32_t n, const VkMemoryBarrier *memory,
+	uint32_t b, const VkBufferMemoryBarrier *buffers, uint32_t count, const VkImageMemoryBarrier *images)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < count; ++i)
+			VkDHashBarrier(cmd, images[i].image, images[i].subresourceRange, images[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+	next_CmdWaitEvents(cmd)(cmd, events, list, src, dst, n, memory, b, buffers, count, images);
+}
+
+static void VKAPI_CALL Hooked_vkCmdWaitEvents2(VkCommandBuffer cmd, uint32_t count, const VkEvent *events, const VkDependencyInfo *infos)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < count; ++i)
+			dhash_barriers(cmd, infos[i]);
+	next_CmdWaitEvents2(cmd)(cmd, count, events, infos);
+}
+
+static void VKAPI_CALL Hooked_vkCmdCopyBufferToImage2(VkCommandBuffer cmd, const VkCopyBufferToImageInfo2 *info)
+{
+	if (vk_mods_active && G->track_texture_subresources)
+		for (uint32_t i = 0; i < info->regionCount; ++i)
+			VkDHashChange(cmd, info->dstImage, info->pRegions[i].imageSubresource.mipLevel,
+				transfer_rect(info->pRegions[i].imageOffset, info->pRegions[i].imageExtent));
+	next_CmdCopyBufferToImage2(cmd)(cmd, info);
 }
 
 static void VKAPI_CALL Hooked_vkCmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer src, VkImage dst, VkImageLayout layout,
@@ -566,8 +765,13 @@ static void VKAPI_CALL Hooked_vkCmdCopyBufferToImage(VkCommandBuffer cmd, VkBuff
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
 
-		if (vk_mods_active)
+		if (vk_mods_active) {
+			if (G->track_texture_subresources)
+				for (uint32_t i = 0; i < count; ++i)
+					VkDHashChange(cmd, dst, regions[i].imageSubresource.mipLevel,
+						transfer_rect(regions[i].imageOffset, regions[i].imageExtent));
 			VkModsCopyBufferToImage(src, dst, count, regions);
+		}
 	}
 	next_CmdCopyBufferToImage(cmd)(cmd, src, dst, layout, count, regions);
 }
@@ -578,8 +782,14 @@ static void VKAPI_CALL Hooked_vkCmdCopyImage(VkCommandBuffer cmd, VkImage src, V
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
 
-		if (vk_mods_active)
+		if (vk_mods_active) {
+			if (G->track_texture_subresources)
+				for (uint32_t i = 0; i < count; ++i)
+					VkDHashChange(cmd, dst, regions[i].dstSubresource.mipLevel,
+						transfer_rect(regions[i].dstOffset, regions[i].extent), src, regions[i].srcSubresource.mipLevel,
+						transfer_rect(regions[i].srcOffset, regions[i].extent));
 			VkModsCopyImage(src, dst, count, regions);
+		}
 	}
 	next_CmdCopyImage(cmd)(cmd, src, src_layout, dst, dst_layout, count, regions);
 }
@@ -595,6 +805,11 @@ static void VKAPI_CALL Hooked_vkCmdCopyImage2(VkCommandBuffer cmd, const VkCopyI
 			const VkImageCopy2 &region = info->pRegions[i];
 			regions[i] = { region.srcSubresource, region.srcOffset, region.dstSubresource, region.dstOffset, region.extent };
 		}
+		if (G->track_texture_subresources)
+			for (const auto &region : regions)
+				VkDHashChange(cmd, info->dstImage, region.dstSubresource.mipLevel,
+					transfer_rect(region.dstOffset, region.extent), info->srcImage, region.srcSubresource.mipLevel,
+					transfer_rect(region.srcOffset, region.extent));
 		VkModsCopyImage(info->srcImage, info->dstImage, info->regionCount, regions.data());
 	}
 	next_CmdCopyImage2(cmd)(cmd, info);
@@ -1002,8 +1217,10 @@ static inline VkResult check_lost(VkQueue queue, VkResult result)
 // What the submission had of draws the engine was shown, once the queue took it
 static VkResult submitted(VkQueue queue, VkResult result, const std::vector<VkCommandBuffer> &shown_cmds)
 {
-	if (vk_mods_active)
+	if (vk_mods_active) {
+		VkDHashSubmitted(queue, result);
 		VkModsIndexWritesSubmitted(result == VK_SUCCESS);
+	}
 	if (result == VK_SUCCESS && !shown_cmds.empty())
 		VkModsSubmitted(queue, shown_cmds.data(), shown_cmds.size());
 	return check_lost(queue, result);
@@ -1062,6 +1279,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 		waiting.pWaitDstStageMask = stages.data();
 		driver_submits = &waiting;
 	}
+	if (vk_mods_active && G->track_texture_subresources)
+		driver_submits = VkDHashSubmit(queue, count, driver_submits);
 	driver_submits = VkGpuTimingSubmit(queue, count, driver_submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
@@ -1110,6 +1329,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	}
 	if (vk_mods_active)
 		VkModsBeforeSubmit(queue, NULL, !!event.shown, needed);
+	if (vk_mods_active && G->track_texture_subresources)
+		submits = VkDHashSubmit2(queue, count, submits);
 	submits = VkGpuTimingSubmit2(queue, count, submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
@@ -1423,8 +1644,20 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 			next.UnmapMemory2KHR = exports.UnmapMemory2KHR;
 	}
 	// And a device from before Vulkan 1.3 by the name of their extension only
+	if (!next.QueueSubmit2)
+		next.QueueSubmit2 = (PFN_vkQueueSubmit2)get(device, "vkQueueSubmit2KHR");
 	if (!next.CmdCopyBuffer2)
 		next.CmdCopyBuffer2 = (PFN_vkCmdCopyBuffer2)get(device, "vkCmdCopyBuffer2KHR");
+	if (!next.CmdPipelineBarrier2)
+		next.CmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)get(device, "vkCmdPipelineBarrier2KHR");
+	if (!next.CmdWaitEvents2)
+		next.CmdWaitEvents2 = (PFN_vkCmdWaitEvents2)get(device, "vkCmdWaitEvents2KHR");
+	if (!next.CmdCopyBufferToImage2)
+		next.CmdCopyBufferToImage2 = (PFN_vkCmdCopyBufferToImage2)get(device, "vkCmdCopyBufferToImage2KHR");
+	if (!next.CmdBlitImage2)
+		next.CmdBlitImage2 = (PFN_vkCmdBlitImage2)get(device, "vkCmdBlitImage2KHR");
+	if (!next.CmdResolveImage2)
+		next.CmdResolveImage2 = (PFN_vkCmdResolveImage2)get(device, "vkCmdResolveImage2KHR");
 	if (!next.CmdCopyImage2)
 		next.CmdCopyImage2 = (PFN_vkCmdCopyImage2)get(device, "vkCmdCopyImage2KHR");
 	if (!next.CmdBindVertexBuffers2)
@@ -1509,12 +1742,12 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CreateImageView = (PFN_vkCreateImageView)get(device, "vkCreateImageView");
 		api.DestroyImageView = (PFN_vkDestroyImageView)get(device, "vkDestroyImageView");
 		api.CreateCommandPool = (PFN_vkCreateCommandPool)get(device, "vkCreateCommandPool");
-		api.DestroyCommandPool = (PFN_vkDestroyCommandPool)get(device, "vkDestroyCommandPool");
-		api.AllocateCommandBuffers = (PFN_vkAllocateCommandBuffers)get(device, "vkAllocateCommandBuffers");
-		api.FreeCommandBuffers = (PFN_vkFreeCommandBuffers)get(device, "vkFreeCommandBuffers");
+		api.DestroyCommandPool = next.DestroyCommandPool;
+		api.AllocateCommandBuffers = next.AllocateCommandBuffers;
+		api.FreeCommandBuffers = next.FreeCommandBuffers;
 		api.BeginCommandBuffer = next.BeginCommandBuffer;
 		api.EndCommandBuffer = (PFN_vkEndCommandBuffer)get(device, "vkEndCommandBuffer");
-		api.CmdPipelineBarrier = (PFN_vkCmdPipelineBarrier)get(device, "vkCmdPipelineBarrier");
+		api.CmdPipelineBarrier = next.CmdPipelineBarrier;
 		api.CmdCopyBufferToImage = (PFN_vkCmdCopyBufferToImage)get(device, "vkCmdCopyBufferToImage");
 		api.CmdFillBuffer = (PFN_vkCmdFillBuffer)get(device, "vkCmdFillBuffer");
 		api.QueueSubmit = next.QueueSubmit;
@@ -1545,6 +1778,10 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		timing.GetPhysicalDeviceProperties = api.GetPhysicalDeviceProperties;
 		timing.GetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
 			NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceQueueFamilyProperties");
+		VkDHashDevice(device, physical_device, api, timing.GetPhysicalDeviceQueueFamilyProperties,
+			(PFN_vkGetPhysicalDeviceFormatProperties)NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceFormatProperties"),
+			next.CreateComputePipelines,
+			next.CmdDispatch, (PFN_vkCmdPushConstants)get(device, "vkCmdPushConstants"));
 		timing.CreateQueryPool = (PFN_vkCreateQueryPool)get(device, "vkCreateQueryPool");
 		timing.DestroyQueryPool = (PFN_vkDestroyQueryPool)get(device, "vkDestroyQueryPool");
 		timing.GetQueryPoolResults = (PFN_vkGetQueryPoolResults)get(device, "vkGetQueryPoolResults");
@@ -1947,6 +2184,45 @@ static void VKAPI_CALL Hooked_vkSetLatencyMarkerNV(VkDevice device, VkSwapchainK
 		VkModsLatencyMarker(device, info->presentID);
 }
 
+// Instance lookups may precede device creation. Preserve the loader's original
+// route for devices for which no interception table was installed.
+template<auto Hook, auto Member, size_t Slot = 0, class Ret, class Handle, class... Args>
+static PFN_vkVoidFunction instance_alias(PFN_vkVoidFunction real, Ret (VKAPI_PTR *)(Handle, Args...))
+{
+	static void *volatile original;
+	void *prev = InterlockedCompareExchangePointer(&original, (void*)real, nullptr);
+	if (prev && prev != (void*)real) {
+		if constexpr (Slot + 1 < ARRAYSIZE(dispatch_tables))
+			return instance_alias<Hook, Member, Slot + 1>(real, Hook);
+		return real;
+	}
+	static constexpr auto route = +[](Handle handle, Args... args) -> Ret {
+		const auto *table = find_dispatch(handle);
+		if (table && table->next.*Member)
+			return Hook(handle, args...);
+		return reinterpret_cast<decltype(Hook)>(original)(handle, args...);
+	};
+	return reinterpret_cast<PFN_vkVoidFunction>(route);
+}
+
+static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetInstanceProcAddr(VkInstance instance, const char *name)
+{
+	auto real = fnOrigGetInstanceProcAddr(instance, name);
+	if (!real || !instance || !name) return real;
+#define KHR_ALIAS(func) \
+	if (!strcmp(name, "vk" #func "KHR")) \
+		return instance_alias<Hooked_vk##func, &VkFuncs::func>(real, Hooked_vk##func);
+	KHR_ALIAS(CmdCopyBufferToImage2)
+	KHR_ALIAS(CmdCopyImage2)
+	KHR_ALIAS(CmdBlitImage2)
+	KHR_ALIAS(CmdResolveImage2)
+	KHR_ALIAS(CmdPipelineBarrier2)
+	KHR_ALIAS(CmdWaitEvents2)
+	KHR_ALIAS(QueueSubmit2)
+#undef KHR_ALIAS
+	return real;
+}
+
 static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device, const char *name)
 {
 	PFN_vkVoidFunction real = fnOrigGetDeviceProcAddr(device, name);
@@ -1970,6 +2246,10 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 		return (PFN_vkVoidFunction)Hooked_vkBindBufferMemory2;
 	if (!strcmp(name, "vkCmdCopyBuffer2KHR") && dispatch->next.CmdCopyBuffer2)
 		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBuffer2;
+	if (!strcmp(name, "vkCmdBlitImage2KHR") && dispatch->next.CmdBlitImage2 && real)
+		return (PFN_vkVoidFunction)Hooked_vkCmdBlitImage2;
+	if (!strcmp(name, "vkCmdResolveImage2KHR") && dispatch->next.CmdResolveImage2 && real)
+		return (PFN_vkVoidFunction)Hooked_vkCmdResolveImage2;
 	if (!strcmp(name, "vkCmdCopyImage2KHR") && dispatch->next.CmdCopyImage2)
 		return (PFN_vkVoidFunction)Hooked_vkCmdCopyImage2;
 	if (!strcmp(name, "vkCmdBindVertexBuffers2EXT") && dispatch->next.CmdBindVertexBuffers2)
@@ -1992,6 +2272,12 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 		return (PFN_vkVoidFunction)Hooked_vkMapMemory2KHR;
 	if (!strcmp(name, "vkUnmapMemory2") && dispatch->next.UnmapMemory2KHR && real)
 		return (PFN_vkVoidFunction)Hooked_vkUnmapMemory2KHR;
+	if (!strcmp(name, "vkCmdPipelineBarrier2KHR") && dispatch->next.CmdPipelineBarrier2 && real)
+		return (PFN_vkVoidFunction)Hooked_vkCmdPipelineBarrier2;
+	if (!strcmp(name, "vkCmdWaitEvents2KHR") && dispatch->next.CmdWaitEvents2 && real)
+		return (PFN_vkVoidFunction)Hooked_vkCmdWaitEvents2;
+	if (!strcmp(name, "vkCmdCopyBufferToImage2KHR") && dispatch->next.CmdCopyBufferToImage2 && real)
+		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBufferToImage2;
 	if (!strcmp(name, "vkCmdBindIndexBuffer2") && dispatch->next.CmdBindIndexBuffer2KHR)
 		return (PFN_vkVoidFunction)Hooked_vkCmdBindIndexBuffer2KHR;
 	if (!strcmp(name, "vkCmdBindDescriptorSets2") && dispatch->next.CmdBindDescriptorSets2KHR)
@@ -2011,6 +2297,7 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 static ExportHook loader_export_hooks[] = {
 	{ "vkCreateInstance", (void**)&fnOrigCreateInstance, (void*)Hooked_vkCreateInstance },
 	{ "vkCreateDevice", (void**)&fnOrigCreateDevice, (void*)Hooked_vkCreateDevice },
+	{ "vkGetInstanceProcAddr", (void**)&fnOrigGetInstanceProcAddr, (void*)Hooked_vkGetInstanceProcAddr },
 	{ "vkGetDeviceProcAddr", (void**)&fnOrigGetDeviceProcAddr, (void*)Hooked_vkGetDeviceProcAddr },
 };
 

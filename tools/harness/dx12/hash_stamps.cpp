@@ -1,4 +1,5 @@
 #include "DirectX11/dx12/TextureHash.h"
+#include "DirectX11/TextureDHash.h"
 #include "crc32c.h"
 
 #include <atomic>
