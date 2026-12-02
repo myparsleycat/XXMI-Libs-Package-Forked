@@ -123,6 +123,9 @@ their existing duration defaults.
   at offset 0 in the same frame. Each page supplies a different colour channel
   that changes with `--bonetick`. This case captures frame 100 in both runs
   so that the expected channel values are fixed.
+  `test_srv_retained.ini` keeps the game buffer after a 4 KiB read. It checks
+  the other page on the next frame and, for a second capture, after 20 frames
+  without publishing the buffer. Each check supplies one output channel.
 - `check.sh fg`: runs every `fg_*.ini` with frame generation
   (`--generated 1`). The mod's triangle has to be on screen at the end.
 - `check.sh lowmip`: draws `case/tests/lowmip_texhash.ini` with `--lowmip`,

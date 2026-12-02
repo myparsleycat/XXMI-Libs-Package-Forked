@@ -78,7 +78,7 @@ run_tests() {
 		[ -f "$ini" ] || { echo "tests: FAILED, no test inis in case/tests"; ok=0; break; }
 		name=$(basename "$ini" .ini)
 		args=(--pool)
-		if [ "$name" = test_srv_ranges ]; then
+		if [[ "$name" = test_srv_ranges || "$name" = test_srv_retained ]]; then
 			args+=(--bonetick --frames 100 --min-seconds 0)
 		fi
 		cp "$ini" Mods/test.ini

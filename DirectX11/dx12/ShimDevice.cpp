@@ -506,7 +506,8 @@ void ShimUploadShadow(ShimResource *resource, const ShimView *srv)
 	if (VkScopeUploadShadow(resource, srv))
 		return;
 	ShimReadShadow(resource);
-	ShimWriteBuffer(resource, 0, resource->shadow.data(), min((UINT64)resource->shadow.size(), resource->desc.Width));
+	resource->upload_pending = !ShimWriteBuffer(resource, 0, resource->shadow.data(),
+			min((UINT64)resource->shadow.size(), resource->desc.Width));
 }
 
 bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *desc)

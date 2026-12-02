@@ -1392,6 +1392,7 @@ const UINT SHADOW_PAGE = 4096;
 
 struct ConstantsSource {
 	ConstantsKey key;
+	bool retained = false;
 	std::vector<bool> pages;
 	UINT pages_left;
 	// Of one with a resource, the pages the resource does not have as the
@@ -1428,8 +1429,10 @@ static void forget_constants(std::map<ConstantsKey, PublishedConstants>::iterato
 	finish_refresh_of(&object->r);
 	// A mod may keep it
 	object->r.shadow_pending = false;
-	object->r.upload_pending = false;
-	constants_sources.erase(&object->r);
+	auto source = constants_sources.find(&object->r);
+	// An incomplete upload can be retried from the retained, fully populated shadow.
+	object->r.upload_pending = object->r.upload_pending && source->second.retained;
+	constants_sources.erase(source);
 	if (keep && held_here_alone(object, srv)) {
 		constants_pool[std::make_pair(std::get<2>(key), std::get<3>(key))].push_back({ object, srv, mods_frame });
 	} else {
@@ -1870,8 +1873,10 @@ static void finish_refresh()
 		size = min(page * SHADOW_PAGE, refreshing.bytes) - start;
 		// The rest is left for the next time it is asked for
 		upload = Dx12ShimUpload(size, 16, &upload_buffer, &upload_offset, NULL);
-		if (!upload)
+		if (!upload) {
+			resource->upload_pending = source->retained;
 			break;
+		}
 		memcpy(upload, resource->shadow.data() + start, size);
 		if (!copied && barrier.Transition.StateBefore != barrier.Transition.StateAfter)
 			list->ResourceBarrier(1, &barrier);
@@ -1886,6 +1891,8 @@ static void finish_refresh()
 		list->ResourceBarrier(1, &barrier);
 	}
 	Dx12ShimDeferRelease(refreshing.target);
+	if (!list && source->retained)
+		resource->upload_pending = true;
 	refreshing.target->Release();
 	refreshing.target = NULL;
 }
@@ -1921,7 +1928,7 @@ bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
 	bytes = (UINT)min((UINT64)std::get<2>(source->key), min((UINT64)resource->shadow.size(), resource->desc.Width));
 	pages = (bytes + SHADOW_PAGE - 1) / SHADOW_PAGE;
 	UINT first_page = 0, end_page = pages;
-	if (srv && srv->desc12.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+	if (!source->retained && srv && srv->desc12.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
 		const auto &desc = srv->desc12.srv;
 		UINT stride = desc.Buffer.StructureByteStride ? desc.Buffer.StructureByteStride : dxgi_format_size(desc.Format);
 		if (stride) {
@@ -2025,6 +2032,17 @@ bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
 	return true;
 }
 
+void VkScopeRetainBuffer(ID3D11Resource *resource)
+{
+	ShimResource *buffer = ShimResourceOf(resource);
+	auto found = constants_sources.find(buffer);
+	if (found == constants_sources.end() || !std::get<3>(found->second.key))
+		return;
+
+	found->second.retained = true;
+	ShimUploadShadow(buffer);
+}
+
 static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offset, UINT bytes, UINT stride)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_BUFFER_PUBLISH);
@@ -2120,6 +2138,11 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 		object->r.shadow_pending = true;
 		object->r.upload_pending = !object->r.cpu_only;
 		object->r.version++;
+		if (source->retained) {
+			source->retained = !held_here_alone(object, found->second.srv);
+			if (source->retained)
+				ShimUploadShadow(&object->r);
+		}
 	}
 	// A storage buffer is large, and nothing has asked for values of one
 	if (stride)

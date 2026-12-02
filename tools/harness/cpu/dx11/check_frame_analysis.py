@@ -139,6 +139,7 @@ def main():
         print(case, {name: len(lines) for name, lines in runs[0].items()}, flush=True)
     if args.bench_pairs:
         bench(root, dlls, args.bench_pairs)
+    shutil.rmtree(root)
 
 
 if __name__ == "__main__":

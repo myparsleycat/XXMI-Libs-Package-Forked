@@ -12918,6 +12918,8 @@ void ResourceCopyTarget::SetResource(
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
 	{
 		CustomResource* custom_resource = GetCustomResource(state, true);
+		if (res && is_shim_device(state->mOrigDevice1))
+			VkScopeRetainBuffer(res);
 		auto video_lock = custom_resource->LockVideo();
 
 		if (custom_resource_undo_log) {
