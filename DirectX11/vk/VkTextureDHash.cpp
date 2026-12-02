@@ -163,7 +163,14 @@ struct Submission {
 	void project(const Commands &batch, VkQueue queue);
 	std::vector<std::unique_ptr<Batch>> batches;
 };
-thread_local Submission submitting;
+// Not a namespace-scope thread_local: those are constructed on the loading
+// thread before DllMain, and when DllMain rejects a process we were injected
+// into, their destructors run after the CRT heap is gone and crash the process.
+Submission &submitting()
+{
+	static thread_local Submission submission;
+	return submission;
+}
 std::mutex dhash_mutex;
 VkDevice device;
 VkPhysicalDevice physical_device;
@@ -406,8 +413,9 @@ bool readable_binding(const Use &use, const VkDHashView &view, VkImageLayout &la
 
 VkCommandBuffer prepare(VkQueue queue, const Commands &last)
 {
+	Submission &pending = submitting();
 	auto family = queues.find(queue);
-	if (family == queues.end() || last.uses.empty() || std::count_if(inflight.begin(), inflight.end(), [](const auto &b) { return !b->jobs.empty(); }) + submitting.batches.size() >= 8)
+	if (family == queues.end() || last.uses.empty() || std::count_if(inflight.begin(), inflight.end(), [](const auto &b) { return !b->jobs.empty(); }) + pending.batches.size() >= 8)
 		return VK_NULL_HANDLE;
 	auto batch = std::make_unique<Batch>();
 	for (const auto &[key, use] : last.uses) {
@@ -415,8 +423,8 @@ VkCommandBuffer prepare(VkQueue queue, const Commands &last)
 		if (!v || !v->handle || v->requested)
 			continue;
 		const auto &im = *v->image;
-		auto projected = submitting.projected.find(v->image.get());
-		const auto &mips = projected == submitting.projected.end() ? im.mips : projected->second;
+		auto projected = pending.projected.find(v->image.get());
+		const auto &mips = projected == pending.projected.end() ? im.mips : projected->second;
 		auto completed = mips.invalidated[v->completed_mip] > v->completed ? 0 : v->completed;
 		if (completed && !use.rehash)
 			continue;
@@ -440,7 +448,7 @@ VkCommandBuffer prepare(VkQueue queue, const Commands &last)
 	for (const auto &job : batch->jobs)
 		job.view->requested = job.generation;
 	auto cmd = batch->cmd;
-	submitting.batches.push_back(std::move(batch));
+	pending.batches.push_back(std::move(batch));
 	return cmd;
 }
 void merge(VkCommandBuffer cmd, Commands &batch)
@@ -727,7 +735,7 @@ const VkSubmitInfo *VkDHashSubmit(VkQueue queue, uint32_t count, const VkSubmitI
 		Commands batch;
 		for (uint32_t j = 0; j < item.commandBufferCount; ++j)
 			merge(item.pCommandBuffers[j], batch);
-		submitting.project(batch, queue);
+		submitting().project(batch, queue);
 		if (batch.uses.empty())
 			continue;
 		auto *next = static_cast<const VkBaseInStructure*>(item.pNext);
@@ -769,7 +777,7 @@ const VkSubmitInfo2 *VkDHashSubmit2(VkQueue queue, uint32_t count, const VkSubmi
 			merge(item.pCommandBufferInfos[j].commandBuffer, batch);
 			supported &= item.pCommandBufferInfos[j].deviceMask <= 1;
 		}
-		submitting.project(batch, queue);
+		submitting().project(batch, queue);
 		auto cmd = supported ? prepare(queue, batch) : VK_NULL_HANDLE;
 		if (!cmd)
 			continue;
@@ -788,30 +796,31 @@ const VkSubmitInfo2 *VkDHashSubmit2(VkQueue queue, uint32_t count, const VkSubmi
 
 void VkDHashSubmitted(VkQueue queue, VkResult result)
 {
-	if (submitting.writes.empty() && submitting.batches.empty())
+	Submission &pending = submitting();
+	if (pending.writes.empty() && pending.batches.empty())
 		return;
 	std::lock_guard guard(dhash_mutex);
 	if (result == VK_SUCCESS) {
-		for (const auto &change : submitting.writes)
+		for (const auto &change : pending.writes)
 			apply(change, nullptr, change.version, queue);
 	}
-	if (!submitting.writes.empty()) {
-		auto last_write = submitting.writes.back().version;
+	if (!pending.writes.empty()) {
+		auto last_write = pending.writes.back().version;
 		if (result == VK_SUCCESS) {
-			if (submitting.batches.empty()) {
+			if (pending.batches.empty()) {
 				auto marker = std::make_unique<Batch>();
 				VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 				if (api.CreateFence(device, &ci, nullptr, &marker->fence) != VK_SUCCESS)
 					marker->fence = VK_NULL_HANDLE;
-				submitting.batches.push_back(std::move(marker));
+				pending.batches.push_back(std::move(marker));
 			}
-			auto &marker = *submitting.batches.back();
+			auto &marker = *pending.batches.back();
 			marker.writer_queue = queue;
 			marker.last_write = last_write;
 			completed_writes.try_emplace(queue);
 		} else {
 			// An earlier successful submission on this queue can still be in flight.
-			for (auto it = submitting.writes.rbegin(); it != submitting.writes.rend(); ++it) {
+			for (auto it = pending.writes.rbegin(); it != pending.writes.rend(); ++it) {
 				const auto &write = *it;
 				if (auto image = write.image.lock())
 					for (auto &writer : image->writers)
@@ -820,9 +829,9 @@ void VkDHashSubmitted(VkQueue queue, VkResult result)
 			}
 		}
 	}
-	submitting.writes.clear();
-	submitting.projected.clear();
-	for (auto &batch : submitting.batches) {
+	pending.writes.clear();
+	pending.projected.clear();
+	for (auto &batch : pending.batches) {
 		if (result != VK_SUCCESS) {
 			release(*batch);
 			continue;
@@ -831,5 +840,5 @@ void VkDHashSubmitted(VkQueue queue, VkResult result)
 			batch->retry_fence_on = queue;
 		inflight.push_back(std::move(batch));
 	}
-	submitting.batches.clear();
+	pending.batches.clear();
 }

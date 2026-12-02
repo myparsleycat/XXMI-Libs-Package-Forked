@@ -49,6 +49,7 @@ rounds of the `cpu` commands.
 | `cpu` | The CPU work of the DLL on the configuration of an installed importer: call-for-call equality and frame time against a reference DLL |
 | `cpu/dx11/desktop` | The Nahida Desktop channel: the codec against the shared vectors and the pipe server with INI variables and the overlay on D3D11 |
 | `cache` | CPU data-cache snapshots, shared views, bounded lazy reads and allocation reuse, without a GPU |
+| `inject` | Loading `d3d11.dll` into a process that is not the `[Loader]` target, as the injector does with every GUI process |
 | `etw` | Not a check: where the threads of a running game spend their time, by CPU samples with stacks |
 
 ## Requirements
@@ -382,3 +383,12 @@ The executable also reports time, storage replacements and bytes read for
 memory and do not predict the cost of reading mapped GPU memory. To compare
 an older implementation, pass its saved `ResourceHash.cpp` to `build.bat` and
 run without `--bounded`; the snapshot checks still apply.
+
+### inject
+
+Run `pwsh inject/check_rejected_load.ps1 [-Dll <path>]` (default
+`x64/Release/d3d11.dll`). It copies the DLL next to a `d3dx.ini` whose
+`[Loader]` target matches nothing and loads it in a child process. The load
+must fail with `ERROR_DLL_INIT_FAILED` and the process must survive the
+unload. A namespace-scope `thread_local` that allocates in its constructor
+breaks this: it is destroyed after the CRT heap is torn down.
