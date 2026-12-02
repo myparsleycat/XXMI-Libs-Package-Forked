@@ -284,6 +284,9 @@ int main(int argc, char **argv)
 		ctx->PSSetShaderResources(2, 2, filter_srvs);
 		ctx->PSSetShader(filter_game, NULL, 0);
 		ctx->CSSetShaderResources(0, 1, &srv);
+		ctx->CSSetShaderResources(13, 2, filter_srvs);
+		ID3D11ShaderResourceView *empty[3] = {};
+		ctx->CSSetShaderResources(20, 3, empty);
 		ctx->CSSetUnorderedAccessViews(0, 1, &uav, NULL);
 		ctx->CSSetConstantBuffers(1, 1, &cb);
 
@@ -315,6 +318,20 @@ int main(int argc, char **argv)
 		describe(3, 15, game);
 
 		if (frame == frames - 1) {
+			ID3D11ShaderResourceView *before_guard[3] = {};
+			ctx->CSGetShaderResources(20, 3, before_guard);
+			expect("range and batch bind the marker before dispatch",
+				before_guard[0] == srv && before_guard[1] == srv && before_guard[2] == srv);
+			for (auto *view : before_guard)
+				if (view) view->Release();
+			ID3D11ShaderResourceView *guarded[5] = {};
+			ctx->CSGetShaderResources(11, 5, guarded);
+			expect("range guard clears both assigned textures", !guarded[0] && !guarded[1]);
+			expect("unless_null preserves the game's SRV", guarded[2] == filter_srvs[0]);
+			expect("a gap in the batch preserves the game's SRV", guarded[3] == filter_srvs[1]);
+			expect("batch guard clears the assigned texture", !guarded[4]);
+			for (auto *view : guarded)
+				if (view) view->Release();
 			expect("ps-s0 linear clamp samples 0.7", close_to(px[0][0], 0.7f));
 			// The game's point/wrap sampler would give texel 0 there
 			expect("ps-s1 point clamp samples 1.0 at u = 1.2", close_to(px[1][0], 1.0f));

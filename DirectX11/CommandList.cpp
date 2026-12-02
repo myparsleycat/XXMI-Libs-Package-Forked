@@ -1556,6 +1556,8 @@ static std::string slot_log_name(const ResourceCopyTarget &target, unsigned slot
 static CustomResource* pool_element(CustomResourcePool *pool, int pool_first, unsigned index, bool is_assignment);
 static bool is_batchable_check(const CheckTextureOverrideCommand *command);
 static void GetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView **views);
+static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UINT first, UINT count,
+	ID3D11ShaderResourceView *const *views, const bool *assigned = nullptr);
 
 // Whether the target names a fixed slot of the pipeline, so that it resolves
 // to the same resource for as long as the bindings are left alone. Custom
@@ -12806,30 +12808,7 @@ void ResourceCopyTarget::SetResource(
 
 	case ResourceCopyTargetType::SHADER_RESOURCE:
 		resource_view = (ID3D11ShaderResourceView*)view;
-		state->mHackerContext->NoteCommandListSrv(shader_type, slot, resource_view != NULL);
-		switch(shader_type) {
-		case L'v':
-			mOrigContext1->VSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'h':
-			mOrigContext1->HSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'd':
-			mOrigContext1->DSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'g':
-			mOrigContext1->GSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'p':
-			mOrigContext1->PSSetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'c':
-			mOrigContext1->CSSetShaderResources(slot, 1, &resource_view);
-			break;
-		default:
-			// Should not happen
-			return;
-		}
+		BindCommandListSrvs(state, shader_type, slot, 1, &resource_view);
 		break;
 
 	// TODO: case ResourceCopyTargetType::SAMPLER: // Not an ID3D11Resource, need to think about this one
@@ -15828,17 +15807,25 @@ static void SetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shade
 	}
 }
 
+static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UINT first, UINT count,
+	ID3D11ShaderResourceView *const *views, const bool *assigned)
+{
+	SetShaderResourcesBatch(state->mOrigContext1, shader_type, first, count, views);
+	for (UINT i = 0; i < count; ++i)
+		if (!assigned || assigned[i])
+			state->mHackerContext->NoteCommandListSrv(shader_type, first + i, views[i] != nullptr);
+}
+
 void ShaderResourceBindBatch::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_BINDINGS);
 	if (null_only && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG) {
 		static ID3D11ShaderResourceView *const null_views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-		SetShaderResourcesBatch(state->mOrigContext1, shader_type, first_slot, count, null_views);
-		for (unsigned i = 0; i < count; i++)
-			state->mHackerContext->NoteCommandListSrv(shader_type, first_slot + i, false);
+		BindCommandListSrvs(state, shader_type, first_slot, count, null_views);
 		return;
 	}
 
+	bool assigned[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
 	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 
 	// Only the slots of the batch are looked at:
@@ -15866,15 +15853,15 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 		// and the slot it drives is its branches'.
 		// Reading dst here would index from slot 0:
 		unsigned i = op->BatchTarget(BatchDirection::Bind).slot - first_slot;
+		assigned[i] = true;
 		if (views[i])
 			views[i]->Release();
 		views[i] = (ID3D11ShaderResourceView*)binding.view;
 	}
 
-	SetShaderResourcesBatch(state->mOrigContext1, shader_type, first_slot, count, views);
+	BindCommandListSrvs(state, shader_type, first_slot, count, views, assigned);
 
 	for (unsigned i = 0; i < count; i++) {
-		state->mHackerContext->NoteCommandListSrv(shader_type, first_slot + i, views[i] != NULL);
 		if (views[i])
 			views[i]->Release();
 	}
@@ -17127,6 +17114,7 @@ void merge_constant_assignment_batches(CommandList *command_list)
 // fewer cb slots than resource slots, so only one of the two arrays is in use:
 struct SlotRangeBindings {
 	const bool is_cb;
+	bool assigned[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
 	ID3D11View *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
 	ID3D11Buffer *buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
 	UINT cb_offsets[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
@@ -17152,6 +17140,7 @@ struct SlotRangeBindings {
 	// Leaves the slot at index unbound:
 	void Release(unsigned index)
 	{
+		assigned[index] = true;
 		if (is_cb) {
 			if (buffers[index])
 				buffers[index]->Release();
@@ -17269,7 +17258,7 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 
 	switch (target.type) {
 	case ResourceCopyTargetType::SHADER_RESOURCE:
-		SetShaderResourcesBatch(context, target.shader_type, first, count, (ID3D11ShaderResourceView *const *)bindings.views);
+		BindCommandListSrvs(state, target.shader_type, first, count, (ID3D11ShaderResourceView *const *)bindings.views, bindings.assigned);
 		break;
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 		if (target.shader_type == L'c')
