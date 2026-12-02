@@ -10,6 +10,7 @@
 #include <bit>
 #include <cstdio>
 #include <sstream>
+#include <tuple>
 #include <utility>
 #include <wrl/client.h>
 #include "HackerDevice.h"
@@ -3001,6 +3002,72 @@ static const D3D_SHADER_MACRO gs_macros[] = { "GEOMETRY_SHADER", "", NULL, NULL 
 static const D3D_SHADER_MACRO ps_macros[] = { "PIXEL_SHADER", "", NULL, NULL };
 static const D3D_SHADER_MACRO cs_macros[] = { "COMPUTE_SHADER", "", NULL, NULL };
 
+struct CustomShaderCompileResult {
+	vector<char> source;
+	vector<ShaderIncludeFile> includes;
+	FILETIME timestamp;
+	int recursive_include;
+	unsigned generation;
+	Microsoft::WRL::ComPtr<ID3DBlob> bytecode, messages;
+};
+
+static std::map<std::tuple<string, string, UINT>, CustomShaderCompileResult> custom_shader_compile_cache;
+
+static std::unordered_map<wstring, ShaderIncludeRead> reload_include_reads;
+
+static bool include_unchanged(const ShaderIncludeFile &file)
+{
+	wstring path = ShaderIncludeRead::resolve_path(file.path);
+	const auto &read = reload_include_reads.try_emplace(path, path).first->second;
+	if (!file.contents)
+		return !read.opened;
+	return read.data && read.size == file.contents->size()
+		&& !memcmp(read.data.get(), file.contents->data(), read.size);
+}
+
+void CustomShader::prune_compile_cache()
+{
+	LogDebug("    Validated %zu distinct custom shader include paths\n", reload_include_reads.size());
+	reload_include_reads.clear();
+	unsigned generation = custom_shaders_generation.load();
+	std::erase_if(custom_shader_compile_cache, [generation](const auto &entry) {
+		return entry.second.generation != generation;
+	});
+}
+
+static HRESULT compile_custom_shader(vector<char> &source, const string &path, const FILETIME &timestamp,
+	const D3D_SHADER_MACRO *macros, const char *model, UINT flags, bool standard_include,
+	ID3DBlob **bytecode, ID3DBlob **messages)
+{
+	if (standard_include)
+		return D3DCompile(source.data(), source.size(), path.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+			"main", model, flags, 0, bytecode, messages);
+
+	auto key = std::make_tuple(path, string(model), flags);
+	auto it = custom_shader_compile_cache.find(key);
+	if (it != custom_shader_compile_cache.end()) {
+		auto &cached = it->second;
+		if (cached.recursive_include == G->recursive_include && !CompareFileTime(&timestamp, &cached.timestamp)
+			&& cached.source == source && std::all_of(cached.includes.begin(), cached.includes.end(), include_unchanged)) {
+			cached.generation = custom_shaders_generation.load();
+			cached.bytecode.CopyTo(bytecode);
+			cached.messages.CopyTo(messages);
+			LogInfo("    Reused compiled custom shader: %s (%s)\n", path.c_str(), model);
+			return S_OK;
+		}
+	}
+
+	vector<ShaderIncludeFile> includes;
+	MigotoIncludeHandler handler(path.c_str(), &includes);
+	HRESULT hr = D3DCompile(source.data(), source.size(), path.c_str(), macros, &handler,
+		"main", model, flags, 0, bytecode, messages);
+	if (SUCCEEDED(hr)) {
+		custom_shader_compile_cache[std::move(key)] = {std::move(source), std::move(includes), timestamp,
+			G->recursive_include, custom_shaders_generation.load(), *bytecode, *messages};
+	}
+	return hr;
+}
+
 // This is similar to the other compile routines, but still distinct enough to
 // get it's own function for now - TODO: Refactor out the common code
 bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, const wstring *namespace_path)
@@ -3016,7 +3083,7 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	ID3DBlob *pErrorMsgs = NULL;
 	const D3D_SHADER_MACRO *macros = NULL;
 	wstring *source = NULL;
-	FILETIME timestamp;
+	FILETIME timestamp = {};
 
 	LogInfo("  %cs=%S\n", type, filename);
 
@@ -3111,20 +3178,9 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	// for the type of shader, and maybe allow more defines to be specified
 	// in the ini
 
-	// Pass the real filename and use the standard include handler so that
-	// #include will work with a relative path from the shader itself.
-	// Later we could add a custom include handler to track dependencies so
-	// that we can make reloading work better when using includes:
-	// The include handler adds the \\?\ form back when it opens a file. The
-	// standard one cannot open files next to a source of MAX_PATH or more,
-	// so such a source uses ours, which then searches like recursive_include = 1:
 	apath = to_utf8(strip_long_path_prefix(wpath));
-	{
-		MigotoIncludeHandler include_handler(apath.c_str());
-		hr = D3DCompile(srcData.data(), srcDataSize, apath.c_str(), macros,
-			G->recursive_include == -1 && wpath.size() < MAX_PATH ? D3D_COMPILE_STANDARD_FILE_INCLUDE : &include_handler,
-			"main", shaderModel, (UINT)compile_flags, 0, ppBytecode, &pErrorMsgs);
-	}
+	hr = compile_custom_shader(srcData, apath, timestamp, macros, shaderModel, (UINT)compile_flags,
+		G->recursive_include == -1 && wpath.size() < MAX_PATH, ppBytecode, &pErrorMsgs);
 
 	if (pErrorMsgs) {
 		LPVOID errMsg = pErrorMsgs->GetBufferPointer();
@@ -3146,10 +3202,12 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 		wfopen_ensuring_access(&fw, cache_path.c_str(), L"wb");
 		if (fw) {
 			LogInfo("    Storing compiled shader to %S\n", cache_path.c_str());
-			fwrite((*ppBytecode)->GetBufferPointer(), 1, (*ppBytecode)->GetBufferSize(), fw);
-			fclose(fw);
-
-			set_file_last_write_time(cache_path.c_str(), &timestamp);
+			size_t size = (*ppBytecode)->GetBufferSize();
+			size_t written = fwrite((*ppBytecode)->GetBufferPointer(), 1, size, fw);
+			if (fclose(fw) == 0 && written == size && set_file_last_write_time(cache_path.c_str(), &timestamp))
+				custom_shader_compile_cache.erase({apath, shaderModel, (UINT)compile_flags});
+			else
+				LogInfo("    Error writing compiled shader to %S\n", cache_path.c_str());
 		} else
 			LogInfo("    Error writing compiled shader to %S\n", cache_path.c_str());
 	}

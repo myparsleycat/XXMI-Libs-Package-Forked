@@ -144,16 +144,17 @@ errno_t wfopen_ensuring_access(FILE** pFile, const wchar_t *filename, const wcha
 	return 0;
 }
 
-void set_file_last_write_time(const wchar_t *path, FILETIME *ftWrite, DWORD flags)
+bool set_file_last_write_time(const wchar_t *path, FILETIME *ftWrite, DWORD flags)
 {
 	HANDLE f;
 
 	f = CreateFile(path, GENERIC_WRITE, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | flags, NULL);
 	if (f == INVALID_HANDLE_VALUE)
-		return;
+		return false;
 
-	SetFileTime(f, NULL, NULL, ftWrite);
+	BOOL stamped = SetFileTime(f, NULL, NULL, ftWrite);
 	CloseHandle(f);
+	return stamped != FALSE;
 }
 
 void touch_file(wchar_t *path, DWORD flags)

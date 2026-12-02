@@ -8,11 +8,14 @@
 //   harness.exe scene=<file> [frames=N] [warmup=N] [chars=N] [first=N] [rotate=N]
 //               [scenery=N] [passes=N] [materials=N] [ui=N]
 //               [check] [text=A-B] [keys=N] [nodll] [profile] [steady] [appear] [newer]
-//               [redundant] [swap] [contracts] [verbose]
+//               [redundant] [swap] [contracts] [verbose] [reload]
 //
 // check: a clock that advances a 60th of a second a frame, no real input, and
 // the hashes of what reached Direct3D (trace.h), a line a frame in frames.txt.
 // Without it: the time a frame takes on this thread.
+// reload: present an F10 press and release for each newline on stdin, and
+// report the elapsed time of the press. reload-cwd=<dir> changes the working
+// directory after the initial Present. EOF ends the run.
 // appear: every object of the scene comes on screen `chars` at a time for
 // `rotate` frames (at least 4); prints what its first frames cost over the rest.
 // newer: asks the device for ID3D11Device5 and the context for
@@ -1160,6 +1163,8 @@ int main(int argc, char **argv)
 	int key_every = 6;
 	bool analysis_keys = false, log_markers = false;
 	bool warp = false;
+	bool reload = false;
+	const char *reload_cwd = nullptr;
 	bool check = false, nodll = false, profile = false, appear = false, profile_steady = false, newer = false, contracts = false;
 	unsigned text_first = 1, text_last = 0;
 
@@ -1179,6 +1184,11 @@ int main(int argc, char **argv)
 		else if (!strncmp(a, "text=", 5)) sscanf(a + 5, "%u-%u", &text_first, &text_last);
 		else if (!strcmp(a, "check")) check = true;
 		else if (!strcmp(a, "warp")) warp = true;
+		else if (!strcmp(a, "reload")) reload = true;
+		else if (!strncmp(a, "reload-cwd=", 11)) {
+			reload = true;
+			reload_cwd = a + 11;
+		}
 		else if (!strcmp(a, "analysis-keys")) analysis_keys = log_markers = check = true;
 		else if (!strcmp(a, "log-markers")) log_markers = check = true;
 		else if (!strcmp(a, "verbose")) verbose = true;
@@ -1342,6 +1352,27 @@ int main(int argc, char **argv)
 			// As after the first frames below
 			Sleep(700);
 		}
+	}
+
+	if (reload) {
+		CHECK(swap->Present(0, 0), "initial Present");
+		if (reload_cwd && !SetCurrentDirectoryA(reload_cwd)) {
+			printf("Cannot change directory to %s: %lu\n", reload_cwd, GetLastError());
+			return 1;
+		}
+		puts("Ready for F10");
+		while (getchar() == '\n') {
+			LARGE_INTEGER start, end;
+			key_down[VK_F10] = true;
+			QueryPerformanceCounter(&start);
+			CHECK(swap->Present(0, 0), "F10 Present");
+			QueryPerformanceCounter(&end);
+			key_down[VK_F10] = false;
+			CHECK(swap->Present(0, 0), "key release Present");
+			printf("F10 Present %.3f ms\n", (end.QuadPart - start.QuadPart) * 1000.0 / qpf.QuadPart);
+		}
+		CHECK(dev->GetDeviceRemovedReason(), "device health after reload");
+		return 0;
 	}
 
 	FILE *frames_file = NULL, *text_file = NULL;

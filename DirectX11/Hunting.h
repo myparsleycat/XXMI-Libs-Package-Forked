@@ -3,15 +3,33 @@
 //  It implements all the shader management based on user input via key presses from Input.
 
 #include "HackerDevice.h"
+#include <memory>
+#include <optional>
+
+struct ShaderIncludeRead {
+	static std::wstring resolve_path(const std::wstring &path);
+	explicit ShaderIncludeRead(const std::wstring &resolved_path);
+
+	bool opened;
+	UINT size = 0;
+	std::unique_ptr<char[]> data;
+};
+
+struct ShaderIncludeFile {
+	std::wstring path;
+	// No contents means Open tried this path before falling back to the working directory.
+	std::optional<std::string> contents;
+};
 
 // Custom #include handler used to track which shaders need to be reloaded after an included file is modified
 class MigotoIncludeHandler : public ID3DInclude
 {
 	std::vector<std::string> dir_stack;
+	std::vector<ShaderIncludeFile> *files;
 
 	void push_dir(const char *path);
 public:
-	MigotoIncludeHandler(const char *path);
+	MigotoIncludeHandler(const char *path, std::vector<ShaderIncludeFile> *files = nullptr);
 
 	STDMETHOD(Open)(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID *ppData, UINT *pBytes);
 	STDMETHOD(Close)(LPCVOID pData);

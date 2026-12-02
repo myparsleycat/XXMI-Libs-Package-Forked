@@ -45,6 +45,7 @@ jobs:
         $PSNativeCommandUseErrorActionPreference = $true
 
         & ./tools/harness/cpu/dx11/build.bat
+        python tools/harness/cpu/dx11/check_shader_reload.py
         python tools/harness/cpu/dx11/desktop/vectors.py tools/harness/cpu/dx11/bin/vectors.exe testdata/desktop-channel/v1
         & ./tools/harness/cache/build.bat
         & ./tools/harness/cache/bin/cache.exe --bounded

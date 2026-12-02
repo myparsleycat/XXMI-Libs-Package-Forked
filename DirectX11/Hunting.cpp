@@ -1,5 +1,6 @@
 #include "Hunting.h"
 
+#include <filesystem>
 #include <string>
 #include <sstream>
 #include <D3Dcompiler.h>
@@ -366,7 +367,7 @@ static string Decompile(const void *bytecode, string *asmText)
 //   https://docs.microsoft.com/en-us/windows/desktop/direct3d11/d3d11-graphics-programming-guide-effects-compile#searching-for-include-files
 //   https://docs.microsoft.com/en-us/windows/desktop/api/d3dcompiler/nf-d3dcompiler-d3dcompile
 
-MigotoIncludeHandler::MigotoIncludeHandler(const char *path)
+MigotoIncludeHandler::MigotoIncludeHandler(const char *path, std::vector<ShaderIncludeFile> *files) : files(files)
 {
 	LogDebug("      MigotoIncludeHandler %p for \"%s\"\n", this, path);
 	push_dir(path);
@@ -397,14 +398,37 @@ void MigotoIncludeHandler::push_dir(const char *path)
 		dir_stack.push_back("");
 }
 
+std::wstring ShaderIncludeRead::resolve_path(const std::wstring &path)
+{
+	if (path.starts_with(LR"(\\?\)"))
+		return path;
+	return long_path_for_open(full_path_name(path));
+}
+
+ShaderIncludeRead::ShaderIncludeRead(const std::wstring &resolved_path)
+{
+	HANDLE file = CreateFileW(resolved_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	opened = file != INVALID_HANDLE_VALUE;
+	if (!opened)
+		return;
+
+	LARGE_INTEGER length;
+	DWORD bytes_read;
+	if (GetFileSizeEx(file, &length) && length.QuadPart >= 0 && length.QuadPart <= MAXDWORD) {
+		size = static_cast<UINT>(length.QuadPart);
+		data.reset(new (std::nothrow) char[size]);
+		if (data && (!ReadFile(file, data.get(), size, &bytes_read, nullptr) || bytes_read != size))
+			data.reset();
+	}
+	CloseHandle(file);
+}
+
 STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID *ppData, UINT *pBytes)
 {
 	std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> codec;
-	char *buf = NULL;
-	DWORD size, read;
-	string apath;
+	string apath = pFileName;
 	wstring wpath;
-	HANDLE f;
 
 	LogDebug("      MigotoIncludeHandler::Open(%p, %u, %s, %p)\n", this, IncludeType, pFileName, pParentData);
 
@@ -423,15 +447,19 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 	// handler would include "d" from the root instead. This might be
 	// contrived enough to ignore it and drop the option, but its safer to
 	// include the option.
-	if (G->recursive_include)
-		apath = dir_stack.back() + pFileName;
-	else
-		apath = dir_stack.front() + pFileName;
-	wpath = long_path_for_open(codec.from_bytes(apath));
+	if (!apath.starts_with(R"(\\?\)")) {
+		const string &dir = G->recursive_include ? dir_stack.back() : dir_stack.front();
+		apath.insert(0, dir);
+		if (dir.starts_with(R"(\\?\)")) {
+			// Win32 does not resolve relative include components under an extended path.
+			apath = to_utf8(std::filesystem::path(codec.from_bytes(apath)).lexically_normal().native());
+		}
+	}
+	wpath = codec.from_bytes(apath);
 
-	f = CreateFile(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f == INVALID_HANDLE_VALUE && !G->recursive_include) {
-		// If the included file is not found relative to the includer
+	ShaderIncludeRead read(ShaderIncludeRead::resolve_path(wpath));
+	if (!read.opened && !G->recursive_include && apath != pFileName) {
+		// If the included file cannot be opened relative to the includer
 		// D3D_COMPILE_STANDARD_FILE_INCLUDE falls back to trying to
 		// open the file from the current working directory, so we do
 		// the same for backwards compatibility.
@@ -441,11 +469,13 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 		// directories on different editions (e.g. FC4 / FCPrimal Steam
 		// vs UPlay), so we disallow this if recursive_include is
 		// enabled as that already disables backwards compatibility.
+		if (files)
+			files->push_back({wpath, std::nullopt});
 		apath = pFileName;
-		wpath = long_path_for_open(codec.from_bytes(apath));
-		f = CreateFile(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		wpath = codec.from_bytes(apath);
+		read = ShaderIncludeRead(ShaderIncludeRead::resolve_path(wpath));
 	}
-	if (f == INVALID_HANDLE_VALUE) {
+	if (!read.opened) {
 		LogInfo("      Error opening included file: %s\n", apath.c_str());
 		return E_FAIL;
 	}
@@ -464,32 +494,25 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 			break;
 	}
 
-	size = GetFileSize(f, 0);
-	buf = new char[size];
-
-	if (!ReadFile(f, buf, size, &read, 0) || size != read) {
+	if (!read.data) {
 		LogInfo("      Error reading included file.\n");
-		goto err_free;
+		return E_FAIL;
 	}
-	CloseHandle(f);
 
-	*pBytes = size;
-	*ppData = buf;
+	if (files)
+		files->push_back({wpath, string(read.data.get(), read.size)});
 	push_dir(apath.c_str());
-	LogDebug("       -> %p\n", buf);
+	*pBytes = read.size;
+	*ppData = read.data.release();
+	LogDebug("       -> %p\n", *ppData);
 
 	return S_OK;
-
-err_free:
-	delete [] buf;
-	CloseHandle(f);
-	return E_FAIL;
 }
 
 STDMETHODIMP MigotoIncludeHandler::Close(LPCVOID pData)
 {
 	LogDebug("      MigotoIncludeHandler::Close(%p, %p)\n", this, pData);
-	delete [] pData;
+	delete [] static_cast<const char *>(pData);
 	dir_stack.pop_back();
 	return S_OK;
 }

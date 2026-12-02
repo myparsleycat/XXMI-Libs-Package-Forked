@@ -1,0 +1,209 @@
+"""Run after build.bat, optionally passing the d3d11.dll to check."""
+from contextlib import contextmanager
+import ctypes
+import msvcrt
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from threading import Timer
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+
+
+def configure(directory, shader, *, recursive=True, disk=False):
+    (directory / "d3dx.ini").write_text(f"""[Logging]
+log_level = info
+[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Rendering]
+cache_shaders = {int(disk)}
+recursive_include = {int(recursive)}
+[CustomShaderReload]
+ps = {shader}
+""")
+
+
+@contextmanager
+def harness(directory, *args):
+    with subprocess.Popen([directory / "harness.exe", "warp", "reload", *args], cwd=directory,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def wait_for(prefix):
+            for line in proc.stdout:
+                if line.startswith(prefix):
+                    return
+            raise AssertionError(f"harness stopped before {prefix}")
+
+        def reload():
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            wait_for("F10 Present ")
+
+        timeout = Timer(60, proc.kill)
+        timeout.start()
+        try:
+            wait_for("Ready for F10")
+            yield reload
+        finally:
+            proc.stdin.close()
+            proc.wait()
+            timeout.cancel()
+        assert proc.returncode == 0, proc.returncode
+
+
+def reload_logs(directory):
+    return (directory / "d3d11_log.txt").read_text(errors="replace").split("Reloading d3dx.ini...")[1:]
+
+
+def compiled(section, include):
+    return any("#include " in line and include in line for line in section.splitlines())
+
+
+def check_nested(directory):
+    configure(directory, "reload.hlsl")
+    (directory / "reload.hlsl").write_text('#include "nested/middle.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
+    nested = directory / "nested"
+    nested.mkdir()
+    (nested / "middle.hlsl").write_text('#include "leaf.hlsl"\n')
+    leaf = nested / "leaf.hlsl"
+    leaf.write_text("#define COLOR 1\n")
+
+    with harness(directory) as reload:
+        for edit in (None, "#error changed_leaf\n", "#define COLOR 2\n", None):
+            if edit:
+                leaf.write_text(edit)
+            reload()
+    sections = reload_logs(directory)
+    errors = ["Error compiling custom shader" in section for section in sections]
+    assert errors == [False, True, False, False], f"nested include errors: {errors}"
+    compiles = [compiled(section, "middle.hlsl") for section in sections]
+    assert compiles == [False, True, True, False], f"compiled on each reload: {compiles}"
+    assert not list(directory.rglob("*.bin")), "disk shader cache was enabled"
+
+
+def check_working_directory(directory):
+    configure(directory, "mod/fallback.hlsl", recursive=False)
+    mod = directory / "mod"
+    mod.mkdir()
+    include = "./" * 140 + "cwd-leaf.hlsl"
+    (mod / "fallback.hlsl").write_text(f'#include "{include}"\nfloat4 main(): SV_Target {{ return COLOR; }}')
+    (directory / "cwd-leaf.hlsl").write_text("#define COLOR 1\n")
+    other = directory / "other"
+    other.mkdir()
+    (other / "cwd-leaf.hlsl").write_text("#error changed_working_directory\n")
+    with harness(directory, "reload-cwd=other") as reload:
+        reload()
+    section, = reload_logs(directory)
+    assert "changed_working_directory" in section, "F10 reused the previous working directory's include"
+
+
+def check_long_working_directory(directory):
+    configure(directory, "long-mod/main.hlsl", recursive=False)
+    mod = directory / "long-mod"
+    mod.mkdir()
+    include = "h" * 90 + ".hlsl"
+    shader = mod / "main.hlsl"
+    source = f'#include "{include}"\nfloat4 main(): SV_Target {{ return COLOR; }}'
+    shader.write_text(source)
+    (directory / include).write_text("#define COLOR 1\n")
+    other = directory / ("d" * max(1, 225 - len(str(directory))))
+    other.mkdir()
+    leaf = Path("\\\\?\\" + str(other / include))
+    leaf.write_text("#define COLOR 1\n")
+    try:
+        with harness(directory, f"reload-cwd={other.name}") as reload:
+            reload()
+            shader.write_text(source + "\n")
+            reload()
+    finally:
+        leaf.unlink()
+    cached, rebuilt = reload_logs(directory)
+    assert any("Reused compiled custom shader:" in line and "main.hlsl" in line for line in cached.splitlines())
+    assert compiled(rebuilt, include) and "Error compiling custom shader" not in rebuilt, \
+        "recompiling could not open the long working-directory path used by cache validation"
+
+
+def check_locked_include(directory):
+    configure(directory, "lock-mod/main.hlsl", recursive=False)
+    mod = directory / "lock-mod"
+    mod.mkdir()
+    include = "locked-leaf.hlsl"
+    (mod / "main.hlsl").write_text(f'#include "{include}"\nfloat4 main(): SV_Target {{ return COLOR; }}')
+    (directory / include).write_text("#define COLOR 1\n")
+    with (mod / include).open("w") as writer, harness(directory) as reload:
+        writer.write("#error preferred_header_unlocked\n")
+        writer.flush()
+        reload()
+        writer.close()
+        reload()
+    locked, unlocked = reload_logs(directory)
+    assert not compiled(locked, include) and "Error compiling custom shader" not in locked, \
+        "unchanged fallback recompiled while the preferred header was locked"
+    assert "preferred_header_unlocked" in unlocked, "unlocking the preferred header did not invalidate the fallback"
+
+
+def check_volume_guid_include(directory):
+    header = directory / "volume-header.hlsl"
+    header.write_text('#include "./volume-leaf.hlsl"\n')
+    with header.open("rb") as file:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno()))
+        path = ctypes.create_unicode_buffer(32768)
+        # VOLUME_NAME_GUID returns the path on the volume holding the open file.
+        length = ctypes.windll.kernel32.GetFinalPathNameByHandleW(handle, path, len(path), 1)
+        if not 0 < length < len(path):
+            raise ctypes.WinError()
+    (directory / "volume.hlsl").write_text(
+        f'#include "{path.value}"\nfloat4 main(): SV_Target {{ return COLOR; }}', encoding="utf-8")
+    leaf = directory / "volume-leaf.hlsl"
+    for recursive in (False, True):
+        leaf.write_text("#define COLOR 1\n")
+        configure(directory, "volume.hlsl", recursive=recursive)
+        with harness(directory) as reload:
+            reload()
+            leaf.write_text("#error volume_header_changed\n")
+            reload()
+        cached, changed = reload_logs(directory)
+        assert any("Reused compiled custom shader:" in line and "volume.hlsl" in line for line in cached.splitlines()), \
+            f"volume GUID include was not compiled and reused with recursive_include={int(recursive)}"
+        assert "volume_header_changed" in changed, "F10 missed the change to the volume GUID include"
+
+
+def check_disk_cache(directory):
+    configure(directory, "disk.hlsl", disk=True)
+    (directory / "disk.hlsl").write_text('#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
+    (directory / "disk-leaf.hlsl").write_text("#define COLOR 1\n")
+    with harness(directory) as reload:
+        binary, = directory.glob("disk.ps_5_0.*.bin")
+        binary.unlink()
+        binary.mkdir()  # A directory at the cache path makes the write fail.
+        reload()
+        reload()
+        binary.rmdir()
+        reload()
+        assert binary.is_file(), "F10 did not retry saving the disk cache"
+        reload()
+    compiles = [compiled(section, "disk-leaf.hlsl") for section in reload_logs(directory)]
+    assert compiles == [True, False, False, False], f"compiled after disk cache save and write failure: {compiles}"
+
+
+if __name__ == "__main__":
+    dll = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "x64/Release/d3d11.dll"
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        shutil.copy2(HERE / "bin/harness.exe", directory)
+        shutil.copy2(dll, directory / "d3d11.dll")
+        for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
+            shutil.copy2(ROOT / "Dependencies" / name, directory)
+        check_nested(directory)
+        check_working_directory(directory)
+        check_long_working_directory(directory)
+        check_locked_include(directory)
+        check_volume_guid_include(directory)
+        check_disk_cache(directory)
+    print("F10 shader reuse, nested includes, working-directory fallback and disk cache checks passed")

@@ -4825,6 +4825,7 @@ static void ParseCustomShaderSections()
 		ParseCommandList(shader_id->c_str(), &custom_shader->command_list, &custom_shader->post_command_list, CustomShaderIniKeys);
 		custom_shader->find_sampler_slots();
 	}
+	CustomShader::prune_compile_cache();
 	custom_shaders_generation++;
 }
 

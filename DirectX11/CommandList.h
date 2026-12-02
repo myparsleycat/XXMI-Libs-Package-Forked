@@ -513,6 +513,7 @@ public:
 	~CustomShader();
 
 	bool compile(char type, wchar_t *filename, const wstring *wname, const wstring *mod_namespace);
+	static void prune_compile_cache();
 	void substantiate(ID3D11Device *mOrigDevice);
 	void add_dxil(ID3D11Device *mOrigDevice);
 	// Fills sampler_slots in, once the section's command lists are parsed
