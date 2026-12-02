@@ -1,5 +1,5 @@
 #!/bin/bash
-# run.sh [new|old|stock|<d3d11.dll>] [frames]: a fresh run folder with that DLL
+# run.sh [new|old|stock|<d3d11.dll>] [frames] [warp]: a fresh run folder with that DLL
 # and case/, then the harness, which checks the last frame (exit 2 on a
 # failed check). new is x64/Release/d3d11.dll (the default); old and stock
 # are a package DLL from before sampler slots and the upstream one, under
@@ -22,7 +22,7 @@ rm -rf "$dir"
 mkdir -p "$dir"
 cp case/* "$dir"/ || exit 1
 cp "$dll" "$dir"/d3d11.dll || exit 1
-./bin/harness.exe "$(cygpath -aw "$dir")" "${2:-2}"
+./bin/harness.exe "$(cygpath -aw "$dir")" "${2:-2}" "${3:-}"
 status=$?
 # Every line of [CommandListBad] and every bad key of [ResourceBadKeys] has a
 # warning of its own (the configuration is loaded twice, so each comes twice)
@@ -39,6 +39,17 @@ if [ $which != stock ] && [ $which != old ]; then
 			echo "FAIL $got warnings for [$section], expected ${want#*:}"
 			status=2
 		fi
+	done
+	for tracking in 0 1; do
+		hashdir="$dir/hash-$tracking"
+		mkdir -p "$hashdir" || exit 1
+		cp "$dll" "$hashdir/d3d11.dll" || exit 1
+		cp hash.ini "$hashdir/d3dx.ini" || exit 1
+		echo "track_region_hashes = $tracking" >> "$hashdir/d3dx.ini" || exit 1
+		mode=hash
+		[ "${3:-}" = warp ] && mode=hash-warp
+		echo "$mode, track_region_hashes=$tracking"
+		./bin/harness.exe "$(cygpath -aw "$hashdir")" 1 "$mode" || status=$?
 	done
 fi
 exit $status

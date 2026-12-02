@@ -341,60 +341,26 @@ struct RegionHashKeyHasherL2
 	}
 };
 
-struct RegionHashKeyL3
-{
-	uint64_t ptr;
-	uint32_t offset;
-	uint32_t size;
-
-	bool operator==(const RegionHashKeyL3& other) const
-	{
-		return ptr == other.ptr && offset == other.offset && size == other.size;
-	}
-};
-
-struct RegionHashKeyHasherL3
-{
-	size_t operator()(const RegionHashKeyL3& k) const
-	{
-		uint64_t h = k.ptr;            // Use 64-bit pointer as base
-		h ^= (uint64_t)k.offset << 32; // XOR offset with upper bits
-		h ^= (uint64_t)k.size;         // XOR size with lower bits
-		h ^= h >> 32;                  // XOR ptr+size entropy with lower bits
-		return h;
-	}
-};
-
 struct RegionHashesCache
 {
-	struct RegionCacheEntry {
-		uint32_t hash;
-		uint32_t version;
-	};
 public:
-	// Data cache invalidation step size in bytes.
-	// So, for page size of 256 and buffer size of 16MB we'll get 16MB/256=65536 page count.
-	// Page size of 256 looks like a good balance between invalidation precision and memory usage.
-	static constexpr UINT PAGE_SIZE = 256;
-	// How many region hashes we expect to use per page.
-	// Controls initial L2 cache size.
-	// So, for 2 hashes per page, page size of 256 and 65536 pages we'll get 65536/(256/2)=512 size.
-	// If we're interested in region hashes only as entry points, 512 unique IB/VB0 per 16MB should be a good start.
-	static constexpr UINT HASHES_PER_PAGE = 2;
-
 	void Initialize(size_t buffer_size);
 	void Add(const RegionHashKeyL2& key, uint32_t hash);
 	uint32_t Get(const RegionHashKeyL2& key);
+	uint32_t GetFirst(const RegionHashKeyL2 &key) const
+	{
+		uint32_t hash = first_hash.load(std::memory_order_acquire);
+		return hash && key == first_key ? hash : 0;
+	}
+	void Invalidate(size_t first, size_t end);
 	size_t GetSize();
-	void Invalidate(UINT start, UINT end);
 	void Clear();
 
 private:
-	// Cache of per-region hashes for given buffer.
-	// Key = region offset, Value = CRC32 hash of that region.
-	// Avoids recomputing hashes for the same draw-call regions.
-	std::unique_ptr <FlatHashMap<RegionHashKeyL2, RegionCacheEntry, RegionHashKeyHasherL2>> cache;
-	std::vector<UINT> page_versions;
+	// Published once. The value may be invalidated while the key stays immutable.
+	RegionHashKeyL2 first_key = {};
+	std::atomic<uint32_t> first_hash{0};
+	std::unique_ptr<FlatHashMap<RegionHashKeyL2, uint32_t, RegionHashKeyHasherL2>> cache;
 	size_t data_size = 0;
 };
 
@@ -409,6 +375,11 @@ struct TextureOverrideCandidates
 {
 	std::vector<TextureOverride>* hash_matches = nullptr;
 	std::vector<TextureOverride*> fuzzy_matches;
+};
+
+struct BufferMapShadow {
+	std::unique_ptr<uint8_t[]> bytes;
+	std::shared_ptr<uint8_t[]> original;
 };
 
 // Tracks info about specific resource instances:
@@ -448,6 +419,9 @@ struct ResourceHandleInfo
 	//uint32_t cached_data_hash = 0;
 
 	std::unique_ptr<RegionHashesCache> region_hashes_cache;
+	std::unique_ptr<BufferMapShadow> map_shadow;
+	std::atomic<bool> has_map_data{false};
+	std::atomic<unsigned> hash_frame{0}; // G->frame_no of the last region or spatial hash request
 
 	// TODO: If we are sure we understand all possible differences between
 	// the original desc and that obtained by querying the resource we
@@ -459,6 +433,7 @@ struct ResourceHandleInfo
 	// copy is safer but wasteful.
 	union {
 		D3D11_TEXTURE2D_DESC desc2D;
+		D3D11_BUFFER_DESC buffer_desc;
 		D3D11_TEXTURE3D_DESC desc3D;
 	};
 
@@ -669,6 +644,8 @@ uint32_t CalcTexture2DDataHashAccurate(const D3D11_TEXTURE2D_DESC *pDesc, const 
 uint32_t CalcTexture3DDataHash(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData);
 
 ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource);
+ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create = false);
+void InvalidateUntrackedCommandList();
 uint32_t GetOrigResourceHash(ID3D11Resource *resource);
 uint32_t GetResourceHash(ID3D11Resource *resource);
 static bool CacheBufferData(HackerContext* context, ID3D11Buffer* buffer, ResourceHandleInfo* info);
@@ -1029,5 +1006,3 @@ void NoteTextureOverrideViewResource(ID3D11View* view, ID3D11Resource* resource)
 // Whether no TextureOverride section can match the resource, whatever the draw
 // call it is looked up for:
 bool TextureOverrideCandidatesEmpty(ID3D11Resource *resource);
-
-void ClearRegionHashesGlobalCache();

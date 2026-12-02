@@ -2328,10 +2328,7 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			handle_info->orig_hash = hash;
 			handle_info->data_hash = data_hash;
 
-			// XXX: This is only used for hash tracking, which we
-			// don't enable for buffers for performance reasons:
-			// if (pDesc)
-			//	memcpy(&handle_info->descBuf, pDesc, sizeof(D3D11_BUFFER_DESC));
+			handle_info->buffer_desc = *pNewDesc;
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		new ResourceReleaseTracker(*ppBuffer);

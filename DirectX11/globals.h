@@ -656,7 +656,7 @@ struct Globals
 	unsigned shader_handle_generation;
 	// Bumped under mResourcesLock right before an entry is taken out of
 	// mResources, see GetResourceHandleInfo():
-	unsigned resource_erase_generation;
+	std::atomic_uint resource_erase_generation;
 
 	std::set<UINT64> mVisitedComputeShaders;
 	UINT64 mSelectedComputeShader;
@@ -950,6 +950,9 @@ struct TLS
 	// structure because it is freed without its destructor running. A set
 	// keeps the last two entries made in it, the newer one first.
 	static const unsigned RESOURCE_HANDLE_CACHE_BITS = 11;
+	ID3D11Buffer *region_buffer = nullptr;
+	ResourceHandleInfo *region_info = nullptr;
+	unsigned region_generation = 0;
 	struct ResourceHandleCacheSet {
 		ID3D11Resource *resource[2];
 		struct ResourceHandleInfo *info[2];

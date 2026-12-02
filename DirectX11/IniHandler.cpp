@@ -5941,7 +5941,18 @@ void ReloadConfig(HackerDevice *device)
 		ResetUnknownSettingsCache();
 
 		// Parse d3dx.ini and all includes.
+		const auto previous_cache_flags = G->cache_resource_data;
 		LoadConfigFile();
+		if (previous_cache_flags != G->cache_resource_data) {
+			CriticalSectionGuard(&G->mResourcesLock);
+			for (auto &entry : G->mResources) {
+				auto &info = entry.second;
+				if (info.type == D3D11_RESOURCE_DIMENSION_BUFFER &&
+						bool(info.buffer_desc.BindFlags & (UINT)previous_cache_flags) !=
+						bool(info.buffer_desc.BindFlags & (UINT)G->cache_resource_data))
+					info.ClearDataCache();
+			}
+		}
 
 		G->current_unknown_settings_hash = HashUnknownSettings();
 

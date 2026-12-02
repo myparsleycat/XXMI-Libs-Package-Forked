@@ -1,6 +1,7 @@
 #include "ResourceHash.h"
 
 #include <bit>
+#include <wrl/implements.h>
 
 #include <INITGUID.h>
 #include "log.h"
@@ -920,6 +921,58 @@ ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource)
 		set->generation[0] = generation;
 	}
 	return ret;
+}
+
+namespace {
+constexpr GUID buffer_hash_guid = {0x2479af78, 0xbde5, 0x4d7c, {0xbe,0xd5,0x8f,0xa3,0x55,0x4c,0x03,0x4e}};
+unsigned untracked_command_generation = 0;
+
+struct BufferHashData : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+	ResourceHandleInfo info;
+	unsigned generation = untracked_command_generation;
+	~BufferHashData() { ++G->resource_erase_generation; }
+};
+}
+
+// Custom command-list allocations bypass HackerDevice::CreateBuffer. Keep their
+// hash data on the allocation without registering them as game resources.
+ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create)
+{
+	if (!resource)
+		return nullptr;
+	if (auto *game = GetResourceHandleInfo(resource))
+		return game;
+	Microsoft::WRL::ComPtr<IUnknown> data;
+	UINT size = sizeof(IUnknown*);
+	if (SUCCEEDED(resource->GetPrivateData(buffer_hash_guid, &size, data.GetAddressOf())) && data) {
+		auto *saved = static_cast<BufferHashData*>(data.Get());
+		if (saved->generation != untracked_command_generation) {
+			saved->info.ClearDataCache();
+			saved->generation = untracked_command_generation;
+		}
+		return &saved->info;
+	}
+	if (!create)
+		return nullptr;
+	auto saved = Microsoft::WRL::Make<BufferHashData>();
+	if (!saved || FAILED(resource->SetPrivateDataInterface(buffer_hash_guid, saved.Get())))
+		return nullptr;
+	saved->info.type = D3D11_RESOURCE_DIMENSION_BUFFER;
+	static_cast<ID3D11Buffer*>(resource)->GetDesc(&saved->info.buffer_desc);
+	return &saved->info;
+}
+
+void InvalidateUntrackedCommandList()
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+	++untracked_command_generation;
+	++G->resource_erase_generation;
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+		for (auto &entry : G->mResources)
+			if (entry.second.type == D3D11_RESOURCE_DIMENSION_BUFFER)
+				entry.second.ClearDataCache();
+	}
 }
 
 // Must be called with the critical section held to protect mResources against
@@ -2759,107 +2812,51 @@ bool FuzzyMatchResourceDescLess::operator() (const std::shared_ptr<FuzzyMatchRes
 	return TextureOverrideLess(*lhs->texture_override, *rhs->texture_override);
 }
 
-// Initialize page versioning used for fast invalidation.
-// Each page tracks a monotonically increasing "version" that invalidates
-// all cached entries (offsets) that belong to that page.
-// NOTE: Pages do NOT store hashes; they only invalidate offset-based entries.
 void RegionHashesCache::Initialize(size_t buffer_size)
 {
-	if (data_size != buffer_size) {
-		//LogInfo("RegionHashesCache::Initialize buffer_size=%d \n", buffer_size);
-		UINT num_pages = (UINT)((buffer_size + PAGE_SIZE - 1) / PAGE_SIZE);
-		page_versions.assign(num_pages, 0);
-		data_size = buffer_size;
-		if (cache)
-			cache->clear();
-	}
-	else
-	{
-		Clear();
-	}
+	data_size = buffer_size;
+	Clear();
 }
 
-// Store hash together with the current page version.
-// This allows fast invalidation by comparing stored version vs current page version.
 void RegionHashesCache::Add(const RegionHashKeyL2& key, uint32_t hash)
 {
-	if (!cache)
-		cache = std::make_unique<FlatHashMap<RegionHashKeyL2, RegionCacheEntry, RegionHashKeyHasherL2>>(page_versions.size() / (PAGE_SIZE / HASHES_PER_PAGE));
-
-	// Compute page index for this offset.
-	UINT page = key.offset / PAGE_SIZE;
-	if (page >= page_versions.size())
+	if (!first_key.size)
+		first_key = key;
+	if (key == first_key) {
+		first_hash.store(hash, std::memory_order_release);
 		return;
-
-	RegionCacheEntry entry;
-	entry.hash = hash;
-	entry.version = page_versions[page];
-
-	cache->insert(key, entry);
+	}
+	if (!cache)
+		cache = std::make_unique<FlatHashMap<RegionHashKeyL2, uint32_t, RegionHashKeyHasherL2>>(data_size / 32768);
+	cache->insert(key, hash);
 }
 
 uint32_t RegionHashesCache::Get(const RegionHashKeyL2& key)
 {
-	if (!cache)
-		return 0;
-
-	UINT page = key.offset / PAGE_SIZE;
-	if (page >= page_versions.size())
-		return 0;
-
-	// Lookup exact offset (hot path, performance critical).
-	const RegionCacheEntry* entry = cache->find_ptr(key);
-	if (!entry)
-		return 0;
-
-	// Validate against page version
-	// If page version changed, this entry is stale.
-	if (entry->version != page_versions[page])
-		return 0;
-
-	return entry->hash;
+	if (first_key == key)
+		return first_hash.load(std::memory_order_relaxed);
+	uint32_t hash;
+	return cache && cache->find(key, hash) ? hash : 0;
 }
 
 size_t RegionHashesCache::GetSize()
 {
-	return cache ? cache->size() : 0;
+	return (cache ? cache->size() : 0) + (first_hash.load(std::memory_order_relaxed) != 0);
 }
 
-// Invalidate a byte range by bumping page versions.
-// This avoids iterating over cache entries.
-void RegionHashesCache::Invalidate(UINT start, UINT end)
+void RegionHashesCache::Invalidate(size_t first, size_t end)
 {
-	if (page_versions.empty())
-		return;
-
-	UINT start_page = start / PAGE_SIZE;
-	if (start_page >= page_versions.size())
-		return;
-
-	UINT end_page = (end - 1) / PAGE_SIZE;
-	end_page = min(end_page, page_versions.size() - 1);
-
-	if (start_page > end_page)
-		return;
-
-	// Incrementing version invalidates ALL entries mapped to that page.
-	// This is O(pages), not O(entries), very important for performance.
-	for (UINT p = start_page; p <= end_page; ++p) {
-		++page_versions[p];
-	}
-
-	//LogInfo("RegionHashesCache::Invalidate start=%d, end=%d, start_page=%d, end_page=%d\n", start, end, start_page, end_page);
-}
-
-// Full reset of cache and versioning.
-// Used when buffer contents are fully replaced or invalid.
-void RegionHashesCache::Clear()
-{
-	//LogInfo("RegionHashesCache::Clear\n");
+	if (first_key.offset < end && uint64_t(first_key.offset) + first_key.size > first)
+		first_hash.store(0, std::memory_order_release);
 	if (cache)
 		cache->clear();
-	// Reset all versions so existing entries (if any reused) become invalid.
-	std::fill(page_versions.begin(), page_versions.end(), 0);
+}
+
+void RegionHashesCache::Clear()
+{
+	first_hash.store(0, std::memory_order_release);
+	if (cache)
+		cache->clear();
 }
 
 // Initializes CPU-side snapshot buffer.
@@ -2867,9 +2864,11 @@ void RegionHashesCache::Clear()
 void ResourceHandleInfo::InitializeDataCache(size_t size, size_t offset)
 {
 	//LogInfo("InitializeDataCache size=%d\n", size);
+	map_shadow.reset();
 	cached_data.reset();
 	cached_data_offset = offset;
 	cached_data_size = size;
+	has_map_data.store(size != 0, std::memory_order_release);
 	cached_data_block_size = 0;
 
 	// Initialize region hashes cache.
@@ -2896,6 +2895,7 @@ void ResourceHandleInfo::SetDataCache(void* src, size_t size)
 
 bool ResourceHandleInfo::RefreshDataCache(const void* src, size_t size)
 {
+	map_shadow.reset();
 	if (!src || !size || cached_data_block_size != size || !cached_data || cached_data.use_count() != 1)
 		return false;
 
@@ -2924,18 +2924,21 @@ void ResourceHandleInfo::SetDataCacheRegion(const void* src, size_t region_size,
 
 	//LogInfo("SetDataCacheRegion: offset=%d, region_size=%d!\n", offset, region_size);
 
-	// Recreate cache if it was invalidated but size is still known.
-	if (!cached_data) {
-		cached_data = std::shared_ptr<uint8_t[]>(new uint8_t[cached_data_size]);
+	map_shadow.reset();
+	if (!cached_data || cached_data.use_count() != 1) {
+		std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[cached_data_size]);
+		if (!copy) {
+			ClearDataCache();
+			return;
+		}
+		if (cached_data)
+			memcpy(copy.get(), GetCachedData(0, cached_data_size), cached_data_size);
+		cached_data = std::move(copy);
 		cached_data_offset = 0;
+		cached_data_block_size = cached_data_size;
 	}
-		
-	// Update only the affected region.
-	memcpy(GetCachedData() + offset, src, region_size);
-
-	// Invalidate only affected pages (cheap, avoids clearing the whole cache).
-	if (region_hashes_cache)
-		region_hashes_cache->Invalidate(offset, offset + (UINT)region_size);
+	memmove(GetCachedData() + offset, src, region_size);
+	region_hashes_cache->Clear();
 
 	//cached_data_hash = crc32c_hw(0, cached_data, cached_data_size);
 }
@@ -3013,9 +3016,11 @@ void ResourceHandleInfo::ClearDataCache()
 
 	//LogInfo("ResourceHandleInfo::ClearDataCache\n");
 
+	map_shadow.reset();
 	cached_data.reset();
 	cached_data_offset = 0;
 	cached_data_size = 0;
+	has_map_data.store(false, std::memory_order_release);
 	cached_data_block_size = 0;
 
 	// Drop all cached hashes and CPU snapshot.
@@ -3222,10 +3227,9 @@ UINT ResourceHandleInfo::FindOptimalMip(const D3D11_TEXTURE2D_DESC& desc, UINT m
 void ClearResourceRegionHashCache(ID3D11Resource* resource)
 {
 	CriticalSectionGuard(&G->mCriticalSection);
-	ResourceHandleInfo* info = GetResourceHandleInfo(resource);
-	if (!info)
-		return;
-	info->ClearDataCache();
+	ResourceHandleInfo* info = GetBufferHashInfo(resource);
+	if (info)
+		info->ClearDataCache();
 }
 
 // Creates a CPU-readable snapshot of the buffer contents and stores it
@@ -3233,6 +3237,9 @@ void ClearResourceRegionHashCache(ID3D11Resource* resource)
 // resource so the GPU buffer can be safely read by the CPU.
 static bool CacheBufferData(HackerContext* context, ID3D11Buffer* buffer, ResourceHandleInfo* handle_info)
 {
+	if (!context->IsImmediateContext())
+		return false;
+
 	// WARNING: Everything below may cause GPU/CPU sync and stall.
 	// This is the slow path and should be rare.
 
@@ -3336,18 +3343,6 @@ UINT GetIndexBufferRegionSize(DXGI_FORMAT format, DrawCallInfo* call_info)
 	return region_size;
 }
 
-// Global "L3" cache with per-frame reset in HackerSwapChain::Present.
-// Optimized for single global "entry point" into TextureOverride's, e.g. `CheckTextureOverride = ib` from global ShaderRegEx.
-// Usually, total number of handles is 5-10 times bigger than of ones bound to some specific slot.
-// So lookup in dedicated continuous container is expected to be always faster than one in huge unordered map. 
-static FlatHashMap<RegionHashKeyL3, uint32_t, RegionHashKeyHasherL3> region_hashes_global_cache(1024);
-
-void ClearRegionHashesGlobalCache()
-{
-	CriticalSectionGuard(&G->mCriticalSection);
-	region_hashes_global_cache.clear();
-}
-
 // Returns a CRC32 hash for a specific region of the buffer.
 // The hash is cached per offset to avoid recomputing it for repeated draw calls.
 // When `custom_resource` is supplied, it's used instead of a `buffer` as input.
@@ -3357,33 +3352,45 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 		return 0;
 	}
 
+	const bool live_reference = custom_resource && custom_resource->hash_reference == buffer;
+	if (live_reference) {
+		if (offset > UINT_MAX - custom_resource->offset || (custom_resource->hash_reference_size && offset >= custom_resource->hash_reference_size))
+			return 0;
+		if (custom_resource->hash_reference_size)
+			size = min(size, custom_resource->hash_reference_size - offset);
+		offset += custom_resource->offset;
+		custom_resource = nullptr;
+	}
+
 	// A buffer of a Vulkan game is not there to be read back, and has no
 	// calls that say when it is written to go by for the caches below
 	uint32_t vk_hash;
 	if (custom_resource == nullptr && VkScopeRegionHash(buffer, offset, size, &vk_hash))
 		return vk_hash;
 
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-
-	RegionHashKeyL3 level_3_cache_key{ (uint64_t)buffer, offset, size };
-	uint32_t hash;
-	if (region_hashes_global_cache.find(level_3_cache_key, hash)) {
-		LeaveCriticalSection(&G->mCriticalSection);
-		return hash;
+	RegionHashKeyL2 level_2_cache_key{ offset, size };
+	TLS *tls = custom_resource ? nullptr : get_tls();
+	const unsigned generation = G->resource_erase_generation.load(std::memory_order_acquire);
+	if (tls && buffer == tls->region_buffer && generation == tls->region_generation) {
+		if (uint32_t hash = tls->region_info->region_hashes_cache->GetFirst(level_2_cache_key)) {
+			tls->region_info->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
+			return hash;
+		}
 	}
 
-	// Acquire HandleInfo. For dozens of thousands of handles in unordered_map, usually it's more expensive than L3 cache lookup. 
-	ResourceHandleInfo* handle_info = (custom_resource == nullptr) ? GetResourceHandleInfo(buffer) : custom_resource->GetHandleInfo();
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+
+	ResourceHandleInfo* handle_info = (custom_resource == nullptr) ? GetBufferHashInfo(buffer, live_reference) : custom_resource->GetHandleInfo();
 	if (!handle_info) {
 		LeaveCriticalSection(&G->mCriticalSection);
 		return 0;
 	}
 
+	handle_info->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
 	// Lookup offset in L2 cache.
-	RegionHashKeyL2 level_2_cache_key{ offset, size };
-	hash = handle_info->GetCachedRegionHash(level_2_cache_key);
+	uint32_t hash = handle_info->GetCachedRegionHash(level_2_cache_key);
 	if (hash) {
-		region_hashes_global_cache.insert(level_3_cache_key, hash);
 		LeaveCriticalSection(&G->mCriticalSection);
 		//LogInfo("GetRegionHash: From L2 cache: hash=%08lx, offset=%d, size=%d, full_hash=%08lx, pResource=0x%p, cache_size=%d \n", hash, offset, size, handle_info->hash, buffer, handle_info->region_hashes_cache->GetSize());
 		return hash;
@@ -3425,8 +3432,11 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 
 	// Store computed region hash in the L2 cache (local per ResourceHandleInfo).
 	handle_info->CacheRegionHash(level_2_cache_key, hash);
-	// Store computed region hash in the L3 cache (global per-frame).
-	region_hashes_global_cache.insert(level_3_cache_key, hash);
+	if (tls && handle_info->region_hashes_cache && !context->IsDx12ShimContext()) {
+		tls->region_buffer = buffer;
+		tls->region_info = handle_info;
+		tls->region_generation = generation;
+	}
 
 	LeaveCriticalSection(&G->mCriticalSection);
 
@@ -3587,10 +3597,19 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 		return 0;
 	}
 
+	size_t base_offset = 0;
+	const bool live_reference = custom_resource && custom_resource->hash_reference == buffer;
+	if (live_reference) {
+		const uint64_t required = (uint64_t(max(max(offset_x, offset_y), offset_z)) + 1) * sizeof(float);
+		if (custom_resource->hash_reference_size && required > custom_resource->hash_reference_size)
+			return 0;
+		base_offset = custom_resource->offset;
+		custom_resource = nullptr;
+	}
+
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
-	// Acquire HandleInfo. For dozens of thousands of handles in unordered_map, usually it's more expensive than L3 cache lookup. 
-	ResourceHandleInfo* handle_info = (custom_resource == nullptr) ? GetResourceHandleInfo(buffer) : custom_resource->GetHandleInfo();
+	ResourceHandleInfo* handle_info = (custom_resource == nullptr) ? GetBufferHashInfo(buffer, live_reference) : custom_resource->GetHandleInfo();
 	if (!handle_info) {
 		LeaveCriticalSection(&G->mCriticalSection);
 		return 0;
@@ -3613,14 +3632,15 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 	}
 
+	handle_info->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
 	const uint64_t required_size = (uint64_t(max(max(offset_x, offset_y), offset_z)) + 1) * sizeof(float);
-	if (required_size > handle_info->cached_data_size) {
+	if (base_offset + required_size > handle_info->cached_data_size) {
 		LeaveCriticalSection(&G->mCriticalSection);
 		return 0;
 	}
 
-	const auto read_coordinate = [handle_info](UINT index) {
-		const size_t offset = size_t(index) * sizeof(float);
+	const auto read_coordinate = [handle_info, base_offset](UINT index) {
+		const size_t offset = base_offset + size_t(index) * sizeof(float);
 		float value;
 		memcpy(&value, handle_info->GetCachedData(offset, sizeof(value)) + offset, sizeof(value));
 		return value;

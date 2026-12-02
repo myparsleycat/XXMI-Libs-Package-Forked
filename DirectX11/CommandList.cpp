@@ -2640,7 +2640,7 @@ static D3D11_RESOURCE_DIMENSION FillInMissingInfo(
 	UINT* stride,
 	UINT* offset,
 	UINT* buf_size,
-	DXGI_FORMAT* format)
+	DXGI_FORMAT* format, UINT *view_byte_count = nullptr)
 {
 	D3D11_RESOURCE_DIMENSION dimension;
 	resource->GetType(&dimension);
@@ -2682,6 +2682,8 @@ static D3D11_RESOURCE_DIMENSION FillInMissingInfo(
 		// FirstElement and NumElements are meaningful only for buffer views.
 		// Calculate these after determining the stride because both values are expressed in elements rather than bytes.
 		if (view_info.is_buffer_view) {
+			if (view_byte_count)
+				*view_byte_count = view_info.num_elements * *stride;
 			if (!*offset)
 				*offset =
 				view_info.first_element * *stride;
@@ -8110,10 +8112,17 @@ void CustomResource::InitializeHandleInfo(void* data, size_t data_size)
 	handle_info->SetDataCache(data, data_size);
 }
 
+void CustomResource::SetHashReference(ID3D11Resource *source, UINT size)
+{
+	handle_info.reset();
+	hash_reference = source;
+	hash_reference_size = size;
+}
+
 // Creates a view into cached CPU-side data of another resource.
 // Shares ownership of the underlying buffer (no copying), only offset/size metadata changes.
 // Enables GetRegionHash() on subregions of GPU-copy-like resources with minimal overhead.
-void CustomResource::SetHandleInfo(ID3D11Resource* source, size_t offset, size_t data_size)
+void CustomResource::SetHandleInfo(ID3D11Resource* source, size_t offset, size_t data_size, CustomResource *source_custom)
 {
 	if (!source)
 		return;
@@ -8121,19 +8130,20 @@ void CustomResource::SetHandleInfo(ID3D11Resource* source, size_t offset, size_t
 	{
 		CriticalSectionGuard(&G->mCriticalSection);
 
-		ResourceHandleInfo* src_handle_info = GetResourceHandleInfo(source);
-
-		if (!src_handle_info || !src_handle_info->cached_data || !src_handle_info->cached_data_size)
+		ResourceHandleInfo *src = source_custom && source_custom->hash_reference != source
+			? source_custom->GetHandleInfo() : GetResourceHandleInfo(source);
+		hash_reference = nullptr;
+		if (!src || !src->cached_data || offset >= src->cached_data_size) {
+			handle_info.reset();
 			return;
-
+		}
+		auto data = src->cached_data;
+		const size_t available = src->cached_data_size - offset;
+		const size_t first = src->cached_data_offset + offset;
 		if (!handle_info)
 			handle_info = std::make_unique<ResourceHandleInfo>();
-
-		// Initialize cache view using the requested size and an offset relative to the shared source cache.
-		handle_info->InitializeDataCache(data_size ? data_size : src_handle_info->cached_data_size, src_handle_info->cached_data_offset + offset);
-
-		// Share ownership of the cached buffer to ensure it remains alive independently of the source. No data is copied.
-		handle_info->cached_data = src_handle_info->cached_data;
+		handle_info->InitializeDataCache(data_size ? min(data_size, available) : available, first);
+		handle_info->cached_data = std::move(data);
 	}
 }
 
@@ -12923,6 +12933,8 @@ void ResourceCopyTarget::SetResource(
 		custom_resource->buf_size = buf_size;
 
 		if (res == NULL && view == NULL) {
+			custom_resource->hash_reference = nullptr;
+			custom_resource->handle_info.reset();
 			// Optimisation to allow the resource to be set to null
 			// without throwing away the cache so we don't
 			// endlessly create & destroy temporary resources.
@@ -13740,11 +13752,11 @@ float ResourceCopyTarget::GetResourceOffset(CommandListState* state)
 
 float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 {
-	UINT stride = 0, offset = 0, size = 0;
+	UINT stride = 0, offset = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
 	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, &stride, &offset, &format, &size);
+	ID3D11Resource* resource = GetResource(state, &view, &stride, &offset, &format, nullptr);
 
 	float ret = ResourcePropertyResult::UNKNOWN;
 
@@ -13752,8 +13764,11 @@ float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	}
 	else {
-		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-		resource->GetType(&dimension);
+		const bool buffer_slot = type == ResourceCopyTargetType::CONSTANT_BUFFER ||
+			type == ResourceCopyTargetType::INDEX_BUFFER || type == ResourceCopyTargetType::VERTEX_BUFFER;
+		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
+		if (!buffer_slot)
+			resource->GetType(&dimension);
 
 		if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
 			ret = ResourcePropertyResult::NOT_A_BUFFER;
@@ -13781,7 +13796,8 @@ float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 
 			UINT region_size = (UINT)member_args[1].GetValue(state);
 
-			uint32_t region_hash = GetRegionHash(state->mHackerContext, buf, region_offset, region_size, GetCustomResource(state));
+			uint32_t region_hash = GetRegionHash(state->mHackerContext, buf, region_offset, region_size,
+				buffer_slot ? nullptr : GetCustomResource(state));
 
 			if (region_hash)
 				ret = EncodeFloat30(HashUnsigned32(region_hash));
@@ -15008,7 +15024,25 @@ static void ResolveMSAA(ID3D11Resource *dst_resource, ID3D11Resource *src_resour
 	}
 }
 
-static void SpecialCopyBufferRegion(ID3D11Resource *dst_resource,ID3D11Resource *src_resource,
+static void PublishBufferCopy(ID3D11Resource *destination, ID3D11Resource *source, UINT offset, UINT count)
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+	auto *dst = GetBufferHashInfo(destination, true);
+	if (!dst)
+		return;
+	auto *src = GetBufferHashInfo(source);
+	const UINT width = dst->buffer_desc.ByteWidth;
+	if (src && src->cached_data && count == width && offset <= src->cached_data_size && count <= src->cached_data_size - offset) {
+		auto bytes = src->cached_data;
+		size_t first = src->cached_data_offset + offset;
+		dst->InitializeDataCache(width, first);
+		dst->cached_data = std::move(bytes);
+	} else {
+		dst->ClearDataCache();
+	}
+}
+
+static UINT SpecialCopyBufferRegion(ID3D11Resource *dst_resource,ID3D11Resource *src_resource,
 		CommandListState *state, UINT *src_offset,
 		UINT buf_src_size, UINT buf_dst_size)
 {
@@ -15051,6 +15085,7 @@ static void SpecialCopyBufferRegion(ID3D11Resource *dst_resource,ID3D11Resource 
 	// We have effectively removed the offset during the region copy, so
 	// set it to 0 to make sure nothing will try to use it again elsewhere:
 	*src_offset = 0;
+	return src_box.right - src_box.left;
 }
 
 static UINT get_resource_bind_flags(ID3D11Resource *resource)
@@ -15396,6 +15431,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 
 	CustomResource* dst_custom_resource = nullptr;
 	bool video_destination = false;
+	CustomResource *src_custom_resource = nullptr;
 	UINT source_stride = 0;
 	Microsoft::WRL::ComPtr<ID3D11Resource> video_copy_resource;
 	Microsoft::WRL::ComPtr<ID3D11View> video_copy_view;
@@ -15438,7 +15474,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 
 		source_stride = stride;
 		if (src.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-			CustomResource* src_custom_resource = src.GetCustomResource(state);
+			src_custom_resource = src.GetCustomResource(state);
 			if (src_custom_resource) {
 				auto video_lock = src_custom_resource->LockVideo();
 				if (src_custom_resource->source_stride)
@@ -15449,8 +15485,9 @@ void ResourceCopyOperation::CopyResourceToResource(
 			dst_custom_resource->source_stride = source_stride;
 	}
 
+	UINT view_byte_count = 0;
 	const D3D11_RESOURCE_DIMENSION src_dimension =
-		FillInMissingInfo(src.type, src_resource, src_view, &stride, &offset, &buf_src_size, &format);
+		FillInMissingInfo(src.type, src_resource, src_view, &stride, &offset, &buf_src_size, &format, &view_byte_count);
 
 	ID3D11Resource* dst_resource = NULL;
 	ID3D11View* dst_view = NULL;
@@ -15492,6 +15529,14 @@ void ResourceCopyOperation::CopyResourceToResource(
 			*pp_cached_device = state->mOrigDevice1;
 		dst_view = *pp_cached_view;
 
+		if (dst_custom_resource && ((options & ResourceCopyOptions::COPY_DESC) || (options & ResourceCopyOptions::RESOLVE_MSAA))) {
+			dst_custom_resource->hash_reference = nullptr;
+			dst_custom_resource->handle_info.reset();
+		}
+		const bool native_buffer = dst_custom_resource && src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+			G->cache_resource_data != DataCacheBindFlags::INVALID && !is_shim_device(state->mOrigDevice1);
+		if (native_buffer)
+			dst_custom_resource->SetHashReference(dst_resource, buf_dst_size);
 		if (options & ResourceCopyOptions::COPY_DESC) {
 			// RecreateCompatibleResource has already done the work
 			COMMAND_LIST_LOG(state, "  copying resource description\n");
@@ -15502,24 +15547,54 @@ void ResourceCopyOperation::CopyResourceToResource(
 		} else if (buf_dst_size) {
 			COMMAND_LIST_LOG(state, "  performing region copy (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", stride, offset, buf_src_size, buf_dst_size);
 			Profiling::buffer_region_copies++;
-			if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
-				dst_custom_resource->SetHandleInfo(src_resource, offset, buf_dst_size);
-			SpecialCopyBufferRegion(dst_resource, src_resource, state, &offset, buf_src_size, buf_dst_size);
+			const UINT first = offset;
+			const UINT copied = SpecialCopyBufferRegion(dst_resource, src_resource, state, &offset, buf_src_size, buf_dst_size);
+			if (native_buffer) {
+				if (state->mHackerContext->IsImmediateContext())
+					PublishBufferCopy(dst_resource, src_resource, first, copied);
+				else
+					state->mHackerContext->RecordCommandListBufferWrite(dst_resource);
+			} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource) {
+				if (copied)
+					dst_custom_resource->SetHandleInfo(src_resource, first, copied, src_custom_resource);
+				else {
+					dst_custom_resource->hash_reference = nullptr;
+					dst_custom_resource->handle_info.reset();
+				}
+			}
 			// The destination only holds the copied range, so a view of
 			// it must not be sized by the source:
 			buf_src_size = buf_dst_size;
 		} else {
 			COMMAND_LIST_LOG(state, "  performing full copy (src_stride=%d src_offset=%d src_size=%d)\n", stride, offset, buf_src_size);
 			Profiling::resource_full_copies++;
-			if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
-				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size);
 			state->mOrigContext1->CopyResource(dst_resource, src_resource);
+			if (native_buffer) {
+				if (state->mHackerContext->IsImmediateContext())
+					PublishBufferCopy(dst_resource, src_resource, 0, buf_src_size);
+				else
+					state->mHackerContext->RecordCommandListBufferWrite(dst_resource);
+			} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource) {
+				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size, src_custom_resource);
+			}
 		}
 	} else {
 		COMMAND_LIST_LOG(state, "  copying by reference (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", stride, offset, buf_src_size, buf_dst_size);
 		Profiling::resource_reference_copies++;
-		if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
-			dst_custom_resource->SetHandleInfo(src_resource, offset, buf_dst_size ? buf_dst_size : buf_src_size);
+		if (dst_custom_resource && G->cache_resource_data != DataCacheBindFlags::INVALID) {
+			const UINT size = buf_dst_size ? buf_dst_size : buf_src_size;
+			if (src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER && !is_shim_device(state->mOrigDevice1)) {
+				UINT available = size;
+				if (!src_region && view_byte_count)
+					available = view_byte_count;
+				if (!src_region && src_custom_resource && src_custom_resource->hash_reference == src_resource &&
+						src_custom_resource->hash_reference_size)
+					available = src_custom_resource->hash_reference_size;
+				dst_custom_resource->SetHashReference(src_resource, available);
+			} else {
+				dst_custom_resource->SetHandleInfo(src_resource, offset, size, src_custom_resource);
+			}
+		}
 		dst_resource = src_resource;
 
 		// A Region() bound to a view slot needs a view of that range. The
@@ -17566,7 +17641,27 @@ void SlotRangeCopyOperation::FetchSlotRef(CommandListState *state, const SlotRan
 
 	target.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 	target.SetCustomResource(element);
-	target.SetResource(state, resource, bindings.View(index), 0, bindings.Offset(index), DXGI_FORMAT_UNKNOWN, bindings.Size(index));
+	UINT offset = bindings.Offset(index);
+	UINT size = bindings.Size(index);
+	if (resource && G->cache_resource_data != DataCacheBindFlags::INVALID) {
+		if (is_shim_device(state->mOrigDevice1))
+			element->SetHandleInfo(resource, bindings.Offset(index), bindings.Size(index), nullptr);
+		else {
+			const ViewInfo view = GetViewInfo(src.type, bindings.View(index));
+			if (view.is_buffer_view) {
+				UINT stride = dxgi_format_size(view.format);
+				if (!stride) {
+					D3D11_BUFFER_DESC desc;
+					static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
+					stride = desc.StructureByteStride;
+				}
+				offset = view.first_element * stride;
+				size = view.num_elements * stride;
+			}
+			element->SetHashReference(resource, size);
+		}
+	}
+	target.SetResource(state, resource, bindings.View(index), 0, offset, DXGI_FORMAT_UNKNOWN, size);
 }
 
 void SlotRangeCopyOperation::RunFetch(CommandListState *state, unsigned first, unsigned count, int pool_first)

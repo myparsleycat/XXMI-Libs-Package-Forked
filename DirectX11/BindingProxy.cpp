@@ -69,6 +69,15 @@ static void STDMETHODCALLTYPE proxy_IASetVertexBuffers(BindingProxy *self, UINT 
 	NoteGameVertexBuffersOf(self->context, first, count, buffers, strides, offsets);
 }
 
+template <auto method, typename R, typename... Args>
+static auto buffer_tracking_method(R (STDMETHODCALLTYPE *)(ID3D11DeviceContext1*, Args...))
+{
+	return +[](BindingProxy *self, Args... args) -> R {
+		auto *context = BufferTrackingContextOf(self->context);
+		return (context->lpVtbl->*method)(context, args...);
+	};
+}
+
 static void STDMETHODCALLTYPE proxy_ClearState(BindingProxy *self)
 {
 	ID3D11DeviceContext *real = (ID3D11DeviceContext*)self->real;
@@ -80,6 +89,7 @@ static void STDMETHODCALLTYPE proxy_ExecuteCommandList(BindingProxy *self, ID3D1
 {
 	ID3D11DeviceContext *real = (ID3D11DeviceContext*)self->real;
 	real->lpVtbl->ExecuteCommandList(real, list, restore);
+	ApplyCommandListWritesOf(self->context, list);
 	ForgetGameBindingsOf(self->context);
 }
 
@@ -182,6 +192,20 @@ static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 	C(CSSetShaderResources, proxy_CSSetShaderResources)
 	C(IASetVertexBuffers, proxy_IASetVertexBuffers)
 	C(ClearState, proxy_ClearState)
+#define BUFFER_METHOD(name) C(name, buffer_tracking_method<&ID3D11DeviceContext1Vtbl::name>(static_cast<decltype(ID3D11DeviceContext1Vtbl::name)>(nullptr)))
+	BUFFER_METHOD(Map)
+	BUFFER_METHOD(Unmap)
+	BUFFER_METHOD(FinishCommandList)
+	BUFFER_METHOD(CopyResource)
+	BUFFER_METHOD(CopySubresourceRegion)
+	BUFFER_METHOD(CopySubresourceRegion1)
+	BUFFER_METHOD(UpdateSubresource)
+	BUFFER_METHOD(UpdateSubresource1)
+	BUFFER_METHOD(CopyStructureCount)
+	BUFFER_METHOD(DiscardResource)
+	BUFFER_METHOD(DiscardView)
+	BUFFER_METHOD(DiscardView1)
+#undef BUFFER_METHOD
 	C(ExecuteCommandList, proxy_ExecuteCommandList)
 	C(SwapDeviceContextState, proxy_SwapDeviceContextState)
 #undef C

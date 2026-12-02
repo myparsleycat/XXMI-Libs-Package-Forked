@@ -775,6 +775,8 @@ public:
 
 	ID3D11Resource *resource;
 	std::unique_ptr<ResourceHandleInfo> handle_info;
+	ID3D11Resource *hash_reference = nullptr; // Borrowed from resource.
+	UINT hash_reference_size = 0;
 	ResourcePool resource_pool;
 	ID3D11Device *device;
 	ID3D11View *view;
@@ -846,7 +848,8 @@ public:
 
 	bool AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_MISC_FLAG extra_misc_flags, bool recursive = true);
 	void InitializeHandleInfo(void* data, size_t data_size);
-	void SetHandleInfo(ID3D11Resource* source, size_t offset, size_t data_size);
+	void SetHashReference(ID3D11Resource *resource, UINT size);
+	void SetHandleInfo(ID3D11Resource* source, size_t offset, size_t data_size, CustomResource *source_custom);
 	ResourceHandleInfo* GetHandleInfo();
 	void Substantiate(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags);
 	void OverrideBufferDesc(D3D11_BUFFER_DESC *desc);

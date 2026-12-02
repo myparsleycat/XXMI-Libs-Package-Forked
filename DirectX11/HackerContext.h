@@ -183,6 +183,24 @@ private:
 
 	InitialTexturesSnapshot mInitialTexturesSnapshot;
 
+	struct NoOverwriteMapping {
+		ID3D11Resource *resource;
+		ResourceHandleInfo *info;
+		void *driver;
+		std::unique_ptr<BufferMapShadow> shadow;
+	};
+	std::vector<NoOverwriteMapping> mNoOverwriteMaps;
+	bool FinishNoOverwrite(ID3D11Resource *resource);
+	bool mImmediateContext;
+	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> mDeferredBufferWrites;
+	bool mUntrackedDeferredWrites = false;
+	void InvalidateBufferWrite(ID3D11Resource *resource);
+	void InvalidateViewBuffer(ID3D11View *view);
+	ID3D11Resource *mLastNoOverwriteResource = nullptr;
+	ResourceHandleInfo *mLastNoOverwriteInfo = nullptr;
+	unsigned mLastNoOverwriteGeneration = 0;
+	void TrackNoOverwrite(ID3D11Resource *resource, D3D11_MAPPED_SUBRESOURCE *mapped);
+
 	// Used for deny_cpu_read, track_texture_updates and constant buffer matching
 	// What this context has mapped and tracks, which is rarely more than
 	// one resource at a time and comes and goes with every constant buffer
@@ -325,7 +343,6 @@ private:
 	bool MapDenyCPURead(ID3D11Resource *pResource, UINT Subresource,
 			D3D11_MAP MapType, UINT MapFlags,
 			D3D11_MAPPED_SUBRESOURCE *pMappedResource);
-	bool MapTrackRegionHashes(ID3D11Resource* pResource, D3D11_MAP MapType, D3D11_RESOURCE_DIMENSION* dim);
 	void TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 		UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
 		D3D11_MAPPED_SUBRESOURCE *pMappedResource);
@@ -610,6 +627,9 @@ public:
 		memset(mGameSrvsKnown, 0, sizeof(mGameSrvsKnown));
 		mGameVertexBuffersKnown = 0;
 	}
+	void RecordCommandListBufferWrite(ID3D11Resource *resource);
+	void ApplyCommandListWrites(ID3D11CommandList *list);
+	bool IsImmediateContext() const { return mImmediateContext; }
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
 	InitialTexturesSnapshot& GetInitialTexturesSnapshot() { return mInitialTexturesSnapshot; }
 

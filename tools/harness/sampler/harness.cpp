@@ -9,7 +9,7 @@
 // matching against two 9x8 textures bound at ps-t2 and ps-t3 of a "game"
 // pixel shader, whose dHashes the harness works out itself.
 //
-//   harness.exe <run folder> [frames]
+//   harness.exe <run folder> [frames] [warp|hash|hash-warp]
 //
 // Exits with 2 when a check fails, 1 when the DLL or D3D11 fails.
 
@@ -17,6 +17,7 @@
 #include <windows.h>
 #include "../common/window.h"
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
 #include <float.h>
@@ -47,6 +48,257 @@ static void expect(const char *what, bool ok)
 static bool close_to(float a, float b)
 {
 	return a > b - 0.01f && a < b + 0.01f;
+}
+
+static void write_hash_region(ID3D11Buffer *buffer, D3D11_MAP mode, int value)
+{
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	CHECK(ctx->Map(buffer, 0, mode, 0, &mapped));
+	if (mode == D3D11_MAP_WRITE_DISCARD)
+		memset(mapped.pData, 0, 32);
+	memset(static_cast<char*>(mapped.pData) + 16, value, 16);
+	ctx->Unmap(buffer, 0);
+}
+
+static void check_hash_results(ID3D11Buffer *marker)
+{
+	ID3D11Buffer *results[6] = {};
+	ctx->CSGetConstantBuffers(8, 6, results);
+	expect("new reference region differs from the original", results[0] == marker);
+	expect("NO_OVERWRITE matches the new reference region", results[1] == marker);
+	expect("DISCARD matches the new reference region", results[2] == marker);
+	expect("DISCARD reference tracks the source and its byte range", results[3] == marker);
+	expect("NO_OVERWRITE reference tracks the source", results[4] == marker);
+	expect("copy keeps the original region", results[5] == marker);
+	for (auto *buffer : results)
+		if (buffer) buffer->Release();
+	ID3D11Buffer *empty[6] = {};
+	ctx->CSSetConstantBuffers(8, 6, empty);
+}
+
+static void check_partial_copy(ID3D11RenderTargetView *rtv, bool warm)
+{
+	using Microsoft::WRL::ComPtr;
+	unsigned char expected[512];
+	memset(expected, 73, sizeof(expected));
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = sizeof(expected);
+	desc.Usage = D3D11_USAGE_DYNAMIC;
+	desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+	srv_desc.Format = DXGI_FORMAT_R32_UINT;
+	srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	srv_desc.Buffer.NumElements = sizeof(expected) / 4;
+
+	ComPtr<ID3D11Buffer> buffers[3];
+	ComPtr<ID3D11ShaderResourceView> views[3];
+	for (int i = 0; i < 3; ++i) {
+		CHECK(dev->CreateBuffer(&desc, nullptr, &buffers[i]));
+		CHECK(dev->CreateShaderResourceView(buffers[i].Get(), &srv_desc, &views[i]));
+		D3D11_MAPPED_SUBRESOURCE map;
+		CHECK(ctx->Map(buffers[i].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map));
+		memset(map.pData, i == 1 ? 99 : 73, sizeof(expected));
+		ctx->Unmap(buffers[i].Get(), 0);
+	}
+	float clear[4] = {};
+	ctx->CSSetShaderResources(5, 1, views[0].GetAddressOf());
+	ctx->CSSetShaderResources(7, 1, views[2].GetAddressOf());
+	if (warm)
+		ctx->ClearRenderTargetView(rtv, clear);
+
+	D3D11_MAPPED_SUBRESOURCE map;
+	CHECK(ctx->Map(buffers[0].Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &map));
+	memset(static_cast<char*>(map.pData) + 256, 42, 16);
+	ctx->Unmap(buffers[0].Get(), 0);
+	D3D11_BOX box = {0, 0, 0, 16, 1, 1};
+	ctx->CopySubresourceRegion(buffers[0].Get(), 0, 128, 0, 0, buffers[1].Get(), 0, &box);
+
+	memset(expected + 128, 99, 16);
+	memset(expected + 256, 42, 16);
+	CHECK(ctx->Map(buffers[2].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map));
+	memcpy(map.pData, expected, sizeof(expected));
+	ctx->Unmap(buffers[2].Get(), 0);
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	desc.BindFlags = 0;
+	ComPtr<ID3D11Buffer> staging;
+	CHECK(dev->CreateBuffer(&desc, nullptr, &staging));
+	ctx->CopyResource(staging.Get(), buffers[0].Get());
+	CHECK(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map));
+	expect("GPU bytes after NO_OVERWRITE and partial copy", !memcmp(map.pData, expected, sizeof(expected)));
+	ctx->Unmap(staging.Get(), 0);
+
+	srv_desc.Buffer.FirstElement = 32;
+	srv_desc.Buffer.NumElements = 4;
+	ComPtr<ID3D11ShaderResourceView> subview;
+	CHECK(dev->CreateShaderResourceView(buffers[2].Get(), &srv_desc, &subview));
+	ctx->CSSetShaderResources(9, 1, subview.GetAddressOf());
+	ID3D11ShaderResourceView *empty = nullptr;
+	ctx->CSSetShaderResources(11, 1, &empty);
+	ctx->CSSetShaderResources(8, 1, &empty);
+	ctx->ClearRenderTargetView(rtv, clear);
+	ComPtr<ID3D11ShaderResourceView> result;
+	ctx->CSGetShaderResources(8, 1, &result);
+	expect(warm ? "partial copy to a cached buffer" : "partial copy to an uncached buffer", result == views[2]);
+	result.Reset();
+	ctx->CSGetShaderResources(11, 1, &result);
+	expect("scalar, pool and nested refs keep the SRV byte range", result == views[2]);
+	ctx->CSSetShaderResources(9, 1, &empty);
+}
+
+static void write_bytes(ID3D11DeviceContext *context, ID3D11Buffer *buffer, D3D11_MAP mode,
+		const unsigned char *bytes, UINT offset, UINT count)
+{
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	CHECK(context->Map(buffer, 0, mode, 0, &mapped));
+	memcpy(static_cast<unsigned char*>(mapped.pData) + offset, bytes + offset, count);
+	context->Unmap(buffer, 0);
+}
+
+static void check_buffer_history(ID3D11RenderTargetView *rtv)
+{
+	using Microsoft::WRL::ComPtr;
+	constexpr UINT width = 64;
+	unsigned char expected[width], future[width];
+	memset(expected, 73, width);
+	memset(future, 99, width);
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = width;
+	desc.Usage = D3D11_USAGE_DYNAMIC;
+	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	ComPtr<ID3D11Buffer> source, reference, staging;
+	CHECK(dev->CreateBuffer(&desc, nullptr, &source));
+	CHECK(dev->CreateBuffer(&desc, nullptr, &reference));
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.BindFlags = 0;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	CHECK(dev->CreateBuffer(&desc, nullptr, &staging));
+	ID3D11Buffer *pair[] = {source.Get(), reference.Get()};
+	ctx->CSSetConstantBuffers(0, 2, pair);
+
+	const float clear[4] = {};
+	auto verify = [&](const char *label) {
+		write_bytes(ctx, reference.Get(), D3D11_MAP_WRITE_DISCARD, expected, 0, width);
+		ctx->CopyResource(staging.Get(), source.Get());
+		D3D11_MAPPED_SUBRESOURCE mapped;
+		CHECK(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+		const bool bytes_match = !memcmp(mapped.pData, expected, width);
+		ctx->Unmap(staging.Get(), 0);
+		ID3D11Buffer *empty = nullptr;
+		ctx->CSSetConstantBuffers(8, 1, &empty);
+		ctx->ClearRenderTargetView(rtv, clear);
+		ComPtr<ID3D11Buffer> marker;
+		ctx->CSGetConstantBuffers(8, 1, &marker);
+		expect(label, bytes_match && marker.Get() == reference.Get());
+	};
+
+	write_bytes(ctx, source.Get(), D3D11_MAP_WRITE_DISCARD, expected, 0, width);
+	verify("initial GPU bytes and hash");
+	ComPtr<ID3D11DeviceContext> deferred;
+	CHECK(dev->CreateDeferredContext(0, &deferred));
+	ComPtr<ID3D11CommandList> list;
+	write_bytes(deferred.Get(), source.Get(), D3D11_MAP_WRITE_DISCARD, future, 0, width);
+	CHECK(deferred->FinishCommandList(FALSE, &list));
+	verify("recording alone preserves immediate bytes and hash");
+	memset(expected + 16, 99, 16);
+	write_bytes(ctx, source.Get(), D3D11_MAP_WRITE_NO_OVERWRITE, expected, 16, 16);
+	verify("immediate write before execution reaches GPU");
+	for (unsigned i = 0; i < 2; ++i) {
+		ctx->ExecuteCommandList(list.Get(), TRUE);
+		memcpy(expected, future, width);
+		verify(i ? "replaying the list updates bytes and hash" : "executing the list updates bytes and hash");
+		memset(expected, 73, width);
+		write_bytes(ctx, source.Get(), D3D11_MAP_WRITE_DISCARD, expected, 0, width);
+		verify("immediate overwrite after list execution");
+	}
+	list.Reset();
+	write_bytes(deferred.Get(), source.Get(), D3D11_MAP_WRITE_DISCARD, future, 0, width);
+	CHECK(deferred->FinishCommandList(FALSE, &list));
+	list.Reset();
+	verify("dropping an unexecuted list preserves bytes and hash");
+
+	write_bytes(ctx, source.Get(), D3D11_MAP_WRITE_DISCARD, expected, 0, width);
+	write_bytes(ctx, reference.Get(), D3D11_MAP_WRITE_DISCARD, future, 0, width);
+	ctx->CSSetConstantBuffers(4, 1, reference.GetAddressOf());
+	ctx->CSSetConstantBuffers(7, 1, reference.GetAddressOf());
+	ctx->ClearRenderTargetView(rtv, clear);
+	ctx->ClearRenderTargetView(rtv, clear);
+	ComPtr<ID3D11Buffer> alias, copy, pool, alias_match, pool_match;
+	ctx->CSGetConstantBuffers(3, 1, &alias);
+	ctx->CSGetConstantBuffers(5, 1, &copy);
+	ctx->CSGetConstantBuffers(6, 1, &pool);
+	ctx->CSGetConstantBuffers(9, 1, &alias_match);
+	ctx->CSGetConstantBuffers(10, 1, &pool_match);
+	expect("pool range ref replaces the old copy's binding and hash",
+		pool.Get() == source.Get() && pool_match.Get() == source.Get());
+	bool correct = alias && alias.Get() == copy.Get();
+	if (correct) {
+		ctx->CopyResource(staging.Get(), alias.Get());
+		D3D11_MAPPED_SUBRESOURCE mapped;
+		CHECK(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+		correct = !memcmp(mapped.pData, future, width);
+		ctx->Unmap(staging.Get(), 0);
+	}
+	expect("ref follows GPU bytes when a copy reuses its allocation", correct && alias_match.Get() == reference.Get());
+
+	unsigned char larger[2 * width];
+	memset(larger, 41, sizeof(larger));
+	reference->GetDesc(&desc);
+	desc.ByteWidth = sizeof(larger);
+	ComPtr<ID3D11Buffer> replacement;
+	CHECK(dev->CreateBuffer(&desc, nullptr, &replacement));
+	write_bytes(ctx, replacement.Get(), D3D11_MAP_WRITE_DISCARD, larger, 0, sizeof(larger));
+	ctx->CSSetConstantBuffers(1, 1, replacement.GetAddressOf());
+	ctx->ClearRenderTargetView(rtv, clear);
+	ComPtr<ID3D11Buffer> new_copy, retained_alias;
+	ctx->CSGetConstantBuffers(5, 1, &new_copy);
+	ctx->CSGetConstantBuffers(3, 1, &retained_alias);
+	alias_match.Reset();
+	ctx->CSGetConstantBuffers(9, 1, &alias_match);
+	expect("ref keeps its allocation and hash when a copy changes size", retained_alias.Get() == alias.Get()
+		&& new_copy && new_copy.Get() != retained_alias.Get() && alias_match.Get() == reference.Get());
+}
+
+static void check_mapped_hashes(IDXGISwapChain *swap)
+{
+	ID3D11Texture2D *back_buffer;
+	ID3D11RenderTargetView *rtv;
+	CHECK(swap->GetBuffer(0, IID_PPV_ARGS(&back_buffer)));
+	CHECK(dev->CreateRenderTargetView(back_buffer, nullptr, &rtv));
+	back_buffer->Release();
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = 32;
+	desc.Usage = D3D11_USAGE_DYNAMIC;
+	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	ID3D11Buffer *buffers[3] = {};
+	for (unsigned i = 0; i < 2; ++i) {
+		CHECK(dev->CreateBuffer(&desc, nullptr, &buffers[i]));
+		write_hash_region(buffers[i], D3D11_MAP_WRITE_DISCARD, 41);
+	}
+	ctx->CSSetConstantBuffers(5, 2, buffers);
+	float clear[4] = {};
+	ctx->ClearRenderTargetView(rtv, clear);
+
+	write_hash_region(buffers[0], D3D11_MAP_WRITE_NO_OVERWRITE, 42);
+	write_hash_region(buffers[1], D3D11_MAP_WRITE_DISCARD, 42);
+	CHECK(dev->CreateBuffer(&desc, nullptr, &buffers[2]));
+	write_hash_region(buffers[2], D3D11_MAP_WRITE_DISCARD, 42);
+	ctx->CSSetConstantBuffers(7, 1, &buffers[2]);
+	ctx->ClearRenderTargetView(rtv, clear);
+	puts("same frame");
+	check_hash_results(buffers[2]);
+	CHECK(swap->Present(0, 0));
+	puts("after Present");
+	check_hash_results(buffers[2]);
+	check_partial_copy(rtv, false);
+	check_partial_copy(rtv, true);
+	check_buffer_history(rtv);
+	for (auto *buffer : buffers)
+		buffer->Release();
+	rtv->Release();
 }
 
 // A 9x8 pattern whose texel centres are exactly where the dHash shader
@@ -144,7 +396,7 @@ static void describe(int stage, UINT slot, ID3D11SamplerState *game)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("harness.exe <run folder> [frames]\n");
+		printf("harness.exe <run folder> [frames] [warp|hash|hash-warp]\n");
 		return 1;
 	}
 	int frames = argc > 2 ? atoi(argv[2]) : 2;
@@ -183,7 +435,13 @@ int main(int argc, char **argv)
 	scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 	D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
 	IDXGISwapChain *swap;
-	CHECK(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &level, 1, D3D11_SDK_VERSION, &scd, &swap, &dev, NULL, &ctx));
+	const bool hash_case = argc > 3 && (!strcmp(argv[3], "hash") || !strcmp(argv[3], "hash-warp"));
+	const auto driver = argc > 3 && (!strcmp(argv[3], "warp") || !strcmp(argv[3], "hash-warp")) ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+	CHECK(create(NULL, driver, NULL, 0, &level, 1, D3D11_SDK_VERSION, &scd, &swap, &dev, NULL, &ctx));
+	if (hash_case) {
+		check_mapped_hashes(swap);
+		return failures ? 2 : 0;
+	}
 
 	// Texels 0 and 1: linear at u = 0.6 gives 0.7, point gives 1
 	float texels[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
