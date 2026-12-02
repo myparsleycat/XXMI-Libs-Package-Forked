@@ -2,6 +2,8 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <unordered_map>
+#include <unordered_set>
 #include <INITGUID.h>
 
 #include "DrawCallInfo.h"
@@ -193,9 +195,14 @@ private:
 	bool FinishNoOverwrite(ID3D11Resource *resource);
 	bool mImmediateContext;
 	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> mDeferredBufferWrites;
+	std::unordered_set<ID3D11Resource*> mDeferredBufferWriteSet;
+	struct DeferredBufferData {
+		std::unique_ptr<ResourceHandleInfo> info;
+		bool valid = false;
+	};
+	std::unordered_map<ID3D11Resource*, DeferredBufferData> mDeferredBufferData;
 	bool mUntrackedDeferredWrites = false;
 	void InvalidateBufferWrite(ID3D11Resource *resource);
-	void InvalidateViewBuffer(ID3D11View *view);
 	ID3D11Resource *mLastNoOverwriteResource = nullptr;
 	ResourceHandleInfo *mLastNoOverwriteInfo = nullptr;
 	unsigned mLastNoOverwriteGeneration = 0;
@@ -628,6 +635,9 @@ public:
 		mGameVertexBuffersKnown = 0;
 	}
 	void RecordCommandListBufferWrite(ID3D11Resource *resource);
+	ResourceHandleInfo *GetDeferredBufferData(ID3D11Resource *resource) const;
+	bool DeferredBufferWritten(ID3D11Resource *resource) const;
+	void InvalidateViewBuffer(ID3D11View *view);
 	void ApplyCommandListWrites(ID3D11CommandList *list);
 	bool IsImmediateContext() const { return mImmediateContext; }
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);

@@ -43,6 +43,10 @@ void ForgetGameBindingsOf(HackerContext *context);
 IUnknown* DeviceBindingProxyOf(HackerContext *context);
 // The stand-in of the device's immediate context, NULL if there is none:
 IUnknown* ImmediateContextBindingProxy(HackerDevice *device);
+struct ID3D11DeviceContext;
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext **out);
+HRESULT CreateDeferredContext1ForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext1 **out);
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, REFIID iid, void **out);
 // The game has a context of DirectX's own that it may bind through, see
 // game_has_unwrapped_context:
 void NoteUnwrappedContext(const char *how);

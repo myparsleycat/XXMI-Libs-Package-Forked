@@ -454,6 +454,24 @@ IUnknown* ImmediateContextBindingProxy(HackerDevice *device)
 	return context ? context->GetBindingProxy() : NULL;
 }
 
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext **out)
+{
+	return device->CreateDeferredContext(flags, out);
+}
+
+HRESULT CreateDeferredContext1ForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext1 **out)
+{
+	return device->CreateDeferredContext1(flags, out);
+}
+
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, REFIID iid, void **out)
+{
+	*out = nullptr;
+	Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context;
+	HRESULT hr = device->CreateDeferredContext1(flags, context.GetAddressOf());
+	return FAILED(hr) ? hr : context->QueryInterface(iid, out);
+}
+
 IUnknown* DeviceBindingProxyOf(HackerContext *context)
 {
 	// With device hooks the device DirectX gives back leads to HackerDevice:
@@ -2324,6 +2342,7 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			ResourceHandleInfo *handle_info = &G->mResources[*ppBuffer];
 			ForgetTextureOverrideMiss(*ppBuffer);
 			handle_info->type = D3D11_RESOURCE_DIMENSION_BUFFER;
+			handle_info->untracked_generation = GetUntrackedCommandGeneration();
 			handle_info->hash = hash;
 			handle_info->orig_hash = hash;
 			handle_info->data_hash = data_hash;
@@ -2992,7 +3011,7 @@ STDMETHODIMP HackerDevice::CreateDeferredContext(THIS_
 		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext, origContext1);
 	}
 
-	LogInfo("  returns result = %x for %p\n", hr, *ppDeferredContext);
+	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
 	return hr;
 }
 
@@ -3163,7 +3182,7 @@ STDMETHODIMP HackerDevice::CreateDeferredContext1(
 		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext, *ppDeferredContext);
 	}
 
-	LogInfo("  returns result = %x for %p\n", hr, *ppDeferredContext);
+	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
 	return hr;
 }
 

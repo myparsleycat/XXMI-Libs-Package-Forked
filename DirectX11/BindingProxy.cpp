@@ -159,6 +159,34 @@ static void STDMETHODCALLTYPE proxy_GetImmediateContext3(BindingProxy *self, ID3
 		use_immediate_context_proxy(self, (void**)out);
 }
 
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext(BindingProxy *self, UINT flags, ID3D11DeviceContext **out)
+{
+	return CreateDeferredContextForProxy(self->device, flags, out);
+}
+
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext1(BindingProxy *self, UINT flags, ID3D11DeviceContext1 **out)
+{
+	return CreateDeferredContext1ForProxy(self->device, flags, out);
+}
+
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext2(BindingProxy *self, UINT flags, ID3D11DeviceContext2 **out)
+{
+	if (!out) {
+		ID3D11Device2 *real = (ID3D11Device2*)self->real;
+		return real->lpVtbl->CreateDeferredContext2(real, flags, out);
+	}
+	return CreateDeferredContextForProxy(self->device, flags, IID_ID3D11DeviceContext2, (void**)out);
+}
+
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext3(BindingProxy *self, UINT flags, ID3D11DeviceContext3 **out)
+{
+	if (!out) {
+		ID3D11Device3 *real = (ID3D11Device3*)self->real;
+		return real->lpVtbl->CreateDeferredContext3(real, flags, out);
+	}
+	return CreateDeferredContextForProxy(self->device, flags, IID_ID3D11DeviceContext3, (void**)out);
+}
+
 static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 {
 	const SIZE_T size = TABLE_SLOTS * 16;
@@ -205,6 +233,9 @@ static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 	BUFFER_METHOD(DiscardResource)
 	BUFFER_METHOD(DiscardView)
 	BUFFER_METHOD(DiscardView1)
+	BUFFER_METHOD(ClearUnorderedAccessViewUint)
+	BUFFER_METHOD(ClearUnorderedAccessViewFloat)
+	BUFFER_METHOD(ClearView)
 #undef BUFFER_METHOD
 	C(ExecuteCommandList, proxy_ExecuteCommandList)
 	C(SwapDeviceContextState, proxy_SwapDeviceContextState)
@@ -217,6 +248,10 @@ static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 	D(GetImmediateContext1, proxy_GetImmediateContext1)
 	D(GetImmediateContext2, proxy_GetImmediateContext2)
 	D(GetImmediateContext3, proxy_GetImmediateContext3)
+	D(CreateDeferredContext, proxy_CreateDeferredContext)
+	D(CreateDeferredContext1, proxy_CreateDeferredContext1)
+	D(CreateDeferredContext2, proxy_CreateDeferredContext2)
+	D(CreateDeferredContext3, proxy_CreateDeferredContext3)
 #undef D
 
 	tables_made = true;

@@ -386,6 +386,7 @@ struct BufferMapShadow {
 struct ResourceHandleInfo
 {
 	D3D11_RESOURCE_DIMENSION type = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	unsigned untracked_generation = 0;
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0;	// Original hash at the time of creation
 	uint32_t data_hash = 0;	// Just the data hash for track_texture_updates
@@ -645,6 +646,8 @@ uint32_t CalcTexture3DDataHash(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SU
 
 ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource);
 ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create = false);
+unsigned GetUntrackedCommandGeneration();
+bool DeferredBufferHashesWanted();
 void InvalidateUntrackedCommandList();
 uint32_t GetOrigResourceHash(ID3D11Resource *resource);
 uint32_t GetResourceHash(ID3D11Resource *resource);

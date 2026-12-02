@@ -62,7 +62,13 @@ static CustomResourceSavedState save_custom_resource_state(CustomResource *custo
 		custom_resource->device, custom_resource->stride, custom_resource->source_stride,
 		custom_resource->offset, custom_resource->buf_size,
 		custom_resource->format, custom_resource->is_null, video_texture, custom_resource->video_binding_overridden,
-		custom_resource->vk_buffer_binding };
+		custom_resource->vk_buffer_binding, custom_resource->hash_reference,
+		custom_resource->hash_reference_size, custom_resource->hash_offset, {}, 0, 0 };
+	if (const auto *info = custom_resource->handle_info.get(); info && info->cached_data) {
+		state.cached_data = info->cached_data;
+		state.cached_data_offset = info->cached_data_offset;
+		state.cached_data_size = info->cached_data_size;
+	}
 	if (state.resource)
 		state.resource->AddRef();
 	if (state.view)
@@ -128,6 +134,17 @@ void RestoreCustomResource(const CustomResourceSavedState &state)
 	custom_resource->format = state.format;
 	custom_resource->is_null = is_null;
 	custom_resource->vk_buffer_binding = state.vk_buffer_binding;
+	custom_resource->hash_reference = state.hash_reference;
+	custom_resource->hash_reference_size = state.hash_reference_size;
+	custom_resource->hash_offset = state.hash_offset;
+	if (state.cached_data) {
+		auto info = std::make_unique<ResourceHandleInfo>();
+		info->InitializeDataCache(state.cached_data_size, state.cached_data_offset);
+		info->cached_data = state.cached_data;
+		custom_resource->handle_info = std::move(info);
+	} else {
+		custom_resource->handle_info.reset();
+	}
 }
 
 void ReleaseCustomResourceStates(CustomResourceUndoLog &log)
@@ -2458,7 +2475,7 @@ bool StoreCommand::TryReadValueFromCache(ID3D11Resource* resource, UINT64 byte_o
 {
 	CriticalSectionGuard(&G->mCriticalSection);
 
-	ResourceHandleInfo* handle_info = GetResourceHandleInfo(resource);
+	ResourceHandleInfo* handle_info = GetBufferHashInfo(resource);
 
 	if (!handle_info ||
 		!handle_info->cached_data ||
@@ -8112,39 +8129,60 @@ void CustomResource::InitializeHandleInfo(void* data, size_t data_size)
 	handle_info->SetDataCache(data, data_size);
 }
 
-void CustomResource::SetHashReference(ID3D11Resource *source, UINT size)
+void CustomResource::SetHashReference(ID3D11Resource *source, UINT origin, UINT size)
 {
 	handle_info.reset();
 	hash_reference = source;
+	hash_offset = origin;
 	hash_reference_size = size;
 }
 
-// Creates a view into cached CPU-side data of another resource.
-// Shares ownership of the underlying buffer (no copying), only offset/size metadata changes.
-// Enables GetRegionHash() on subregions of GPU-copy-like resources with minimal overhead.
-void CustomResource::SetHandleInfo(ID3D11Resource* source, size_t offset, size_t data_size, CustomResource *source_custom)
+void CustomResource::CopyHashStateFrom(const CustomResource &src)
 {
-	if (!source)
-		return;
+	CriticalSectionGuard(&G->mCriticalSection);
 
-	{
-		CriticalSectionGuard(&G->mCriticalSection);
-
-		ResourceHandleInfo *src = source_custom && source_custom->hash_reference != source
-			? source_custom->GetHandleInfo() : GetResourceHandleInfo(source);
-		hash_reference = nullptr;
-		if (!src || !src->cached_data || offset >= src->cached_data_size) {
-			handle_info.reset();
-			return;
-		}
-		auto data = src->cached_data;
-		const size_t available = src->cached_data_size - offset;
-		const size_t first = src->cached_data_offset + offset;
-		if (!handle_info)
-			handle_info = std::make_unique<ResourceHandleInfo>();
-		handle_info->InitializeDataCache(data_size ? min(data_size, available) : available, first);
-		handle_info->cached_data = std::move(data);
+	hash_reference = src.hash_reference;
+	hash_reference_size = src.hash_reference_size;
+	hash_offset = src.hash_offset;
+	if (src.handle_info && src.handle_info->cached_data) {
+		auto info = std::make_unique<ResourceHandleInfo>();
+		info->InitializeDataCache(src.handle_info->cached_data_size, src.handle_info->cached_data_offset);
+		info->cached_data = src.handle_info->cached_data;
+		handle_info = std::move(info);
+	} else {
+		handle_info.reset();
 	}
+}
+
+void CustomResource::SetHandleInfo(ID3D11Resource *source, size_t offset, size_t data_size, CustomResource *source_custom, UINT origin)
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+
+	ResourceHandleInfo *src = nullptr;
+	if (source_custom && source_custom->hash_reference != source && offset >= source_custom->hash_offset) {
+		auto *info = source_custom->GetHandleInfo();
+		const size_t relative_offset = offset - source_custom->hash_offset;
+		if (info && relative_offset < info->cached_data_size) {
+			src = info;
+			offset = relative_offset;
+		}
+	}
+	if (!src)
+		src = GetBufferHashInfo(source);
+
+	hash_reference = nullptr;
+	hash_offset = origin;
+	if (!src || !src->cached_data || offset >= src->cached_data_size) {
+		handle_info.reset();
+		return;
+	}
+	auto data = src->cached_data;
+	const size_t available = src->cached_data_size - offset;
+	const size_t first = src->cached_data_offset + offset;
+	if (!handle_info)
+		handle_info = std::make_unique<ResourceHandleInfo>();
+	handle_info->InitializeDataCache(data_size ? min(data_size, available) : available, first);
+	handle_info->cached_data = std::move(data);
 }
 
 ResourceHandleInfo* CustomResource::GetHandleInfo()
@@ -15027,15 +15065,17 @@ static void ResolveMSAA(ID3D11Resource *dst_resource, ID3D11Resource *src_resour
 static void PublishBufferCopy(ID3D11Resource *destination, ID3D11Resource *source, UINT offset, UINT count)
 {
 	CriticalSectionGuard(&G->mCriticalSection);
+	auto *src = GetBufferHashInfo(source);
+	if (src)
+		src->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
 	auto *dst = GetBufferHashInfo(destination, true);
 	if (!dst)
 		return;
-	auto *src = GetBufferHashInfo(source);
 	const UINT width = dst->buffer_desc.ByteWidth;
-	if (src && src->cached_data && count == width && offset <= src->cached_data_size && count <= src->cached_data_size - offset) {
+	if (src && src->cached_data && count && count <= width && offset <= src->cached_data_size && count <= src->cached_data_size - offset) {
 		auto bytes = src->cached_data;
 		size_t first = src->cached_data_offset + offset;
-		dst->InitializeDataCache(width, first);
+		dst->InitializeDataCache(count, first);
 		dst->cached_data = std::move(bytes);
 	} else {
 		dst->ClearDataCache();
@@ -15238,6 +15278,7 @@ void ClearViewCommand::clear_unknown_view(ID3D11View *view, CommandListState *st
 			COMMAND_LIST_LOG(state, "  clearing UAV (float)\n");
 			state->mOrigContext1->ClearUnorderedAccessViewFloat(uav, fval);
 		}
+		state->mHackerContext->InvalidateViewBuffer(uav);
 		Profiling::views_cleared++;
 	}
 
@@ -15268,6 +15309,19 @@ void ClearViewCommand::run(CommandListState *state)
 
 	if (!view)
 		view = create_best_view(resource, state, stride, offset, format, buf_src_size);
+
+	if (view && target.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		D3D11_RESOURCE_DIMENSION dimension;
+		resource->GetType(&dimension);
+		CustomResource *custom_resource = dimension == D3D11_RESOURCE_DIMENSION_BUFFER ? target.GetCustomResource(state) : nullptr;
+		// A hash_reference is hashed from its buffer's cache, which the clear invalidates
+		if (custom_resource && !custom_resource->hash_reference) {
+			if (custom_resource_undo_log)
+				SaveCustomResourceForUndo(custom_resource);
+			CriticalSectionGuard(&G->mCriticalSection);
+			custom_resource->handle_info.reset();
+		}
+	}
 
 	if (view)
 		clear_unknown_view(view, state);
@@ -15468,7 +15522,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 			}
 		}
 
-		if (custom_resource_undo_log && dst_custom_resource->vk_buffer_binding)
+		if (custom_resource_undo_log)
 			SaveCustomResourceForUndo(dst_custom_resource);
 		dst_custom_resource->OverrideOutOfBandInfo(&format, &stride);
 
@@ -15529,14 +15583,17 @@ void ResourceCopyOperation::CopyResourceToResource(
 			*pp_cached_device = state->mOrigDevice1;
 		dst_view = *pp_cached_view;
 
-		if (dst_custom_resource && ((options & ResourceCopyOptions::COPY_DESC) || (options & ResourceCopyOptions::RESOLVE_MSAA))) {
+		const bool description_or_resolve = (options & ResourceCopyOptions::COPY_DESC) ||
+			(options & ResourceCopyOptions::RESOLVE_MSAA);
+		if (dst_custom_resource && description_or_resolve) {
 			dst_custom_resource->hash_reference = nullptr;
 			dst_custom_resource->handle_info.reset();
 		}
 		const bool native_buffer = dst_custom_resource && src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+			!description_or_resolve &&
 			G->cache_resource_data != DataCacheBindFlags::INVALID && !is_shim_device(state->mOrigDevice1);
 		if (native_buffer)
-			dst_custom_resource->SetHashReference(dst_resource, buf_dst_size);
+			dst_custom_resource->SetHashReference(dst_resource, 0, buf_dst_size);
 		if (options & ResourceCopyOptions::COPY_DESC) {
 			// RecreateCompatibleResource has already done the work
 			COMMAND_LIST_LOG(state, "  copying resource description\n");
@@ -15556,7 +15613,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 					state->mHackerContext->RecordCommandListBufferWrite(dst_resource);
 			} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource) {
 				if (copied)
-					dst_custom_resource->SetHandleInfo(src_resource, first, copied, src_custom_resource);
+					dst_custom_resource->SetHandleInfo(src_resource, first, copied, src_custom_resource, 0);
 				else {
 					dst_custom_resource->hash_reference = nullptr;
 					dst_custom_resource->handle_info.reset();
@@ -15575,7 +15632,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 				else
 					state->mHackerContext->RecordCommandListBufferWrite(dst_resource);
 			} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource) {
-				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size, src_custom_resource);
+				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size, src_custom_resource, 0);
 			}
 		}
 	} else {
@@ -15583,16 +15640,14 @@ void ResourceCopyOperation::CopyResourceToResource(
 		Profiling::resource_reference_copies++;
 		if (dst_custom_resource && G->cache_resource_data != DataCacheBindFlags::INVALID) {
 			const UINT size = buf_dst_size ? buf_dst_size : buf_src_size;
-			if (src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER && !is_shim_device(state->mOrigDevice1)) {
-				UINT available = size;
-				if (!src_region && view_byte_count)
-					available = view_byte_count;
-				if (!src_region && src_custom_resource && src_custom_resource->hash_reference == src_resource &&
-						src_custom_resource->hash_reference_size)
-					available = src_custom_resource->hash_reference_size;
-				dst_custom_resource->SetHashReference(src_resource, available);
+			if (src_custom_resource && !src_region &&
+					(src_custom_resource->hash_reference || src_custom_resource->GetHandleInfo())) {
+				dst_custom_resource->CopyHashStateFrom(*src_custom_resource);
+			} else if (src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER && !is_shim_device(state->mOrigDevice1)) {
+				const UINT available = !src_region && view_byte_count ? view_byte_count : size;
+				dst_custom_resource->SetHashReference(src_resource, offset, available);
 			} else {
-				dst_custom_resource->SetHandleInfo(src_resource, offset, size, src_custom_resource);
+				dst_custom_resource->SetHandleInfo(src_resource, offset, size, src_custom_resource, offset);
 			}
 		}
 		dst_resource = src_resource;
@@ -17641,27 +17696,31 @@ void SlotRangeCopyOperation::FetchSlotRef(CommandListState *state, const SlotRan
 
 	target.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 	target.SetCustomResource(element);
-	UINT offset = bindings.Offset(index);
-	UINT size = bindings.Size(index);
-	if (resource && G->cache_resource_data != DataCacheBindFlags::INVALID) {
-		if (is_shim_device(state->mOrigDevice1))
-			element->SetHandleInfo(resource, bindings.Offset(index), bindings.Size(index), nullptr);
-		else {
-			const ViewInfo view = GetViewInfo(src.type, bindings.View(index));
-			if (view.is_buffer_view) {
-				UINT stride = dxgi_format_size(view.format);
-				if (!stride) {
-					D3D11_BUFFER_DESC desc;
-					static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
-					stride = desc.StructureByteStride;
-				}
-				offset = view.first_element * stride;
-				size = view.num_elements * stride;
+	ID3D11View *view = bindings.View(index);
+	UINT view_offset = bindings.Offset(index);
+	UINT view_size = bindings.Size(index);
+	if (resource) {
+		const ViewInfo info = GetViewInfo(src.type, view);
+		if (info.is_buffer_view) {
+			UINT stride = dxgi_format_size(info.format);
+			if (!stride) {
+				D3D11_BUFFER_DESC desc;
+				static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
+				stride = desc.StructureByteStride;
 			}
-			element->SetHashReference(resource, size);
+			view_offset = info.first_element * stride;
+			view_size = info.num_elements * stride;
+		}
+		if (G->cache_resource_data != DataCacheBindFlags::INVALID) {
+			if (custom_resource_undo_log)
+				SaveCustomResourceForUndo(element);
+			if (is_shim_device(state->mOrigDevice1))
+				element->SetHandleInfo(resource, view_offset, view_size, nullptr, view_offset);
+			else
+				element->SetHashReference(resource, view_offset, view_size);
 		}
 	}
-	target.SetResource(state, resource, bindings.View(index), 0, offset, DXGI_FORMAT_UNKNOWN, size);
+	target.SetResource(state, resource, view, 0, view_offset, DXGI_FORMAT_UNKNOWN, bindings.Size(index));
 }
 
 void SlotRangeCopyOperation::RunFetch(CommandListState *state, unsigned first, unsigned count, int pool_first)

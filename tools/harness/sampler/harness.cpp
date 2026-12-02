@@ -135,15 +135,20 @@ static void check_partial_copy(ID3D11RenderTargetView *rtv, bool warm)
 	CHECK(dev->CreateShaderResourceView(buffers[2].Get(), &srv_desc, &subview));
 	ctx->CSSetShaderResources(9, 1, subview.GetAddressOf());
 	ID3D11ShaderResourceView *empty = nullptr;
-	ctx->CSSetShaderResources(11, 1, &empty);
+	ID3D11ShaderResourceView *view_results[4] = {};
+	ctx->CSSetShaderResources(11, 4, view_results);
 	ctx->CSSetShaderResources(8, 1, &empty);
 	ctx->ClearRenderTargetView(rtv, clear);
 	ComPtr<ID3D11ShaderResourceView> result;
 	ctx->CSGetShaderResources(8, 1, &result);
 	expect(warm ? "partial copy to a cached buffer" : "partial copy to an uncached buffer", result == views[2]);
-	result.Reset();
-	ctx->CSGetShaderResources(11, 1, &result);
-	expect("scalar, pool and nested refs keep the SRV byte range", result == views[2]);
+	ctx->CSGetShaderResources(11, 4, view_results);
+	expect("scalar, pool and nested refs keep the SRV byte range", view_results[0] == views[2].Get());
+	expect("region copy from a pool SRV ref hashes the selected bytes", view_results[1] == views[2].Get());
+	expect("full copy of an offset SRV hashes from byte zero", view_results[2] == views[2].Get());
+	expect("copy_desc exposes no hash for a previously copied buffer", view_results[3] == views[2].Get());
+	for (auto *view : view_results)
+		if (view) view->Release();
 	ctx->CSSetShaderResources(9, 1, &empty);
 }
 
@@ -218,6 +223,36 @@ static void check_buffer_history(ID3D11RenderTargetView *rtv)
 	CHECK(deferred->FinishCommandList(FALSE, &list));
 	list.Reset();
 	verify("dropping an unexecuted list preserves bytes and hash");
+
+	{
+		D3D11_BUFFER_DESC fixed = {};
+		fixed.ByteWidth = width;
+		fixed.Usage = D3D11_USAGE_DEFAULT;
+		fixed.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		D3D11_SUBRESOURCE_DATA before = {expected}, after = {future};
+		ComPtr<ID3D11Buffer> target, replacement;
+		CHECK(dev->CreateBuffer(&fixed, &before, &target));
+		CHECK(dev->CreateBuffer(&fixed, &after, &replacement));
+		ID3D11Buffer *bound[] = {target.Get(), reference.Get()};
+		ID3D11Buffer *empty = nullptr;
+		ctx->CSSetConstantBuffers(0, 2, bound);
+		ctx->CSSetConstantBuffers(8, 1, &empty);
+		ctx->ClearRenderTargetView(rtv, clear);
+		ComPtr<ID3D11Buffer> marker;
+		ctx->CSGetConstantBuffers(8, 1, &marker);
+		expect("immediate hash of a default buffer before a deferred copy", marker.Get() == reference.Get());
+
+		deferred->CSSetConstantBuffers(0, 2, bound);
+		deferred->CopyResource(target.Get(), replacement.Get());
+		deferred->ClearRenderTargetView(rtv, clear);
+		marker.Reset();
+		deferred->CSGetConstantBuffers(8, 1, &marker);
+		expect("deferred hash skips a buffer the list wrote", !marker);
+		CHECK(deferred->FinishCommandList(FALSE, &list));
+		list.Reset();
+		ctx->CSSetConstantBuffers(0, 2, pair);
+		ctx->CSSetConstantBuffers(8, 1, &empty);
+	}
 
 	write_bytes(ctx, source.Get(), D3D11_MAP_WRITE_DISCARD, expected, 0, width);
 	write_bytes(ctx, reference.Get(), D3D11_MAP_WRITE_DISCARD, future, 0, width);

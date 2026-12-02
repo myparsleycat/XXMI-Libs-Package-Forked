@@ -925,13 +925,31 @@ ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource)
 
 namespace {
 constexpr GUID buffer_hash_guid = {0x2479af78, 0xbde5, 0x4d7c, {0xbe,0xd5,0x8f,0xa3,0x55,0x4c,0x03,0x4e}};
-unsigned untracked_command_generation = 0;
+std::atomic<unsigned> untracked_command_generation{0};
+// Deferred contexts keep the bytes of their WRITE_DISCARD maps only once a
+// buffer hash has been asked for on one
+std::atomic<bool> deferred_buffer_hashes{false};
+
+void note_deferred_buffer_hash()
+{
+	if (!deferred_buffer_hashes.load(std::memory_order_relaxed))
+		deferred_buffer_hashes.store(true, std::memory_order_relaxed);
+}
 
 struct BufferHashData : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 	ResourceHandleInfo info;
-	unsigned generation = untracked_command_generation;
 	~BufferHashData() { ++G->resource_erase_generation; }
 };
+}
+
+unsigned GetUntrackedCommandGeneration()
+{
+	return untracked_command_generation.load(std::memory_order_relaxed);
+}
+
+bool DeferredBufferHashesWanted()
+{
+	return deferred_buffer_hashes.load(std::memory_order_relaxed);
 }
 
 // Custom command-list allocations bypass HackerDevice::CreateBuffer. Keep their
@@ -940,15 +958,21 @@ ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create)
 {
 	if (!resource)
 		return nullptr;
-	if (auto *game = GetResourceHandleInfo(resource))
+	const unsigned generation = GetUntrackedCommandGeneration();
+	if (auto *game = GetResourceHandleInfo(resource)) {
+		if (game->type == D3D11_RESOURCE_DIMENSION_BUFFER && game->untracked_generation != generation) {
+			game->ClearDataCache();
+			game->untracked_generation = generation;
+		}
 		return game;
+	}
 	Microsoft::WRL::ComPtr<IUnknown> data;
 	UINT size = sizeof(IUnknown*);
 	if (SUCCEEDED(resource->GetPrivateData(buffer_hash_guid, &size, data.GetAddressOf())) && data) {
 		auto *saved = static_cast<BufferHashData*>(data.Get());
-		if (saved->generation != untracked_command_generation) {
+		if (saved->info.untracked_generation != generation) {
 			saved->info.ClearDataCache();
-			saved->generation = untracked_command_generation;
+			saved->info.untracked_generation = generation;
 		}
 		return &saved->info;
 	}
@@ -958,6 +982,7 @@ ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create)
 	if (!saved || FAILED(resource->SetPrivateDataInterface(buffer_hash_guid, saved.Get())))
 		return nullptr;
 	saved->info.type = D3D11_RESOURCE_DIMENSION_BUFFER;
+	saved->info.untracked_generation = generation;
 	static_cast<ID3D11Buffer*>(resource)->GetDesc(&saved->info.buffer_desc);
 	return &saved->info;
 }
@@ -965,14 +990,8 @@ ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create)
 void InvalidateUntrackedCommandList()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
-	++untracked_command_generation;
+	untracked_command_generation.fetch_add(1, std::memory_order_relaxed);
 	++G->resource_erase_generation;
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
-		for (auto &entry : G->mResources)
-			if (entry.second.type == D3D11_RESOURCE_DIMENSION_BUFFER)
-				entry.second.ClearDataCache();
-	}
 }
 
 // Must be called with the critical section held to protect mResources against
@@ -3343,6 +3362,18 @@ UINT GetIndexBufferRegionSize(DXGI_FORMAT format, DrawCallInfo* call_info)
 	return region_size;
 }
 
+static uint32_t CacheRegionHash(ResourceHandleInfo *info, const RegionHashKeyL2 &key)
+{
+	if (key.offset >= info->cached_data_size)
+		return 0;
+
+	const size_t size = min(size_t(key.size), info->cached_data_size - key.offset);
+	const uint8_t *data = info->GetCachedData(key.offset, size) + key.offset;
+	const uint32_t hash = crc32c_hw(0, data, size);
+	info->CacheRegionHash(key, hash);
+	return hash;
+}
+
 // Returns a CRC32 hash for a specific region of the buffer.
 // The hash is cached per offset to avoid recomputing it for repeated draw calls.
 // When `custom_resource` is supplied, it's used instead of a `buffer` as input.
@@ -3354,12 +3385,25 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 
 	const bool live_reference = custom_resource && custom_resource->hash_reference == buffer;
 	if (live_reference) {
-		if (offset > UINT_MAX - custom_resource->offset || (custom_resource->hash_reference_size && offset >= custom_resource->hash_reference_size))
+		if (offset > UINT_MAX - custom_resource->hash_offset || (custom_resource->hash_reference_size && offset >= custom_resource->hash_reference_size))
 			return 0;
 		if (custom_resource->hash_reference_size)
 			size = min(size, custom_resource->hash_reference_size - offset);
-		offset += custom_resource->offset;
+		offset += custom_resource->hash_offset;
 		custom_resource = nullptr;
+	}
+
+	RegionHashKeyL2 level_2_cache_key{ offset, size };
+	if (!custom_resource && !context->IsImmediateContext()) {
+		note_deferred_buffer_hash();
+		if (auto *info = context->GetDeferredBufferData(buffer)) {
+			if (uint32_t hash = info->GetCachedRegionHash(level_2_cache_key))
+				return hash;
+			return CacheRegionHash(info, level_2_cache_key);
+		}
+		// The global cache holds the bytes from before this list
+		if (context->DeferredBufferWritten(buffer))
+			return 0;
 	}
 
 	// A buffer of a Vulkan game is not there to be read back, and has no
@@ -3368,7 +3412,6 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 	if (custom_resource == nullptr && VkScopeRegionHash(buffer, offset, size, &vk_hash))
 		return vk_hash;
 
-	RegionHashKeyL2 level_2_cache_key{ offset, size };
 	TLS *tls = custom_resource ? nullptr : get_tls();
 	const unsigned generation = G->resource_erase_generation.load(std::memory_order_acquire);
 	if (tls && buffer == tls->region_buffer && generation == tls->region_generation) {
@@ -3412,27 +3455,8 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 	}
 
-	// Pointer to the start of the requested region within the cached buffer cannot be outside of upper bound.
-	if (offset >= handle_info->cached_data_size) {
-		LeaveCriticalSection(&G->mCriticalSection);
-		return 0;
-	}
-
-	// Upper bound of requested region must stay within the buffer size.
-	UINT max_region_size = handle_info->cached_data_size - offset;
-	if (size > max_region_size) {
-		size = max_region_size;
-	}
-
-	// Make pointer for given offset in L1 cache (raw data).
-	const uint8_t* ptr = handle_info->GetCachedData(offset, size) + offset;
-
-	// Compute CRC32 hash for the region.
-	hash = crc32c_hw(0, ptr, size);
-
-	// Store computed region hash in the L2 cache (local per ResourceHandleInfo).
-	handle_info->CacheRegionHash(level_2_cache_key, hash);
-	if (tls && handle_info->region_hashes_cache && !context->IsDx12ShimContext()) {
+	hash = CacheRegionHash(handle_info, level_2_cache_key);
+	if (offset < handle_info->cached_data_size && tls && handle_info->region_hashes_cache && !context->IsDx12ShimContext()) {
 		tls->region_buffer = buffer;
 		tls->region_info = handle_info;
 		tls->region_generation = generation;
@@ -3588,6 +3612,22 @@ uint32_t SpatialDistanceChebyshev(const GridPos& a, const GridPos& b)
 	return (std::max)(dx, (std::max)(dy, dz));
 }
 
+static uint32_t ReadSpatialHash(ResourceHandleInfo *info, size_t base_offset,
+		UINT offset_x, UINT offset_y, UINT offset_z, uint64_t required_size, float cell_size)
+{
+	if (base_offset + required_size > info->cached_data_size)
+		return 0;
+
+	const auto read_coordinate = [info, base_offset](UINT index) {
+		const size_t offset = base_offset + size_t(index) * sizeof(float);
+		float value;
+		memcpy(&value, info->GetCachedData(offset, sizeof(value)) + offset, sizeof(value));
+		return value;
+	};
+	return PackCellCoords(read_coordinate(offset_x), read_coordinate(offset_y),
+			read_coordinate(offset_z), cell_size);
+}
+
 // Returns the packed 4096x256x4096 cell grid coordinates corresponding to the world position.
 // The packed value can be compared directly for cell equality and stored in single 32-bit container.
 // When `custom_resource` is supplied, it's used instead of a `buffer` as input.
@@ -3597,14 +3637,22 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 		return 0;
 	}
 
+	const uint64_t required_size = (uint64_t(max(max(offset_x, offset_y), offset_z)) + 1) * sizeof(float);
 	size_t base_offset = 0;
 	const bool live_reference = custom_resource && custom_resource->hash_reference == buffer;
 	if (live_reference) {
-		const uint64_t required = (uint64_t(max(max(offset_x, offset_y), offset_z)) + 1) * sizeof(float);
-		if (custom_resource->hash_reference_size && required > custom_resource->hash_reference_size)
+		if (custom_resource->hash_reference_size && required_size > custom_resource->hash_reference_size)
 			return 0;
-		base_offset = custom_resource->offset;
+		base_offset = custom_resource->hash_offset;
 		custom_resource = nullptr;
+	}
+
+	if (!custom_resource && !context->IsImmediateContext()) {
+		note_deferred_buffer_hash();
+		if (auto *info = context->GetDeferredBufferData(buffer))
+			return ReadSpatialHash(info, base_offset, offset_x, offset_y, offset_z, required_size, cell_size);
+		if (context->DeferredBufferWritten(buffer))
+			return 0;
 	}
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
@@ -3633,20 +3681,7 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 	}
 
 	handle_info->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
-	const uint64_t required_size = (uint64_t(max(max(offset_x, offset_y), offset_z)) + 1) * sizeof(float);
-	if (base_offset + required_size > handle_info->cached_data_size) {
-		LeaveCriticalSection(&G->mCriticalSection);
-		return 0;
-	}
-
-	const auto read_coordinate = [handle_info, base_offset](UINT index) {
-		const size_t offset = base_offset + size_t(index) * sizeof(float);
-		float value;
-		memcpy(&value, handle_info->GetCachedData(offset, sizeof(value)) + offset, sizeof(value));
-		return value;
-	};
-	const uint32_t hash = PackCellCoords(read_coordinate(offset_x), read_coordinate(offset_y),
-			read_coordinate(offset_z), cell_size);
+	const uint32_t hash = ReadSpatialHash(handle_info, base_offset, offset_x, offset_y, offset_z, required_size, cell_size);
 	LeaveCriticalSection(&G->mCriticalSection);
 
 	return hash;

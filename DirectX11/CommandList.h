@@ -777,6 +777,7 @@ public:
 	std::unique_ptr<ResourceHandleInfo> handle_info;
 	ID3D11Resource *hash_reference = nullptr; // Borrowed from resource.
 	UINT hash_reference_size = 0;
+	UINT hash_offset = 0;
 	ResourcePool resource_pool;
 	ID3D11Device *device;
 	ID3D11View *view;
@@ -848,8 +849,9 @@ public:
 
 	bool AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_MISC_FLAG extra_misc_flags, bool recursive = true);
 	void InitializeHandleInfo(void* data, size_t data_size);
-	void SetHashReference(ID3D11Resource *resource, UINT size);
-	void SetHandleInfo(ID3D11Resource* source, size_t offset, size_t data_size, CustomResource *source_custom);
+	void SetHashReference(ID3D11Resource *source, UINT origin, UINT size);
+	void SetHandleInfo(ID3D11Resource *source, size_t offset, size_t data_size, CustomResource *source_custom, UINT origin);
+	void CopyHashStateFrom(const CustomResource &src);
 	ResourceHandleInfo* GetHandleInfo();
 	void Substantiate(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags);
 	void OverrideBufferDesc(D3D11_BUFFER_DESC *desc);
@@ -1063,6 +1065,12 @@ struct CustomResourceSavedState {
 	bool video_texture;
 	bool video_binding_overridden;
 	std::shared_ptr<VkBufferBinding> vk_buffer_binding;
+	ID3D11Resource *hash_reference;
+	UINT hash_reference_size;
+	UINT hash_offset;
+	std::shared_ptr<uint8_t[]> cached_data;
+	size_t cached_data_offset;
+	size_t cached_data_size;
 };
 typedef std::vector<CustomResourceSavedState> CustomResourceUndoLog;
 extern CustomResourceUndoLog *custom_resource_undo_log;

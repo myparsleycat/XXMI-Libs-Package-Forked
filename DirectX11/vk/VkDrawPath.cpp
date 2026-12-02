@@ -1296,6 +1296,7 @@ static void register_buffer(ShimBuffer *object, uint32_t hash)
 	EnterCriticalSectionPretty(&G->mResourcesLock);
 	ResourceHandleInfo *handle = &G->mResources[object];
 	handle->type = D3D11_RESOURCE_DIMENSION_BUFFER;
+	handle->untracked_generation = GetUntrackedCommandGeneration();
 	handle->hash = hash;
 	handle->orig_hash = hash;
 	handle->data_hash = 0;
@@ -2021,7 +2022,8 @@ static bool upload_published_shadow(ShimResource *resource, ConstantsSource *sou
 
 bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
 {
-	finish_refresh_of(resource);
+	if (resource == refreshing.resource)
+		return true;
 	if (!resource->upload_pending)
 		return true;
 	auto found = constants_sources.find(resource);
