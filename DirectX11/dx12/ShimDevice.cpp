@@ -497,17 +497,9 @@ bool ShimBufferToGpu(ShimResource *resource)
 	return ShimWriteBuffer(resource, 0, resource->shadow.data(), resource->shadow.size());
 }
 
-void ShimUploadShadow(ShimResource *resource, const ShimView *srv)
+bool ShimUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
 {
-	if (!resource->upload_pending)
-		return;
-
-	resource->upload_pending = false;
-	if (VkScopeUploadShadow(resource, srv))
-		return;
-	ShimReadShadow(resource);
-	resource->upload_pending = !ShimWriteBuffer(resource, 0, resource->shadow.data(),
-			min((UINT64)resource->shadow.size(), resource->desc.Width));
+	return !resource->upload_pending || VkScopeUploadShadow(resource, offset, size);
 }
 
 bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *desc)

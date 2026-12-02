@@ -1250,7 +1250,8 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 	size = min(size, min(src_desc.byte_width - src_offset, dst_desc.byte_width - dst_offset));
 	whole = !dst_offset && size == dst_desc.byte_width;
 
-	ShimUploadShadow(src);
+	if (!ShimUploadShadow(src, src_offset, size))
+		return;
 	src_in_shadow = src->cpu_only && !src->readback_pending && !src->readback_lost;
 	ShimReadShadow(src, src_offset, size);
 	if (src->cpu_only && !src_in_shadow) {

@@ -7,6 +7,7 @@ void main()
 {
     float captured_green = bones[2].g;
     float valid = abs(game_bones[0].r + captured_green - 1) < 0.5 / 255;
-    bones[2] = float4(previous_check[0], valid, 0, 1);
+    bool passed = previous_check[0] && valid;
+    bones[2] = float4(passed, passed, passed, 1);
     previous_check[0] = valid;
 }

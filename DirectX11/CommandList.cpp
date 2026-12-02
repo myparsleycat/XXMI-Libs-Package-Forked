@@ -61,7 +61,8 @@ static CustomResourceSavedState save_custom_resource_state(CustomResource *custo
 	CustomResourceSavedState state = { custom_resource, custom_resource->resource, custom_resource->view,
 		custom_resource->device, custom_resource->stride, custom_resource->source_stride,
 		custom_resource->offset, custom_resource->buf_size,
-		custom_resource->format, custom_resource->is_null, video_texture, custom_resource->video_binding_overridden };
+		custom_resource->format, custom_resource->is_null, video_texture, custom_resource->video_binding_overridden,
+		custom_resource->vk_buffer_binding };
 	if (state.resource)
 		state.resource->AddRef();
 	if (state.view)
@@ -126,6 +127,7 @@ void RestoreCustomResource(const CustomResourceSavedState &state)
 	custom_resource->buf_size = state.buf_size;
 	custom_resource->format = state.format;
 	custom_resource->is_null = is_null;
+	custom_resource->vk_buffer_binding = state.vk_buffer_binding;
 }
 
 void ReleaseCustomResourceStates(CustomResourceUndoLog &log)
@@ -8779,6 +8781,7 @@ void CustomResource::OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride)
 
 void CustomResource::ResetRuntimeState()
 {
+	vk_buffer_binding.reset();
 	if (resource) {
 		resource->Release();
 		resource = nullptr;
@@ -9784,6 +9787,7 @@ void CustomResourcePool::ResetResource(CustomResource* custom_resource)
 	custom_resource->format = DXGI_FORMAT_UNKNOWN;
 	custom_resource->buf_size = 0;
 	custom_resource->is_null = true;
+	custom_resource->vk_buffer_binding.reset();
 }
 
 void CustomResourcePool::ResetVariable(CommandListVariable* variable)
@@ -12918,8 +12922,6 @@ void ResourceCopyTarget::SetResource(
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
 	{
 		CustomResource* custom_resource = GetCustomResource(state, true);
-		if (res && is_shim_device(state->mOrigDevice1))
-			VkScopeRetainBuffer(res);
 		auto video_lock = custom_resource->LockVideo();
 
 		if (custom_resource_undo_log) {
@@ -12927,6 +12929,8 @@ void ResourceCopyTarget::SetResource(
 			if (custom_resource_keep_log && presentation_owned_depth)
 				custom_resource_keep_log->push_back(custom_resource);
 		}
+		custom_resource->vk_buffer_binding = res && is_shim_device(state->mOrigDevice1)
+			? VkScopeRetainBuffer(res) : nullptr;
 		custom_resource->stride = stride;
 		if (source_stride)
 			custom_resource->source_stride = *source_stride;
@@ -15491,6 +15495,8 @@ void ResourceCopyOperation::CopyResourceToResource(
 			}
 		}
 
+		if (custom_resource_undo_log && dst_custom_resource->vk_buffer_binding)
+			SaveCustomResourceForUndo(dst_custom_resource);
 		dst_custom_resource->OverrideOutOfBandInfo(&format, &stride);
 
 		source_stride = stride;

@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 
+#include <memory>
 #include <vector>
 
 #include <d3d11.h>
@@ -23,7 +24,8 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot);
 // The same for a buffer the shader reads as a whole, which is what it has at
 // a t register. NULL for a texture. Not referenced.
 ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot);
-void VkScopeRetainBuffer(ID3D11Resource *resource);
+struct VkBufferBinding;
+std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource);
 DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot);
 void VkScopePrefetchShaderResources(int stage, UINT slots);
 // What the shader of the stage declares, by the same registers. NULL if it
@@ -51,7 +53,6 @@ void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_
 
 // A resource of the shim that is marked as mirrored is going
 struct ShimResource;
-struct ShimView;
 void VkScopeForgetResource(ShimResource *resource);
 // That much of the shadow of a resource that is marked as shadow_pending is
 // about to be read. The version of the resource changes if that had the
@@ -59,8 +60,8 @@ void VkScopeForgetResource(ShimResource *resource);
 void VkScopeFillShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 // The resource of one that is marked as upload_pending is about to be read by
 // a list of the shim, and is given what the game has there by now. False if
-// the contents are not from here.
-bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv);
+// the requested range could not be uploaded.
+bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 // Before the shadow of a resource is written: what the above has threads of
 // its own fill in is waited for
 void VkScopeFinishRefresh(const ShimResource *resource);

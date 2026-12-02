@@ -1390,9 +1390,11 @@ static std::map<std::pair<UINT, UINT>, std::vector<PooledConstants>> constants_p
 // Where the shadow of one is read from, and the pages of it that have been
 const UINT SHADOW_PAGE = 4096;
 
+struct VkBufferBinding {};
+
 struct ConstantsSource {
 	ConstantsKey key;
-	bool retained = false;
+	std::weak_ptr<VkBufferBinding> binding;
 	std::vector<bool> pages;
 	UINT pages_left;
 	// Of one with a resource, the pages the resource does not have as the
@@ -1431,7 +1433,7 @@ static void forget_constants(std::map<ConstantsKey, PublishedConstants>::iterato
 	object->r.shadow_pending = false;
 	auto source = constants_sources.find(&object->r);
 	// An incomplete upload can be retried from the retained, fully populated shadow.
-	object->r.upload_pending = object->r.upload_pending && source->second.retained;
+	object->r.upload_pending = object->r.upload_pending && !source->second.binding.expired();
 	constants_sources.erase(source);
 	if (keep && held_here_alone(object, srv)) {
 		constants_pool[std::make_pair(std::get<2>(key), std::get<3>(key))].push_back({ object, srv, mods_frame });
@@ -1851,6 +1853,7 @@ static void finish_refresh()
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_REFRESH_UPLOAD);
 
 	list = Dx12ShimEarlyList();
+	resource->upload_pending = !list;
 	source = &constants_sources[resource];
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 	barrier.Transition.pResource = refreshing.target;
@@ -1874,7 +1877,7 @@ static void finish_refresh()
 		// The rest is left for the next time it is asked for
 		upload = Dx12ShimUpload(size, 16, &upload_buffer, &upload_offset, NULL);
 		if (!upload) {
-			resource->upload_pending = source->retained;
+			resource->upload_pending = true;
 			break;
 		}
 		memcpy(upload, resource->shadow.data() + start, size);
@@ -1891,8 +1894,6 @@ static void finish_refresh()
 		list->ResourceBarrier(1, &barrier);
 	}
 	Dx12ShimDeferRelease(refreshing.target);
-	if (!list && source->retained)
-		resource->upload_pending = true;
 	refreshing.target->Release();
 	refreshing.target = NULL;
 }
@@ -1909,35 +1910,21 @@ void VkScopeFinishRefresh(const ShimResource *resource)
 	finish_refresh_of(resource);
 }
 
-bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
+static bool upload_published_shadow(ShimResource *resource, ConstantsSource *source, UINT64 offset, UINT64 size_bytes, bool prefetch)
 {
-	auto found = constants_sources.find(resource);
 	UINT64 start_ticks = G->vk_dump_hashes ? ticks() : 0, read_ticks = 0;
 	UINT bytes, pages, page, first, last, start, size, left;
-	ConstantsSource *source;
 	Refresh refresh;
 	std::vector<bool> whole_pages;
 
-	if (found == constants_sources.end())
-		return false;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_SHADOW_UPLOAD);
-	// What it will be given is the same
-	if (resource == refreshing.resource)
-		return true;
-	source = &found->second;
 	bytes = (UINT)min((UINT64)std::get<2>(source->key), min((UINT64)resource->shadow.size(), resource->desc.Width));
 	pages = (bytes + SHADOW_PAGE - 1) / SHADOW_PAGE;
-	UINT first_page = 0, end_page = pages;
-	if (!source->retained && srv && srv->desc12.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
-		const auto &desc = srv->desc12.srv;
-		UINT stride = desc.Buffer.StructureByteStride ? desc.Buffer.StructureByteStride : dxgi_format_size(desc.Format);
-		if (stride) {
-			UINT64 begin = min(desc.Buffer.FirstElement * stride, (UINT64)bytes);
-			UINT64 end = min(begin + (UINT64)desc.Buffer.NumElements * stride, (UINT64)bytes);
-			first_page = (UINT)(begin / SHADOW_PAGE);
-			end_page = begin == end ? first_page : (UINT)((end + SHADOW_PAGE - 1) / SHADOW_PAGE);
-		}
-	}
+	if (!size_bytes || offset >= bytes)
+		return true;
+	UINT first_page = (UINT)(offset / SHADOW_PAGE);
+	UINT64 end = offset + min(size_bytes, bytes - offset);
+	UINT end_page = (UINT)((end + SHADOW_PAGE - 1) / SHADOW_PAGE);
 	const bool partial = first_page != 0 || end_page != pages;
 	const UINT blocks_per_page = std::get<3>(source->key) ? 1 : SHADOW_PAGE / 256;
 	const UINT first_block = first_page * blocks_per_page;
@@ -1960,7 +1947,7 @@ bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
 	if (source->stale.empty())
 		source->stale.assign((std::get<2>(source->key) + SHADOW_PAGE - 1) / SHADOW_PAGE, 1);
 
-	if (left && !partial && refresh_later(resource, source, *read, bytes, pages)) {
+	if (prefetch && left && !partial && refresh_later(resource, source, *read, bytes, pages)) {
 		stats.refreshed_apart++;
 		stats.constants_read++;
 		stats.constants_bytes += (UINT64)left * SHADOW_PAGE;
@@ -2020,7 +2007,7 @@ bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
 			// The rest is left for the next time it is asked for
 			if (!ShimWriteBuffer(resource, start, resource->shadow.data() + start, size)) {
 				resource->upload_pending = true;
-				break;
+				return false;
 			}
 			upload_spike.add_bytes(size);
 			memset(&source->stale[first], 0, page - first);
@@ -2032,15 +2019,37 @@ bool VkScopeUploadShadow(ShimResource *resource, const ShimView *srv)
 	return true;
 }
 
-void VkScopeRetainBuffer(ID3D11Resource *resource)
+bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
+{
+	finish_refresh_of(resource);
+	if (!resource->upload_pending)
+		return true;
+	auto found = constants_sources.find(resource);
+	if (found != constants_sources.end())
+		return upload_published_shadow(resource, &found->second, offset, size, false);
+
+	// The source has expired. Its retained shadow is complete and has no per-page upload map.
+	resource->upload_pending = !ShimWriteBuffer(resource, 0, resource->shadow.data(),
+			min((UINT64)resource->shadow.size(), resource->desc.Width));
+	return !resource->upload_pending;
+}
+
+std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource)
 {
 	ShimResource *buffer = ShimResourceOf(resource);
 	auto found = constants_sources.find(buffer);
 	if (found == constants_sources.end() || !std::get<3>(found->second.key))
-		return;
+		return {};
 
-	found->second.retained = true;
-	ShimUploadShadow(buffer);
+	ConstantsSource &source = found->second;
+	auto binding = source.binding.lock();
+	if (!binding) {
+		binding = std::make_shared<VkBufferBinding>();
+		source.binding = binding;
+		if (buffer->upload_pending && buffer != refreshing.resource)
+			upload_published_shadow(buffer, &source, 0, UINT64_MAX, true);
+	}
+	return binding;
 }
 
 static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offset, UINT bytes, UINT stride)
@@ -2138,11 +2147,8 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 		object->r.shadow_pending = true;
 		object->r.upload_pending = !object->r.cpu_only;
 		object->r.version++;
-		if (source->retained) {
-			source->retained = !held_here_alone(object, found->second.srv);
-			if (source->retained)
-				ShimUploadShadow(&object->r);
-		}
+		if (!source->binding.expired() && object->r.upload_pending)
+			upload_published_shadow(&object->r, source, 0, UINT64_MAX, true);
 	}
 	// A storage buffer is large, and nothing has asked for values of one
 	if (stride)

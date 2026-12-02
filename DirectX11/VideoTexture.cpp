@@ -1682,6 +1682,7 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 		return std::exchange(resource->video, nullptr);
 	}
 
+	resource->vk_buffer_binding.reset();
 	resource->is_null = true;
 	if (first_use) {
 		InitD311();

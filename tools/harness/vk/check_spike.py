@@ -10,9 +10,9 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def run(folder, seconds):
+def run(folder, seconds, frames=60):
     result = subprocess.run(
-        [str(folder / "harness.exe"), "--pool", "--bonetick", "--frames", "60",
+        [str(folder / "harness.exe"), "--pool", "--bonetick", "--frames", str(frames),
          "--min-seconds", str(seconds)],
         cwd=folder, capture_output=True, text=True, timeout=60,
     )
@@ -43,8 +43,44 @@ def main():
     try:
         subprocess.run([sys.executable, str(maker), str(ini), *settings,
                         "Logging.spike_log_threshold=1000"], check=True)
+        mod.write_text("""[Constants]
+global $captured = 0
+
+[ResourceFirst]
+[ResourceSecond]
+
+[ShaderRegexRelease]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+if DRAW_TYPE % 2 == 0
+    CheckTextureOverride = ib
+endif
+
+[TextureOverrideRelease]
+hash = f9cebfae
+match_index_count = 6
+if DRAW_TYPE == 4 && vs-t0 !== null && !$captured
+    ResourceFirst = ref vs-t0
+    ResourceSecond = ref ResourceFirst
+    ResourceFirst = null
+    ResourceSecond = null
+    $captured = 1
+endif
+""", encoding="utf-8")
+        run(folder, 11)
+        steady = log.read_text(encoding="utf-8-sig").rsplit("summary of 5.0s with mods on:", 1)
+        require(len(steady) == 2 and "reading and comparing shadow pages" in steady[0]
+                and "publishing a game buffer" in steady[1],
+                "Missing steady-state publication after releasing both bindings")
+        require("reading and comparing shadow pages" not in steady[1],
+                "Released buffer still compared shadow pages during metadata-only draws")
+        log.rename(folder / "spike-srv-released.txt")
         ranges = template.with_name("test_srv_ranges.ini")
-        mod.write_bytes(ranges.read_bytes())
+        mod.write_text(ranges.read_text(encoding="utf-8").replace("    run = CustomShaderReadCB", ""),
+                       encoding="utf-8")
+        picture = run(folder, 0, frames=100)
+        for point in ("middle", "corner"):
+            require(f"{point}: 255 255 255 255" in picture, "The wider SRV did not refresh both pages")
+
         run(folder, 11)
         summary = log.read_text(encoding="utf-8-sig").rsplit("summary of ", 1)[-1]
         frames = re.search(r"with mods on: (\d+) frames", summary)

@@ -121,11 +121,13 @@ their existing duration defaults.
   with `run` and with `ref`. The pixels and the picture checksum have to match.
   `test_srv_ranges.ini` reads a 4 KiB SRV at offset 4096, then an 8 KiB SRV
   at offset 0 in the same frame. Each page supplies a different colour channel
-  that changes with `--bonetick`. This case captures frame 100 in both runs
-  so that the expected channel values are fixed.
+  that changes with `--bonetick`. A CBV reads the first 256 bytes between
+  the SRVs. At frame 100 the shader checks all three values and outputs white
+  on success, black on failure.
   `test_srv_retained.ini` keeps the game buffer after a 4 KiB read. It checks
-  the other page on the next frame and, for a second capture, after 20 frames
-  without publishing the buffer. Each check supplies one output channel.
+  the other page on the next frame. A second capture is published again with
+  one of its two bindings left, then checked after publication expires.
+  Both captures must pass for the shader to output white.
 - `check.sh fg`: runs every `fg_*.ini` with frame generation
   (`--generated 1`). The mod's triangle has to be on screen at the end.
 - `check.sh lowmip`: draws `case/tests/lowmip_texhash.ini` with `--lowmip`,
@@ -146,7 +148,9 @@ also switches a namespaced mod variable ON/OFF/ON to check summary boundaries,
 checks that the `spike_log_command_detail` self times add up to the command list
 execution, then disables spike logging to check that no log is created. Prepare an isolated
 folder with `vk/setup.sh` first; the check restores its ini files.
-The SRV range case compares 8192 bytes per frame across both views. The
+After both custom bindings are cleared, metadata-only draws compare no shadow pages.
+The spike check also runs the two overlapping SRVs without the intervening CBV,
+checks the picture at frame 100, and expects 8192 compared bytes per frame. The
 `vkQueueSubmit` timing sums the elapsed time inside the scene's submit calls per frame
 and reports the median after the first 30 frames.
 

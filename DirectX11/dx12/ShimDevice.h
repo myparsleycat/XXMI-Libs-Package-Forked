@@ -24,8 +24,7 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 // Gives a buffer that only had its contents in CPU memory a resource with
 // those contents, for the GPU to write to
 bool ShimBufferToGpu(ShimResource *resource);
-// A null SRV requests the whole buffer, including pages outside earlier views.
-void ShimUploadShadow(ShimResource *resource, const ShimView *srv = nullptr);
+bool ShimUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *data, UINT row_pitch, UINT slice_pitch,
 		bool allow_defer = true);
 // How subresource 0 lies in an upload, as GetCopyableFootprints says. Any of

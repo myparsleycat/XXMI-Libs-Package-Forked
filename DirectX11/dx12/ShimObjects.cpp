@@ -420,7 +420,7 @@ UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state, 
 		return resource->foreign_va ? resource->foreign_va + offset : 0;
 
 	if (!resource->cpu_only) {
-		if (!Dx12ShimTransition(resource, state))
+		if (!ShimUploadShadow(resource, offset, size) || !Dx12ShimTransition(resource, state))
 			return 0;
 		return resource->resource->GetGPUVirtualAddress() + offset;
 	}

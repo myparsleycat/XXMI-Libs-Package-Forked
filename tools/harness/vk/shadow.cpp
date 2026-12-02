@@ -2,6 +2,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <deque>
+#include <memory>
 #include <stdio.h>
 #include <stdexcept>
 #include <tuple>
@@ -29,6 +30,10 @@ struct ShimResource {
 struct ShimBuffer { ShimResource r; };
 using ID3D11Buffer = ShimBuffer;
 static ShimResource* ShimResourceOf(ShimBuffer *buffer) { return &buffer->r; }
+static bool ShimUploadShadow(ShimResource *resource, UINT64, UINT64)
+{
+	return !resource->upload_pending;
+}
 static bool Dx12ShimTransition(ShimResource *, D3D12_RESOURCE_STATES) { return true; }
 static UINT dx12_shim_epoch = 1;
 namespace Profiling { namespace Spike {
@@ -173,6 +178,11 @@ static void check_uploads(bool bounded)
 	object.r.cpu_only = false;
 	GpuResource gpu;
 	object.r.resource = &gpu;
+	if (bounded) {
+		object.r.upload_pending = true;
+		require(!range_address(&object, 256, 256), "a failed shadow upload must not expose the GPU address");
+		object.r.upload_pending = false;
+	}
 	require(range_address(&object, 256, 256) == gpu.GetGPUVirtualAddress() + 256, "GPU CB address offset");
 	printf("PASS: CB upload ranges, reuse, version and epoch invalidation, retained uploads and GPU addresses\n");
 }

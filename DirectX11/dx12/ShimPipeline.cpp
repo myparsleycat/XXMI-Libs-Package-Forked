@@ -356,18 +356,21 @@ static bool write_cbv(const ShimStageState *stage, UINT slot, D3D12_CPU_DESCRIPT
 	D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {};
 	ID3D11Buffer *buffer = stage->cbs[slot];
 	ShimResourceDesc buffer_desc;
-	UINT64 va, offset = 0, size = 0;
+	UINT64 offset = 0, size = 0;
 
 	if (buffer) {
 		ShimGetResourceDesc(buffer, &buffer_desc);
 		offset = (UINT64)stage->cb_first[slot] * 16;
 		size = stage->cb_count[slot] ? (UINT64)stage->cb_count[slot] * 16 : buffer_desc.byte_width;
 		size = offset < buffer_desc.byte_width ? min(size, buffer_desc.byte_width - offset) : 0;
-		// Before the address: this may have the contents uploaded again
-		ShimReadShadow(ShimResourceOf(buffer), offset, size);
 	}
-	if (buffer && size && (va = Dx12ShimBufferAddress(buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, offset, size))) {
-		desc.BufferLocation = va;
+	if (size) {
+		ShimResource *resource = ShimResourceOf(buffer);
+		if (resource->cpu_only)
+			ShimReadShadow(resource, offset, size);
+		desc.BufferLocation = Dx12ShimBufferAddress(buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, offset, size);
+		if (!desc.BufferLocation && !resource->foreign)
+			return false;
 		// Buffers with a resource are padded for this when they are
 		// created, an upload by Dx12ShimBufferAddress
 		desc.SizeInBytes = (UINT)((size + 255) & ~255ull);
@@ -385,8 +388,13 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 
 	ShimView *view = ShimViewOf(srv);
 
-	if (view && view->resource->resource)
-		ShimUploadShadow(view->resource, view);
+	if (view && view->resource->upload_pending) {
+		const auto &desc = view->desc12.srv;
+		UINT stride = desc.Buffer.StructureByteStride ? desc.Buffer.StructureByteStride : dxgi_format_size(desc.Format);
+		if (!ShimUploadShadow(view->resource, desc.Buffer.FirstElement * stride,
+				stride ? (UINT64)desc.Buffer.NumElements * stride : UINT64_MAX))
+			return false;
+	}
 	if (!view || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], shader->srv_buffer[slot], handle)
 			&& (!view || !ShimNotReady(view->resource));
@@ -840,7 +848,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 			if (state->vb_offsets[i] >= buffer.byte_width)
 				continue;
 			vbs[i].BufferLocation = Dx12ShimBufferAddress(state->vbs[i], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-			if (!vbs[i].BufferLocation && ShimNotReady(ShimResourceOf(state->vbs[i])))
+			if (!vbs[i].BufferLocation && (ShimNotReady(ShimResourceOf(state->vbs[i])) || ShimResourceOf(state->vbs[i])->upload_pending))
 				return false;
 			if (!vbs[i].BufferLocation)
 				continue;

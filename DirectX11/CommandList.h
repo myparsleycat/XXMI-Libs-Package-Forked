@@ -34,6 +34,7 @@ enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class FileContents;
 class ResourceFilterTarget;
+struct VkBufferBinding;
 struct CheckTextureOverrideBatchBindings;
 
 struct InputLayoutElementOverride {
@@ -777,6 +778,7 @@ public:
 	ID3D11Device *device;
 	ID3D11View *view;
 	bool is_null;
+	std::shared_ptr<VkBufferBinding> vk_buffer_binding;
 	// See SaveCustomResourceForUndo
 	unsigned saved_in_undo_epoch = 0;
 
@@ -1056,6 +1058,7 @@ struct CustomResourceSavedState {
 	bool is_null;
 	bool video_texture;
 	bool video_binding_overridden;
+	std::shared_ptr<VkBufferBinding> vk_buffer_binding;
 };
 typedef std::vector<CustomResourceSavedState> CustomResourceUndoLog;
 extern CustomResourceUndoLog *custom_resource_undo_log;
