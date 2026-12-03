@@ -160,10 +160,13 @@ static void note_removed(ID3D12Device *device, HRESULT reason)
 			(UINT64)(dx12_memory.buffer_bytes + dx12_memory.texture_bytes) >> 20,
 			dx12_memory.evicted, (UINT64)dx12_memory.evicted_bytes >> 20);
 	}
+	Dx12ReportNote("  The game's window was %s\n", window_in_front() ? "in front" : "not in front");
 	if (G->dx12_dred)
 		Dx12NoteDred(device, Dx12ReportNote);
 	if (LogFile)
 		fflush(LogFile);
+	if (G->dx12_dred)
+		write_minidump(NULL);
 }
 
 static DWORD WINAPI watch_thread(void *param)

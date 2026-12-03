@@ -386,9 +386,44 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 		ppCommandQueues = queues.data();
 	}
 
+	if (LogFile) {
+		ID3D12Device *shim_device = NULL;
+		ID3D12CommandQueue *shim_queue = NULL;
+		Dx12ShimLock();
+		if (dx12_shim) {
+			shim_device = dx12_shim->device;
+			shim_queue = dx12_shim->queue;
+		}
+		Dx12ShimUnlock();
+		Dx12LogInfo("D3D11On12CreateDevice: ID3D12Device %p (%s, %s the device of the mods), flags 0x%x, %u queues, frame %u, the swap chain presenting on ID3D12CommandQueue %p\n",
+			pDevice, device ? "through its proxy" : "no proxy", pDevice == shim_device ? "is" : "is not",
+			Flags, NumQueues, dx12_frame, shim_queue);
+		for (i = 0; ppCommandQueues && SUCCEEDED(hr) && i < NumQueues; i++) {
+			D3D12_COMMAND_QUEUE_DESC desc = {};
+			ID3D12CommandQueue *queue = NULL;
+			if (SUCCEEDED(ppCommandQueues[i]->QueryInterface(IID_PPV_ARGS(&queue)))) {
+				desc = queue->GetDesc();
+				queue->Release();
+			}
+			Dx12LogInfo("D3D11On12CreateDevice:   queue %u: ID3D12CommandQueue %p, type %d, %s the queue the swap chain presents on\n",
+				i, ppCommandQueues[i], desc.Type, ppCommandQueues[i] == shim_queue ? "is" : "is not");
+		}
+	}
+
 	if (SUCCEEDED(hr))
 		hr = orig(pDevice, Flags, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask,
 			ppDevice, ppImmediateContext, pChosenFeatureLevel);
+
+	if (LogFile) {
+		ID3D12Device *d3d12 = NULL;
+		HRESULT removed = E_NOINTERFACE;
+		if (pDevice && SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d12)))) {
+			removed = d3d12->GetDeviceRemovedReason();
+			d3d12->Release();
+		}
+		Dx12LogInfo("D3D11On12CreateDevice: returned 0x%x, ID3D11Device %p, device removed reason afterwards 0x%x\n",
+			hr, ppDevice ? *ppDevice : NULL, removed);
+	}
 
 	for (Dx12CommandQueue *proxy : proxies)
 		proxy->Release();

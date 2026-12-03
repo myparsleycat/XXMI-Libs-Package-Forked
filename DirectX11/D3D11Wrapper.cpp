@@ -10,6 +10,7 @@
 
 #include <locale>
 #include <chrono>
+#include <intrin.h>
 #include <thread>
 
 //#include <Shlobj.h>
@@ -511,7 +512,14 @@ HRESULT WINAPI D3D11On12CreateDevice(
 	_Out_opt_ D3D_FEATURE_LEVEL* pChosenFeatureLevel)
 {
 	InitD311();
-	LogInfo("D3D11On12CreateDevice called.\n");
+	if (LogFile) {
+		wchar_t caller[MAX_PATH] = L"an unknown module";
+		HMODULE module;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				(LPCWSTR)_ReturnAddress(), &module))
+			GetModuleFileNameW(module, caller, MAX_PATH);
+		LogInfo("D3D11On12CreateDevice called from %S on thread %u.\n", caller, GetCurrentThreadId());
+	}
 
 	return Dx12D3D11On12CreateDevice(_D3D11On12CreateDevice, pDevice, Flags, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask, ppDevice, ppImmediateContext, pChosenFeatureLevel);
 }
