@@ -22,6 +22,10 @@
 #          leaving the variables and ini params as the frame did, also a
 #          variable written in a custom shader section of [Present]; with two
 #          draws a frame (draw-from) every present is still a frame
+#   present-gbv  the mod of present without and with bb, run with GPU-based
+#          validation (harness.cpp gpu-debug): no debug layer errors, so no
+#          resource of ours is used in a state other than the one D3D12 has it
+#          in; needs the debug layer (Graphics Tools)
 #   present-fg, present-fg-bb, present-fg-var  the pictures of present
 #          without bb, with bb, and of the custom shader section's variable,
 #          with 1 and 5 generated presents made from a thread of their own,
@@ -1014,6 +1018,28 @@ run_present() {
 	fi
 }
 
+run_present_gbv() {
+	local m status errors fail=""
+	present_prepare || { present_restore 2>/dev/null; echo "present-gbv: FAILED to prepare the mod"; ok=0; return; }
+	sed -i 's/^log_level = info$/log_level = disabled/' run/d3dx.ini
+	for m in sum bb; do
+		present_mode $m
+		(cd run && timeout 60 ./harness.exe gpu-debug frames=120 >present-gbv-$m.out 2>&1); status=$?
+		errors=$(grep -c 'D3D12 debug error' run/present-gbv-$m.out)
+		if [ "$errors" != 0 ]; then
+			fail="$fail $m: $errors debug layer errors, see run/present-gbv-$m.out;"
+		elif [ $status != 0 ]; then
+			fail="$fail $m: exit $status, see run/present-gbv-$m.out (the debug layer needs Graphics Tools);"
+		fi
+	done
+	present_restore
+	if [ -z "$fail" ]; then
+		echo "present-gbv: OK"
+	else
+		echo "present-gbv: FAILED:$fail"; ok=0
+	fi
+}
+
 run_present_fg() {
 	# run_present_fg <check name> sum|bb|var: the pictures of present_mode
 	# with generated=1 and 5 made the ways frame generation makes them
@@ -1202,6 +1228,7 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
 	present) run_present ;;
+	present-gbv) run_present_gbv ;;
 	present-fg) run_present_fg $what sum ;;
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;

@@ -461,6 +461,7 @@ bool ShimRenameResource(ShimResource *resource, bool keep_contents)
 
 	resource->resource = fresh;
 	resource->state = keep_contents ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
+	resource->promoted = false;
 	resource->spares.push_back({ old, GetTickCount64() });
 	count_spares(resource, 1);
 	if (resource->spares.size() > SPARES_MAX) {
