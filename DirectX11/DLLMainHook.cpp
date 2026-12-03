@@ -136,9 +136,18 @@ static bool InstallDllMainHooks(HINSTANCE our_dll)
 		create_hook(&d3d11_create_device_hook, create_device);
 		create_hook(&d3d11_create_device_and_swap_chain_hook, create_device_and_swap_chain);
 	}
-	ok = create_hook(&load_library_ex_w_hook, load_library_ex_w)
-		&& create_hook(&create_dxgi_factory_hook, create_factory)
-		&& create_hook(&create_dxgi_factory1_hook, create_factory1);
+	ok = create_hook(&load_library_ex_w_hook, load_library_ex_w);
+	if (ok) {
+		bool factory = create_hook(&create_dxgi_factory_hook, create_factory);
+		bool factory1 = create_hook(&create_dxgi_factory1_hook, create_factory1);
+		// Both exports can lead to one function, which takes only one hook.
+		// That hook then sees the calls of both.
+		if (factory && !factory1)
+			factory1 = ShareFunctionHook(&create_dxgi_factory1_hook, &create_dxgi_factory_hook, create_factory1);
+		else if (factory1 && !factory)
+			factory = ShareFunctionHook(&create_dxgi_factory_hook, &create_dxgi_factory1_hook, create_factory);
+		ok = factory && factory1;
+	}
 	// We do not care if this fails - this function does not exist on Win7
 	if (ok && create_factory2)
 		create_hook(&create_dxgi_factory2_hook, create_factory2);

@@ -71,16 +71,29 @@ static const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | 
 // other than this one, as Nektra hooked, which these hooks replaced. A hook
 // of another program is such a jump, and RTSS writes its jump again over one
 // put on top of it, leaving ours out of the calls.
+//
+// The jumps are followed until they reach code in another module, and the
+// hook goes there. A jump that code starts with is not followed: ReShade's
+// CreateDXGIFactory starts with a jump to its CreateDXGIFactory1, and
+// following it would put two of our hooks on one function.
 static void* hook_site(void *target)
 {
 	BYTE *at = (BYTE*)target;
-	HMODULE self, owner;
+	HMODULE self, origin = NULL, owner;
 
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 			(LPCWSTR)&hook_site, &self))
 		return target;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		(LPCWSTR)target, &origin);
 	for (int jumps = 0; jumps < 8 && committed(at, 6, executable); jumps++) {
 		BYTE *next;
+
+		if (at != target
+		    && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				(LPCWSTR)at, &owner)
+		    && owner != origin)
+			break;
 
 		if (at[0] == 0xE9) {
 			next = at + 5 + *(INT32*)(at + 1);
@@ -134,6 +147,15 @@ bool CreateFunctionHook(FunctionHook *hook, void *target)
 	}
 	InterlockedExchangePointer(hook->trampoline, hook->hook.trampoline);
 	created_hooks[created_count++] = hook;
+	return true;
+}
+
+bool ShareFunctionHook(FunctionHook *hook, const FunctionHook *created, void *target)
+{
+	if (!target || !created->hook.installed() || hook_site(target) != created->hook.target)
+		return false;
+	LogInfo("Hooking %s through the hook of %s, both lead to %p\n", hook->name, created->name, created->hook.target);
+	InterlockedExchangePointer(hook->trampoline, created->hook.trampoline);
 	return true;
 }
 

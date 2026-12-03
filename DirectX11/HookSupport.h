@@ -37,6 +37,11 @@ struct FunctionHook {
 // With the hook lock held. Creates the hook and queues it for the next
 // ApplyFunctionHooks(). Does nothing for a hook that is already installed.
 bool CreateFunctionHook(FunctionHook *hook, void *target);
+// With the hook lock held, before ApplyFunctionHooks(). For a target whose
+// jumps lead to the code an already created hook was put on: gives hook that
+// hook's trampoline and returns true. Only for functions called the same way,
+// as the trampoline then runs the code both of them reach.
+bool ShareFunctionHook(FunctionHook *hook, const FunctionHook *created, void *target);
 // With the hook lock held
 bool ApplyFunctionHooks();
 // Takes the hook lock, creates the hook and applies it
