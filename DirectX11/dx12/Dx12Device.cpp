@@ -10,6 +10,7 @@
 #include "Dx12CommandList.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12PipelineLibrary.h"
+#include "Dx12SwapChain.h"
 #include "PipelineRegistry.h"
 #include "ResourceTracker.h"
 #include "../profiling.h"
@@ -234,6 +235,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandQueue(const D3D12_COMMAND_QUE
 
 	if (SUCCEEDED(hr) && ppCommandQueue && *ppCommandQueue) {
 		void *orig = *ppCommandQueue;
+		Dx12SwapChainQueueMade((ID3D12CommandQueue*)orig);
 		Dx12CommandQueue *proxy = wrap_child<Dx12CommandQueue, ID3D12CommandQueue>(this, riid, ppCommandQueue);
 		if (proxy)
 			proxy->Tie();
@@ -249,6 +251,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandQueue1(const D3D12_COMMAND_QU
 
 	if (SUCCEEDED(hr) && ppCommandQueue && *ppCommandQueue) {
 		void *orig = *ppCommandQueue;
+		Dx12SwapChainQueueMade((ID3D12CommandQueue*)orig);
 		Dx12CommandQueue *proxy = wrap_child<Dx12CommandQueue, ID3D12CommandQueue>(this, riid, ppCommandQueue);
 		if (proxy)
 			proxy->Tie();

@@ -16,7 +16,9 @@
 // queuegone: what RTSS did to ZZZ after the game made its swap chain again:
 // hands D3D11On12CreateDevice a queue that has been destroyed, which is to be
 // refused without being touched, and once the swap chain presented, to be
-// taken as the queue it presents on.
+// taken as the queue it presents on; then, with the swap chain made again on
+// another queue, the queue it presented on before, still alive, to be
+// replaced by the new one.
 // devicelife: the same with the device, before the one the frames use is made.
 // second: another game mesh above the square, of as many vertices but with
 // weights and indices of its own, which no mod is for.
@@ -935,6 +937,28 @@ int main(int argc, char **argv)
 		if (FAILED(hr) || !on12)
 			return 1;
 		on12->Release();
+		on12 = NULL;
+
+		// Then the swap chain is made again on another queue, while the
+		// first one stays alive; check.sh looks in the log for the first
+		// queue being replaced by the new one
+		ID3D12CommandQueue *next_queue;
+		IDXGISwapChain1 *next;
+		for (i = 0; i < BACK_BUFFERS; i++)
+			back_buffers[i]->Release();
+		swap_chain->Release();
+		swap_chain1->Release();
+		CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&next_queue)));
+		CHECK(factory->CreateSwapChainForHwnd(next_queue, hwnd, &swap_desc, NULL, NULL, &next));
+		queues[0] = queue;
+		hr = create_on12(device, 0, NULL, 0, queues, 1, 0, &on12, NULL, NULL);
+		printf("queuegone: after the swap chain was made again on another queue, D3D11On12CreateDevice with the first queue returned 0x%x\n", hr);
+		fflush(stdout);
+		if (FAILED(hr) || !on12)
+			return 1;
+		on12->Release();
+		next->Release();
+		next_queue->Release();
 	}
 	return 0;
 }

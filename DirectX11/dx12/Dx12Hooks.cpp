@@ -6,6 +6,7 @@
 #include "Dx12Common.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "Dx12SwapChain.h"
 #include "FrameBoundary.h"
 #include "ResourceTracker.h"
 
@@ -323,6 +324,7 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 	Dx12Device *device;
 	std::vector<Dx12CommandQueue*> proxies;
 	std::vector<IUnknown*> queues;
+	std::vector<ID3D12CommandQueue*> replacements;
 	ID3D12CommandQueue *present_queue = NULL;
 	HRESULT hr = S_OK;
 	UINT i;
@@ -364,7 +366,20 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 				continue;
 			}
 			proxy = Dx12QueryProxy<Dx12CommandQueue>(ppCommandQueues[i]);
-			queues.push_back(proxy ? proxy->mOrig : ppCommandQueues[i]);
+			IUnknown *queue = proxy ? proxy->mOrig : ppCommandQueues[i];
+			// It also keeps the real queue of a swap chain the game has
+			// since made again. In ZZZ with frame generation the device
+			// was removed (DXGI_ERROR_ACCESS_DENIED) right after RTSS
+			// made its device on that queue.
+			ID3D12CommandQueue *replacement = Dx12SwapChainQueueReplacing((ID3D12Device*)pDevice,
+				(ID3D12CommandQueue*)queue);
+			if (replacement) {
+				Dx12LogInfo("*** D3D11On12CreateDevice: no swap chain presents on ID3D12CommandQueue %p any more, using ID3D12CommandQueue %p of the newest one\n",
+					queue, replacement);
+				replacements.push_back(replacement);
+				queue = replacement;
+			}
+			queues.push_back(queue);
 			if (proxy)
 				proxies.push_back(proxy);
 		}
@@ -377,6 +392,8 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 
 	for (Dx12CommandQueue *proxy : proxies)
 		proxy->Release();
+	for (ID3D12CommandQueue *replacement : replacements)
+		replacement->Release();
 	if (present_queue)
 		present_queue->Release();
 	if (device)

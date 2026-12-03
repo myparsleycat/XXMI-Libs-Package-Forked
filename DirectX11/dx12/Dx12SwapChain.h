@@ -36,6 +36,7 @@ private:
 	bool mPresentQueuesKnown = true;
 	bool mResizing = false;
 
+	void CountQueues(int change);
 	HRESULT BeginResize();
 	void FinishResize(HRESULT hr, std::vector<Microsoft::WRL::ComPtr<ID3D12CommandQueue>> queues,
 			bool queues_known);
@@ -44,3 +45,10 @@ private:
 // Replaces a swap chain DXGI just created on the original of queue with its
 // proxy.
 void Dx12WrapSwapChain(Dx12CommandQueue *queue, IDXGISwapChain **ppSwapChain);
+
+// When swap chains of device presented on queue and all of them are gone, the
+// queue of the swap chain made last, if that one is alive, with a reference.
+// An address counts until a queue is made at it again, so queue may have been
+// destroyed since.
+ID3D12CommandQueue *Dx12SwapChainQueueReplacing(ID3D12Device *device, ID3D12CommandQueue *queue);
+void Dx12SwapChainQueueMade(ID3D12CommandQueue *queue);

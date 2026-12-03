@@ -87,7 +87,10 @@ done <<< "$cases"
 rm -rf run/Mods/skin
 for life in queuelife queuegone devicelife; do
 	out=$(cd run && ./skin.exe frames=30 $life 2>&1); status=$?
-	if [ $status = 0 ] && echo "$out" | grep -q "^frame"; then
+	# The queue the swap chain presented on before it was made again
+	replaced=1
+	[ $life = queuegone ] && ! grep -q "no swap chain presents on ID3D12CommandQueue" run/d3d11_log.txt && replaced=0
+	if [ $status = 0 ] && [ $replaced = 1 ] && echo "$out" | grep -q "^frame"; then
 		echo "$life: OK ($(echo "$out" | grep "^$life" | head -1))"
 	else
 		echo "$life: FAILED (exit $status)"; echo "$out" | grep "^$life\|FAILED" | head -3 | sed 's/^/  /'
