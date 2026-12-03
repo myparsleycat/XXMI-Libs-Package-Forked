@@ -1,29 +1,101 @@
-![image](https://cloud.githubusercontent.com/assets/6544511/22624161/934dba64-eb27-11e6-8f78-46c902e96e1b.png)
-========
+# XXMI-Libs-Package (Forked)
 
-**XXMI DLL** is a fork of [3dmigoto](https://github.com/bo3b/3Dmigoto/), a Direct3D modding tool. Developed as part of the **XXMI Project** by the [AGMG Community](https://discord.gg/agmg), it serves as a core component of the [XXMI Launcher](https://github.com/SpectrumQT/XXMI-Launcher). This fork focuses on streamlining the original, enhances compatibility and introduces performance and usability improvements.
+An actively maintained fork of [SpectrumQT/XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package) (itself a fork of [bo3b/3Dmigoto](https://github.com/bo3b/3Dmigoto/)), providing the modded `d3d11.dll` runtime used by Nahida Desktop and compatible XXMI setups.
 
-## Key differences
+This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan modding paths, extended INI scripting features (such as video textures, sampler states, and DXIL/SPIR-V `ShaderRegex`), hot-path performance optimizations, a MinHook-based hooking layer, and an optional IPC channel for desktop integration.
 
-* Legacy projects have been removed from the solution.
-* All stereoscopic (3D) features have been stripped, making this fork effectively a "2Dmigoto".
-* The build requires **Visual Studio 2026 18.12 or later** with **MSVC 14.52 or later** and Windows SDK **10.0.26100.0**. The DLL targets Windows 10 or later. The x64 Zip Release build of InjectorLib uses the Visual Studio LLVM component with Clang 22 or later.
+## What's New in This Fork
 
-## New features
+### Rendering & Multi-API Support
+* **Experimental DirectX 12 and Vulkan support**: Enabled by default via `[Rendering] extended_rendering = 1` in [`Dependencies/d3dx.ini`](Dependencies/d3dx.ini). The rendering API is detected automatically while D3D11 games retain their native path (set `extended_rendering = 0` and restart the game for D3D11-only mode). Vulkan currently requires a driver presentation path through a D3D12 swap chain.
+* **DXIL & SPIR-V `ShaderRegex`**: Patch Direct3D 12 DXIL shaders via [`DxilPattern`](docs/ini-language-extensions/dxil-shader-regex/README.md) and Vulkan SPIR-V vertex/pixel shaders via [`SpirvPattern`](docs/ini-language-extensions/spirv-shader-regex/README.md) (with on-disk caching via `vk_cache_patched_shaders`).
+* **Cross-API texture dHash filtering**: Perceptual texture hash matching works across D3D11, D3D12, and Vulkan ([Texture Filtering](docs/ini-language-extensions/filters/texture-filtering.md)).
+* **Frame Generation & Smooth Motion compatibility**: Improved handling for frame-generated presents, NVIDIA Smooth Motion, and optional multithreaded D3D11 device creation (`force_multithreaded_device`).
+* **D3D12/Vulkan memory & diagnostics**: Optional idle mod VRAM eviction (`dx12_evict_idle`), deferred and GPU-accelerated upload hashing (`dx12_defer_upload_hash`), hash dumps (`dx12_dump_hashes`, `vk_dump_hashes`), and DRED/stall minidump reporting (`dx12_dred`, `dx12_stall_dump_seconds`).
 
-* Micro-optimizations to reduce config reload times and main loop FPS impact.
+### Extended INI Language
+See [Extended INI Language](docs/ini-language-extensions/README.md) for the complete reference. Notable additions in this fork include:
+* **Video textures (`type = Video`)**: Hardware-accelerated Media Foundation video playback directly into a `Texture2D` across D3D11, D3D12, and Vulkan ([Video Textures](docs/ini-language-extensions/resources/video-textures.md)).
+* **Sampler states (`type = SamplerState`)**: Declare custom sampler states as INI resources and bind them to `<stage>-s<slot>` ([Sampler States](docs/ini-language-extensions/resources/sampler-states.md)).
+* **Shader draw scope & shader resources**: Fine-grained control over shader draw callbacks and custom shader bindings ([Shader Draw Scope](docs/ini-language-extensions/command-lists/shader-draw-scope.md)).
+
+### Performance & Runtime Improvements
+* **MinHook hooking architecture**: Nektra hooks and the legacy `hook=` INI option have been removed in favor of MinHook, with hooks that stay in place when other programs such as RTSS or ReShade hook the same functions and hardened DLL load/unload lifetimes.
+* **Faster startup and reloads**: Optional background `ShaderRegex` analysis/compilation (`shader_regex_background`), in-memory caching of `ShaderRegex` results and unchanged custom shaders across `F10` reloads, shared GPU allocations for identical read-only `[Resource]` files (`share_duplicate_resources`), and OS file-cache prefetching (`prefetch_resource_files`).
+* **Hot-path overhead reductions**: Batched command-list constant assignments and `checktextureoverride` lookups, per-draw override/miss caching, and reduced per-call overhead across D3D11, D3D12, and Vulkan paths.
+* **Background persistence**: Non-blocking atomic `d3dx_user.ini` autosaves and configurable `persistent_variable_key` (`namespace` vs. `path`) for namespace-overriding mods.
+
+### Nahida Desktop Integration
+* **Desktop channel (`[Desktop] channel = 1`)**: Optional local named-pipe server (`\\.\pipe\nahida-migoto-<pid>`) for live INI variable read/write, D3D11 draw picking, and overlay compositing. See [Desktop Channel Protocol](docs/desktop-channel.md).
+
+## Inherited from Upstream XXMI / 3DMigoto
+
+This fork retains the core changes introduced by [XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package) on top of 3DMigoto:
+* Stripped stereoscopic (3D) features and legacy solution projects.
 * UTF-8 support for file paths and namespaces.
-* Configurable buffers resizing support, also known as "vertex limit raise" (backward-compatible with GIMI `.dll` implementation).
-* GPU-to-INI scope data transfer support via `store` command (backward-compatible with GIMI `.dll` implementation).
-* Periodic auto-saving of mod settings (persistent vars are saved to `d3dx_user.ini` every 1 minute by default).
-* Support for remote DLL loading (allows the loader `.exe` to reside in a separate directory).
-* Sampler states as INI resources (`type = SamplerState`) bound to any shader stage's sampler slots with `ps-s0 = ...` and the like (D3D11 games; see [Sampler States](docs/ini-language-extensions/resources/sampler-states.md)).
-* Experimental DirectX 12 and Vulkan mod support through `[Rendering] extended_rendering = 1` (the default). The game API is detected automatically; D3D11 games retain their existing path. Set it to `0` for D3D11-only support and restart the game after changing it. This replaces the separate `dx12` and `vulkan` settings. Vulkan currently requires a driver presentation path through a D3D12 swap chain.
+* Configurable buffer resizing ("vertex limit raise") and GPU-to-INI transfer via `store` (backward-compatible with GIMI).
+* Periodic auto-saving of persistent mod variables to `d3dx_user.ini`.
+* Remote DLL loading support (loader `.exe` may reside in a separate directory).
 
-## Special Thanks
+## Compatibility Notes
 
-- Chiri, [Bo3b](https://github.com/bo3b), [DarkStarSword](https://github.com/DarkStarSword) — for the monumental work behind the original 3dmigoto.
-- [SilentNightSound](https://github.com/SilentNightSound) — for pioneering AGMG D3D modding and introducing foundational GIMI DLL features.
-- [SinsOfSeven](https://github.com/SinsOfSeven) — for input on architecture decisions and original source analysis.
-- [Nurarihyon](https://github.com/NurarihyonMaou), [Scyll](https://gamebanana.com/members/2644630) — for contributions and optimization insights.
-- [Leotorrez](https://github.com/leotorrez) & [Gustav0](https://github.com/Seris0/Gustav0) — for extensive testing and tireless listening to community feedback.
+* **Operating system**: Targets **Windows 10 or later**.
+* **Removed `hook=` option**: Hooking is exclusively handled by MinHook; legacy Nektra `hook=` configurations are no longer supported.
+* **Experimental APIs**: DirectX 12 and Vulkan paths are under active development and carry API-specific caveats documented in [`Dependencies/d3dx.ini`](Dependencies/d3dx.ini) and the relevant docs below.
+
+## Releases & Runtime Dependencies
+
+Releases are versioned independently of upstream from `v2.0.0`. Earlier `v*-nhd.*` releases followed the upstream version they were built on and shipped only `d3d11.dll` and its sidecars.
+
+Each release publishes `d3d11.dll`, the injector `3dmloader.dll`, `d3dcompiler_47.dll`, `d3dx.ini`, [`runtime-dependencies.json`](Dependencies/runtime-dependencies.json), and optional sidecar DLLs that `d3d11.dll` loads on demand from its own directory:
+
+| Library | Used for |
+| --- | --- |
+| `dxcompiler.dll`, `dxil.dll` | Compiling and signing mod HLSL shaders to DXIL on D3D12 games whose shaders use DXIL |
+| `SPIRV-Tools-shared.dll` | Disassembling, assembling, and validating SPIR-V shaders for Vulkan `ShaderRegex` |
+
+If an optional library is absent, only its corresponding feature is disabled and noted in the log. Release assets are published with GitHub build provenance attestations. See [Runtime Dependencies](docs/runtime-dependencies.md) for launcher integration and release packaging details.
+
+## Building & Testing
+
+### Requirements
+* **Visual Studio 2026 18.12 or later** with **MSVC 14.52 or later** (C++23)
+* **Windows SDK 10.0.26100.0**
+* **Visual Studio LLVM component (Clang 22 or later)** — required only for the `x64` Zip Release build of `InjectorLib`
+
+### Build
+Build the solution with MSBuild from a Visual Studio Developer prompt:
+
+```powershell
+msbuild StereovisionHacks.sln '-target:DirectX11:Rebuild;InjectorLib:Rebuild' -maxCpuCount -property:Configuration=Release -property:Platform=x64 -verbosity:minimal
+```
+
+Or use the helper script from Git Bash:
+
+```bash
+bash tools/harness/common/build_dll.sh
+```
+
+### Testing
+Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and desktop-channel checks live under `tools/harness/`. See [Test Harnesses](tools/harness/README.md) for prerequisites and usage.
+
+## Documentation
+
+| Document | Description |
+| --- | --- |
+| [Extended INI Language](docs/ini-language-extensions/README.md) | Commands, expressions, filters, pools, video textures, sampler states, and DXIL/SPIR-V `ShaderRegex` |
+| [Runtime Dependencies](docs/runtime-dependencies.md) | Sidecar DLL manifest schema, launcher installation rules, and release asset packaging |
+| [Desktop Channel Protocol](docs/desktop-channel.md) | Named-pipe IPC protocol v1 for Nahida Desktop (variables, D3D11 picking, overlay) |
+| [Test Harnesses](tools/harness/README.md) | Standalone D3D11, D3D12, Vulkan, video, sampler, cache, and CPU regression harnesses |
+
+## Credits & License
+
+This project is licensed under the **GNU General Public License v3.0** — see [LICENSE.GPL.txt](LICENSE.GPL.txt) and [COPYING.txt](COPYING.txt) for details and third-party notices.
+
+### Upstream & Special Thanks
+* [SpectrumQT](https://github.com/SpectrumQT) and the [AGMG Community](https://discord.gg/agmg) — for [XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package) and the XXMI ecosystem.
+* Chiri, [Bo3b](https://github.com/bo3b), [DarkStarSword](https://github.com/DarkStarSword) — for the monumental work behind the original [3Dmigoto](https://github.com/bo3b/3Dmigoto/).
+* [SilentNightSound](https://github.com/SilentNightSound) — for pioneering AGMG D3D modding and introducing foundational GIMI DLL features.
+* [SinsOfSeven](https://github.com/SinsOfSeven) — for input on architecture decisions and original source analysis.
+* [Nurarihyon](https://github.com/NurarihyonMaou), [Scyll](https://gamebanana.com/members/2644630) — for contributions and optimization insights.
+* [Leotorrez](https://github.com/leotorrez) & [Gustav0](https://github.com/Seris0/Gustav0) — for extensive testing and tireless listening to community feedback.
