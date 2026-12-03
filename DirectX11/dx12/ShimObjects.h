@@ -107,6 +107,9 @@ struct ShimResource {
 	// Every submission leaves the resources it used in the common state,
 	// see Bridge.h. touched_epoch tells which those are.
 	UINT touched_epoch;
+	// state was reached in this submission by D3D12's implicit promotion
+	// out of the common state alone, without a barrier of ours
+	bool promoted = false;
 	// For Dx12ShimEvictIdle: the time of the present before the last use,
 	// the fence of the submission that use is in, whether it is evicted,
 	// and where it is among the resources that may be
