@@ -1,6 +1,6 @@
-// See BindingProxy.h. The C declarations of the interfaces give the tables as
-// structures of function pointers, see HookedContext.cpp for why that rules
-// out the C++ headers of 3DMigoto here.
+// See BindingProxy.h. The C declarations of the interfaces (CINTERFACE) give
+// the tables as structures of function pointers. They cannot be mixed with the
+// C++ interface declarations, which rules out the C++ headers of 3DMigoto here.
 
 #define CINTERFACE
 #define D3D11_NO_HELPERS

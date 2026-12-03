@@ -367,23 +367,31 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	// vulkan-1.dll loaded and unloaded before the real use, as a probe of an
-	// engine would: 1 to load it again at the same address, 2 elsewhere
 	if (reload) {
-		// A D3D11 support check first, which opens the log of the DLL as a game would
+		if (reload == 1 || reload == 2) {
+			const bool inspect_only = reload == 2;
+			HMODULE probe = LoadLibraryExW(L"vulkan-1.dll", NULL, inspect_only ? DONT_RESOLVE_DLL_REFERENCES : 0);
+			if (!probe)
+				return 1;
+			HMODULE unrelated = LoadLibraryW(L"version.dll");
+			if (!unrelated || !FreeLibrary(unrelated) || !FreeLibrary(probe))
+				return 1;
+			HMODULE remaining = GetModuleHandleW(L"vulkan-1.dll");
+			if (inspect_only && remaining) {
+				printf("FAILED: the inspection-only Vulkan loader was pinned\n");
+				return 1;
+			}
+			if (!inspect_only && load_dll && remaining != probe) {
+				printf("FAILED: the executable Vulkan loader was not kept loaded\n");
+				return 1;
+			}
+		}
+		// A D3D11 support check opens the log of the DLL as a game would
 		HRESULT (WINAPI *create_device)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**) =
 			(HRESULT (WINAPI*)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**))GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice");
 		printf("d3d11.dll %p, D3D11CreateDevice %p\n", GetModuleHandleA("d3d11.dll"), create_device);
 		if (create_device)
 			printf("D3D11CreateDevice %p = 0x%lx\n", create_device, create_device(NULL, 1, NULL, 0, NULL, 0, 7, NULL, NULL, NULL));
-		if (reload != 3) {
-			HMODULE probe = LoadLibraryW(L"vulkan-1.dll");
-			while (GetModuleHandleW(L"vulkan-1.dll"))
-				FreeLibrary(probe);
-			if (reload == 2 && !VirtualAlloc(probe, 0x10000, MEM_RESERVE, PAGE_NOACCESS))
-				printf("FAILED reserving the old address of vulkan-1.dll\n");
-			printf("vulkan-1.dll probed at %p and unloaded\n", probe);
-		}
 	}
 
 	// --reload 3: the code the DLL patched in vulkan-1.dll put back as it was,

@@ -11,7 +11,7 @@
 // magic constants, and multiple casts to fetch the address of the CreateDevice routine.
 //
 // There is no other legal way to fetch these addresses, as described in the Detours
-// header file.  Nektra samples just use hardcoded offsets and raw pointers.
+// header file.
 // https://stackoverflow.com/questions/8121320/get-memory-address-of-member-function
 //
 // This can only be included here where it's used to fetch those routine addresses, because
@@ -27,14 +27,6 @@
 
 #include <dxgi1_2.h>
 
-
-LPVOID lpvtbl_QueryInterface(IDXGIFactory* pFactory)
-{
-	if (!pFactory)
-		return NULL;
-
-	return pFactory->lpVtbl->QueryInterface;
-}
 
 LPVOID lpvtbl_CreateSwapChain(IDXGIFactory* pFactory)
 {
@@ -101,22 +93,6 @@ LPVOID* lpvtbl_slot_CreateSwapChainForComposition(IDXGIFactory2* pFactory2)
 		return NULL;
 
 	return (LPVOID*)&pFactory2->lpVtbl->CreateSwapChainForComposition;
-}
-
-LPVOID lpvtbl_Present(IDXGISwapChain* pSwapChain)
-{
-	if (!pSwapChain)
-		return NULL;
-
-	return pSwapChain->lpVtbl->Present;
-}
-
-LPVOID lpvtbl_Present1(IDXGISwapChain1* pSwapChain1)
-{
-	if (!pSwapChain1)
-		return NULL;
-
-	return pSwapChain1->lpVtbl->Present1;
 }
 
 

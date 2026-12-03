@@ -1,0 +1,370 @@
+// FindExport follows ReShade's hook_manager.cpp:
+// Copyright (C) 2014 Patrick Mours
+// SPDX-License-Identifier: BSD-3-Clause OR MIT
+
+#include "HookSupport.h"
+
+#include <charconv>
+#include <cstring>
+#include <psapi.h>
+#include <string_view>
+#include <winternl.h>
+
+#include <hook_manager.hpp>
+
+#include "log.h"
+
+static SRWLOCK hook_lock = SRWLOCK_INIT;
+static thread_local bool owns_hook_lock;
+
+void AcquireHookLock()
+{
+	AcquireSRWLockExclusive(&hook_lock);
+	owns_hook_lock = true;
+}
+
+bool AcquireExportHookLock()
+{
+	if (owns_hook_lock)
+		return false;
+	if (!TryAcquireSRWLockExclusive(&hook_lock)) {
+		// An ordinary load must wait so the caller can use its exports as soon
+		// as it returns. A DLL initializer cannot wait for the hook owner.
+		using WithinLoaderCallout = BOOLEAN (NTAPI *)();
+		auto in_loader = reinterpret_cast<WithinLoaderCallout>(
+			FindExport(GetModuleHandleW(L"ntdll.dll"), "RtlIsThreadWithinLoaderCallout"));
+		if (!in_loader || in_loader())
+			return false;
+		AcquireHookLock();
+		return true;
+	}
+	owns_hook_lock = true;
+	return true;
+}
+
+void ReleaseHookLock()
+{
+	owns_hook_lock = false;
+	ReleaseSRWLockExclusive(&hook_lock);
+}
+
+// Every hook that was created, for RemoveFunctionHooks. Fixed storage, as this
+// is used from DllMain.
+static FunctionHook *created_hooks[256];
+static size_t created_count;
+
+static bool committed(const void *address, size_t size, DWORD protections)
+{
+	MEMORY_BASIC_INFORMATION info;
+
+	if (!VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT || !(info.Protect & protections)
+	    || (info.Protect & PAGE_GUARD))
+		return false;
+	return (const BYTE*)address + size <= (const BYTE*)info.BaseAddress + info.RegionSize;
+}
+
+static const DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+static const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ
+	| PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+// Where the jumps the code at target starts with lead, if that is in a module
+// other than this one, as Nektra hooked, which these hooks replaced. A hook
+// of another program is such a jump, and RTSS writes its jump again over one
+// put on top of it, leaving ours out of the calls.
+static void* hook_site(void *target)
+{
+	BYTE *at = (BYTE*)target;
+	HMODULE self, owner;
+
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCWSTR)&hook_site, &self))
+		return target;
+	for (int jumps = 0; jumps < 8 && committed(at, 6, executable); jumps++) {
+		BYTE *next;
+
+		if (at[0] == 0xE9) {
+			next = at + 5 + *(INT32*)(at + 1);
+		} else if (at[0] == 0xEB) {
+			next = at + 2 + *(INT8*)(at + 1);
+		} else if (at[0] == 0xFF && at[1] == 0x25) {
+			BYTE **slot = (BYTE**)(at + 6 + *(INT32*)(at + 2));
+			if (!committed(slot, sizeof(*slot), readable))
+				break;
+			next = *slot;
+		} else {
+			break;
+		}
+		if (!committed(next, 1, executable))
+			break;
+		at = next;
+	}
+	if (at == target
+	    || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCWSTR)at, &owner)
+	    || owner == self || !PinModule(owner))
+		return target;
+	return at;
+}
+
+bool CreateFunctionHook(FunctionHook *hook, void *target)
+{
+	if (hook->hook.installed())
+		return true;
+	if (!target) {
+		LogInfo("Failed to hook %s: no address\n", hook->name);
+		return false;
+	}
+	void *site = hook_site(target);
+	if (site != target) {
+		LogInfo("Hooking %s at %p, where the jumps at %p lead\n", hook->name, site, target);
+		target = site;
+	}
+	if (created_count == ARRAYSIZE(created_hooks)) {
+		LogInfo("Failed to hook %s: too many hooks\n", hook->name);
+		return false;
+	}
+
+	hook->hook.target = target;
+	hook->hook.replacement = hook->replacement;
+	hook->hook.trampoline = nullptr;
+	const reshade::hook::status status = hook->hook.install();
+	if (status != reshade::hook::status::success) {
+		LogInfo("Failed to hook %s: MinHook status %d\n", hook->name, (int)status);
+		return false;
+	}
+	InterlockedExchangePointer(hook->trampoline, hook->hook.trampoline);
+	created_hooks[created_count++] = hook;
+	return true;
+}
+
+bool ApplyFunctionHooks()
+{
+	if (reshade::hook::apply_queued_actions()) {
+		for (size_t i = 0; i < created_count; i++)
+			created_hooks[i]->enabled = true;
+		return true;
+	}
+	LogInfo("Failed to enable the queued hooks\n");
+	return false;
+}
+
+bool InstallFunctionHook(FunctionHook *hook, void *target)
+{
+	HookLockGuard lock;
+
+	if (hook->enabled)
+		return true;
+	return CreateFunctionHook(hook, target) && ApplyFunctionHooks();
+}
+
+bool ReenableFunctionHook(FunctionHook *hook)
+{
+	if (!hook->hook.installed())
+		return false;
+
+	// MinHook still counts the hook as enabled, and would not write the jump
+	// again for an enable alone
+	hook->hook.disable();
+	bool disabled = reshade::hook::apply_queued_actions();
+	hook->enabled = false;
+	hook->hook.enable();
+	return ApplyFunctionHooks() && disabled;
+}
+
+void RemoveFunctionHooks()
+{
+	HookLockGuard lock;
+	size_t i;
+
+	for (i = 0; i < created_count; i++)
+		created_hooks[i]->hook.disable();
+	reshade::hook::apply_queued_actions();
+	for (i = 0; i < created_count; i++) {
+		created_hooks[i]->hook.uninstall();
+		created_hooks[i]->enabled = false;
+	}
+	created_count = 0;
+
+	// The hooks of QueueHook
+	reshade::hooks::uninstall();
+}
+
+// The prefix of ntdll's LDR_DATA_TABLE_ENTRY through Flags.
+struct LoaderModuleEntry {
+	LIST_ENTRY load_order, memory_order, initialization_order;
+	HMODULE base;
+	void *entry_point;
+	ULONG image_size;
+	UNICODE_STRING full_name, base_name;
+	ULONG flags;
+};
+
+struct ModuleAttachState {
+	HMODULE module;
+	bool attached;
+};
+
+static void NTAPI read_attach_state(LoaderModuleEntry *entry, void *context, BOOLEAN *stop)
+{
+	auto *state = static_cast<ModuleAttachState*>(context);
+	if (entry->base == state->module) {
+		constexpr ULONG process_attach_called = 0x00080000;
+		state->attached = (entry->flags & process_attach_called) != 0;
+		*stop = TRUE;
+	}
+}
+
+static bool is_executable_module(HMODULE module)
+{
+	MODULEINFO info = {};
+	if (!GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info)))
+		return false;
+	if (info.EntryPoint)
+		return true;
+	auto *base = reinterpret_cast<const BYTE*>(module);
+	auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+	auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+	if (nt->OptionalHeader.AddressOfEntryPoint)
+		return false;
+
+	// Both a normally loaded /NOENTRY image and an inspection mapping have
+	// a null entry point. Only the former goes through process attach.
+	using EnumerateModules = NTSTATUS (NTAPI *)(ULONG, decltype(&read_attach_state), void*);
+	auto enumerate = reinterpret_cast<EnumerateModules>(
+		FindExport(GetModuleHandleW(L"ntdll.dll"), "LdrEnumerateLoadedModules"));
+	ModuleAttachState state = { module, false };
+	return enumerate && enumerate(0, read_attach_state, &state) >= 0 && state.attached;
+}
+
+bool PinModule(HMODULE module)
+{
+	HMODULE pinned;
+
+	if (!module || !is_executable_module(module))
+		return false;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			(LPCWSTR)module, &pinned) || pinned != module) {
+		LogInfo("Failed to keep the module at %p loaded, not hooking it\n", module);
+		return false;
+	}
+	return true;
+}
+
+HMODULE PinExecutableModule(const wchar_t *name)
+{
+	HMODULE module;
+	if (!GetModuleHandleExW(0, name, &module))
+		return nullptr;
+
+	// A DONT_RESOLVE_DLL_REFERENCES mapping is visible by name too.
+	// Hold the lookup reference across the entry point check and the pin.
+	bool pinned = PinModule(module);
+	FreeLibrary(module);
+	return pinned ? module : nullptr;
+}
+
+static void* lookup_export(HMODULE module, const char *name, std::string_view *forwarder)
+{
+	BYTE *base = (BYTE*)module;
+
+	if (!base)
+		return NULL;
+
+	const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER*)base;
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return NULL;
+	const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return NULL;
+	const IMAGE_DATA_DIRECTORY &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+	if (!dir.VirtualAddress || !dir.Size)
+		return NULL;
+
+	const IMAGE_EXPORT_DIRECTORY *exports = (const IMAGE_EXPORT_DIRECTORY*)(base + dir.VirtualAddress);
+	const DWORD *names = (const DWORD*)(base + exports->AddressOfNames);
+	const WORD *ordinals = (const WORD*)(base + exports->AddressOfNameOrdinals);
+	const DWORD *functions = (const DWORD*)(base + exports->AddressOfFunctions);
+
+	DWORD index;
+	if (IS_INTRESOURCE(name)) {
+		index = LOWORD(reinterpret_cast<ULONG_PTR>(name)) - exports->Base;
+	} else {
+		DWORD low = 0, high = exports->NumberOfNames;
+		while (low < high) {
+			const DWORD mid = low + (high - low) / 2;
+			if (strcmp((const char*)(base + names[mid]), name) < 0)
+				low = mid + 1;
+			else
+				high = mid;
+		}
+		if (low == exports->NumberOfNames || strcmp((const char*)(base + names[low]), name))
+			return nullptr;
+		index = ordinals[low];
+	}
+	if (index >= exports->NumberOfFunctions || !functions[index])
+		return nullptr;
+	const DWORD rva = functions[index];
+	if (rva < dir.VirtualAddress || rva - dir.VirtualAddress >= dir.Size)
+		return base + rva;
+
+	if (!forwarder)
+		return nullptr;
+	const char *forward = reinterpret_cast<const char*>(base + rva);
+	const char *end = static_cast<const char*>(memchr(forward, 0, dir.Size - (rva - dir.VirtualAddress)));
+	if (end)
+		*forwarder = std::string_view(forward, end - forward);
+	return nullptr;
+}
+
+void* FindExport(HMODULE module, const char *name)
+{
+	return lookup_export(module, name, nullptr);
+}
+
+static PinnedExport resolve_pinned_export(HMODULE module, const char *name, unsigned int remaining_forwards)
+{
+	constexpr PinnedExport unavailable = { nullptr, nullptr, true };
+	std::string_view forward;
+	if (void *address = lookup_export(module, name, &forward))
+		return PinModule(module) ? PinnedExport{ address, module, true } : unavailable;
+	if (forward.empty())
+		return {};
+	const size_t dot = forward.rfind('.');
+	char target_name[MAX_PATH];
+	if (!remaining_forwards || dot == 0 || dot >= sizeof(target_name) || dot + 1 == forward.size()
+			|| !is_executable_module(module))
+		return unavailable;
+	forward.copy(target_name, dot);
+	target_name[dot] = 0;
+	const char *symbol = forward.data() + dot + 1;
+	if (*symbol == '#') {
+		WORD ordinal;
+		const char *end = forward.data() + forward.size();
+		auto parsed = std::from_chars(symbol + 1, end, ordinal);
+		if (parsed.ec != std::errc{} || parsed.ptr != end)
+			return unavailable;
+		symbol = MAKEINTRESOURCEA(ordinal);
+	}
+	HMODULE target;
+	if (!GetModuleHandleExA(0, target_name, &target))
+		return unavailable;
+	PinnedExport result = resolve_pinned_export(target, symbol, remaining_forwards - 1);
+	FreeLibrary(target);
+	return result.address ? result : unavailable;
+}
+
+PinnedExport ResolvePinnedExport(HMODULE module, const char *name)
+{
+	// Bound the traversal in case two modules forward back to each other.
+	return resolve_pinned_export(module, name, 32);
+}
+
+void* FindPinnedExport(const wchar_t *module_name, const char *name)
+{
+	HMODULE module;
+	if (!GetModuleHandleExW(0, module_name, &module))
+		return nullptr;
+	void *address = ResolvePinnedExport(module, name).address;
+	FreeLibrary(module);
+	return address;
+}

@@ -11,7 +11,7 @@
 
 #include "util.h"
 #include "../D3D11Wrapper.h"
-#include "../DLLMainHook.h"
+#include "../HookSupport.h"
 #include "../Globals.h"
 #include "../profiling.h"
 #include "../dx12/Bridge.h"
@@ -1371,119 +1371,41 @@ static VkResult VKAPI_CALL Hooked_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
 // -----------------------------------------------------------------------------
 
-// A hook on an export of vulkan-1.dll. The loader can be unloaded and loaded
-// again, at the same address or another, which takes the hooks with it, and
-// whatever restores code that was changed can undo them.
+// A hook on an export of vulkan-1.dll. The loader is pinned once hooked, so
+// the exports stay where they are, but whatever restores code that was
+// changed can undo the hooks.
 struct ExportHook {
-	const char *name;
-	void **trampoline;
-	void *hook;
-	SIZE_T id;
-	HINSTANCE module;
-	BYTE *at;
-	// Where the hook library put its jump, and what was there before,
-	// which is how a hook that was undone is told apart
+	FunctionHook function;
+	// Where the hook's jump went, and what was there before, which is how
+	// a hook that was undone is told apart
 	BYTE *site;
 	BYTE original[8];
-	// Whether site was found
-	bool patched;
 };
 
-static SRWLOCK export_hooks_lock = SRWLOCK_INIT;
-
 static ExportHook device_export_hooks[] = {
-#define X(name) { "vk" #name, (void**)&exports.name, (void*)Hooked_vk##name },
+#define X(name) { { "vk" #name, (void**)&exports.name, (void*)Hooked_vk##name } },
 	VK_DEVICE_FUNCS(X)
 #undef X
 	// The Vulkan 1.4 names, which a loader that new exports
-	{ "vkMapMemory2", (void**)&exports.MapMemory2KHR, (void*)Hooked_vkMapMemory2KHR },
-	{ "vkUnmapMemory2", (void**)&exports.UnmapMemory2KHR, (void*)Hooked_vkUnmapMemory2KHR },
-	{ "vkCmdBindIndexBuffer2", (void**)&exports.CmdBindIndexBuffer2KHR, (void*)Hooked_vkCmdBindIndexBuffer2KHR },
-	{ "vkCmdBindDescriptorSets2", (void**)&exports.CmdBindDescriptorSets2KHR, (void*)Hooked_vkCmdBindDescriptorSets2KHR },
-	{ "vkCmdPushDescriptorSet", (void**)&exports.CmdPushDescriptorSetKHR, (void*)Hooked_vkCmdPushDescriptorSetKHR },
-	{ "vkCmdPushDescriptorSetWithTemplate", (void**)&exports.CmdPushDescriptorSetWithTemplateKHR,
-		(void*)Hooked_vkCmdPushDescriptorSetWithTemplateKHR },
-	{ "vkCmdPushDescriptorSet2", (void**)&exports.CmdPushDescriptorSet2KHR, (void*)Hooked_vkCmdPushDescriptorSet2KHR },
-	{ "vkCmdPushDescriptorSetWithTemplate2", (void**)&exports.CmdPushDescriptorSetWithTemplate2KHR,
-		(void*)Hooked_vkCmdPushDescriptorSetWithTemplate2KHR },
+	{ { "vkMapMemory2", (void**)&exports.MapMemory2KHR, (void*)Hooked_vkMapMemory2KHR } },
+	{ { "vkUnmapMemory2", (void**)&exports.UnmapMemory2KHR, (void*)Hooked_vkUnmapMemory2KHR } },
+	{ { "vkCmdBindIndexBuffer2", (void**)&exports.CmdBindIndexBuffer2KHR, (void*)Hooked_vkCmdBindIndexBuffer2KHR } },
+	{ { "vkCmdBindDescriptorSets2", (void**)&exports.CmdBindDescriptorSets2KHR, (void*)Hooked_vkCmdBindDescriptorSets2KHR } },
+	{ { "vkCmdPushDescriptorSet", (void**)&exports.CmdPushDescriptorSetKHR, (void*)Hooked_vkCmdPushDescriptorSetKHR } },
+	{ { "vkCmdPushDescriptorSetWithTemplate", (void**)&exports.CmdPushDescriptorSetWithTemplateKHR,
+		(void*)Hooked_vkCmdPushDescriptorSetWithTemplateKHR } },
+	{ { "vkCmdPushDescriptorSet2", (void**)&exports.CmdPushDescriptorSet2KHR, (void*)Hooked_vkCmdPushDescriptorSet2KHR } },
+	{ { "vkCmdPushDescriptorSetWithTemplate2", (void**)&exports.CmdPushDescriptorSetWithTemplate2KHR,
+		(void*)Hooked_vkCmdPushDescriptorSetWithTemplate2KHR } },
 };
 static bool device_exports_wanted;
-
-// Where vulkan-1.dll was when its exports were last hooked, and how many
-// times it was unloaded from there, as the loader of Windows tells
-static void *volatile hooked_vulkan;
-static volatile LONG vulkan_unloads;
-static LONG vulkan_unloads_seen;
-
-struct DllNotificationData {
-	ULONG flags;
-	const void *full_name;
-	const void *base_name;
-	void *base;
-	ULONG size;
-};
-typedef VOID (CALLBACK *DllNotification)(ULONG reason, const DllNotificationData *data, void *context);
-typedef LONG (NTAPI *LdrRegisterDllNotificationFunc)(ULONG flags, DllNotification notification, void *context, void **cookie);
-typedef LONG (NTAPI *LdrUnregisterDllNotificationFunc)(void *cookie);
-static const ULONG LDR_DLL_NOTIFICATION_REASON_UNLOADED = 2;
-
-// With the loader lock held, so nothing that takes export_hooks_lock
-static VOID CALLBACK dll_notification(ULONG reason, const DllNotificationData *data, void *context)
-{
-	if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED && data && data->base && data->base == hooked_vulkan)
-		InterlockedIncrement(&vulkan_unloads);
-}
-
-static bool watching_unloads;
-static void *unloads_cookie;
-
-// With export_hooks_lock held
-static void watch_unloads()
-{
-	LdrRegisterDllNotificationFunc register_notification;
-
-	if (watching_unloads)
-		return;
-	watching_unloads = true;
-	register_notification = (LdrRegisterDllNotificationFunc)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
-	if (!register_notification || register_notification(0, dll_notification, NULL, &unloads_cookie) < 0) {
-		unloads_cookie = NULL;
-		VkLogInfo("*** Unable to tell when vulkan-1.dll is unloaded, taking the hooks of its exports with it\n");
-	}
-}
-
-// Without export_hooks_lock: a thread ended at exit may have left it held
-void VkUnwatchUnloads()
-{
-	LdrUnregisterDllNotificationFunc unregister_notification;
-	void *cookie = InterlockedExchangePointer(&unloads_cookie, NULL);
-
-	unregister_notification = (LdrUnregisterDllNotificationFunc)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrUnregisterDllNotification");
-	if (cookie && unregister_notification)
-		unregister_notification(cookie);
-}
-
-// With export_hooks_lock held. Hooks the loader took with it are only taken
-// out of the hook library's list: the code they were in is gone.
-static void forget_export_hooks(ExportHook *hooks, size_t count)
-{
-	size_t i;
-
-	for (i = 0; i < count; i++) {
-		if (hooks[i].id)
-			cHookMgr.RemoveHook(hooks[i].id, TRUE);
-		hooks[i].id = 0;
-		hooks[i].module = NULL;
-		hooks[i].at = NULL;
-	}
-}
 
 const int MAX_JUMPS = 8;
 
 // The places a call to an export goes through: the export, and where the
 // jumps it starts with lead within the module. Every export of the loader is
-// a jump to its code, and the hook library skips such jumps, so its hook is
-// at one of these, found by which one hooking changed.
+// a jump to its code. The hook goes at the last of these, the code itself, so
+// it also sees calls that reach the code without the export.
 static int jump_chain(HINSTANCE module, BYTE *at, BYTE **chain)
 {
 	IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)module;
@@ -1507,97 +1429,82 @@ static int jump_chain(HINSTANCE module, BYTE *at, BYTE **chain)
 	return count;
 }
 
-// With export_hooks_lock held. The exports not hooked yet, or no longer, are
-// hooked. unloaded_from is where vulkan-1.dll was before it was unloaded.
-static void refresh_export_hooks(HINSTANCE vulkan, ExportHook *hooks, size_t count, const char *what, void *unloaded_from)
+// With the hook lock held. The exports not hooked yet,
+// or no longer, are hooked.
+static void refresh_export_hooks(HINSTANCE vulkan, ExportHook *hooks, size_t count, const char *what)
 {
-	unsigned hooked = 0, moved = 0, restored = 0, failed = 0;
-	BYTE *at, *chain[MAX_JUMPS], before[MAX_JUMPS][sizeof(ExportHook::original)];
-	void *trampoline;
-	int jumps, j;
-	DWORD err;
+	unsigned hooked = 0, pending = 0, restored = 0, failed = 0;
+	BYTE *chain[MAX_JUMPS];
 	size_t i;
+	int jumps;
 
 	for (i = 0; i < count; i++) {
 		ExportHook *hook = &hooks[i];
 
-		// Looked up only when the loader is somewhere else, as this is
-		// done after every LoadLibraryExW
-		at = hook->module == vulkan ? hook->at : NULL;
-		if (!at)
-			at = (BYTE*)NktHookLibHelpers::GetProcedureAddress(vulkan, hook->name);
-		if (!at)
-			continue;
-		if (at == hook->at && !(hook->id && hook->patched && !memcmp(hook->site, hook->original, sizeof(hook->original))))
-			continue;
-
-		if (hook->at) {
-			if (at != hook->at)
-				moved++;
-			else
-				restored++;
-		}
-		if (hook->id)
-			cHookMgr.RemoveHook(hook->id, TRUE);
-		hook->id = 0;
-		hook->module = vulkan;
-		hook->at = at;
-		jumps = jump_chain(vulkan, at, chain);
-		for (j = 0; j < jumps; j++)
-			memcpy(before[j], chain[j], sizeof(before[j]));
-		// Threads already in the hook keep calling the trampoline they
-		// have, which Hook() would set to NULL first and leave so if it
-		// fails. The one of the hook removed above stays valid, as the hook
-		// library never frees it. Not enabled before the new one is there.
-		err = cHookMgr.Hook(&hook->id, &trampoline, at, hook->hook, NKTHOOKLIB_DontEnableHooks);
-		if (err) {
-			hook->id = 0;
-			failed++;
-			VkDumpNote("*** Failed to hook the export %s: 0x%x\n", hook->name, err);
-			continue;
-		}
-		InterlockedExchangePointer(hook->trampoline, trampoline);
-		cHookMgr.EnableHook(hook->id, TRUE);
-		hook->patched = false;
-		for (j = 0; j < jumps && !hook->patched; j++) {
-			if (memcmp(chain[j], before[j], sizeof(before[j]))) {
-				hook->site = chain[j];
-				memcpy(hook->original, before[j], sizeof(hook->original));
-				hook->patched = true;
+		if (hook->function.hook.installed()) {
+			if (!hook->function.enabled) {
+				pending++;
+				continue;
 			}
+			if (memcmp(hook->site, hook->original, sizeof(hook->original)))
+				continue;
+			if (ReenableFunctionHook(&hook->function))
+				restored++;
+			else
+				failed++;
+			continue;
 		}
-		if (!hook->patched)
-			VkLogInfo("*** The hook of %s is not within vulkan-1.dll, as when something else hooked it first, so it will not be noticed if it is undone\n", hook->name);
-		hooked++;
+		// A hook that could not be made is not tried again at the same
+		// address
+		if (hook->site)
+			continue;
+
+		auto entry = ResolvePinnedExport(vulkan, hook->function.name);
+		if (!entry.address)
+			continue;
+		jumps = jump_chain(entry.owner, static_cast<BYTE*>(entry.address), chain);
+		hook->site = chain[jumps - 1];
+		memcpy(hook->original, hook->site, sizeof(hook->original));
+		if (!CreateFunctionHook(&hook->function, hook->site)) {
+			failed++;
+			VkDumpNote("*** Failed to hook the export %s\n", hook->function.name);
+			continue;
+		}
+		// Further on, where a jump jump_chain does not follow leads, as
+		// another program's hook does. Our jump is only written when the
+		// hook is applied.
+		if (hook->function.hook.target != hook->site) {
+			hook->site = (BYTE*)hook->function.hook.target;
+			memcpy(hook->original, hook->site, sizeof(hook->original));
+		}
+		pending++;
 	}
 
-	if (!hooked && !failed)
-		return;
-	if (unloaded_from) {
-		VkLogInfo("Hooked %u exports of vulkan-1.dll at %p again for %s, %u failed: it had been unloaded from %p\n",
-			hooked, vulkan, what, failed, unloaded_from);
-	} else if (moved || restored) {
-		VkLogInfo("Hooked %u exports of vulkan-1.dll at %p again for %s, %u failed: %u had moved, %u were back to "
-			"their code from before they were hooked\n", hooked, vulkan, what, failed, moved, restored);
-	} else {
-		VkLogInfo("Hooked %u exports of vulkan-1.dll at %p for %s, %u failed\n", hooked, vulkan, what, failed);
+	if (pending) {
+		if (ApplyFunctionHooks())
+			hooked = pending;
+		else
+			failed += pending;
 	}
+
+	if (hooked || failed || restored)
+		VkLogInfo("Hooked %u exports of vulkan-1.dll at %p for %s, %u failed, %u restored\n",
+			hooked, vulkan, what, failed, restored);
 }
 
 static void hook_exports(HMODULE vulkan);
+static std::atomic<HMODULE> pinned_vulkan;
 
 static void hook_device_exports()
 {
-	HMODULE vulkan;
-
-	// Kept loaded while its code is looked at
-	if (!GetModuleHandleExW(0, L"vulkan-1.dll", &vulkan))
-		return;
-	AcquireSRWLockExclusive(&export_hooks_lock);
+	HookLockGuard lock;
 	device_exports_wanted = true;
-	hook_exports(vulkan);
-	ReleaseSRWLockExclusive(&export_hooks_lock);
-	FreeLibrary(vulkan);
+	hook_exports(pinned_vulkan);
+}
+
+static void *vulkan_export(HMODULE module, const char *name)
+{
+	return ResolvePinnedExport(module, name).address;
 }
 
 // What the device has by the name, or the hooked export where that is what
@@ -1606,21 +1513,21 @@ static PFN_vkVoidFunction by_core_name(PFN_vkGetDeviceProcAddr get, VkDevice dev
 {
 	PFN_vkVoidFunction found = get(device, name);
 
-	if (exported && (void*)found == NktHookLibHelpers::GetProcedureAddress(vulkan, name))
+	if (exported && (void*)found == vulkan_export(vulkan, name))
 		return (PFN_vkVoidFunction)exported;
 	return found;
 }
 
 static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore)
 {
-	HINSTANCE vulkan = NktHookLibHelpers::GetModuleBaseAddress(L"vulkan-1.dll");
+	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkGetDeviceProcAddr get = fnOrigGetDeviceProcAddr;
 	VkDispatch *slot = NULL;
 	VkFuncs next;
 	unsigned i;
 
 	if (!get)
-		get = (PFN_vkGetDeviceProcAddr)NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetDeviceProcAddr");
+		get = (PFN_vkGetDeviceProcAddr)vulkan_export(vulkan, "vkGetDeviceProcAddr");
 	if (!get)
 		return;
 
@@ -1628,19 +1535,19 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 	// with its export, which is hooked: going there would lead back here.
 #define X(name) \
 	next.name = (PFN_vk##name)get(device, "vk" #name); \
-	if (exports.name && (void*)next.name == NktHookLibHelpers::GetProcedureAddress(vulkan, "vk" #name)) \
+	if (exports.name && (void*)next.name == vulkan_export(vulkan, "vk" #name)) \
 		next.name = exports.name;
 	VK_DEVICE_FUNCS(X)
 #undef X
 	// A Vulkan 1.4 device may have them by these names only
 	if (!next.MapMemory2KHR) {
 		next.MapMemory2KHR = (PFN_vkMapMemory2KHR)get(device, "vkMapMemory2");
-		if (exports.MapMemory2KHR && (void*)next.MapMemory2KHR == NktHookLibHelpers::GetProcedureAddress(vulkan, "vkMapMemory2"))
+		if (exports.MapMemory2KHR && (void*)next.MapMemory2KHR == vulkan_export(vulkan, "vkMapMemory2"))
 			next.MapMemory2KHR = exports.MapMemory2KHR;
 	}
 	if (!next.UnmapMemory2KHR) {
 		next.UnmapMemory2KHR = (PFN_vkUnmapMemory2KHR)get(device, "vkUnmapMemory2");
-		if (exports.UnmapMemory2KHR && (void*)next.UnmapMemory2KHR == NktHookLibHelpers::GetProcedureAddress(vulkan, "vkUnmapMemory2"))
+		if (exports.UnmapMemory2KHR && (void*)next.UnmapMemory2KHR == vulkan_export(vulkan, "vkUnmapMemory2"))
 			next.UnmapMemory2KHR = exports.UnmapMemory2KHR;
 	}
 	// And a device from before Vulkan 1.3 by the name of their extension only
@@ -1716,7 +1623,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		VkModsApi api = {};
 
 		api.GetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)
-			NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceMemoryProperties");
+			vulkan_export(vulkan, "vkGetPhysicalDeviceMemoryProperties");
 		api.GetBufferMemoryRequirements = (PFN_vkGetBufferMemoryRequirements)get(device, "vkGetBufferMemoryRequirements");
 		api.AllocateMemory = next.AllocateMemory;
 		api.CreateBuffer = next.CreateBuffer;
@@ -1760,7 +1667,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.GetFenceStatus = (PFN_vkGetFenceStatus)get(device, "vkGetFenceStatus");
 		api.ResetFences = (PFN_vkResetFences)get(device, "vkResetFences");
 		api.GetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)
-			NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceProperties");
+			vulkan_export(vulkan, "vkGetPhysicalDeviceProperties");
 		api.CreateShaderModule = next.CreateShaderModule;
 		api.DestroyShaderModule = next.DestroyShaderModule;
 		api.CreatePipelineLayout = next.CreatePipelineLayout;
@@ -1777,9 +1684,9 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		VkGpuTimingApi timing = {};
 		timing.GetPhysicalDeviceProperties = api.GetPhysicalDeviceProperties;
 		timing.GetPhysicalDeviceQueueFamilyProperties = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)
-			NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceQueueFamilyProperties");
+			vulkan_export(vulkan, "vkGetPhysicalDeviceQueueFamilyProperties");
 		VkDHashDevice(device, physical_device, api, timing.GetPhysicalDeviceQueueFamilyProperties,
-			(PFN_vkGetPhysicalDeviceFormatProperties)NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceFormatProperties"),
+			(PFN_vkGetPhysicalDeviceFormatProperties)vulkan_export(vulkan, "vkGetPhysicalDeviceFormatProperties"),
 			next.CreateComputePipelines,
 			next.CmdDispatch, (PFN_vkCmdPushConstants)get(device, "vkCmdPushConstants"));
 		timing.CreateQueryPool = (PFN_vkCreateQueryPool)get(device, "vkCreateQueryPool");
@@ -1821,10 +1728,10 @@ static VkBool32 VKAPI_CALL address_bound(VkDebugUtilsMessageSeverityFlagBitsEXT 
 static VkResult VKAPI_CALL Hooked_vkCreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator,
 		VkInstance *instance)
 {
-	HINSTANCE vulkan = NktHookLibHelpers::GetModuleBaseAddress(L"vulkan-1.dll");
+	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkEnumerateInstanceExtensionProperties enumerate = (PFN_vkEnumerateInstanceExtensionProperties)
-		NktHookLibHelpers::GetProcedureAddress(vulkan, "vkEnumerateInstanceExtensionProperties");
-	PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetInstanceProcAddr");
+		vulkan_export(vulkan, "vkEnumerateInstanceExtensionProperties");
+	PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)vulkan_export(vulkan, "vkGetInstanceProcAddr");
 	VkDebugUtilsMessengerCreateInfoEXT messenger_info = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
 	PFN_vkCreateDebugUtilsMessengerEXT create_messenger;
 	VkDebugUtilsMessengerEXT messenger;
@@ -1889,11 +1796,11 @@ static bool writable(const void *at, size_t bytes)
 static VkResult create_diagnosed(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkDevice *device, bool diagnose, bool *fault, bool *checkpoints, bool *bindings)
 {
-	HINSTANCE vulkan = NktHookLibHelpers::GetModuleBaseAddress(L"vulkan-1.dll");
+	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkEnumerateDeviceExtensionProperties enumerate = (PFN_vkEnumerateDeviceExtensionProperties)
-		NktHookLibHelpers::GetProcedureAddress(vulkan, "vkEnumerateDeviceExtensionProperties");
+		vulkan_export(vulkan, "vkEnumerateDeviceExtensionProperties");
 	PFN_vkGetPhysicalDeviceFeatures2 get_features = (PFN_vkGetPhysicalDeviceFeatures2)
-		NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceFeatures2");
+		vulkan_export(vulkan, "vkGetPhysicalDeviceFeatures2");
 	VkPhysicalDeviceFaultFeaturesEXT fault_features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
 	VkPhysicalDeviceAddressBindingReportFeaturesEXT binding_features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT };
 	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
@@ -1990,11 +1897,11 @@ static VkResult create_with_null_descriptor(VkPhysicalDevice physical_device, co
 		const VkAllocationCallbacks *allocator, VkDevice *device, bool diagnose, bool *null_descriptor,
 		bool *fault, bool *checkpoints, bool *bindings)
 {
-	HINSTANCE vulkan = NktHookLibHelpers::GetModuleBaseAddress(L"vulkan-1.dll");
+	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkEnumerateDeviceExtensionProperties enumerate = (PFN_vkEnumerateDeviceExtensionProperties)
-		NktHookLibHelpers::GetProcedureAddress(vulkan, "vkEnumerateDeviceExtensionProperties");
+		vulkan_export(vulkan, "vkEnumerateDeviceExtensionProperties");
 	PFN_vkGetPhysicalDeviceFeatures2 get_features = (PFN_vkGetPhysicalDeviceFeatures2)
-		NktHookLibHelpers::GetProcedureAddress(vulkan, "vkGetPhysicalDeviceFeatures2");
+		vulkan_export(vulkan, "vkGetPhysicalDeviceFeatures2");
 	VkPhysicalDeviceRobustness2FeaturesEXT supported = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
 	VkPhysicalDeviceRobustness2FeaturesEXT ours = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
 	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
@@ -2062,8 +1969,8 @@ static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCr
 		const VkAllocationCallbacks *allocator, VkDevice *device, bool mods,
 		bool *robust, bool *null_descriptor, bool *fault, bool *checkpoints, bool *bindings)
 {
-	PFN_vkGetPhysicalDeviceFeatures get_features = (PFN_vkGetPhysicalDeviceFeatures)NktHookLibHelpers::GetProcedureAddress(
-		NktHookLibHelpers::GetModuleBaseAddress(L"vulkan-1.dll"), "vkGetPhysicalDeviceFeatures");
+	PFN_vkGetPhysicalDeviceFeatures get_features = (PFN_vkGetPhysicalDeviceFeatures)vulkan_export(
+		GetModuleHandleW(L"vulkan-1.dll"), "vkGetPhysicalDeviceFeatures");
 	VkPhysicalDeviceFeatures supported = {}, enabled = {};
 	VkPhysicalDeviceFeatures2 *chained = NULL;
 	VkDeviceCreateInfo robust_info;
@@ -2161,7 +2068,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 	}
 	if (vk_mods_active) {
 		PFN_vkGetDeviceProcAddr get = fnOrigGetDeviceProcAddr ? fnOrigGetDeviceProcAddr : (PFN_vkGetDeviceProcAddr)
-			NktHookLibHelpers::GetProcedureAddress(NktHookLibHelpers::GetModuleBaseAddress(L"vulkan-1.dll"), "vkGetDeviceProcAddr");
+			vulkan_export(GetModuleHandleW(L"vulkan-1.dll"), "vkGetDeviceProcAddr");
 
 		if (get) {
 			VkModsDiagnostics(*device,
@@ -2295,42 +2202,33 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 }
 
 static ExportHook loader_export_hooks[] = {
-	{ "vkCreateInstance", (void**)&fnOrigCreateInstance, (void*)Hooked_vkCreateInstance },
-	{ "vkCreateDevice", (void**)&fnOrigCreateDevice, (void*)Hooked_vkCreateDevice },
-	{ "vkGetInstanceProcAddr", (void**)&fnOrigGetInstanceProcAddr, (void*)Hooked_vkGetInstanceProcAddr },
-	{ "vkGetDeviceProcAddr", (void**)&fnOrigGetDeviceProcAddr, (void*)Hooked_vkGetDeviceProcAddr },
+	{ { "vkCreateInstance", (void**)&fnOrigCreateInstance, (void*)Hooked_vkCreateInstance } },
+	{ { "vkCreateDevice", (void**)&fnOrigCreateDevice, (void*)Hooked_vkCreateDevice } },
+	{ { "vkGetInstanceProcAddr", (void**)&fnOrigGetInstanceProcAddr, (void*)Hooked_vkGetInstanceProcAddr } },
+	{ { "vkGetDeviceProcAddr", (void**)&fnOrigGetDeviceProcAddr, (void*)Hooked_vkGetDeviceProcAddr } },
 };
 
-// With export_hooks_lock held
 static void hook_exports(HMODULE vulkan)
 {
-	LONG unloads = vulkan_unloads;
-	void *unloaded_from = NULL;
-
-	watch_unloads();
-	if (unloads != vulkan_unloads_seen) {
-		vulkan_unloads_seen = unloads;
-		unloaded_from = hooked_vulkan;
-		forget_export_hooks(loader_export_hooks, ARRAYSIZE(loader_export_hooks));
-		forget_export_hooks(device_export_hooks, ARRAYSIZE(device_export_hooks));
-	}
-	hooked_vulkan = vulkan;
-	refresh_export_hooks(vulkan, loader_export_hooks, ARRAYSIZE(loader_export_hooks), "instances and devices", unloaded_from);
+	refresh_export_hooks(vulkan, loader_export_hooks, ARRAYSIZE(loader_export_hooks), "instances and devices");
 	if (device_exports_wanted)
-		refresh_export_hooks(vulkan, device_export_hooks, ARRAYSIZE(device_export_hooks), "devices", unloaded_from);
+		refresh_export_hooks(vulkan, device_export_hooks, ARRAYSIZE(device_export_hooks), "devices");
 }
 
-// Called after every LoadLibraryExW, which is also where vulkan-1.dll comes
-// back if it was unloaded
 void VkHookExports()
 {
-	HMODULE vulkan;
-
-	// Kept loaded while its code is looked at
-	if (!GetModuleHandleExW(0, L"vulkan-1.dll", &vulkan))
+	if (dx12_unloading)
 		return;
-	AcquireSRWLockExclusive(&export_hooks_lock);
-	hook_exports(vulkan);
-	ReleaseSRWLockExclusive(&export_hooks_lock);
-	FreeLibrary(vulkan);
+	HMODULE vulkan = pinned_vulkan;
+	if (!vulkan) {
+		vulkan = PinExecutableModule(L"vulkan-1.dll");
+		if (!vulkan)
+			return;
+		pinned_vulkan = vulkan;
+	}
+
+	if (AcquireExportHookLock()) {
+		hook_exports(vulkan);
+		ReleaseHookLock();
+	}
 }

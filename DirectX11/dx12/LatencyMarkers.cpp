@@ -5,7 +5,7 @@
 #include "Bridge.h"
 #include "Dx12Common.h"
 
-#include "../DLLMainHook.h"
+#include "../HookSupport.h"
 
 // Reflex latency markers, which DLSS Frame Generation requires the game to
 // set: PRESENT_START comes once per frame of the game, whatever number of
@@ -36,7 +36,10 @@ static_assert(sizeof(LatencyMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS layou
 // NV_LATENCY_MARKER_TYPE
 const uint32_t PRESENT_START = 4;
 
+int __cdecl hooked_set_latency_marker(IUnknown *device, void *params);
+
 NvApiSetLatencyMarker orig_set_latency_marker;
+FunctionHook set_latency_marker_hook = { "NvAPI_D3D_SetLatencyMarker", (void**)&orig_set_latency_marker, (void*)hooked_set_latency_marker };
 volatile LONG hooked;
 
 int __cdecl hooked_set_latency_marker(IUnknown *device, void *params)
@@ -61,10 +64,14 @@ void Dx12HookLatencyMarkers(uint32_t adapter_vendor_id)
 	if (hooked)
 		return;
 
-	HMODULE nvapi = GetModuleHandleW(L"nvapi64.dll");
-	if (!nvapi && adapter_vendor_id == NVIDIA_VENDOR_ID)
+	HMODULE nvapi = nullptr;
+	if (!GetModuleHandleExW(0, L"nvapi64.dll", &nvapi) && adapter_vendor_id == NVIDIA_VENDOR_ID)
 		nvapi = LoadLibraryExW(L"nvapi64.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-	if (!nvapi || InterlockedCompareExchange(&hooked, 1, 0) != 0)
+	if (!nvapi)
+		return;
+	bool pinned = PinModule(nvapi);
+	FreeLibrary(nvapi);
+	if (!pinned || InterlockedCompareExchange(&hooked, 1, 0) != 0)
 		return;
 
 	NvApiQueryInterface query = (NvApiQueryInterface)GetProcAddress(nvapi, "nvapi_QueryInterface");
@@ -74,10 +81,9 @@ void Dx12HookLatencyMarkers(uint32_t adapter_vendor_id)
 		return;
 	}
 
-	SIZE_T hook_id;
-	DWORD err = cHookMgr.Hook(&hook_id, (void**)&orig_set_latency_marker, function, (void*)hooked_set_latency_marker);
-	if (err)
-		Dx12LogInfo("Failed to hook NvAPI_D3D_SetLatencyMarker: 0x%x\n", err);
-	else
+	if (!InstallFunctionHook(&set_latency_marker_hook, function)) {
+		InterlockedExchange(&hooked, 0);
+		Dx12LogInfo("Failed to hook NvAPI_D3D_SetLatencyMarker\n");
+	} else
 		Dx12LogInfo("Hooked NvAPI_D3D_SetLatencyMarker for frame boundaries\n");
 }

@@ -11,7 +11,7 @@
 // of calls to be hooked, instead of needing to wrap every single call the class
 // supports. 
 //
-// This is going to use the Nektra in-proc hooking technique to hook the three
+// This is going to use MinHook to hook the three
 // primary factory creation calls in the dxgi.dll.  Using this technique will allow
 // us access to the factory creation without having to wrap the entire thing, and
 // ship a dxgi.dll as well.
@@ -59,7 +59,6 @@ extern "C" HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFac
 extern "C" HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory1);
 
 
-extern "C" LPVOID lpvtbl_QueryInterface(IDXGIFactory* pFactory);
 
 extern "C" LPVOID lpvtbl_CreateSwapChain(IDXGIFactory* pFactory);
 
@@ -90,8 +89,3 @@ void hook_vtable_slot(const char *name, LPVOID *slot, LPVOID hook, LPVOID *orig)
 // Called from RemoveHooks on DLL unload:
 
 void remove_vtable_hooks();
-
-extern "C" LPVOID lpvtbl_Present(IDXGISwapChain* pSwapChain);
-
-extern "C" LPVOID lpvtbl_Present1(IDXGISwapChain1* pSwapChain1);
-

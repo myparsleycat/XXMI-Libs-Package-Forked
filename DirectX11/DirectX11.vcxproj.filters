@@ -31,10 +31,7 @@
     <ClCompile Include="HackerDXGI.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HookedContext.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
-    <ClCompile Include="HookedDevice.cpp">
+    <ClCompile Include="HookSupport.cpp">
       <Filter>Hooking</Filter>
     </ClCompile>
     <ClCompile Include="HookedDXGI.cpp">
@@ -193,10 +190,7 @@
     <ClInclude Include="HackerDXGI.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>
-    <ClInclude Include="HookedContext.h">
-      <Filter>Hooking</Filter>
-    </ClInclude>
-    <ClInclude Include="HookedDevice.h">
+    <ClInclude Include="HookSupport.h">
       <Filter>Hooking</Filter>
     </ClInclude>
     <ClInclude Include="HookedDXGI.h">
@@ -253,7 +247,6 @@
     <ClInclude Include="D3D11Wrapper.h">
       <Filter>Hooking</Filter>
     </ClInclude>
-    <ClInclude Include="DLLMainHook.h" />
     <ClInclude Include="ResourceHash.h">
       <Filter>Resource Handling</Filter>
     </ClInclude>

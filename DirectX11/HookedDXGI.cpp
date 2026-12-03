@@ -17,7 +17,7 @@
 #include "HookedDXGI.h"
 #include "HackerDXGI.h"
 
-#include "DLLMainHook.h"
+#include "HookSupport.h"
 #include "log.h"
 #include "util.h"
 #include "D3D11Wrapper.h"
@@ -32,7 +32,7 @@
 // may only care about a 5 calls, but we have to wrap all 150 calls. 
 //
 // Rather than do that with DXGI, this approach will be to singly hook the calls we
-// are interested in, using the Nektra In-Proc hooking.  We'll still create
+// are interested in, using MinHook.  We'll still create
 // objects for encapsulation where necessary, by returning HackerDXGIFactory1
 // and HackerDXGIFactory2 when platform_update is set.  We won't ever return
 // HackerDXGIFactory because the minimum on Win7 is IDXGIFactory1.
@@ -46,8 +46,7 @@
 // using the C style dxgi interface though, we are declaring these routines differently.
 //
 // Since we want to allow reentrancy for the calls, we need to use the returned
-// fnOrig* to call the original, instead of the alternate approach offered by
-// Deviare.
+// fnOrig* to call the original.
 
 #ifdef NTDDI_WIN10
 // 3DMigoto was built with the Win 10 SDK (vs2015 branch) - we can use the
@@ -860,38 +859,33 @@ static HRESULT __stdcall Vtbl_CreateSwapChainForComposition(IDXGIFactory2 *This,
 // This hook should work in all variants, including the CreateSwapChain1
 // and CreateSwapChainForHwnd
 
+static FunctionHook create_swap_chain_for_hwnd_hook = { "IDXGIFactory2::CreateSwapChainForHwnd",
+	(void**)&fnOrigCreateSwapChainForHwnd, (void*)Hooked_CreateSwapChainForHwnd };
+static FunctionHook create_swap_chain_for_core_window_hook = { "IDXGIFactory2::CreateSwapChainForCoreWindow",
+	(void**)&fnOrigCreateSwapChainForCoreWindow, (void*)Hooked_CreateSwapChainForCoreWindow };
+static FunctionHook create_swap_chain_for_composition_hook = { "IDXGIFactory2::CreateSwapChainForComposition",
+	(void**)&fnOrigCreateSwapChainForComposition, (void*)Hooked_CreateSwapChainForComposition };
+
+// Each hook is retried with the next factory if it failed
 static void HookFactory2CreateSwapChainMethods(IDXGIFactory2* dxgiFactory)
 {
-	DWORD dwOsErr;
-	SIZE_T hook_id;
+	HookLockGuard hook_lock;
+	if (create_swap_chain_for_hwnd_hook.enabled && create_swap_chain_for_core_window_hook.enabled
+	    && create_swap_chain_for_composition_hook.enabled)
+		return;
+
+	bool created = false;
 
 	LogInfo("*** IDXGIFactory2 creating hooks for CreateSwapChain variants. \n");
 
-	dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChainForHwnd,
-		lpvtbl_CreateSwapChainForHwnd(dxgiFactory), Hooked_CreateSwapChainForHwnd, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-
-
-	dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChainForCoreWindow,
-		lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory), Hooked_CreateSwapChainForCoreWindow, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-
-
-	dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChainForComposition,
-		lpvtbl_CreateSwapChainForComposition(dxgiFactory), Hooked_CreateSwapChainForComposition, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForComposition hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForComposition hook.\n");
+	if (!create_swap_chain_for_hwnd_hook.enabled)
+		created |= CreateFunctionHook(&create_swap_chain_for_hwnd_hook, lpvtbl_CreateSwapChainForHwnd(dxgiFactory));
+	if (!create_swap_chain_for_core_window_hook.enabled)
+		created |= CreateFunctionHook(&create_swap_chain_for_core_window_hook, lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory));
+	if (!create_swap_chain_for_composition_hook.enabled)
+		created |= CreateFunctionHook(&create_swap_chain_for_composition_hook, lpvtbl_CreateSwapChainForComposition(dxgiFactory));
+	if (created && ApplyFunctionHooks())
+		LogInfo("  Installed the IDXGIFactory2 CreateSwapChain hooks.\n");
 }
 
 // -----------------------------------------------------------------------------
@@ -1031,17 +1025,17 @@ static HRESULT __stdcall Vtbl_CreateSwapChain(IDXGIFactory *This, IUnknown *pDev
 // This hook should work in all variants, including the CreateSwapChain1
 // and CreateSwapChainForHwnd
 
+static FunctionHook create_swap_chain_hook = { "IDXGIFactory::CreateSwapChain",
+	(void**)&fnOrigCreateSwapChain, (void*)Hooked_CreateSwapChain };
+
 static void HookCreateSwapChain(void* factory)
 {
-	LogInfo("*** IDXGIFactory creating hook for CreateSwapChain. \n");
-
 	IDXGIFactory* dxgiFactory = reinterpret_cast<IDXGIFactory*>(factory);
 
-	SIZE_T hook_id;
-	DWORD dwOsErr = cHookMgr.Hook(&hook_id, (void**)&fnOrigCreateSwapChain,
-		lpvtbl_CreateSwapChain(dxgiFactory), Hooked_CreateSwapChain, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
+	HookLockGuard hook_lock;
+	if (create_swap_chain_hook.enabled)
+		return;
+	if (CreateFunctionHook(&create_swap_chain_hook, lpvtbl_CreateSwapChain(dxgiFactory)) && ApplyFunctionHooks())
 		LogInfo("  Successfully installed IDXGIFactory->CreateSwapChain hook.\n");
 	else
 		LogInfo("  *** Failed install IDXGIFactory->CreateSwapChain hook.\n");
@@ -1051,7 +1045,7 @@ static void HookCreateSwapChain(void* factory)
 // -----------------------------------------------------------------------------
 // Driver present layers such as NVIDIA Smooth Motion (NvPresent64.dll) are
 // loaded by the user mode driver while the game creates its first D3D11
-// device, which is after our Deviare code hooks on the factory's
+// device, which is after our code hooks on the factory's
 // CreateSwapChain methods went in. They then detour the same functions, which
 // puts them in front of us: the game's call reaches the driver layer first,
 // the layer creates a device and swap chain of its own, calls through to our
@@ -1255,8 +1249,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 		return hr;
 	}
 
-	if (!fnOrigCreateSwapChain)
-		HookCreateSwapChain(*ppFactory);
+	HookCreateSwapChain(*ppFactory);
 
 	// With the addition of the platform_update, we need to allow for specifically
 	// creating a DXGIFactory2 instead of DXGIFactory1.  We want to always upcast
@@ -1272,8 +1265,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 		*ppFactory = (void*)dxgiFactory;
 		LogInfo("  Upcast QueryInterface(IDXGIFactory2) returned result = %x, factory = %p\n", res, dxgiFactory);
 
-		if (!fnOrigCreateSwapChainForHwnd)
-			HookFactory2CreateSwapChainMethods(dxgiFactory);
+		HookFactory2CreateSwapChainMethods(dxgiFactory);
 	}
 
 	LogInfo("  CreateDXGIFactory returned factory = %p, result = %x\n", *ppFactory, hr);
@@ -1327,8 +1319,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 		return hr;
 	}
 
-	if (!fnOrigCreateSwapChain)
-		HookCreateSwapChain(*ppFactory1);
+	HookCreateSwapChain(*ppFactory1);
 
 	// With the addition of the platform_update, we need to allow for specifically
 	// creating a DXGIFactory2 instead of DXGIFactory1.  We want to always upcast
@@ -1344,8 +1335,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 		*ppFactory1 = (void*)dxgiFactory;
 		LogInfo("  Upcast QueryInterface(IDXGIFactory2) returned result = %x, factory = %p\n", res, dxgiFactory);
 
-		if (!fnOrigCreateSwapChainForHwnd)
-			HookFactory2CreateSwapChainMethods(dxgiFactory);
+		HookFactory2CreateSwapChainMethods(dxgiFactory);
 	}
 
 	LogInfo("  CreateDXGIFactory1 returned factory = %p, result = %x\n", *ppFactory1, hr);
@@ -1392,8 +1382,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 		return hr;
 	}
 
-	if (!fnOrigCreateSwapChain)
-		HookCreateSwapChain(*ppFactory2);
+	HookCreateSwapChain(*ppFactory2);
 
 	// We still upcast, even in CreateDXGIFactory2, because the game could
 	// have passed a lower version riid, and this way is safer. The version
@@ -1412,8 +1401,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 		*ppFactory2 = (void*)dxgiFactory;
 		LogInfo("  Upcast QueryInterface(IDXGIFactory2) returned result = %x, factory = %p\n", res, dxgiFactory);
 
-		if (!fnOrigCreateSwapChainForHwnd)
-			HookFactory2CreateSwapChainMethods(dxgiFactory);
+		HookFactory2CreateSwapChainMethods(dxgiFactory);
 	}
 
 	LogInfo("  CreateDXGIFactory2 returned factory = %p, result = %x\n", *ppFactory2, hr);
@@ -1437,12 +1425,6 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 // calls we want, because they are not true objects with attached vtables, they have
 // a non-standard vtable/indexing system, and the main differentiator is the object
 // passed in as 'this'.  
-//
-// After much experimentation and study, it seems clear that we should use the in-proc
-// version of Deviare. I tried to see if Deviare2 would be a match, but they have a 
-// funny event callback mechanism that requires an ATL object connection, and is not
-// really suited for same-process operations.  It's really built with separate
-// processes in mind.
 
 // For this object, we want to use the CINTERFACE, not the C++ interface.
 // The reason is that it allows us easy access to the COM object vtable, which
@@ -1450,8 +1432,8 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 // it will be defined with C headers instead.
 //
 // This is a little odd, but it's the way that Detours hooks COM objects, and
-// thus it seems superior to the Nektra approach of groping the vtable directly
-// using constants and void* pointers.
+// thus it seems superior to groping the vtable directly using constants and
+// void* pointers.
 // 
 // This is only used for .cpp file here, not the .h file, because otherwise other
 // units get compiled with this CINTERFACE, which wrecks their calling out.

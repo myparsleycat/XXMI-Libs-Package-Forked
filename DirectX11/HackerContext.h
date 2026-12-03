@@ -31,12 +31,9 @@ HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 // the COM identity of DirectX's object; a context reached from it is like the
 // device a resource gives back (see HackerContext::mGameSrvs).
 bool IsBindingProxyInterface(REFIID riid, bool of_context);
-// Set once the game has one of them without a stand-in (none could be made, or
-// device hooks are on): HackerContext::mGameSrvs and mGameVertexBuffers are no
-// longer used then. A hooked context (hook = immediate_context for the
-// immediate one, deferred_contexts for the others) needs no stand-in, as every
-// bind reaches HackerContext through the hooks. See NoteUnwrappedContext() in
-// BindingProxy.h.
+// Set once the game has one of them without a stand-in (none could be made):
+// HackerContext::mGameSrvs and mGameVertexBuffers are no longer used then. See
+// NoteUnwrappedContext() in BindingProxy.h.
 extern std::atomic<bool> game_has_unwrapped_context;
 
 // Forward declaration to allow circular reference between HackerContext and HackerDevice. 
@@ -454,7 +451,6 @@ public:
 	ID3D11DeviceContext1* GetPossiblyHookedOrigContext1();
 	ID3D11DeviceContext1* GetPassThroughOrigContext1();
 	void GetShaderHashes(UINT64 hashes[5]);
-	void HookContext();
 
 	// public to allow CommandList access
 	virtual void FrameAnalysisLog(const char *fmt, ...) {};

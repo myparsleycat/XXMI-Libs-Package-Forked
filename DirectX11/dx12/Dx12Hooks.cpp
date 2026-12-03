@@ -11,7 +11,7 @@
 
 #include "util.h"
 #include "../D3D11Wrapper.h"
-#include "../DLLMainHook.h"
+#include "../HookSupport.h"
 #include "../Globals.h"
 #include "../HookedDXGI.h"
 
@@ -385,40 +385,26 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 	return hr;
 }
 
-static void hook_export(HINSTANCE module, const char *name, void **trampoline, void *hook)
-{
-	SIZE_T hook_id;
-	DWORD err;
-	void *orig;
-
-	orig = NktHookLibHelpers::GetProcedureAddress(module, name);
-	if (!orig) {
-		LogInfo("Failed to get address of %s\n", name);
-		return;
-	}
-
-	err = cHookMgr.Hook(&hook_id, trampoline, orig, hook);
-	if (err)
-		LogInfo("Failed to hook %s: 0x%x\n", name, err);
-}
+static FunctionHook create_device_hook = { "D3D12CreateDevice", (void**)&fnOrigD3D12CreateDevice, (void*)Hooked_D3D12CreateDevice };
+static FunctionHook get_interface_hook = { "D3D12GetInterface", (void**)&fnOrigD3D12GetInterface, (void*)Hooked_D3D12GetInterface };
+static std::atomic<bool> exports_hooked;
 
 void Dx12HookExports()
 {
-	static volatile LONG hooked = 0;
-	HINSTANCE d3d12;
-
-	if (hooked)
+	if (dx12_unloading || exports_hooked)
+		return;
+	HMODULE d3d12 = PinExecutableModule(L"d3d12.dll");
+	if (!d3d12 || !AcquireExportHookLock())
 		return;
 
-	d3d12 = NktHookLibHelpers::GetModuleBaseAddress(L"d3d12.dll");
-	if (!d3d12)
-		return;
-
-	if (InterlockedCompareExchange(&hooked, 1, 0) != 0)
-		return;
-
-	hook_export(d3d12, "D3D12CreateDevice", (void**)&fnOrigD3D12CreateDevice, Hooked_D3D12CreateDevice);
-	// Not exported by the d3d12.dll of older Windows 10 builds, which do
-	// not have the device factory either.
-	hook_export(d3d12, "D3D12GetInterface", (void**)&fnOrigD3D12GetInterface, Hooked_D3D12GetInterface);
+	if (!exports_hooked) {
+		auto create_device = ResolvePinnedExport(d3d12, "D3D12CreateDevice");
+		bool queued = create_device.address && CreateFunctionHook(&create_device_hook, create_device.address);
+		// Older Windows 10 builds have no device factory.
+		auto get_interface = ResolvePinnedExport(d3d12, "D3D12GetInterface");
+		if (get_interface.declared)
+			queued &= get_interface.address && CreateFunctionHook(&get_interface_hook, get_interface.address);
+		exports_hooked = ApplyFunctionHooks() && queued;
+	}
+	ReleaseHookLock();
 }

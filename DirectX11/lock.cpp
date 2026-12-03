@@ -1,6 +1,7 @@
 #include "lock.h"
 #include "overlay.h"
 #include "profiling.h"
+#include "HookSupport.h"
 
 #include <psapi.h>
 #include <inttypes.h>
@@ -495,37 +496,47 @@ void _InitializeCriticalSectionPretty(CRITICAL_SECTION *lock, const char *lock_n
 	lock_names[lock] = lock_name;
 }
 
+static FunctionHook leave_critical_section_hook = { "LeaveCriticalSection", (void**)&_LeaveCriticalSection, (void*)LeaveCriticalSectionHook };
+static FunctionHook enter_critical_section_hook = { "EnterCriticalSection", (void**)&_EnterCriticalSection, (void*)EnterCriticalSectionHook };
+static FunctionHook try_enter_critical_section_hook = { "TryEnterCriticalSection", (void**)&_TryEnterCriticalSection, (void*)TryEnterCriticalSectionHook };
+static FunctionHook delete_critical_section_hook = { "DeleteCriticalSection", (void**)&_DeleteCriticalSection, (void*)DeleteCriticalSectionHook };
+
 void enable_lock_dependency_checks()
 {
-	SIZE_T hook_id;
-	HMODULE mod_handle;
-	MODULEINFO mod_info;
+	if (!lock_dependency_checks_enabled) {
+		HMODULE mod_handle;
+		MODULEINFO mod_info;
 
-	if (lock_dependency_checks_enabled)
-		return;
-	lock_dependency_checks_enabled = true;
+		InitializeCriticalSectionPretty(&graph_lock);
 
-	InitializeCriticalSectionPretty(&graph_lock);
+		if ((mod_handle = GetModuleHandleA("ntdll.dll"))
+		  && GetModuleInformation(GetCurrentProcess(), mod_handle, &mod_info, sizeof(MODULEINFO))) {
+			ntdll_base = (uintptr_t)mod_info.lpBaseOfDll;
+			ntdll_end = ntdll_base + mod_info.SizeOfImage;
+		}
 
-	if ((mod_handle = GetModuleHandleA("ntdll.dll"))
-	  && GetModuleInformation(GetCurrentProcess(), mod_handle, &mod_info, sizeof(MODULEINFO))) {
-		ntdll_base = (uintptr_t)mod_info.lpBaseOfDll;
-		ntdll_end = ntdll_base + mod_info.SizeOfImage;
+		if ((mod_handle = GetModuleHandleA("apphelp.dll"))
+			&& GetModuleInformation(GetCurrentProcess(), mod_handle, &mod_info, sizeof(MODULEINFO))) {
+			apphelp_base = (uintptr_t)mod_info.lpBaseOfDll;
+			apphelp_end = apphelp_base + mod_info.SizeOfImage;
+		}
+		lock_dependency_checks_enabled = true;
 	}
 
-	if ((mod_handle = GetModuleHandleA("apphelp.dll"))
-		&& GetModuleInformation(GetCurrentProcess(), mod_handle, &mod_info, sizeof(MODULEINFO))) {
-		apphelp_base = (uintptr_t)mod_info.lpBaseOfDll;
-		apphelp_end = apphelp_base + mod_info.SizeOfImage;
-	}
-
-	// Deviare will itself take locks while we are hooking, so protect against re-entrancy:
+	// MinHook takes critical sections of its own while hooking, so protect against re-entrancy:
 	get_tls()->hooking_quirk_protection = true;
 
-	cHookMgr.Hook(&hook_id, (void**)&_LeaveCriticalSection, LeaveCriticalSection, LeaveCriticalSectionHook);
-	cHookMgr.Hook(&hook_id, (void**)&_EnterCriticalSection, EnterCriticalSection, EnterCriticalSectionHook);
-	cHookMgr.Hook(&hook_id, (void**)&_TryEnterCriticalSection, TryEnterCriticalSection, TryEnterCriticalSectionHook);
-	cHookMgr.Hook(&hook_id, (void**)&_DeleteCriticalSection, DeleteCriticalSection, DeleteCriticalSectionHook);
+	{
+		HookLockGuard hook_lock;
+		if (!leave_critical_section_hook.enabled || !enter_critical_section_hook.enabled ||
+		    !try_enter_critical_section_hook.enabled || !delete_critical_section_hook.enabled) {
+			CreateFunctionHook(&leave_critical_section_hook, (void*)LeaveCriticalSection);
+			CreateFunctionHook(&enter_critical_section_hook, (void*)EnterCriticalSection);
+			CreateFunctionHook(&try_enter_critical_section_hook, (void*)TryEnterCriticalSection);
+			CreateFunctionHook(&delete_critical_section_hook, (void*)DeleteCriticalSection);
+			ApplyFunctionHooks();
+		}
+	}
 
 	get_tls()->hooking_quirk_protection = false;
 }

@@ -7,6 +7,7 @@
 #include "log.h"
 #include "globals.h"
 #include "ReShadeRuntime.hpp"
+#include "HookSupport.h"
 
 #pragma region State
 
@@ -320,6 +321,7 @@ void InstallMouseHooks(bool hide)
 	if (hide)
 		::SetCursor(invisible);
 
+	HookLockGuard hook_lock;
 	bool success = true;
 
 	bool set_cursor_queued = QueueHook(user32, "SetCursor", Hooked_SetCursor, &trampoline_SetCursor);

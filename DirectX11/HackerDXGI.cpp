@@ -59,7 +59,6 @@
 #include "lock.h"
 
 #include "HackerDXGI.h"
-#include "HookedDevice.h"
 #include "HookedDXGI.h"
 
 #include "log.h"
@@ -76,6 +75,7 @@
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
 #include "ReShadeRuntime.hpp"
+#include "HookSupport.h"
 
 
 // -----------------------------------------------------------------------------
@@ -116,11 +116,13 @@ void InstallSetWindowPosHook()
 		return;
 
 	HMODULE user32 = GetModuleHandleW(L"user32.dll");
-
-	bool success = QueueHook(user32, "SetWindowPos", Hooked_SetWindowPos, &fnOrigSetWindowPos);
-
-	if (success)
-		success = InstallQueuedHooks();
+	bool success;
+	{
+		HookLockGuard hook_lock;
+		success = QueueHook(user32, "SetWindowPos", Hooked_SetWindowPos, &fnOrigSetWindowPos);
+		if (success)
+			success = InstallQueuedHooks();
+	}
 
 	if (!success)
 	{

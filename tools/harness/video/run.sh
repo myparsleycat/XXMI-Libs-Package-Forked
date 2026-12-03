@@ -1,8 +1,7 @@
 #!/bin/bash
-# run.sh [<d3d11.dll>] [frames] [hook|opening|reload-opening|bframes|retry|speed]: a fresh run folder with the DLL (by
+# run.sh [<d3d11.dll>] [frames] [opening|reload-opening|bframes|retry|speed]: a fresh run folder with the DLL (by
 # default x64/Release/d3d11.dll) and case/, then the harness, which exits with
-# 2 on a failed check. hook has the DLL hook the immediate context instead
-# of wrapping it. The other modes run individual video checks.
+# 2 on a failed check. The modes run individual video checks.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x bin/harness.exe ] || { echo "no bin/harness.exe: run build.bat first"; exit 1; }
@@ -16,6 +15,9 @@ if [ "$3" = opening ] || [ "$3" = reload-opening ]; then
 elif [ "$3" = bframes ] || [ "$3" = retry ] || [ "$3" = speed ]; then
 	dir=bin/run-$3
 	argument=$3
+elif [ -n "$3" ]; then
+	echo "Unknown video check: $3" >&2
+	exit 1
 fi
 rm -rf "$dir"
 mkdir -p "$dir"
@@ -29,8 +31,5 @@ if [ "$argument" = opening ] || [ "$argument" = reload-opening ]; then
 fi
 if [ "$argument" = bframes ] || [ "$argument" = retry ] || [ "$argument" = speed ]; then
 	cp "case/$argument.ini" "$dir/d3dx.ini" || exit 1
-fi
-if [ "$3" = hook ]; then
-	sed -i 's/^\[System\]\r\?$/&\nhook = immediate_context/' "$dir/d3dx.ini" || exit 1
 fi
 timeout 115 ./bin/harness.exe "$(cygpath -aw "$dir")" "$argument"

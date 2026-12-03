@@ -38,8 +38,7 @@ struct ID3D11CommandList;
 ID3D11DeviceContext1 *BufferTrackingContextOf(HackerContext *context);
 void ApplyCommandListWritesOf(HackerContext *context, ID3D11CommandList *list);
 void ForgetGameBindingsOf(HackerContext *context);
-// The stand-in of the device of the context, NULL if the game gets DirectX's
-// device from it (device hooks, or none could be made):
+// NULL if no stand-in is available for the context's device.
 IUnknown* DeviceBindingProxyOf(HackerContext *context);
 // The stand-in of the device's immediate context, NULL if there is none:
 IUnknown* ImmediateContextBindingProxy(HackerDevice *device);

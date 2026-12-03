@@ -7,6 +7,11 @@ covered by the license of 3Dmigoto, and are owned by their respective copyright
 holders - these are modified and distributed in good faith for the sole purpose
 of fixing problems in the original games.
 
-3Dmigoto makes use of the Deviare-InProcess library from Nektra, which is
-licensed under the General Public License version 3 - refer to LICENSE.GPL.txt
+3Dmigoto makes use of MinHook by Tsuda Kageyu, which is licensed under the
+2-clause BSD license - refer to
+ThirdPartyLibs\MinHook-lib\x64-windows-static\share\minhook\copyright for
+details.
+
+3Dmigoto makes use of the hooking code of ReShade by Patrick Mours, which is
+licensed under the 3-clause BSD license - refer to ThirdPartyLibs\ReShade\LICENSE.md
 for details.

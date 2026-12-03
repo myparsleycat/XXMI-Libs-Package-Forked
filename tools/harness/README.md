@@ -142,6 +142,9 @@ their existing duration defaults.
 Run the other harness options by hand and read their output. These are
 `--overlay`, `--bonetick`, `--unmapped`, `--map2`, `--gpufilled`, `--reload`
 and `--appear`. They are described in `harness.cpp`.
+With `--reload 1` the harness releases its reference to the executable Vulkan
+loader and checks that the hook keeps it loaded. With `--reload 2` an
+inspection-only mapping must unload before normal device creation.
 
 `python tools/harness/vk/check_spike.py <fresh run folder>` checks spike-log
 timings and byte counts with hash dumping and general logging disabled. It
@@ -249,8 +252,7 @@ a Matroska file whose timestamps start at half a second and
 whose frame rate Media Foundation gives as half of it, a resource left unused
 for 20 frames, and two deferred contexts first binding the same video (the
 harness writes the hash of its probe shader into `run/d3dx.ini`).
-It also fails when a present takes over a second. `bash run.sh "" 60 hook`
-runs the same with `hook = immediate_context`. The shader also checks that a
+It also fails when a present takes over a second. The shader also checks that a
 video assigned null before its first use has an empty binding and can later be
 assigned a texture. `make_videos.sh` generates the videos in `case/` with ffmpeg.
 
@@ -392,3 +394,8 @@ Run `pwsh inject/check_rejected_load.ps1 [-Dll <path>]` (default
 must fail with `ERROR_DLL_INIT_FAILED` and the process must survive the
 unload. A namespace-scope `thread_local` that allocates in its constructor
 breaks this: it is destroyed after the CRT heap is torn down.
+
+Run `inject\check_hook_lifetime.bat` after an x64 Release build to check
+that an inspection-only D3D11 mapping unloads, a forwarded export keeps its
+code owner loaded, and removing the last hook releases MinHook after a
+duplicate installation attempt.

@@ -4,7 +4,7 @@
 #include <d3d11on12.h>
 
 // Hooks the d3d12.dll exports we need if the DLL is in the process and they
-// are not hooked yet. Called from DllMain and from the LoadLibraryExW hook, so
+// are not hooked yet. Called from DllMain and after module loads, so
 // it has to stay within what is permitted under the loader lock.
 void Dx12HookExports();
 

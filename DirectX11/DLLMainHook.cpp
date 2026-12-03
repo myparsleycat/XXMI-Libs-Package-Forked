@@ -1,5 +1,3 @@
-#include "DLLMainHook.h"
-
 #include "HookedDXGI.h"
 #include "D3D11Wrapper.h"
 #include "util_min.h"
@@ -9,101 +7,80 @@
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
 #include "ReShadeRuntime.hpp"
+#include "HookSupport.h"
 
 HINSTANCE migoto_handle;
 
 // ----------------------------------------------------------------------------
-// Add in Deviare in-proc for hooking system traps using a Detours approach.  We need access to the
-// LoadLibrary call to fix the problem of nvapi.dll bypassing our local patches to the d3d11, when
-// it does GetSystemDirectory to get System32, and directly access ..\System32\d3d11.dll
-// If we get a failure, we'll just log it, it's not fatal.
+// We need access to the LoadLibrary call to fix the problem of nvapi.dll
+// bypassing our local patches to the d3d11, when it does GetSystemDirectory to
+// get System32, and directly access ..\System32\d3d11.dll
 //
-// Pretty sure this is safe at DLLMain, because we are only accessing kernel32 stuff which is sure
-// to be loaded.
-//
-// It's important to note this will be called from DLLMain, where there are a
-// lot of restrictions on what can be called here.  Avoid everything possible.
-// Anything that might change the load order of the dlls will make it crash or hang.
+// These hooks are installed from DLLMain, where there are a lot of
+// restrictions on what can be called. Avoid everything possible. Anything that
+// might change the load order of the dlls will make it crash or hang.
 //
 // Specifically- we cannot legally call LoadLibrary here.
 // For libraries we need at DLLMain load time, they need to be linked to the
 // d3d11.dll directly using the appropriate .lib file.
 // ----------------------------------------------------------------------------
 
-
-// Used for other hooking. extern in the .h file.
-// Only one instance of CNktHookLib is allowed for a given process.
-// Automatically instantiated by C++
-CNktHookLib cHookMgr;
-
-// ----------------------------------------------------------------------------
 // Use this logging when at DLLMain which is too early to do anything with the file system.
-#if _DEBUG
-bool bLog = true;
-#else
-bool bLog = false;
-#endif
-
-// Special logging for this strange moment at runtime.
-// We cannot log to our normal file, because this is too early, in DLLMain.
-// Nektra provides a safe log though, so we will use this when debugging.
-
 static void LogHooking(const char *fmt, ...)
 {
+#if _DEBUG
+	char buf[512];
 	va_list ap;
 	va_start(ap, fmt);
-
-	if (bLog)
-		NktHookLibHelpers::DebugVPrint(fmt, ap);
-
+	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
+	OutputDebugStringA(buf);
+#else
+	(void)fmt;
+#endif
 }
 
+static FunctionHook d3d11_create_device_hook = { "D3D11CreateDevice", (void**)&_D3D11CreateDevice };
+static FunctionHook d3d11_create_device_and_swap_chain_hook = { "D3D11CreateDeviceAndSwapChain", (void**)&_D3D11CreateDeviceAndSwapChain };
+static FunctionHook load_library_ex_w_hook = { "LoadLibraryExW", (void**)&fnOrigLoadLibraryExW, (void*)Hooked_LoadLibraryExW };
+static FunctionHook create_dxgi_factory_hook = { "CreateDXGIFactory", (void**)&fnOrigCreateDXGIFactory, (void*)Hooked_CreateDXGIFactory };
+static FunctionHook create_dxgi_factory1_hook = { "CreateDXGIFactory1", (void**)&fnOrigCreateDXGIFactory1, (void*)Hooked_CreateDXGIFactory1 };
+static FunctionHook create_dxgi_factory2_hook = { "CreateDXGIFactory2", (void**)&fnOrigCreateDXGIFactory2, (void*)Hooked_CreateDXGIFactory2 };
 
-// ----------------------------------------------------------------------------
-static HRESULT InstallHookDLLMain(LPCWSTR moduleName, const char *func, void **trampoline, void *hook)
+static bool hooks_initialized;
+
+struct _UNICODE_STRING;
+static LONG (NTAPI *orig_ldr_load_dll)(PCWSTR, ULONG *, const _UNICODE_STRING *, void **);
+
+static LONG NTAPI Hooked_LdrLoadDll(PCWSTR search_path, ULONG *flags, const _UNICODE_STRING *name, void **module)
 {
-	HINSTANCE module;
-	SIZE_T hook_id;
-	DWORD dwOsErr;
-	void *fnOrig;
-
-	module = NktHookLibHelpers::GetModuleBaseAddress(moduleName);
-	if (module == NULL)
-	{
-		LogHooking("*** Failed to GetModuleBaseAddress for %s\n", moduleName);
-		return E_FAIL;
+	LONG status = orig_ldr_load_dll(search_path, flags, name, module);
+	if (status >= 0) {
+		DWORD error = GetLastError();
+		Dx12HookExports();
+		VkHookExports();
+		SetLastError(error);
 	}
-
-	fnOrig = NktHookLibHelpers::GetProcedureAddress(module, func);
-	if (fnOrig == NULL) {
-		LogHooking("*** Failed to get address of %s\n", func);
-		return E_FAIL;
-	}
-
-	dwOsErr = cHookMgr.Hook(&hook_id, trampoline, fnOrig, hook);
-	if (dwOsErr != ERROR_SUCCESS) {
-		LogHooking("*** Failed to hook %s: 0x%x\n", func, dwOsErr);
-		return E_FAIL;
-	}
-
-	return NOERROR;
+	return status;
 }
 
+static FunctionHook ldr_load_dll_hook = { "LdrLoadDll", (void**)&orig_ldr_load_dll, (void*)Hooked_LdrLoadDll };
 
-// ----------------------------------------------------------------------------
-// Only ExW version for now, used by nvapi.
-// Safe: Kernel32.dll known to be linked directly to our d3d11.dll
-
-static HRESULT HookLoadLibraryExW()
+static void* find_pinned_export(const wchar_t *module_name, const char *name)
 {
-	HRESULT hr = InstallHookDLLMain(L"Kernel32.dll", "LoadLibraryExW", (LPVOID*)&fnOrigLoadLibraryExW, Hooked_LoadLibraryExW);
-	if (FAILED(hr))
-		return E_FAIL;
-
-	return NOERROR;
+	void *address = FindPinnedExport(module_name, name);
+	if (!address)
+		LogHooking("*** Failed to get address of %S!%s\n", module_name, name);
+	return address;
 }
 
+static bool create_hook(FunctionHook *hook, void *target)
+{
+	if (CreateFunctionHook(hook, target))
+		return true;
+	LogHooking("*** Failed to hook %s\n", hook->name);
+	return false;
+}
 
 // ----------------------------------------------------------------------------
 // Object			OS				DXGI version	Feature level
@@ -116,60 +93,70 @@ static HRESULT HookLoadLibraryExW()
 //
 // IDXGIFactory2 is *not* exported until Win8.1 DLLs, and is specifically
 // not part of a Win7 platform_update runtime.
+//
+// kernel32's LoadLibraryExW only jumps to kernelbase's, where LoadLibraryW and
+// the callers that import it from the API sets end up too.
 
-static HRESULT HookDXGIFactories()
+static bool InstallDllMainHooks(HINSTANCE our_dll)
 {
-	HRESULT hr;
+	void *create_device = NULL, *create_device_and_swap_chain = NULL;
+	void *load_library_ex_w, *create_factory, *create_factory1, *create_factory2;
+	bool ok = true;
 
-	hr = InstallHookDLLMain(L"dxgi.dll", "CreateDXGIFactory", (LPVOID*)&fnOrigCreateDXGIFactory, Hooked_CreateDXGIFactory);
-	if (FAILED(hr))
-		return E_FAIL;
-
-	hr = InstallHookDLLMain(L"dxgi.dll", "CreateDXGIFactory1", (LPVOID*)&fnOrigCreateDXGIFactory1, Hooked_CreateDXGIFactory1);
-	if (FAILED(hr))
-		return E_FAIL;
-
-	// We do not care if this fails - this function does not exist on Win7
-	InstallHookDLLMain(L"dxgi.dll", "CreateDXGIFactory2", (LPVOID*)&fnOrigCreateDXGIFactory2, Hooked_CreateDXGIFactory2);
-
-	return NOERROR;
-}
-
-static HRESULT HookD3D11(HINSTANCE our_dll)
-{
-	HRESULT hr;
-
-	LogHooking("Hooking d3d11.dll...\n");
-
-	// TODO: What if d3d11.dll isn't loaded in the process yet? We can't
-	// use LoadLibrary() from DllMain. Does Nektra handle this somehow, or
-	// should we defer the hook until later (perhaps our LoadLibrary hook)?
-
-	hr = InstallHookDLLMain(L"d3d11.dll", "D3D11CreateDevice",
-			(LPVOID*)&_D3D11CreateDevice, D3D11CreateDevice);
-	if (FAILED(hr))
-		return E_FAIL;
+	// Hook d3d11.dll if we are loaded via injection either under a
+	// different name, or just not as the primary d3d11.dll. If d3d11.dll
+	// isn't loaded yet, D3D11CreateDevice is not hooked.
+	if (our_dll != GetModuleHandleA("d3d11.dll")) {
+		LogHooking("Hooking d3d11.dll...\n");
+		create_device = find_pinned_export(L"d3d11.dll", "D3D11CreateDevice");
+		create_device_and_swap_chain = find_pinned_export(L"d3d11.dll", "D3D11CreateDeviceAndSwapChain");
+	}
+	load_library_ex_w = FindExport(GetModuleHandleW(L"kernelbase.dll"), "LoadLibraryExW");
+	if (!load_library_ex_w)
+		load_library_ex_w = find_pinned_export(L"kernel32.dll", "LoadLibraryExW");
+	create_factory = find_pinned_export(L"dxgi.dll", "CreateDXGIFactory");
+	create_factory1 = find_pinned_export(L"dxgi.dll", "CreateDXGIFactory1");
+	create_factory2 = find_pinned_export(L"dxgi.dll", "CreateDXGIFactory2");
 
 	// Directly using D3D11CreateDeviceAndSwapChain was giving an
 	// unresolved external - looks like the function signature doesn't
 	// quite match the prototype in the Win 10 SDK. Whatever - it's
 	// compatible, so just use GetProcAddress() rather than fight it.
-	hr = InstallHookDLLMain(L"d3d11.dll", "D3D11CreateDeviceAndSwapChain",
-			(LPVOID*)&_D3D11CreateDeviceAndSwapChain,
-			GetProcAddress(our_dll, "D3D11CreateDeviceAndSwapChain"));
-	if (FAILED(hr))
-		return E_FAIL;
+	d3d11_create_device_hook.replacement = (void*)D3D11CreateDevice;
+	d3d11_create_device_and_swap_chain_hook.replacement = (void*)GetProcAddress(our_dll, "D3D11CreateDeviceAndSwapChain");
 
-	return S_OK;
+	// Steam installs its overlay on return from LoadLibraryExW.
+	wchar_t overlay_id[2];
+	bool steam_overlay = GetEnvironmentVariableW(L"SteamOverlayGameId", overlay_id, ARRAYSIZE(overlay_id))
+		|| GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+	void *ldr_load_dll = steam_overlay ? nullptr : FindExport(GetModuleHandleW(L"ntdll.dll"), "LdrLoadDll");
+
+	HookLockGuard hook_lock;
+	if (create_device) {
+		create_hook(&d3d11_create_device_hook, create_device);
+		create_hook(&d3d11_create_device_and_swap_chain_hook, create_device_and_swap_chain);
+	}
+	ok = create_hook(&load_library_ex_w_hook, load_library_ex_w)
+		&& create_hook(&create_dxgi_factory_hook, create_factory)
+		&& create_hook(&create_dxgi_factory1_hook, create_factory1);
+	// We do not care if this fails - this function does not exist on Win7
+	if (ok && create_factory2)
+		create_hook(&create_dxgi_factory2_hook, create_factory2);
+
+	if (ok && ldr_load_dll)
+		create_hook(&ldr_load_dll_hook, ldr_load_dll);
+
+	return ApplyFunctionHooks() && ok;
 }
 
 
 // ----------------------------------------------------------------------------
 static void RemoveHooks(bool process_terminating)
 {
-	if (!process_terminating)
-		remove_vtable_hooks();
-	cHookMgr.UnhookAll();
+	if (!hooks_initialized || process_terminating)
+		return;
+	remove_vtable_hooks();
+	RemoveFunctionHooks();
 }
 
 // ----------------------------------------------------------------------------
@@ -343,7 +330,6 @@ BOOL WINAPI DllMain(
 	{
 		case DLL_PROCESS_ATTACH:
 			migoto_handle = hinstDLL;
-			cHookMgr.SetEnableDebugOutput(bLog);
 
 			// If we are loaded via injection we will end up in
 			// every newly task in the system. We don't want that,
@@ -351,35 +337,29 @@ BOOL WINAPI DllMain(
 			if (!verify_intended_target(hinstDLL))
 				return false;
 
-			InitializeHooking(hinstDLL);
-
-			// Hook d3d11.dll if we are loaded via injection either
-			// under a different name, or just not as the primary
-			// d3d11.dll. I'm not positive if this is the "best"
-			// way to check for this, but it seems to work:
-			if (hinstDLL != GetModuleHandleA("d3d11.dll"))
-				HookD3D11(hinstDLL);
-
-			if (FAILED(HookLoadLibraryExW()))
-				return false;
-			if (FAILED(HookDXGIFactories()))
-				return false;
-
-			// Only possible if d3d12.dll is already in the process.
-			// Hooked_LoadLibraryExW catches it otherwise.
-			Dx12HookExports();
-			VkHookExports();
-
 			tls_idx = TlsAlloc();
 			if (tls_idx == TLS_OUT_OF_INDEXES)
 				return false;
+
+			InitializeHooking(hinstDLL);
+			hooks_initialized = true;
+
+			// Removed here as well: a failed attach may be followed
+			// by a detach that counts as process termination.
+			if (!InstallDllMainHooks(hinstDLL)) {
+				RemoveHooks(false);
+				hooks_initialized = false;
+				return false;
+			}
+
+			Dx12HookExports();
+			VkHookExports();
 
 			break;
 
 		case DLL_PROCESS_DETACH:
 			dx12_unloading = true;
 			DesktopChannelDetach(lpvReserved != NULL);
-			VkUnwatchUnloads();
 			RemoveHooks(lpvReserved != NULL);
 			if (tls_idx != TLS_OUT_OF_INDEXES) {
 				// FIXME: If we are being dynamically unloaded

@@ -1514,13 +1514,11 @@ static bool await_shader_regex_job(ShaderRegexJobs &j, std::unique_lock<std::mut
 	return false;
 }
 
-// Class linkage belongs to the one shader object it was passed with, hooked
-// devices would see the shaders we create as the game's, and a device created
-// single threaded must not be called from our threads at all:
+// Class linkage belongs to the one shader object it was passed with, and a
+// device created single threaded must not be called from our threads at all:
 static bool shader_regex_background_allowed(ID3D11Device *device, ID3D11ClassLinkage *linkage)
 {
 	return shader_regex_background_mode && !linkage
-		&& !(G->enable_hooks & EnableHooks::DEVICE)
 		&& !(device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED);
 }
 

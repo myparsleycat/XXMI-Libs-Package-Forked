@@ -144,7 +144,6 @@ public:
 	ID3D11DeviceContext1* GetPossiblyHookedOrigContext1();
 	ID3D11DeviceContext1* GetPassThroughOrigContext1();
 	IUnknown* GetIUnknown();
-	void HookDevice();
 
 
 	/*** IUnknown methods ***/

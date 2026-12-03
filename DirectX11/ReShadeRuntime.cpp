@@ -1,4 +1,5 @@
 #include "ReShadeRuntime.hpp"
+#include "HookSupport.h"
 
 bool InitializeHooking(HMODULE module)
 {
@@ -66,5 +67,5 @@ bool InitializeHooksLog()
 
 bool InstallQueuedHooks()
 {
-    return reshade::hook::apply_queued_actions();
+    return ApplyFunctionHooks();
 }

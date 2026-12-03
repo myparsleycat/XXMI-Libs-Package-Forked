@@ -36,7 +36,7 @@ reshade::hook::status reshade::hook::install()
 		MH_Initialize();
 
 	const MH_STATUS status_code = MH_CreateHook(target, replacement, &trampoline);
-	if (status_code == MH_OK || status_code == MH_ERROR_ALREADY_CREATED)
+	if (status_code == MH_OK)
 	{
 		// Installation was successful, so enable the hook and return
 		enable();

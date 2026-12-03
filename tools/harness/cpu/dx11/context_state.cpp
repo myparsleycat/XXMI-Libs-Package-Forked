@@ -97,7 +97,7 @@ static void check_swap(ID3D11Device *device, ID3D11DeviceContext1 *context)
 	expect(current_layout(context).Get() == second.Get(), "a null context state leaves the layout bound");
 }
 
-static void check_context1(ID3D11Device *device, ID3D11DeviceContext1 *context)
+static void check_constant_buffer_ranges(ID3D11Device *device, ID3D11DeviceContext1 *context)
 {
 	D3D11_BUFFER_DESC desc = {};
 	desc.ByteWidth = 512;
@@ -113,14 +113,12 @@ static void check_context1(ID3D11Device *device, ID3D11DeviceContext1 *context)
 	UINT bound_first = 0, bound_count = 0;
 	context->VSGetConstantBuffers1(0, 1, bound.GetAddressOf(), &bound_first, &bound_count);
 	expect(bound.Get() == buffer.Get() && bound_first == first && bound_count == count,
-			"the context hook forwards D3D11.1 constant buffer ranges");
-
-	check_swap(device, context);
+			"the context wrapper forwards D3D11.1 constant buffer ranges");
 }
 
 int wmain(int argc, wchar_t **argv)
 {
-	if (argc != 3 || !SetCurrentDirectoryW(argv[1]))
+	if (argc != 2 || !SetCurrentDirectoryW(argv[1]))
 		return 1;
 	const HMODULE module = LoadLibraryW(L".\\d3d11.dll");
 	if (!module)
@@ -137,11 +135,8 @@ int wmain(int argc, wchar_t **argv)
 
 	ComPtr<ID3D11DeviceContext1> context1;
 	require(context->QueryInterface(IID_PPV_ARGS(context1.GetAddressOf())), "query context1");
-	if (wcscmp(argv[2], L"hooked") == 0)
-		check_context1(device.Get(), context1.Get());
-	else {
-		check_resets(device.Get(), context.Get());
-		check_swap(device.Get(), context1.Get());
-	}
+	check_resets(device.Get(), context.Get());
+	check_constant_buffer_ranges(device.Get(), context1.Get());
+	check_swap(device.Get(), context1.Get());
 	return failures ? 2 : 0;
 }
