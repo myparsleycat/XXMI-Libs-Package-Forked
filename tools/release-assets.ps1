@@ -1,10 +1,12 @@
-# Lists the files a release uploads as assets: d3d11.dll, d3dx.ini,
-# runtime-dependencies.json and every library that names, after checking it
-# against the rules of docs/runtime-dependencies.md. Fails if a file is missing.
+# Lists the files a release uploads as assets: d3d11.dll, 3dmloader.dll,
+# d3dcompiler_47.dll, d3dx.ini, runtime-dependencies.json and every library
+# that names, after checking it against the rules of
+# docs/runtime-dependencies.md. Fails if a file is missing.
 # .github/workflows/zip-release.yml attests these with the build provenance and
 # uploads them to the draft release it creates for a pushed tag.
 param(
-	[string]$Dll = 'x64/Release/d3d11.dll'
+	[string]$Dll = 'x64/Release/d3d11.dll',
+	[string]$Loader = 'x64/Release/3dmloader.dll'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,7 +18,7 @@ $manifestPath = Join-Path $dependencies 'runtime-dependencies.json'
 $maxFiles = 16
 $maxManifestBytes = 64KB
 $maxFileBytes = 64MB
-$reserved = @('d3d11.dll', 'd3dcompiler_47.dll')
+$reserved = @('d3d11.dll', '3dmloader.dll', 'd3dcompiler_47.dll')
 $apis = @('dx11', 'dx12', 'vulkan')
 
 if ((Get-Item $manifestPath).Length -gt $maxManifestBytes) { throw "runtime-dependencies.json is over $maxManifestBytes bytes" }
@@ -27,7 +29,10 @@ if ($manifest.files -isnot [array]) { throw "runtime-dependencies.json: files mu
 $files = @($manifest.files)
 if ($files.Count -gt $maxFiles) { throw "runtime-dependencies.json: more than $maxFiles files" }
 
-$assets = @((Join-Path $root $Dll), (Join-Path $dependencies 'd3dx.ini'), $manifestPath)
+$assets = @(
+	(Join-Path $root $Dll), (Join-Path $root $Loader), (Join-Path $dependencies 'd3dcompiler_47.dll'),
+	(Join-Path $dependencies 'd3dx.ini'), $manifestPath
+)
 $seen = @{}
 foreach ($file in $files) {
 	if ($file.name -isnot [string]) { throw "runtime-dependencies.json: a file has no name" }

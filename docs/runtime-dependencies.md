@@ -13,7 +13,7 @@
 
 * `schema`: 1.
 * `files`: the libraries, at most 16.
-  * `name`: the file name, which is also the name of its release asset: letters, digits, `.`, `_` and `-`, ending in `.dll`, with no path. `d3d11.dll` and `d3dcompiler_47.dll` cannot be listed.
+  * `name`: the file name, which is also the name of its release asset: letters, digits, `.`, `_` and `-`, ending in `.dll`, with no path. `d3d11.dll`, `3dmloader.dll` and `d3dcompiler_47.dll` cannot be listed.
   * `for`: the rendering APIs that use it, of `dx11`, `dx12` and `vulkan`. Only for people to read.
   * `purpose`: what it does. Only for people to read.
 
@@ -36,7 +36,14 @@ Without one of them only its feature is missing, and the log says so.
 
 ## Releasing
 
-`tools/release-assets.ps1` checks the manifest against these rules and prints the paths of the assets to upload: `d3d11.dll`, `d3dx.ini`, `runtime-dependencies.json` and the listed libraries from `Dependencies`.
+Releases are numbered on their own from 2.0.0 and tagged `vMAJOR.MINOR.PATCH`. Releases before 2.0.0 were tagged `vMAJOR.MINOR.PATCH-nhd.N` after the upstream release they built on, and took `3dmloader.dll` and `d3dcompiler_47.dll` from it. From 2.0.0 every release carries the whole runtime.
+
+`tools/release-assets.ps1` checks the manifest against these rules and prints the paths of the assets to upload:
+
+* `d3d11.dll` and `3dmloader.dll`, the injector library, from the build
+* `d3dcompiler_47.dll`, `d3dx.ini`, `runtime-dependencies.json` and the listed libraries from `Dependencies`
+
+`.github/workflows/zip-release.yml` attests all of them with the build provenance and uploads them to a draft release when a `v2.0.0` or later tag is pushed.
 
 ```powershell
 gh release create <tag> -R myparsleycat/XXMI-Libs-Package-Forked --latest @(./tools/release-assets.ps1)

@@ -3,8 +3,11 @@ name: Release
 
 on:
   push:
+    # Releases are numbered on their own from 2.0.0. The upstream v1.x tags that
+    # a fetch from upstream brings in stay out of this.
     tags:
-      - 'v*-nhd.*'
+      - 'v[2-9].[0-9]+.[0-9]+'
+      - 'v[1-9][0-9]+.[0-9]+.[0-9]+'
   # Builds without creating a release
   workflow_dispatch:
 
@@ -29,18 +32,18 @@ jobs:
       with:
         vs-version: '[18.12,19.0)'
 
-    - name: Build d3d11.dll
+    - name: Build d3d11.dll and 3dmloader.dll
       run: >
         msbuild StereovisionHacks.sln
-        -target:DirectX11:Rebuild
+        '-target:DirectX11:Rebuild;InjectorLib:Rebuild'
         -maxCpuCount
         -property:Configuration=Release
         -property:Platform=x64
         -verbosity:minimal
 
-    # Launchers check the d3dx.ini, the dependency manifest and the libraries it
-    # lists against this provenance too, so they are attested with the DLL under
-    # the names the release gives them.
+    # Launchers check the d3dx.ini, 3dmloader.dll, d3dcompiler_47.dll, the
+    # dependency manifest and the libraries it lists against this provenance too,
+    # so they are attested with the DLL under the names the release gives them.
     - name: List attested files
       shell: pwsh
       env:
@@ -48,7 +51,7 @@ jobs:
       run: |
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
-        $files = @(./tools/release-assets.ps1) + @((Resolve-Path x64/Release/d3d11.pdb).Path)
+        $files = @(./tools/release-assets.ps1) + @((Resolve-Path x64/Release/d3d11.pdb, x64/Release/3dmloader.pdb).Path)
         $lines = foreach ($file in $files) {
           '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant(), (Split-Path -Leaf $file)
         }
@@ -59,13 +62,15 @@ jobs:
       with:
         subject-checksums: ${{ runner.temp }}/release-checksums.txt
 
-    - name: Upload DLL and symbols
+    - name: Upload DLLs and symbols
       uses: actions/upload-artifact@v4
       with:
         name: d3d11-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         path: |
           x64/Release/d3d11.dll
           x64/Release/d3d11.pdb
+          x64/Release/3dmloader.dll
+          x64/Release/3dmloader.pdb
         if-no-files-found: error
 
     - name: Create draft release

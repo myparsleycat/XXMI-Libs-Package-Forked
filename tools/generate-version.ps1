@@ -28,8 +28,8 @@ function Parse-VersionTag {
         [string]$Tag
     )
 
-    # A fork's build of an upstream release is tagged vMAJOR.MINOR.PATCH-LABEL.N
-    # (e.g. v1.2.2-nhd.1), where N takes the place of BUILD.
+    # Releases before 2.0.0 built on an upstream release and were tagged
+    # vMAJOR.MINOR.PATCH-LABEL.N (e.g. v1.2.2-nhd.1), where N takes the place of BUILD.
     if ($Tag -notmatch '^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+)|-[A-Za-z][A-Za-z0-9]*\.(\d+))?$') {
         throw "Invalid version tag '$Tag'. Expected vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH.BUILD or vMAJOR.MINOR.PATCH-LABEL.N"
     }
