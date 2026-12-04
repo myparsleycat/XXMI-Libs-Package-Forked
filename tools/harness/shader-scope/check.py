@@ -352,7 +352,7 @@ ib = ResourceMesh
                 if "Unrecognised entry:" in log or "Error compiling" in log:
                     raise AssertionError(f"{directory.name}: invalid configuration or shader")
             notes = []
-            if api == "dx12" and mode != "native":
+            if api == "dx12" and mode not in ("native", "plain"):
                 notes = [line for line in (directory / "dx12_report.txt").read_text(
                     encoding="utf-8", errors="replace").splitlines() if line.startswith("Mod draw:")]
                 if mode == "scoped" and (not notes or any("3 from 3 indexed" in line for line in notes)):
