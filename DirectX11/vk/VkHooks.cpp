@@ -76,8 +76,12 @@
 	X(CreateDescriptorSetLayout) \
 	X(DestroyDescriptorSetLayout) \
 	X(AllocateDescriptorSets) \
+	X(FreeDescriptorSets) \
+	X(ResetDescriptorPool) \
+	X(DestroyDescriptorPool) \
 	X(UpdateDescriptorSets) \
 	X(CreateDescriptorUpdateTemplate) \
+	X(DestroyDescriptorUpdateTemplate) \
 	X(UpdateDescriptorSetWithTemplate) \
 	X(CmdBindDescriptorSets) \
 	X(CmdBindDescriptorSets2KHR) \
@@ -983,9 +987,32 @@ static VkResult VKAPI_CALL Hooked_vkAllocateDescriptorSets(VkDevice device, cons
 
 	if (result == VK_SUCCESS && vk_mods_active) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
-		VkModsSetsAllocated(info, sets);
+		VkModsSetsAllocated(device, info, sets);
 	}
 	return result;
+}
+
+static VkResult VKAPI_CALL Hooked_vkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool,
+		uint32_t count, const VkDescriptorSet *sets)
+{
+	VkResult result = next_FreeDescriptorSets(device)(device, pool, count, sets);
+	if (result == VK_SUCCESS)
+		VkModsFreeDescriptorSets(device, pool, count, sets);
+	return result;
+}
+
+static VkResult VKAPI_CALL Hooked_vkResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
+{
+	VkResult result = next_ResetDescriptorPool(device)(device, pool, flags);
+	if (result == VK_SUCCESS)
+		VkModsForgetDescriptorPool(device, pool);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks *allocator)
+{
+	VkModsForgetDescriptorPool(device, pool);
+	next_DestroyDescriptorPool(device)(device, pool, allocator);
 }
 
 static void VKAPI_CALL Hooked_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count, const VkWriteDescriptorSet *writes,
@@ -1007,9 +1034,16 @@ static VkResult VKAPI_CALL Hooked_vkCreateDescriptorUpdateTemplate(VkDevice devi
 
 	if (result == VK_SUCCESS && update_template && *update_template && vk_mods_active) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
-		VkModsUpdateTemplate(*update_template, info);
+		VkModsUpdateTemplate(device, *update_template, info);
 	}
 	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyDescriptorUpdateTemplate(VkDevice device,
+		VkDescriptorUpdateTemplate update_template, const VkAllocationCallbacks *allocator)
+{
+	VkModsForgetDescriptorTemplate(device, update_template);
+	next_DestroyDescriptorUpdateTemplate(device)(device, update_template, allocator);
 }
 
 static void VKAPI_CALL Hooked_vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet set,
@@ -1642,7 +1676,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
 		api.CreateDescriptorPool = (PFN_vkCreateDescriptorPool)get(device, "vkCreateDescriptorPool");
-		api.DestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)get(device, "vkDestroyDescriptorPool");
+		api.DestroyDescriptorPool = next.DestroyDescriptorPool;
 		api.AllocateDescriptorSets = next.AllocateDescriptorSets;
 		api.UpdateDescriptorSets = next.UpdateDescriptorSets;
 		api.CmdBindDescriptorSets = next.CmdBindDescriptorSets;

@@ -7,6 +7,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -4016,6 +4017,7 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 }
 
 static void reset_frame_submission();
+static void forget_device_descriptors(VkDevice device);
 
 void VkModsForgetDevice(VkDevice device)
 {
@@ -4073,6 +4075,7 @@ void VkModsForgetDevice(VkDevice device)
 	}
 	Dx12ShimUnlock();
 	ReleaseSRWLockExclusive(&vk_variant_build_lock);
+	forget_device_descriptors(device);
 }
 
 // -----------------------------------------------------------------------------
@@ -4119,12 +4122,20 @@ struct SetImage {
 	VkImageLayout layout{};
 };
 
+struct DescriptorPool {
+	// Sets allocated before the last reset or destruction of the pool are gone
+	UINT64 resets = 0;
+};
+
 struct DescriptorSet {
 	std::shared_ptr<const DescriptorLayout> layout;
+	VkDevice device;
+	const DescriptorPool *pool;
+	UINT64 pool_resets;
 	VkDescriptorSetLayout layout_handle;
 	std::vector<SetBuffer> buffers;
 	std::vector<SetImage> images;
-	// Counts the times it was allocated or written
+	// Unique to each allocation and write of any set
 	UINT64 generation;
 };
 
@@ -4139,9 +4150,10 @@ static VkImageView bound_image(const DescriptorSet *set, UINT binding)
 
 static SRWLOCK descriptor_lock = SRWLOCK_INIT;
 static std::unordered_map<VkDescriptorSetLayout, std::shared_ptr<const DescriptorLayout>> set_layouts;
-// One for every handle there has been: a pool is reset without a word about
-// its sets, whose handles are then given out again
-static std::unordered_map<VkDescriptorSet, DescriptorSet*> descriptor_sets;
+static std::unordered_map<VkDescriptorSet, DescriptorSet> descriptor_sets;
+// Kept until the device goes, as sets of a pool destroyed point to it
+static std::map<std::pair<VkDevice, VkDescriptorPool>, DescriptorPool> descriptor_pools;
+static UINT64 descriptor_set_generation;
 
 // For the report, with descriptor_lock held: sets allocated, and updates of
 // buffers by vkUpdateDescriptorSets and by a template
@@ -4238,24 +4250,44 @@ void VkModsForgetSetLayout(VkDescriptorSetLayout layout)
 	Dx12ShimUnlock();
 }
 
-void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets)
+void VkModsSetsAllocated(VkDevice device, const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets)
 {
-	uint32_t i;
-
 	AcquireSRWLockExclusive(&descriptor_lock);
 	sets_allocated += info->descriptorSetCount;
-	for (i = 0; i < info->descriptorSetCount; i++) {
-		DescriptorSet **slot = &descriptor_sets[sets[i]];
+	const DescriptorPool &pool = descriptor_pools[{ device, info->descriptorPool }];
+	for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
+		auto &set = descriptor_sets[sets[i]];
+		set.device = device;
+		set.pool = &pool;
+		set.pool_resets = pool.resets;
 		auto layout = set_layouts.find(info->pSetLayouts[i]);
-
-		if (!*slot)
-			*slot = new DescriptorSet();
-		(*slot)->layout = layout != set_layouts.end() ? layout->second : NULL;
-		(*slot)->layout_handle = info->pSetLayouts[i];
-		(*slot)->generation++;
-		(*slot)->buffers.assign((*slot)->layout ? (*slot)->layout->buffers : 0, SetBuffer{});
-		(*slot)->images.assign((*slot)->layout ? (*slot)->layout->images : 0, SetImage{});
+		set.layout = layout != set_layouts.end() ? layout->second : nullptr;
+		set.layout_handle = info->pSetLayouts[i];
+		set.generation = ++descriptor_set_generation;
+		set.buffers.assign(set.layout ? set.layout->buffers : 0, SetBuffer{});
+		set.images.assign(set.layout ? set.layout->images : 0, SetImage{});
 	}
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+void VkModsFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count, const VkDescriptorSet *sets)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto owner = descriptor_pools.find({ device, pool });
+	for (uint32_t i = 0; owner != descriptor_pools.end() && i < count; i++) {
+		auto found = descriptor_sets.find(sets[i]);
+		if (found != descriptor_sets.end() && found->second.pool == &owner->second)
+			found->second.layout.reset();
+	}
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+void VkModsForgetDescriptorPool(VkDevice device, VkDescriptorPool pool)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto found = descriptor_pools.find({ device, pool });
+	if (found != descriptor_pools.end())
+		found->second.resets++;
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
 
@@ -4284,7 +4316,9 @@ static DescriptorSet* find_set(VkDescriptorSet handle)
 {
 	auto found = descriptor_sets.find(handle);
 
-	return found != descriptor_sets.end() && found->second->layout ? found->second : NULL;
+	if (found == descriptor_sets.end() || !found->second.layout || found->second.pool_resets != found->second.pool->resets)
+		return nullptr;
+	return &found->second;
 }
 
 void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes, uint32_t copy_count, const VkCopyDescriptorSet *copies)
@@ -4308,7 +4342,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 		if (!(set = find_set(write->dstSet)))
 			continue;
-		set->generation++;
+		set->generation = ++descriptor_set_generation;
 		if (!buffers && !images)
 			continue;
 		binding = write->dstBinding;
@@ -4326,7 +4360,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 		if (!(set = find_set(copy->dstSet)))
 			continue;
-		set->generation++;
+		set->generation = ++descriptor_set_generation;
 		if (!(src = find_set(copy->srcSet)))
 			continue;
 		binding = copy->dstBinding;
@@ -4347,28 +4381,48 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 // Of a template for updating a set, the entries that are for buffers or for
 // textures
-static std::unordered_map<VkDescriptorUpdateTemplate, std::shared_ptr<const std::vector<VkDescriptorUpdateTemplateEntry>>> update_templates;
-// Of a template for push descriptors, the bind point it pushes them for
-static std::unordered_map<VkDescriptorUpdateTemplate, VkPipelineBindPoint> push_template_bind_points;
+struct DescriptorTemplate {
+	VkDevice device;
+	std::vector<VkDescriptorUpdateTemplateEntry> entries;
+	std::optional<VkPipelineBindPoint> push_bind_point;
+};
+static std::unordered_map<VkDescriptorUpdateTemplate, DescriptorTemplate> descriptor_templates;
 
-void VkModsUpdateTemplate(VkDescriptorUpdateTemplate handle, const VkDescriptorUpdateTemplateCreateInfo *info)
+void VkModsUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate handle, const VkDescriptorUpdateTemplateCreateInfo *info)
 {
-	auto entries = std::make_shared<std::vector<VkDescriptorUpdateTemplateEntry>>();
+	DescriptorTemplate descriptor_template{ device, {}, std::nullopt };
 	uint32_t i;
 
 	// One for push descriptors is of no set
 	for (i = 0; info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET && i < info->descriptorUpdateEntryCount; i++) {
 		if (is_buffer_descriptor(info->pDescriptorUpdateEntries[i].descriptorType)
 		    || is_image_descriptor(info->pDescriptorUpdateEntries[i].descriptorType))
-			entries->push_back(info->pDescriptorUpdateEntries[i]);
+			descriptor_template.entries.push_back(info->pDescriptorUpdateEntries[i]);
 	}
 
-	AcquireSRWLockExclusive(&descriptor_lock);
-	update_templates[handle] = entries;
 	if (info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR)
-		push_template_bind_points[handle] = info->pipelineBindPoint;
-	else
-		push_template_bind_points.erase(handle);
+		descriptor_template.push_bind_point = info->pipelineBindPoint;
+
+	AcquireSRWLockExclusive(&descriptor_lock);
+	descriptor_templates.insert_or_assign(handle, std::move(descriptor_template));
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+void VkModsForgetDescriptorTemplate(VkDevice device, VkDescriptorUpdateTemplate handle)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto found = descriptor_templates.find(handle);
+	if (found != descriptor_templates.end() && found->second.device == device)
+		descriptor_templates.erase(found);
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+static void forget_device_descriptors(VkDevice device)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	std::erase_if(descriptor_sets, [device](const auto &entry) { return entry.second.device == device; });
+	std::erase_if(descriptor_pools, [device](const auto &entry) { return entry.first.first == device; });
+	std::erase_if(descriptor_templates, [device](const auto &entry) { return entry.second.device == device; });
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
 
@@ -4383,13 +4437,13 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 		return;
 
 	AcquireSRWLockExclusive(&descriptor_lock);
-	auto found = update_templates.find(update_template);
+	auto found = descriptor_templates.find(update_template);
 	set = find_set(handle);
 	if (set)
-		set->generation++;
-	if (found != update_templates.end() && !found->second->empty() && set) {
+		set->generation = ++descriptor_set_generation;
+	if (found != descriptor_templates.end() && !found->second.entries.empty() && set) {
 		sets_written_by_template++;
-		for (const VkDescriptorUpdateTemplateEntry &entry : *found->second) {
+		for (const VkDescriptorUpdateTemplateEntry &entry : found->second.entries) {
 			bool buffers = is_buffer_descriptor(entry.descriptorType);
 
 			binding = entry.dstBinding;
@@ -5383,9 +5437,9 @@ void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 				AcquireSRWLockShared(&descriptor_lock);
 			locked = true;
 
-			auto found = descriptor_sets.find(sets[i]);
-			if (found != descriptor_sets.end() && found->second->layout)
-				dynamic = min(found->second->layout->dynamic, dynamic_count);
+			const DescriptorSet *set = find_set(sets[i]);
+			if (set)
+				dynamic = min(set->layout->dynamic, dynamic_count);
 			else
 				lost = true;
 		}
@@ -5433,9 +5487,10 @@ void VkModsPushDescriptorsWithTemplate(VkCommandBuffer cmd, VkDescriptorUpdateTe
 		uint32_t set)
 {
 	AcquireSRWLockShared(&descriptor_lock);
-	auto found = push_template_bind_points.find(update_template);
+	auto found = descriptor_templates.find(update_template);
 	// One not seen made could be for any bind point
-	const bool graphics = found == push_template_bind_points.end() || found->second == VK_PIPELINE_BIND_POINT_GRAPHICS;
+	const bool graphics = found == descriptor_templates.end()
+		|| found->second.push_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
 	ReleaseSRWLockShared(&descriptor_lock);
 
 	if (graphics)

@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--unmapped | --map2 | --gpufilled]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--reload 1|2|3] [--profile]
+//               [--reload 1|2|3] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--cbring N] [--bind2 | --vb2] [--tail]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
@@ -72,7 +72,7 @@
 	X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) \
 	X(CmdSetViewport) X(CmdSetScissor) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) X(CreateSemaphore) \
 	X(DestroySemaphore) X(ResetCommandBuffer) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
-	X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
+	X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
 	X(CmdBindDescriptorSets) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) X(CreateImage) X(DestroyImage) \
 	X(GetImageMemoryRequirements) X(BindImageMemory) X(CmdCopyBufferToImage) X(CreateSampler) X(DestroySampler) \
 	X(CmdFillBuffer) X(CmdCopyImage)
@@ -239,6 +239,9 @@ int main(int argc, char **argv)
 	unsigned frame_limit = 0;
 	double min_seconds = 0;
 	int reload = 0;
+	// Each frame the descriptor pool is reset and the sets drawn with are
+	// allocated and written again, with as many more of the first layout
+	int reset_sets = -1;
 	HMODULE loader;
 	PFN_vkGetInstanceProcAddr get_instance;
 	PFN_vkCreateInstance create_instance;
@@ -259,6 +262,8 @@ int main(int argc, char **argv)
 			rewrite = true;
 		else if (!strcmp(argv[i], "--bonetick"))
 			bonetick = true;
+		else if (!strcmp(argv[i], "--reset-sets") && i + 1 < argc)
+			reset_sets = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cbring") && i + 1 < argc)
 			cbring = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--appear") && i + 1 < argc)
@@ -752,11 +757,12 @@ int main(int argc, char **argv)
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
 	set_layouts[0] = set_layout;
 
-	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
-		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
+	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
-	descriptor_pool_info.maxSets = 2;
+	descriptor_pool_info.maxSets = 2 + extra_sets;
 	descriptor_pool_info.poolSizeCount = 4;
 	descriptor_pool_info.pPoolSizes = pool_size;
 	CHECK(vk.CreateDescriptorPool(device, &descriptor_pool_info, NULL, &descriptor_pool));
@@ -1526,6 +1532,32 @@ int main(int argc, char **argv)
 		}
 		QueryPerformanceCounter(&before);
 		QueryThreadCycleTime(GetCurrentThread(), &cycles_before);
+		if (reset_sets >= 0) {
+			CHECK(vk.ResetDescriptorPool(device, descriptor_pool, 0));
+			CHECK(vk.AllocateDescriptorSets(device, &set_info, descriptor_sets));
+			texture_writes[0].dstSet = texture_writes[1].dstSet = descriptor_sets[1];
+			bones_write.dstSet = constants_write.dstSet = descriptor_sets[0];
+			vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+			vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
+			vk.UpdateDescriptorSets(device, 1, &constants_write, 0, NULL);
+			if (extra_sets) {
+				std::vector<VkDescriptorSetLayout> extra_layouts(extra_sets, set_layout);
+				std::vector<VkDescriptorSet> extra(extra_sets);
+				VkDescriptorSetAllocateInfo extra_info = set_info;
+				extra_info.descriptorSetCount = extra_sets;
+				extra_info.pSetLayouts = extra_layouts.data();
+				CHECK(vk.AllocateDescriptorSets(device, &extra_info, extra.data()));
+				std::vector<VkWriteDescriptorSet> extra_writes;
+				extra_writes.reserve(extra_sets * 2);
+				for (VkDescriptorSet set : extra) {
+					extra_writes.push_back(bones_write);
+					extra_writes.back().dstSet = set;
+					extra_writes.push_back(constants_write);
+					extra_writes.back().dstSet = set;
+				}
+				vk.UpdateDescriptorSets(device, (uint32_t)extra_writes.size(), extra_writes.data(), 0, NULL);
+			}
+		}
 		profiling = profile && frames >= 120;
 		if (appear)
 			profiling = profile && (getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1);

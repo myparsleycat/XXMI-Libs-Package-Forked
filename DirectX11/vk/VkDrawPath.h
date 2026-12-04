@@ -201,9 +201,12 @@ void VkModsSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCr
 // The game destroyed a layout, which is kept: see Hooked_vkDestroyDescriptorSetLayout
 void VkModsSetLayoutKept();
 void VkModsForgetSetLayout(VkDescriptorSetLayout layout);
-void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets);
+void VkModsSetsAllocated(VkDevice device, const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets);
+void VkModsFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count, const VkDescriptorSet *sets);
+void VkModsForgetDescriptorPool(VkDevice device, VkDescriptorPool pool);
 void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes, uint32_t copy_count, const VkCopyDescriptorSet *copies);
-void VkModsUpdateTemplate(VkDescriptorUpdateTemplate update_template, const VkDescriptorUpdateTemplateCreateInfo *info);
+void VkModsUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate update_template, const VkDescriptorUpdateTemplateCreateInfo *info);
+void VkModsForgetDescriptorTemplate(VkDevice device, VkDescriptorUpdateTemplate update_template);
 void VkModsSetUpdatedWithTemplate(VkDescriptorSet set, VkDescriptorUpdateTemplate update_template, const void *data);
 void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first,
 		uint32_t count, const VkDescriptorSet *sets, uint32_t dynamic_count, const uint32_t *dynamic_offsets);

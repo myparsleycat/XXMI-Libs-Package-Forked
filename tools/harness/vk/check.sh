@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2] [submits] [video]: the checks of the Vulkan side, in the
+# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -33,6 +33,11 @@
 #          vkCmdBindVertexBuffers and vkCmdBindIndexBuffer. Needs Vulkan
 #          1.3, VK_EXT_extended_dynamic_state and VK_KHR_maintenance5, and
 #          fails naming what the device lacks
+#   resetsets test_texture and test_cb_ranges, whose mods read the texture
+#          and the buffers of the game's descriptor sets, with the descriptor
+#          pool reset and its sets allocated and written again every frame,
+#          with 64 more (--reset-sets 64): the pixels have to be those of sets
+#          allocated once and unlike those of a run without the DLL
 #   submits test_gpuvb, a mesh from a vertex buffer a compute shader of the mod
 #          wrote, drawn by 2 submissions that are both recorded before the
 #          first is submitted (--record-ahead): the pixels have to be those of
@@ -299,6 +304,23 @@ run_bind2() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
+run_resetsets() {
+	local name background want got
+	for name in test_texture test_cb_ranges; do
+		cp ../case/tests/$name.ini Mods/test.ini
+		background=$(picture --nodll)
+		want=$(picture)
+		got=$(picture --reset-sets 64)
+		if [ "$want" = "$got" ] && [ "$got" != "$background" ] && echo "$got" | grep -q "^middle.*exit 0$"; then
+			echo "same  resetsets $name --reset-sets 64: $got"
+		else
+			echo "DIFF  resetsets $name --reset-sets 64: want [$want] got [$got] without the DLL [$background]"
+			ok=0
+		fi
+	done
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
 run_submits() {
 	local background want got counts after waited
 	cp ../case/tests/test_gpuvb.ini Mods/test.ini
@@ -319,7 +341,7 @@ run_submits() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
-for what in ${@:-tests fg upload lowmip filter bind2 submits}; do
+for what in ${@:-tests fg upload lowmip filter bind2 resetsets submits}; do
 	case $what in
 	tests) run_tests ;;
 	fg) run_fg ;;
@@ -327,6 +349,7 @@ for what in ${@:-tests fg upload lowmip filter bind2 submits}; do
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
 	bind2) run_bind2 ;;
+	resetsets) run_resetsets ;;
 	submits) run_submits ;;
 	video) run_video ;;
 	*) sed -n '2,20p' "$0"; exit 1 ;;
