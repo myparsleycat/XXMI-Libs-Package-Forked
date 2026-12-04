@@ -567,14 +567,6 @@ static std::wstring PrefetchLogPath()
 	return std::wstring(path) + prefetch_log_name;
 }
 
-static std::wstring FromUTF8(const char *str, int len)
-{
-	int wlen = MultiByteToWideChar(CP_UTF8, 0, str, len, NULL, 0);
-	std::wstring ret(wlen, 0);
-	MultiByteToWideChar(CP_UTF8, 0, str, len, &ret[0], wlen);
-	return ret;
-}
-
 static bool AppendToFileLog(const std::wstring &path, unsigned age)
 {
 	std::string line = std::to_string(age) + "\t" + to_utf8(path) + "\n";
@@ -631,7 +623,7 @@ static ResourceFileLog LoadResourceFileLog()
 			continue;
 
 		unsigned age = (unsigned)strtoul(line, NULL, 10);
-		lines.emplace_back(FromUTF8(tab + 1, (int)(line_end - tab - 1)), age);
+		lines.emplace_back(from_utf8(std::string_view(tab + 1, line_end - tab - 1)), age);
 	}
 
 	std::stable_sort(lines.begin(), lines.end(),

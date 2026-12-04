@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <wchar.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 
@@ -33,6 +34,20 @@ static std::string to_utf8(const std::wstring &wstr)
 		return WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), out, (int)size, NULL, NULL);
 	});
 	return utf8;
+}
+
+static std::wstring from_utf8(std::string_view utf8)
+{
+	if (utf8.empty())
+		return std::wstring();
+	int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), NULL, 0);
+	if (len == 0)
+		return {};
+	std::wstring wstr;
+	wstr.resize_and_overwrite(len, [&](wchar_t *out, size_t size) {
+		return MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), out, (int)size);
+	});
+	return wstr;
 }
 
 static std::wstring strip_long_path_prefix(const std::wstring &path)
