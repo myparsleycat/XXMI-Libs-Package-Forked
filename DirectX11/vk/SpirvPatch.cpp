@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "SpirvConvert.h"
+#include "SpirvPatchCache.h"
 #include "SpirvTools.h"
 #include "VkDrawPath.h"
 #include "../globals.h"
@@ -714,18 +715,14 @@ uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations)
 {
 	uint64_t key = 0xcbf29ce484222325;
 
-	auto add = [&](const void *data, size_t bytes) {
-		for (size_t i = 0; i < bytes; i++)
-			key = (key ^ ((const uint8_t*)data)[i]) * 0x100000001b3;
-	};
-
 	std::vector<Candidate> candidates = candidates_for(stage, declarations);
 	if (candidates.empty())
 		return 0;
 	for (const Candidate &candidate : candidates) {
-		add(&candidate.ordinal, sizeof(candidate.ordinal));
-		add(&candidate.group->text_hash, sizeof(candidate.group->text_hash));
-		add(candidate.group->ini_section.data(), (candidate.group->ini_section.size() + 1) * sizeof(wchar_t));
+		key = SpirvPatchCacheHash(&candidate.ordinal, sizeof(candidate.ordinal), key);
+		key = SpirvPatchCacheHash(&candidate.group->text_hash, sizeof(candidate.group->text_hash), key);
+		key = SpirvPatchCacheHash(candidate.group->ini_section.c_str(),
+			(candidate.group->ini_section.size() + 1) * sizeof(wchar_t), key);
 	}
 	return key ? key : 1;
 }

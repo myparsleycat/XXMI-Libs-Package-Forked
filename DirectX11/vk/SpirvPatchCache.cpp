@@ -70,15 +70,12 @@ void append(std::vector<BYTE> &out, std::span<T, Extent> values)
 }
 
 template <typename T, size_t Extent>
-bool take(std::span<const BYTE> &input, std::span<T, Extent> values)
+void take(std::span<const BYTE> &input, std::span<T, Extent> values)
 {
-	if (values.size() > input.size() / sizeof(T))
-		return false;
 	if (!values.empty()) {
 		memcpy(values.data(), input.data(), values.size_bytes());
 		input = input.subspan(values.size_bytes());
 	}
-	return true;
 }
 
 }
@@ -142,25 +139,26 @@ bool SpirvPatchCacheLoad(const SpirvPatchCacheKey &key, SpirvPatchOutcome *outco
 		made.set_words.resize(header.set_words);
 		made.declarations.resize(header.declaration_count);
 		names.resize(header.groups_bytes);
-		valid = take(payload, std::span(entry)) && take(payload, std::span(made.code));
+		take(payload, std::span(entry));
+		take(payload, std::span(made.code));
 		for (size_t &word : made.set_words) {
 			uint32_t taken;
-			if (!valid || !take(payload, std::span(&taken, 1)) || taken >= made.code.size()) {
+			take(payload, std::span(&taken, 1));
+			if (taken >= made.code.size()) {
 				valid = false;
 				break;
 			}
 			word = taken;
 		}
-		for (SpirvDeclaration &declaration : made.declarations) {
-			uint32_t taken[2];
-			if (!valid || !take(payload, std::span(taken))) {
-				valid = false;
-				break;
+		if (valid) {
+			for (SpirvDeclaration &declaration : made.declarations) {
+				uint32_t taken[2];
+				take(payload, std::span(taken));
+				declaration.kind = static_cast<SpirvDeclarationKind>(taken[0]);
+				declaration.reg = taken[1];
 			}
-			declaration.kind = static_cast<SpirvDeclarationKind>(taken[0]);
-			declaration.reg = taken[1];
+			take(payload, std::span(names));
 		}
-		valid = valid && take(payload, std::span(names)) && payload.empty();
 		if (header.outcome == static_cast<uint32_t>(std::to_underlying(SpirvPatchOutcome::PATCHED)))
 			valid = valid && !made.code.empty() && made.code[0] == SPIRV_MAGIC;
 		else

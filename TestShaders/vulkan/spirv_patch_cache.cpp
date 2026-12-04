@@ -20,13 +20,13 @@ static void require(bool condition, const char *message)
 	}
 }
 
-static void require_rejected(const SpirvPatchCacheKey &key)
+static void require_rejected(const SpirvPatchCacheKey &key, const char *message)
 {
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
 	std::string groups;
 	if (SpirvPatchCacheLoad(key, &outcome, &patched, &groups)) {
-		std::fputs("FAIL: Drop must reject a cache entry when DeleteFileW is denied\n", stderr);
+		std::fprintf(stderr, "FAIL: %s\n", message);
 		std::exit(2);
 	}
 }
@@ -125,6 +125,28 @@ int wmain(int argc, wchar_t **argv)
 	FindClose(search);
 	require_long_paths(key, expected, path);
 
+	SpirvPatched bad_index = expected;
+	bad_index.set_words = { bad_index.code.size() };
+	SpirvPatchCacheSave(key, SpirvPatchOutcome::PATCHED, bad_index, "fixture-group");
+	require_rejected(key, "an entry with a descriptor-set word past the code must be rejected");
+
+	SpirvPatchCacheSave(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched(), "");
+	SpirvPatchOutcome no_match;
+	SpirvPatched empty;
+	std::string no_groups;
+	require(SpirvPatchCacheLoad(key, &no_match, &empty, &no_groups) && no_match == SpirvPatchOutcome::NO_MATCH,
+		"an entry with no patch must survive the round-trip");
+
+	HANDLE oversized = CreateFileW(path, FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	const BYTE trailer = 0;
+	DWORD written;
+	require(oversized != INVALID_HANDLE_VALUE &&
+		WriteFile(oversized, &trailer, sizeof(trailer), &written, NULL) && written == sizeof(trailer) &&
+		CloseHandle(oversized), "append a byte past the cache payload");
+	require_rejected(key, "an entry with data past its payload must be rejected");
+	require_round_trip(key, expected);
+	std::puts("PASS: empty patch, invalid word index and trailing data");
+
 	// Deny deletion through real Windows sharing rules while allowing cache reads.
 	HANDLE blocker = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
 		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -138,15 +160,15 @@ int wmain(int argc, wchar_t **argv)
 	std::puts("PASS: real deletion is denied while cache reads remain usable");
 	SpirvPatchCacheDrop(key);
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "Drop must leave the blocked file present");
-	require_rejected(key);
+	require_rejected(key, "Drop must reject a cache entry when DeleteFileW is denied");
 	require(CloseHandle(blocker) != 0, "release deletion blocker");
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "file must remain after releasing blocker");
-	require_rejected(key);
+	require_rejected(key, "Drop must reject a cache entry when DeleteFileW is denied");
 	std::puts("PASS: Drop rejects the remaining file before and after releasing the deletion blocker");
 	require(DeleteFileW(path) != 0, "remove rejected fixture before saving again");
 	SpirvPatchCacheSave(key, SpirvPatchOutcome::PATCHED, expected, "fixture-group");
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "Save must recreate the rejected cache file");
-	require_rejected(key);
+	require_rejected(key, "a successful Save must not re-enable a path rejected by Drop");
 	std::puts("PASS: successful Save does not re-enable the rejected path in this process");
 
 	SpirvPatchCacheKey other = key;
