@@ -9,6 +9,7 @@
 //               [scenery=N] [passes=N] [materials=N] [ui=N]
 //               [check] [text=A-B] [keys=N] [nodll] [profile] [steady] [appear] [newer]
 //               [redundant] [swap] [contracts] [verbose] [reload]
+//               [lockstep=<ring>:<index>:<count>] [block=N] [times=<file>] [size=WxH]
 //
 // check: a clock that advances a 60th of a second a frame, no real input, and
 // the hashes of what reached Direct3D (trace.h), a line a frame in frames.txt.
@@ -32,6 +33,11 @@
 // contracts: checks once what a component handed the game's device and
 // context expects of them, through the interfaces of newer against DirectX's
 // own objects reached from a resource, and exits (with 1 if one failed).
+// size: of the back buffer and the render targets, 1280x720 by default.
+// lockstep: the timed frames take turns with other harness processes, block
+// frames at a time (../../common/lockstep.h); it needs more frames than
+// warmup and cannot be combined with appear, reload or contracts. times: the
+// time of every timed frame and its block, a line each, for lockstep.py.
 // Exits with 1 when Direct3D fails, the DLL cannot be hooked or a buffer cannot
 // be given its hash, since the run then does not do what the mods expect.
 #define NOMINMAX
@@ -48,6 +54,8 @@
 #include "../../common/crc.h"
 #include "../../common/window.h"
 #include "../../common/isolate.h"
+#include "../../common/lockstep.h"
+#include "../../common/watchdog.h"
 #include "trace.h"
 #include "../../common/profile.inc"
 
@@ -518,7 +526,7 @@ static ID3D11DepthStencilState *depth_on, *depth_off;
 static ID3D11RasterizerState *raster_back, *raster_none;
 static ID3D11SamplerState *sampler;
 static std::vector<ID3D11ShaderResourceView*> scenery_textures;
-static const UINT WIDTH = 1280, HEIGHT = 720;
+static UINT WIDTH = 1280, HEIGHT = 720;
 
 static ID3D11Buffer *plain_buffer(UINT bytes, UINT bind, uint32_t seed, D3D11_USAGE usage = D3D11_USAGE_DEFAULT, UINT cpu = 0)
 {
@@ -995,25 +1003,6 @@ static void report_appearances(int rotate)
 	printf("APPEAR total %.1f ms over %zu windows (first three frames over steady)\n", sum_first + sum_second + sum_third, appearances.size());
 }
 
-// A frame that never ends (a mod's lists calling each other without end, for
-// one) must not hang whatever script runs the harness
-static volatile LONG frames_done;
-static DWORD WINAPI watchdog(void *)
-{
-	LONG seen = -1;
-	int quiet = 0;
-	for (;;) {
-		Sleep(1000);
-		LONG now = frames_done;
-		quiet = now == seen ? quiet + 1 : 0;
-		seen = now;
-		if (quiet >= 120) {
-			printf("STUCK: frame %ld did not end in two minutes\n", now);
-			TerminateProcess(GetCurrentProcess(), 3);
-		}
-	}
-}
-
 // See contracts
 static int contract_failures;
 #define EXPECT(cond, what) do { if (!(cond)) { printf("CONTRACT FAILED: %s\n", what); contract_failures++; } } while (0)
@@ -1167,6 +1156,8 @@ int main(int argc, char **argv)
 	const char *reload_cwd = nullptr;
 	bool check = false, nodll = false, profile = false, appear = false, profile_steady = false, newer = false, contracts = false;
 	unsigned text_first = 1, text_last = 0;
+	Lockstep lockstep;
+	const char *times_path = NULL;
 
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
@@ -1200,6 +1191,15 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "redundant")) redundant = true;
 		else if (!strcmp(a, "swap")) swap_states = true;
 		else if (!strcmp(a, "contracts")) contracts = newer = true;
+		else if (!strncmp(a, "lockstep=", 9)) { if (!lockstep.parse(a + 9)) return 1; }
+		else if (!strncmp(a, "block=", 6)) lockstep.block = std::max(1, atoi(a + 6));
+		else if (!strncmp(a, "times=", 6)) times_path = a + 6;
+		else if (!strncmp(a, "size=", 5)) {
+			if (sscanf(a + 5, "%ux%u", &WIDTH, &HEIGHT) != 2 || !WIDTH || !HEIGHT) {
+				printf("size=%s is not WxH\n", a + 5);
+				return 1;
+			}
+		}
 		else { printf("unknown argument %s\n", a); return 1; }
 	}
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1223,6 +1223,11 @@ int main(int argc, char **argv)
 	}
 	if (frames < 1) {
 		printf("nothing to draw: frames=%d\n", frames);
+		return 1;
+	}
+	// The members of a ring take as many turns, so they need as many timed frames
+	if (lockstep.on() && (frames <= warmup || appear || reload || contracts)) {
+		printf("lockstep needs more frames= than warmup= and cannot be combined with appear, reload or contracts\n");
 		return 1;
 	}
 
@@ -1390,8 +1395,16 @@ int main(int argc, char **argv)
 	if (profile)
 		start_profile();
 
-	CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
-	isolate_frame_thread();
+	ID3D11Query *block_done = NULL;
+	if (lockstep.on()) {
+		D3D11_QUERY_DESC query_desc = { D3D11_QUERY_EVENT };
+		CHECK(dev->CreateQuery(&query_desc, &block_done), "CreateQuery");
+	}
+	start_frame_watchdog(&lockstep.waiting);
+	if (lockstep.on())
+		lockstep.keep_off_core();
+	else
+		isolate_frame_thread();
 	MachineLoad timed_load = machine_load_now();
 	std::vector<int> on_screen;
 	std::vector<double> draw_ms, present_ms;
@@ -1447,8 +1460,15 @@ int main(int argc, char **argv)
 		}
 
 		if (f == warmup) {
-			isolate_frame_thread();
+			if (!lockstep.start())
+				return 1;
 			timed_load = machine_load_now();
+		}
+		if (f >= warmup) {
+			// Set again for the frame below; the wait for the turn is not part of it
+			profiling = false;
+			if (!lockstep.before(f - warmup))
+				return 1;
 		}
 		frame_index = (UINT)f;
 		trace_note_frame((unsigned)f);
@@ -1492,6 +1512,15 @@ int main(int argc, char **argv)
 		if (f >= warmup) {
 			draw_ms.push_back((t1.QuadPart - t0.QuadPart) * 1000.0 / qpf.QuadPart);
 			present_ms.push_back((t2.QuadPart - t1.QuadPart) * 1000.0 / qpf.QuadPart);
+			if (lockstep.ends_block(f - warmup, f == frames - 1)) {
+				profiling = false;
+				ctx->End(block_done);
+				ctx->Flush();
+				while (ctx->GetData(block_done, NULL, 0, 0) == S_FALSE)
+					YieldProcessor();
+				if (!lockstep.pass_turn(f == frames - 1))
+					return 1;
+			}
 		}
 		if (in_window >= 0) {
 			if (in_window == 0)
@@ -1534,7 +1563,12 @@ int main(int argc, char **argv)
 			sum += v;
 		printf("frame %.4f ms median, %.4f mean, %.4f best tenth, %.4f p99; present %.4f ms median\n",
 			sorted[sorted.size() / 2], sum / draw_ms.size(), sorted[sorted.size() / 10], sorted[sorted.size() * 99 / 100], sorted_present[sorted_present.size() / 2]);
-		print_other_processes_busy(timed_load);
+		if (lockstep.on())
+			lockstep.print_other_processes_busy();
+		else
+			print_other_processes_busy(timed_load);
+		if (times_path && !lockstep.write_times(times_path, draw_ms))
+			return 1;
 	}
 	if (profile)
 		report_profile();

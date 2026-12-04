@@ -7,7 +7,10 @@
 #   xh.sh ref                     makes the DLL of x64/Release the reference
 #   xh.sh check [importer...]     the same frames through ref and cur: what reached
 #                                 Direct3D must be the same call for call, frame by frame
-#   xh.sh bench [importer...]     time a frame on the game's thread: without the DLL, ref, cur in turn, and cur/ref
+#   xh.sh bench [importer...]     time a frame on the game's thread without the DLL, with ref and
+#                                 with cur, and cur/ref: the three run at the same time and their
+#                                 timed frames take turns a block at a time on one processor
+#                                 (common/lockstep.h), so load from other programs reaches all alike
 #   xh.sh profile <importer> [harness arguments]   where cur spends that time
 #   xh.sh diff <importer> <frame>                  the calls of a frame, ref against cur
 #   xh.sh run <importer> <cur|ref> [harness arguments]
@@ -16,8 +19,10 @@
 #
 # check, bench, profile and diff copy the DLL of x64/Release into cur first.
 #
-# RUNS=5 xh.sh bench GIMI repeats more; CHECK_FRAMES, CHECK_ARGS, BENCH_FRAMES,
-# BENCH_ARGS and LINES_SHOWN (diff) likewise. CHECK_ARGS="newer redundant swap"
+# RUNS=10 xh.sh bench GIMI runs the bench in more processes (default 5); CHECK_FRAMES,
+# CHECK_ARGS, BENCH_FRAMES (default 500, 100 of them warmup), BENCH_BLOCK
+# (frames a turn, default 4), BENCH_ARGS and LINES_SHOWN (diff) likewise;
+# BENCH_OVERLAP=0 waits for a run to end before the next starts up (default 1). CHECK_ARGS="newer redundant swap"
 # checks the ways a game binds that the default frames leave out (harness.cpp).
 # XXMI_ROOT is the folder with the importer folders, XH_RUNS where the run
 # folders go (default ~/.xh).
@@ -49,10 +54,10 @@ bench_args() {
 	esac
 }
 
-run() {
-	local importer=$1 name=$2
-	shift 2
-	local dir="$runs_root/$importer/$name" ini=game
+# The settings files of run folder $1 for the harness arguments $2...
+prepare() {
+	local dir=$1 ini=game
+	shift
 	[[ " $* " == *" check "* ]] && ini=check
 	[ -f "$dir/d3dx.ini.$ini" ] && cp "$dir/d3dx.ini.$ini" "$dir/d3dx.ini"
 	if [[ " $* " == *" redundant "* ]]; then
@@ -66,6 +71,19 @@ run() {
 	else
 		rm -f "$dir/d3dx_user.ini"
 	fi
+	# A harness built after the folder was set up
+	local built
+	for built in harness.exe harness.pdb; do
+		[ -f "$here/dx11/bin/$built" ] && { cmp -s "$here/dx11/bin/$built" "$dir/dx11_$built" || cp "$here/dx11/bin/$built" "$dir/dx11_$built"; }
+	done
+	return 0
+}
+
+run() {
+	local importer=$1 name=$2
+	shift 2
+	local dir="$runs_root/$importer/$name"
+	prepare "$dir" "$@" || return 1
 	(cd "$dir" && ./dx11_harness.exe scene="$(scene $importer)" "$@")
 }
 
@@ -127,24 +145,30 @@ check)
 	;;
 bench)
 	. "$here/../common/bench.inc.sh"
-	bench_value() { sed -n 's/^frame \([0-9.]*\) ms median.*/\1/p'; }
+	BENCH_OVERLAP=${BENCH_OVERLAP:-1}
+	lockstep_dir() {
+		[ $1 = nodll ] && echo "$runs_root/$i/cur" || echo "$runs_root/$i/$1"
+	}
+	lockstep_run() {
+		local extra=
+		[ $1 = nodll ] && extra=nodll
+		cd "$(lockstep_dir $1)" && exec ./dx11_harness.exe scene="$(scene $i)" $args $extra \
+			lockstep=$2 block=${BENCH_BLOCK:-4} times="$3"
+	}
 	failed=0
 	for i in ${@:-$all}; do
-		args="frames=${BENCH_FRAMES:-900} warmup=300 $(bench_args $i) $BENCH_ARGS"
+		args="frames=${BENCH_FRAMES:-500} warmup=100 size=320x180 $(bench_args $i) $BENCH_ARGS"
 		use_built_dll "$runs_root/$i/cur"
-		bench_run() {
-			case $1 in
-			nodll) run $i cur $args nodll 2>&1 ;;
-			*) run $i $1 $args 2>&1 ;;
-			esac
-		}
 		variants=
 		for which in nodll ref cur; do
-			dir=$which
-			[ $which = nodll ] && dir=cur
-			[ -d "$runs_root/$i/$dir" ] && variants="$variants $which"
+			[ -d "$(lockstep_dir $which)" ] && variants="$variants $which"
 		done
-		BENCH_LABEL="$i " bench_rounds ${RUNS:-3} $variants || failed=1
+		for dir in cur ref; do
+			[ -d "$runs_root/$i/$dir" ] || continue
+			prepare "$runs_root/$i/$dir" $args || exit 1
+			rm -f "$runs_root/$i/$dir"/bench_*
+		done
+		BENCH_LABEL="$i " lockstep_rounds ${RUNS:-5} $variants || failed=1
 	done
 	exit $failed
 	;;
@@ -184,7 +208,7 @@ contracts)
 	[ $ok = 1 ] && echo "CONTRACTS OK" || { echo "CONTRACTS FAILED"; exit 1; }
 	;;
 *)
-	sed -n '2,24p' "$0"
+	sed -n '2,29p' "$0"
 	exit 1
 	;;
 esac

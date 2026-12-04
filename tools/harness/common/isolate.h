@@ -15,6 +15,8 @@
 // get an affinity mask, and when Windows reports CPU sets, threads made later
 // get the process's default CPU sets. Without CPU sets, processors 2k and
 // 2k+1 are taken as one core and threads made later are not restricted.
+// isolate_frame_thread(false) keeps the calling thread off that core as well,
+// for a process whose frames must not run there yet (lockstep.h).
 // XH_CORE=-1 turns it off.
 static void print_once(bool &printed, const char *format, const char *text)
 {
@@ -38,7 +40,7 @@ static int isolated_core()
 	return (int)core;
 }
 
-static void isolate_frame_thread()
+static void isolate_frame_thread(bool on_core = true)
 {
 	int core = isolated_core();
 	DWORD_PTR process_mask = 0, system_mask = 0;
@@ -82,8 +84,13 @@ static void isolate_frame_thread()
 		return;
 	}
 
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-	SetThreadAffinityMask(GetCurrentThread(), own);
+	if (on_core) {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+		SetThreadAffinityMask(GetCurrentThread(), own);
+	} else {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+		SetThreadAffinityMask(GetCurrentThread(), others);
+	}
 
 	std::vector<ULONG> own_set, other_sets;
 	each_set([&](auto &set) {
@@ -94,7 +101,8 @@ static void isolate_frame_thread()
 			other_sets.push_back(set.Id);
 	});
 	bool later_threads_kept_off = own_set.size() == 1 && !other_sets.empty() &&
-		SetThreadSelectedCpuSets(GetCurrentThread(), own_set.data(), 1) &&
+		(on_core ? SetThreadSelectedCpuSets(GetCurrentThread(), own_set.data(), 1) :
+		           SetThreadSelectedCpuSets(GetCurrentThread(), other_sets.data(), (ULONG)other_sets.size())) &&
 		SetProcessDefaultCpuSets(GetCurrentProcess(), other_sets.data(), (ULONG)other_sets.size());
 	if (!later_threads_kept_off) {
 		static bool printed;

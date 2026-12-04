@@ -27,16 +27,43 @@ without it cannot be compared.
 Other processes still change the frame time: in GIMI runs it rose with the
 share of the processors that they used. The harnesses print that share for
 the timed frames as `other processes: N%`. Close games and other heavy
-programs before a bench, and repeat rounds whose share is high.
+programs before a bench.
 
 The harnesses report the median per-frame time. The bench commands
-(`cpu/xh.sh bench`, `cpu/dx12.sh bench`, `cpu/vk.sh bench`, `dx12/bench.sh`)
-run each variant once per round, in turn, and report each variant's median
-and the median of the per-round ratios to `ref`. The D3D12 benches also
-report the median presenting time, the Vulkan bench the median CPU cycles of
-the recording thread. A run that gives no time is shown as `-`; the other
-runs continue and the command exits with 1. `RUNS=N` sets the number of
-rounds of the `cpu` commands.
+`cpu/xh.sh bench`, `cpu/dx12.sh bench`, `cpu/vk.sh bench` and
+`dx12/bench.sh` run the variants as processes at the same time
+(`common/lockstep.h`). After a warmup of 100 frames, their frame threads take
+turns on the isolated processor, 4 frames each (`BENCH_BLOCK`), and each
+waits for its GPU work before handing over the turn. Load from other programs
+then reaches every variant alike, and `cur/ref` is taken block by block
+(`common/lockstep.py`): the first frame of a block is left out, a block
+counts with the median of the others, and a run's ratio is the median of its
+block ratios. In two A/A benches of GIMI with 8 runs, the median ratios were
+1.002 and 1.004 while other programs moved the frame time between 1.7 and
+2.8 ms.
+
+A process can still be a few percent faster or slower than another process
+with the same DLL for its whole life (2.8% standard deviation per run in
+GIMI), so a bench is `RUNS` such runs, 5 by default, reported with each
+variant's median, the median of the run ratios and the ratio of every run.
+A/A benches of 5 runs gave 1.000 for ZZMI and 0.992 for WWMI on D3D12 (runs
+between 0.979 and 1.017) and 0.996 for EFMI on Vulkan. The D3D12 benches
+also report the median presenting time, the Vulkan bench the median CPU
+cycles of the recording thread. `BENCH_FRAMES` sets the frames of a run
+(default 500, warmup included). When a run fails, the runs after it are not
+made and the command exits with 1.
+
+A turn starts with the GPU idle, so the timed frames do not wait for the GPU
+as frames drawn one after another do, and these times cannot be compared
+with those of a single run.
+
+With `BENCH_OVERLAP=1` the next run starts up while the current one is
+timing, its frame threads kept off the isolated core until then. That is the
+default of `cpu/xh.sh` and `dx12/bench.sh`. `cpu/dx12.sh` and `cpu/vk.sh`
+default to 0: a ZZMI process holds 3.2 GB of video memory and an EFMI process
+3 GB, and two runs at once are four such processes, about 13 GB with ZZMI,
+more than a 12 GB GPU has. A GIMI process on D3D11
+holds about 2 GB of memory and 1.2 GB of video memory.
 
 | Folder | What it checks |
 |---|---|
@@ -100,7 +127,8 @@ the settings that harness needs. To change more settings, append
 - `check.sh ref`: compares the pictures of `run` and `ref` with the mod in
   `case/Mods` and with `test.ini`.
 - `bench.sh [runs] [args]`: reports the median recording and presenting times
-  per frame with no DLL, with `ref` and with `run`, and `run/ref`.
+  per frame with no DLL, with `ref` and with `run`, and `run/ref`, the three
+  timed in turns (see above).
 
 `case/Mods/mod/mod.ini` was made by `make_mod.py` from a hash dump of the
 harness's own buffers. It is kept fixed so that a DLL that hashes wrongly
@@ -327,7 +355,8 @@ It needs `XXMI_ROOT`, the folder that holds `GIMI`, `SRMI`, `ZZMI`, `WWMI` and
 2. Run `bash xh.sh ref` to make the DLL just built the reference.
 3. Run `bash xh.sh setup` once.
 4. Rebuild the DLL, then run `bash xh.sh check` or `bash xh.sh bench`. They
-   copy the DLL of `x64/Release` into the `cur` run folders first.
+   copy the DLL of `x64/Release` into the `cur` run folders first, and the
+   harness of `dx11/bin` when it differs from the run folder's.
 
 `xh.sh setup` writes `scenes/<importer>.scene` from the installed mods. These
 files name the user's mods, so they are not tracked.
@@ -335,7 +364,9 @@ files name the user's mods, so they are not tracked.
 `check` and `diff` run with `shader_regex_background = 2` where the importer
 has 1. With 1, a ShaderRegex takes effect when its background job ends, so
 the frames differ from run to run. `bench` and `run` use the setting as
-installed.
+installed. `bench` draws to a 320x180 back buffer (`size=320x180`): at the
+default 1280x720 the mods' draws keep the GPU busy for about 5 ms a frame,
+which makes the runs longer, while the frame time on the CPU stays the same.
 
 - `dx12.sh` runs the `dx12` harness on the same scenes, for ZZMI and WWMI.
 - `vk.sh` runs the `vk` harness on the same scenes, for EFMI.

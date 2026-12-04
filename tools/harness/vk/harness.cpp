@@ -11,15 +11,20 @@
 //               [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--cbring N] [--bind2 | --vb2] [--tail]
+//               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
 // mesh from one mapped buffer that was filled without a copy. --noext leaves
 // out the external memory extensions. --profile samples the recording thread
-// (STEADY in the environment: the steady frames of --appear). The other
-// options are described where main declares them. Prints the pixels at the
-// middle and a corner and the checksum of the last picture; exits with 1 when
-// a Vulkan call fails or an argument is unknown.
+// (STEADY in the environment: the steady frames of --appear). The times
+// printed are of the frames after the first --warmup (30). --lockstep makes
+// those frames take turns with other harness processes, --block (4) frames
+// at a time (../common/lockstep.h); it needs --frames. --times writes the
+// recording time and the cycles of each of those frames for lockstep.py.
+// The other options are described where main declares them. Prints the
+// pixels at the middle and a corner and the checksum of the last picture;
+// exits with 1 when a Vulkan call fails or an argument is unknown.
 
 #define _CRT_SECURE_NO_WARNINGS
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -41,6 +46,8 @@
 #include <dbghelp.h>
 #include "../common/window.h"
 #include "../common/isolate.h"
+#include "../common/lockstep.h"
+#include "../common/watchdog.h"
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -226,6 +233,9 @@ int main(int argc, char **argv)
 	int efmi_passes = 5, efmi_characters = 4;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	double seconds = 8;
+	Lockstep lockstep;
+	const char *times_path = NULL;
+	unsigned warmup = 30;
 	unsigned frame_limit = 0;
 	double min_seconds = 0;
 	int reload = 0;
@@ -321,6 +331,20 @@ int main(int argc, char **argv)
 			reload = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
 			draws = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--lockstep") && i + 1 < argc) {
+			if (!lockstep.parse(argv[++i]))
+				return 1;
+		}
+		else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) {
+			int value = atoi(argv[++i]);
+			warmup = value > 0 ? value : 1;
+		}
+		else if (!strcmp(argv[i], "--block") && i + 1 < argc) {
+			int value = atoi(argv[++i]);
+			lockstep.block = value > 0 ? value : 1;
+		}
+		else if (!strcmp(argv[i], "--times") && i + 1 < argc)
+			times_path = argv[++i];
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
 			const char *value = argv[++i];
 			char *end;
@@ -359,6 +383,11 @@ int main(int argc, char **argv)
 	}
 	if ((frame_limit && appear) || (min_seconds && !frame_limit)) {
 		printf("--frames cannot be combined with --appear; --min-seconds requires --frames\n");
+		return 1;
+	}
+	// The members of a ring take as many turns, so they need as many timed frames
+	if (lockstep.on() && (frame_limit <= warmup || min_seconds)) {
+		printf("--lockstep needs more --frames than --warmup and cannot be combined with --min-seconds\n");
 		return 1;
 	}
 
@@ -1394,7 +1423,13 @@ int main(int argc, char **argv)
 			}
 		}).detach();
 	}
-	isolate_frame_thread();
+	if (lockstep.on()) {
+		lockstep.keep_off_core();
+		// A member that hangs has to end, so that the others see it end
+		start_frame_watchdog(&lockstep.waiting);
+	} else {
+		isolate_frame_thread();
+	}
 	MachineLoad timed_load = machine_load_now();
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
@@ -1478,9 +1513,16 @@ int main(int argc, char **argv)
 		// Some of the bones are others every frame
 		for (size_t n = 0; efmi && n < 65536; n++)
 			((float*)efmi_mapped)[(1 << 18) + n] = (float)(frames + n);
-		if (frames == 30) {
-			isolate_frame_thread();
+		if (frames == warmup) {
+			if (!lockstep.start())
+				return 1;
 			timed_load = machine_load_now();
+		}
+		if (frames >= warmup) {
+			// Set again for the frame below; the wait for the turn is not part of it
+			profiling = false;
+			if (!lockstep.before(frames - warmup))
+				return 1;
 		}
 		QueryPerformanceCounter(&before);
 		QueryThreadCycleTime(GetCurrentThread(), &cycles_before);
@@ -1629,7 +1671,7 @@ int main(int argc, char **argv)
 		QueryPerformanceCounter(&after);
 		QueryThreadCycleTime(GetCurrentThread(), &cycles_after);
 		// Not the first frames, which have everything made
-		if (frames >= 30) {
+		if (frames >= warmup) {
 			recording_ms.push_back((double)(after.QuadPart - before.QuadPart) * 1000 / frequency.QuadPart);
 			queue_submit_ms.push_back((double)submit_ticks * 1000 / frequency.QuadPart);
 			cycles.push_back(cycles_after - cycles_before);
@@ -1681,7 +1723,14 @@ int main(int argc, char **argv)
 			appearances.back().record[slot] += (double)(after.QuadPart - before.QuadPart) * 1000 / frequency.QuadPart;
 		}
 		frame_start = frame_end;
+		// The queue is idle: every frame waits for it
+		if (frames >= warmup && lockstep.ends_block(frames - warmup, last)) {
+			profiling = false;
+			if (!lockstep.pass_turn(last))
+				return 1;
+		}
 		frames++;
+		InterlockedIncrement(&frames_done);
 	}
 	if (appear && !appearances.empty()) {
 		std::vector<double> steady, first;
@@ -1716,8 +1765,17 @@ int main(int argc, char **argv)
 		report_profile();
 	}
 	printf("frames: %u\n", frames);
-	if (frames > 30)
+	if (frames > warmup && lockstep.on())
+		lockstep.print_other_processes_busy();
+	else if (frames > warmup)
 		print_other_processes_busy(timed_load);
+	if (times_path) {
+		std::vector<double> million_cycles;
+		for (ULONG64 n : cycles)
+			million_cycles.push_back(n / 1e6);
+		if (!lockstep.write_times(times_path, recording_ms, &million_cycles))
+			return 1;
+	}
 	if (bonetick)
 		printf("last bone: %u\n", (frames - 1) % 200 + 20);
 	if (!recording_ms.empty()) {

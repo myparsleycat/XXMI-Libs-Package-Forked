@@ -13,7 +13,12 @@
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
-// Prints the median frame time of the frames after the first 300.
+//             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
+// Prints the median frame time of the frames after the first `warmup`.
+//   lockstep=...   the frames after the warmup take turns with other
+//                  harness processes, block (4) frames at a time
+//                  (../common/lockstep.h); times=file writes the recording
+//                  and presenting times of each of them for lockstep.py
 //   dump=file.bmp  the last frame as a picture and its checksum
 //   draw-from=K    only the meshes from index K on are drawn, for a scene of
 //                  a few draws a frame
@@ -91,6 +96,8 @@
 #include "../common/crc.h"
 #include "../common/window.h"
 #include "../common/isolate.h"
+#include "../common/lockstep.h"
+#include "../common/watchdog.h"
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -191,7 +198,7 @@ static bool test;
 // records an upload of other positions there but is executed last, and the
 // first list draws A from there in between (A hidden with passes=1).
 static bool move_test;
-// side: from frame SIDE_FROM the first list goes to a second direct queue,
+// side: after the warmup the first list goes to a second direct queue,
 // handed after a wait for a fence only the CPU signals (once the list was
 // handed) and a signal the swap chain's queue waits for, as WWMI's second
 // direct queue was seen to do. The mods' work for the list is on the swap
@@ -200,7 +207,6 @@ static bool move_test;
 // drawn to side_target and copied to the swap chain's buffer by the second
 // list.
 static bool side_test;
-const UINT SIDE_FROM = 300;
 static ID3D12Resource *side_target;
 static ID3D12CommandQueue *side_queue;
 static ID3D12Fence *side_fence;
@@ -300,7 +306,7 @@ struct ScenePart {
 	uint32_t hash;
 	UINT first, count;
 	// appear=N: the mod the part is of; the parts of mod g are drawn from
-	// frame 300 + g * N for N frames only
+	// frame warmup + g * N (warmup= is 300 by default) for N frames only
 	int group;
 };
 static UINT appear_frames;
@@ -1550,7 +1556,7 @@ static void report_appearances()
 
 int main(int argc, char **argv)
 {
-	UINT frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
+	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL;
@@ -1568,9 +1574,12 @@ int main(int argc, char **argv)
 	HWND hwnd;
 	MSG message;
 	UINT i, f;
+	Lockstep lockstep;
+	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
+		else if (!strncmp(argv[a], "warmup=", 7)) warmup = max(1, atoi(argv[a] + 7));
 		else if (!strncmp(argv[a], "min-ms=", 7)) min_ms = strtoul(argv[a] + 7, NULL, 10);
 		else if (!strncmp(argv[a], "meshes=", 7)) mesh_count = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "draw-from=", 10)) draw_from = atoi(argv[a] + 10);
@@ -1685,12 +1694,20 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "interleave=1")) interleave = true;
 		else if (!strcmp(argv[a], "queue2=1")) scene_queue_mode = true;
 		else if (!strcmp(argv[a], "markers=1")) markers = true;
+		else if (!strncmp(argv[a], "lockstep=", 9)) { if (!lockstep.parse(argv[a] + 9)) return 1; }
+		else if (!strncmp(argv[a], "block=", 6)) lockstep.block = max(1, atoi(argv[a] + 6));
+		else if (!strncmp(argv[a], "times=", 6)) times_path = argv[a] + 6;
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
 		}
 	}
 
+	// The members of a ring take as many turns, so they need as many timed frames
+	if (lockstep.on() && (min_ms || appear_frames || frame_count <= warmup)) {
+		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
+		return 1;
+	}
 	if (scene_queue_mode && side_test) {
 		printf("queue2=1 and side cannot be combined\n");
 		return 1;
@@ -1924,7 +1941,7 @@ int main(int argc, char **argv)
 		// CYCLES=N shows the groups N times over, so that each comes back after the others
 		appear_cycles = getenv("CYCLES") ? max(1, atoi(getenv("CYCLES"))) : 1;
 		appear_groups = max(1, groups);
-		frame_count = 300 + groups * appear_frames * appear_cycles;
+		frame_count = warmup + groups * appear_frames * appear_cycles;
 	}
 
 	if (contend) {
@@ -1946,7 +1963,13 @@ int main(int argc, char **argv)
 
 	QueryPerformanceFrequency(&freq);
 	QueryPerformanceCounter(&start);
-	isolate_frame_thread();
+	if (lockstep.on()) {
+		lockstep.keep_off_core();
+		// A member that hangs has to end, so that the others see it end
+		start_frame_watchdog(&lockstep.waiting);
+	} else {
+		isolate_frame_thread();
+	}
 	MachineLoad timed_load = machine_load_now();
 
 	LARGE_INTEGER previous_end;
@@ -1958,14 +1981,24 @@ int main(int argc, char **argv)
 	for (f = 0; f < frame_count; f++) {
 		if (f + 1 == frame_count && previous_end.QuadPart - start.QuadPart < freq.QuadPart * min_ms / 1000)
 			frame_count++;
+		if (f >= warmup && lockstep.on()) {
+			bool sampling = profiling;
+			profiling = false;
+			if (!lockstep.before(f - warmup))
+				return 1;
+			profiling = sampling;
+			// The wait for the turn is not part of the frame
+			if ((f - warmup) % lockstep.block == 0)
+				QueryPerformanceCounter(&previous_end);
+		}
 		if (pause_ms && f == pause_frame) {
 			Sleep(pause_ms);
 			SYSTEMTIME time;
 			GetLocalTime(&time);
 			printf("resumed [%02u:%02u:%02u.%03u]\n", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
 		}
-		int in_window = appear_frames && f >= 300 ? (int)((f - 300) % appear_frames) : -1;
-		visible_group = appear_frames && f >= 300 ? (int)((f - 300) / appear_frames) % appear_groups : -1;
+		int in_window = appear_frames && f >= warmup ? (int)((f - warmup) % appear_frames) : -1;
+		visible_group = appear_frames && f >= warmup ? (int)((f - warmup) / appear_frames) % appear_groups : -1;
 		if (appear_frames && profile)
 			profiling = getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1;
 		finish_generated();
@@ -1977,7 +2010,7 @@ int main(int argc, char **argv)
 		D3D12_CPU_DESCRIPTOR_HANDLE cpu_start = cpu_heap->GetCPUDescriptorHandleForHeapStart();
 		D3D12_CPU_DESCRIPTOR_HANDLE gpu_cpu_start = gpu_heap->GetCPUDescriptorHandleForHeapStart();
 		D3D12_GPU_DESCRIPTOR_HANDLE gpu_start = gpu_heap->GetGPUDescriptorHandleForHeapStart();
-		const bool side = side_test && f >= SIDE_FROM;
+		const bool side = side_test && f >= warmup;
 		// A list may write the swap chain's buffer only while it is the one the
 		// next present shows, which with interleave the first list's is not
 		const bool offscreen = side || scene_queue_mode || interleave;
@@ -2432,7 +2465,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (rereach && f >= 300 && f % 8 == 0) {
+		if (rereach && f >= warmup && f % 8 == 0) {
 			UINT plain = (UINT)scene_parts.size();
 			for (i = 0; i < rereach && plain < mesh_count; i++) {
 				// Not those whose vb0 is a dynamic or ring one
@@ -2458,14 +2491,36 @@ int main(int argc, char **argv)
 			}
 		}
 
-		// And buffers that come and go
+		// And buffers that come and go, placed in a heap made once. Creating a
+		// committed buffer every frame cost 0.5 ms or more, mostly in a wait
+		// of the D3D12 runtime on a GPU synchronization object, and the cost
+		// differed between processes: two with the same DLL were up to 30%
+		// apart in the ZZMI lockstep bench.
 		for (i = 0; i < churn; i++) {
+			static ID3D12Heap *transient_heap;
 			static ID3D12Resource *transient[8][BACK_BUFFERS];
+			const UINT64 slot_bytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 			ID3D12Resource **slot = &transient[i % 8][index];
+			D3D12_RESOURCE_DESC desc = {};
 
+			if (!transient_heap) {
+				D3D12_HEAP_DESC heap_desc = {};
+				heap_desc.SizeInBytes = slot_bytes * 8 * BACK_BUFFERS;
+				heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+				heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+				CHECK(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&transient_heap)));
+			}
 			if (*slot)
 				(*slot)->Release();
-			*slot = create_buffer(4096 + ((f + i) % 4) * 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = 4096 + ((f + i) % 4) * 4096;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.SampleDesc.Count = 1;
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			CHECK(device->CreatePlacedResource(transient_heap, slot_bytes * ((i % 8) * BACK_BUFFERS + index), &desc,
+				D3D12_RESOURCE_STATE_COMMON, NULL, IID_PPV_ARGS(slot)));
 		}
 
 		if (offscreen)
@@ -2639,7 +2694,7 @@ int main(int argc, char **argv)
 		const UINT generated_before = deferred_generated / 2;
 		start_generated(generated_before);
 		finish_generated();
-		if (side_test && f >= SIDE_FROM) {
+		if (side_test && f >= warmup) {
 			if (!side_queue) {
 				D3D12_COMMAND_QUEUE_DESC desc = {};
 				desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -2704,7 +2759,7 @@ int main(int argc, char **argv)
 		}
 
 		QueryPerformanceCounter(&t1);
-		if (profile_present && f >= 300)
+		if (profile_present && f >= warmup)
 			profiling = true;
 		if (swap_chain->GetCurrentBackBufferIndex() != index && !index_mismatch_reported) {
 			printf("frame %u drew to back buffer %u, its present shows %u\n", f, index, swap_chain->GetCurrentBackBufferIndex());
@@ -2743,15 +2798,25 @@ int main(int argc, char **argv)
 			appearances.back().ms[slot] += (t2.QuadPart - previous_end.QuadPart) * 1000.0 / freq.QuadPart;
 			appearances.back().record[slot] += (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart;
 		}
-		if (f >= 300) {
+		if (f >= warmup) {
 			frame_ms.push_back((t2.QuadPart - previous_end.QuadPart) * 1000.0 / freq.QuadPart);
 			record_ms.push_back((t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart);
 			present_ms.push_back((t2.QuadPart - t1.QuadPart) * 1000.0 / freq.QuadPart);
+			if (lockstep.ends_block(f - warmup, f + 1 == frame_count)) {
+				bool sampling = profiling;
+				profiling = false;
+				wait_for(signal());
+				if (!lockstep.pass_turn(f + 1 == frame_count))
+					return 1;
+				profiling = sampling;
+			}
 		}
 		previous_end = t2;
+		InterlockedIncrement(&frames_done);
 
-		if (f == 299) {
-			isolate_frame_thread();
+		if (f + 1 == warmup) {
+			if (!lockstep.start())
+				return 1;
 			timed_load = machine_load_now();
 			QueryPerformanceCounter(&previous_end);
 			profiling = profile && !profile_present && !appear_frames;
@@ -2799,6 +2864,8 @@ int main(int argc, char **argv)
 		report_appearances();
 		print_other_processes_busy(timed_load);
 	} else if (!frame_ms.empty()) {
+		if (times_path && !lockstep.write_times(times_path, record_ms, &present_ms))
+			return 1;
 		double sum = 0;
 		for (double ms : frame_ms)
 			sum += ms;
@@ -2807,7 +2874,10 @@ int main(int argc, char **argv)
 		printf("%u draws a frame, %s: median %.3f ms, best tenth %.3f ms, mean %.3f ms a frame over %zu frames\n",
 			mesh_count * passes, load_dll ? "with d3d11.dll" : "without", frame_median, frame_ms[frame_ms.size() / 10], sum / frame_ms.size(), frame_ms.size());
 		printf("  of that recording and executing %.3f ms, presenting %.3f ms (medians)\n", median(record_ms), median(present_ms));
-		print_other_processes_busy(timed_load);
+		if (lockstep.on())
+			lockstep.print_other_processes_busy();
+		else
+			print_other_processes_busy(timed_load);
 	}
 	if (new_texture_count) {
 		double ms = new_texture_ticks * 1000.0 / freq.QuadPart;
