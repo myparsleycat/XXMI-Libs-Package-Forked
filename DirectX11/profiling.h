@@ -237,12 +237,32 @@ namespace Profiling {
 				size_t spares_before, size_t busy_spares_checked,
 				const Dx12ResourceCreationTiming &creation);
 		void frame(bool mods_disabled = false);
-		// GPU time of a frame, known a few frames after its Present, on
-		// the queue that was busy longest: busy_ms is the time it spent
-		// on its submissions, span_ms the time from the start of the
-		// first to the end of the last
-		void gpu_frame(unsigned frame_no, double busy_ms, double span_ms, unsigned submissions,
-				unsigned queues, bool complete);
+		// What a queue did in a frame, known a few frames after its
+		// Present, see Dx12GpuTiming and VkGpuTiming
+		enum GpuApi { GPU_D3D12, GPU_VULKAN, NUM_GPU_APIS };
+		struct GpuQueueFrame {
+			// The queue's address
+			UINT64 queue;
+			const wchar_t *kind;
+			unsigned submissions;
+			double busy_ms;
+			// Of busy_ms, the submissions of the mods' own work
+			double ours_ms;
+			// Idle before a submission: until the CPU handed it to
+			// the queue, then after what the queue was handed
+			// before it (a wait the mods added, a wait of the game,
+			// a Present, nothing)
+			double cpu_ms, mod_wait_ms, game_wait_ms, present_ms, other_ms;
+		};
+		void gpu_queues(GpuApi api, unsigned frame_no, const GpuQueueFrame *queues, size_t count, bool complete);
+		// D3D12: GPU time of what the mods' own list did for an ini
+		// line, in the submissions whose results came in since the last
+		struct GpuLine {
+			std::wstring line;
+			double ms;
+			unsigned count;
+		};
+		void gpu_lines(const GpuLine *lines, size_t count);
 		void configure_mod_state(const wchar_t *variable);
 		void sample_mod_state();
 

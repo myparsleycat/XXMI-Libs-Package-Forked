@@ -114,6 +114,7 @@
     <ClCompile Include="dx12\Dx12CommandList.cpp" />
     <ClCompile Include="dx12\Dx12CommandQueue.cpp" />
     <ClCompile Include="dx12\Dx12Common.cpp" />
+    <ClCompile Include="dx12\Dx12GpuTiming.cpp" />
     <ClCompile Include="dx12\BufferHash.cpp" />
     <ClCompile Include="dx12\CmdState.cpp" />
     <ClCompile Include="dx12\DescriptorShadow.cpp" />
@@ -260,6 +261,7 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="dx12\Dx12Common.h" />
+    <ClInclude Include="dx12\Dx12GpuTiming.h" />
     <ClInclude Include="dx12\BufferHash.h" />
     <ClInclude Include="dx12\CmdState.h" />
     <ClInclude Include="dx12\DescriptorShadow.h" />

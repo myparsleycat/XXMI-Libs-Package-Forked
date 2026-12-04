@@ -6,6 +6,7 @@
 #include "Bridge.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "Dx12GpuTiming.h"
 #include "DrawPath.h"
 #include "PresentPass.h"
 #include "../profiling.h"
@@ -184,6 +185,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		return mOrig->Present(SyncInterval, Flags);
 
 	Profiling::Spike::frame(dx12_mods_disabled);
+	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 		serial = Dx12PresentBegin(this);
@@ -193,6 +195,8 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
 		hr = mOrig->Present(SyncInterval, Flags);
 	}
+	if (SUCCEEDED(hr))
+		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 	if (serial)
 		Dx12PresentEnd(this, serial, hr);
@@ -208,6 +212,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 		return mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
 
 	Profiling::Spike::frame(dx12_mods_disabled);
+	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 		serial = Dx12PresentBegin(this);
@@ -217,6 +222,8 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
 		hr = mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
 	}
+	if (SUCCEEDED(hr))
+		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 	if (serial)
 		Dx12PresentEnd(this, serial, hr);

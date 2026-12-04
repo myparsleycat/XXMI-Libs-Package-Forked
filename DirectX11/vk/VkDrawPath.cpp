@@ -20,6 +20,7 @@
 #include "SpirvPatchCache.h"
 #include "SpirvTools.h"
 #include "VkDump.h"
+#include "VkGpuTiming.h"
 #include "VkScope.h"
 
 #include "../dx12/Bridge.h"
@@ -3951,7 +3952,8 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		submit.pWaitSemaphores = &semaphore;
 		submit.pWaitDstStageMask = &wait_stage;
 	}
-	api.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+	api.QueueSubmit(queue, 1, VkGpuTimingSubmit(queue, 1, &submit, semaphore != VK_NULL_HANDLE,
+		semaphore && !Dx12ShimFenceReached(value), true), VK_NULL_HANDLE);
 }
 
 void VkScopeForgetResource(ShimResource *resource)

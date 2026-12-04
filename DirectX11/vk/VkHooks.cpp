@@ -1319,7 +1319,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	}
 	if (vk_mods_active && G->track_texture_subresources)
 		driver_submits = VkDHashSubmit(queue, count, driver_submits);
-	driver_submits = VkGpuTimingSubmit(queue, count, driver_submits);
+	driver_submits = VkGpuTimingSubmit(queue, count, driver_submits, semaphore != VK_NULL_HANDLE,
+		semaphore && !Dx12ShimFenceReached(value), false);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
 		result = next_QueueSubmit(queue)(queue, count, driver_submits, fence);
@@ -1556,7 +1557,8 @@ static PFN_vkVoidFunction by_core_name(PFN_vkGetDeviceProcAddr get, VkDevice dev
 	return found;
 }
 
-static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore)
+static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore,
+		const char *calibrated)
 {
 	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkGetDeviceProcAddr get = fnOrigGetDeviceProcAddr;
@@ -1745,6 +1747,11 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		timing.EndCommandBuffer = api.EndCommandBuffer;
 		timing.CmdResetQueryPool = (PFN_vkCmdResetQueryPool)get(device, "vkCmdResetQueryPool");
 		timing.CmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)get(device, "vkCmdWriteTimestamp");
+		if (calibrated) {
+			timing.GetCalibratedTimestamps = (PFN_vkGetCalibratedTimestampsKHR)get(device,
+				!strcmp(calibrated, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)
+				? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT");
+		}
 		VkGpuTimingDevice(device, physical_device, &timing);
 	}
 }
@@ -2064,16 +2071,70 @@ static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCr
 	return create_with_null_descriptor(physical_device, info, allocator, device, diagnose, null_descriptor, fault, checkpoints, bindings);
 }
 
+// For the spike log to tell how long a Vulkan queue waited for the CPU: the
+// calibrated timestamps extension the game turned on, or one the driver has
+// that is to be added, NULL if neither
+static const char* calibrated_extension(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info, bool *add)
+{
+	PFN_vkEnumerateDeviceExtensionProperties enumerate = (PFN_vkEnumerateDeviceExtensionProperties)
+		vulkan_export(GetModuleHandleW(L"vulkan-1.dll"), "vkEnumerateDeviceExtensionProperties");
+	std::vector<VkExtensionProperties> available;
+	const char *found = NULL;
+	uint32_t count = 0, i;
+
+	*add = false;
+	for (i = 0; i < info->enabledExtensionCount; i++) {
+		if (!strcmp(info->ppEnabledExtensionNames[i], VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			return VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+		if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			return VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+	}
+	if (!enumerate || enumerate(physical_device, NULL, &count, NULL) != VK_SUCCESS)
+		return NULL;
+	available.resize(count);
+	if (enumerate(physical_device, NULL, &count, available.data()) < VK_SUCCESS)
+		return NULL;
+	available.resize(count);
+	for (const VkExtensionProperties &extension : available) {
+		if (!strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			found = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+		else if (!found && !strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			found = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+	}
+	*add = !!found;
+	return found;
+}
+
 static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkDevice *device)
 {
 	bool external_memory = false, external_semaphore = false, budget = false, robust, null_descriptor, fault, checkpoints, bindings;
+	bool add_calibrated = false;
+	const char *calibrated = NULL;
+	std::vector<const char*> names;
+	VkDeviceCreateInfo calibrated_info;
 	VkResult result;
 	uint32_t i;
 
 	InitCommon();
 	bool mods = mods_enabled();
-	result = create_device(physical_device, info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::threshold)
+		calibrated = calibrated_extension(physical_device, info, &add_calibrated);
+	if (add_calibrated) {
+		names.assign(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
+		names.push_back(calibrated);
+		calibrated_info = *info;
+		calibrated_info.enabledExtensionCount = (uint32_t)names.size();
+		calibrated_info.ppEnabledExtensionNames = names.data();
+		result = create_device(physical_device, &calibrated_info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+		if (result != VK_SUCCESS) {
+			VkLogInfo("vkCreateDevice failed with %d with %s for the spike log, made without\n", result, calibrated);
+			calibrated = NULL;
+			result = create_device(physical_device, info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+		}
+	} else {
+		result = create_device(physical_device, info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+	}
 	if (result != VK_SUCCESS || !device || !*device)
 		return result;
 
@@ -2093,7 +2154,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 		external_semaphore |= !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
 		budget |= !strcmp(info->ppEnabledExtensionNames[i], VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	}
-	register_device(*device, physical_device, external_memory, external_semaphore);
+	register_device(*device, physical_device, external_memory, external_semaphore, calibrated);
 	if (budget && vk_mods_active)
 		VkModsMemoryBudget(*device);
 	if (null_descriptor && vk_mods_active)

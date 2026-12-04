@@ -10,6 +10,7 @@
 #include "Bridge.h"
 #include "Dx12CommandList.h"
 #include "Dx12Device.h"
+#include "Dx12GpuTiming.h"
 #include "ResourceTracker.h"
 #include "UploadHashReadback.h"
 #include "../profiling.h"
@@ -191,7 +192,9 @@ static void hash_on_cpu(std::vector<Upload> *uploads, bool before_lists, volatil
 
 void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
 {
-	ID3D12CommandList *stack[65], **lists = stack + 1;
+	// Room in front for a list of ours, see Dx12UploadHashesExecuting, and
+	// on both sides for those of Dx12TimedExecution
+	ID3D12CommandList *stack[67], **lists = stack + 2;
 	std::vector<ID3D12CommandList*> large;
 	std::vector<IUnknown*> pins, first;
 	std::vector<Dx12GraphicsCommandList*> texture_uploads;
@@ -214,10 +217,9 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	if (Profiling::Spike::threshold)
 		QueryPerformanceCounter(&start);
 
-	// One more in front for a list of ours, see Dx12UploadHashesExecuting
-	if (NumCommandLists > ARRAYSIZE(stack) - 1) {
-		large.resize(NumCommandLists + 1);
-		lists = large.data() + 1;
+	if (NumCommandLists > ARRAYSIZE(stack) - 3) {
+		large.resize(NumCommandLists + 3);
+		lists = large.data() + 2;
 	}
 
 	// What the mods had done for the draws of these lists comes first, and
@@ -309,12 +311,10 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	hash_on_cpu(&buffers_on_cpu, true, &dx12_buffer_stats.deferred_on_cpu, Dx12HashBufferUploadNow);
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_DRIVER, L"lists", NumCommandLists);
-		if (upload_list) {
+		if (upload_list)
 			lists[-1] = upload_list;
-			mOrig->ExecuteCommandLists(NumCommandLists + 1, lists - 1);
-		} else {
-			mOrig->ExecuteCommandLists(NumCommandLists, lists);
-		}
+		Dx12TimedExecution timed(mOrig, false, upload_list ? lists - 1 : lists, NumCommandLists + (upload_list ? 1 : 0));
+		mOrig->ExecuteCommandLists(timed.count, timed.lists);
 	}
 	std::vector<Dx12DHashRequest> requests;
 	if (track_dhash) {
@@ -708,6 +708,8 @@ HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Val
 	if (track_dhash)
 		AcquireSRWLockExclusive(&mSubmissionLock);
 	HRESULT hr = Dx12QueueWait(mOrig, pFence, Value);
+	if (SUCCEEDED(hr))
+		Dx12GpuTimingWaited(mOrig, pFence, Value, false);
 	if (track_dhash)
 		ReleaseSRWLockExclusive(&mSubmissionLock);
 	return hr;

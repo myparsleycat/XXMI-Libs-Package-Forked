@@ -13,6 +13,7 @@
 #include "Dx12CommandList.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "Dx12GpuTiming.h"
 #include "DrawPath.h"
 #include "ShimContext.h"
 #include "ShimDevice.h"
@@ -1318,8 +1319,8 @@ void Dx12ShimResidencyWait(ID3D12CommandQueue *queue)
 {
 	UINT64 value = residency_asked;
 
-	if (value && residency_fence->GetCompletedValue() < value)
-		queue->Wait(residency_fence, value);
+	if (value && residency_fence->GetCompletedValue() < value && SUCCEEDED(queue->Wait(residency_fence, value)))
+		Dx12GpuTimingWaited(queue, residency_fence, value, true);
 }
 
 bool Dx12ShimUseResource(ShimResource *resource)
@@ -1566,6 +1567,7 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 			} else if (uses_mods) {
 				HRESULT hr = Dx12QueueWait(queue, fence, needed);
 				if (SUCCEEDED(hr)) {
+					Dx12GpuTimingWaited(queue, fence, needed, true);
 					foreign->waited = needed;
 					InterlockedIncrement64(&dx12_stats.queue_waits);
 				} else {
@@ -2000,8 +2002,10 @@ static size_t free_allocator(std::vector<Allocator> *pool)
 ID3D12GraphicsCommandList* Dx12ShimList()
 {
 	list_used = true;
-	if (list_open)
+	if (list_open) {
+		Dx12GpuTimingShimLine(shim_list);
 		return shim_list;
+	}
 
 	current_allocator = free_allocator(&allocators);
 	// Every caller records to the list it is given
@@ -2011,6 +2015,7 @@ ID3D12GraphicsCommandList* Dx12ShimList()
 	list_open = true;
 	bound_view_heap = NULL;
 	bound_sampler_heap = NULL;
+	Dx12GpuTimingShimLine(shim_list);
 	return shim_list;
 }
 
@@ -2076,8 +2081,8 @@ void Dx12ShimWaitFence(ID3D12Fence *fence, UINT64 value)
 static void release_fence_waits(bool wait)
 {
 	for (auto &entry : fence_waits) {
-		if (wait)
-			shim.queue->Wait(entry.first, entry.second);
+		if (wait && SUCCEEDED(shim.queue->Wait(entry.first, entry.second)))
+			Dx12GpuTimingWaited(shim.queue, entry.first, entry.second, true);
 		entry.first->Release();
 	}
 	fence_waits.clear();
@@ -2085,7 +2090,8 @@ static void release_fence_waits(bool wait)
 
 void Dx12ShimSubmit()
 {
-	ID3D12CommandList *lists[2];
+	// With room on both sides for Dx12TimedExecution
+	ID3D12CommandList *room[4], **lists = room + 1;
 	UINT count = 0;
 	HRESULT hr = S_OK, shim_hr;
 
@@ -2123,6 +2129,7 @@ void Dx12ShimSubmit()
 		Dx12LogCloseFailure(early_list, hr);
 		lists[count++] = early_list;
 	}
+	Dx12GpuTimingShimClose(shim_list, shim.queue, fence, fence_signalled + 1);
 	shim_hr = shim_list->Close();
 	Dx12LogCloseFailure(shim_list, shim_hr);
 	lists[count++] = shim_list;
@@ -2132,6 +2139,7 @@ void Dx12ShimSubmit()
 		// the fence is still signalled for what waits on it.
 		Dx12ModsFaulted(FAILED(hr) ? hr : shim_hr);
 		discarded.push_back(fence_signalled + 1);
+		Dx12GpuTimingShimDiscarded(fence_signalled + 1);
 		if (FAILED(hr))
 			replace_list(&early_list, early_allocators[current_early_allocator].allocator, L"3DMigoto mods, early");
 		if (FAILED(shim_hr))
@@ -2140,7 +2148,8 @@ void Dx12ShimSubmit()
 	} else {
 		Dx12ShimResidencyWait(shim.queue);
 		release_fence_waits(true);
-		shim.queue->ExecuteCommandLists(count, lists);
+		Dx12TimedExecution timed(shim.queue, true, lists, count);
+		shim.queue->ExecuteCommandLists(timed.count, timed.lists);
 	}
 	signal_shim_queue(++fence_signalled);
 	allocators[current_allocator].fence = fence_signalled;
@@ -2221,6 +2230,7 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 			return false;
 		if (FAILED(Dx12QueueWait(queue, fence, fence_signalled)))
 			return false;
+		Dx12GpuTimingWaited(queue, fence, fence_signalled, true);
 	}
 
 	set_queue_unordered(foreign, false);
