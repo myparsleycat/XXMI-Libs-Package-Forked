@@ -18,14 +18,14 @@ which are new processes, show how far a ratio can be trusted.
 """
 import sys
 from collections import defaultdict
+from statistics import StatisticsError, median
 
 
-def median(values):
-    values = sorted(values)
-    n = len(values)
-    if not n:
+def median_or_none(values):
+    try:
+        return median(values)
+    except StatisticsError:
         return None
-    return values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2
 
 
 def read_blocks(path, column):
@@ -34,7 +34,7 @@ def read_blocks(path, column):
         for line in f:
             fields = line.split()
             frames[int(fields[0])].append(float(fields[column]))
-    return {block: median(times[1:] or times) for block, times in frames.items()}
+    return {block: median_or_none(times[1:] or times) for block, times in frames.items()}
 
 
 def text(value, digits):
@@ -67,12 +67,12 @@ def main():
     failed = False
 
     for variant in variants:
-        per_run = [median(blocks.get((variant, run), {}).values()) for run in runs]
+        per_run = [median_or_none(blocks.get((variant, run), {}).values()) for run in runs]
         failed |= None in per_run
-        line = '%s%s: %s ms' % (label, variant, text(median([v for v in per_run if v is not None]), 4))
+        line = '%s%s: %s ms' % (label, variant, text(median_or_none([v for v in per_run if v is not None]), 4))
         if extra_name:
-            extra = [median(extras.get((variant, run), {}).values()) for run in runs]
-            line += ', %s %s' % (text(median([v for v in extra if v is not None]), 3), extra_name)
+            extra = [median_or_none(extras.get((variant, run), {}).values()) for run in runs]
+            line += ', %s %s' % (text(median_or_none([v for v in extra if v is not None]), 3), extra_name)
         line += '   ('
         if len(runs) > 1:
             line += 'runs: %s; ' % ' '.join(text(v, 4) for v in per_run)
@@ -85,8 +85,8 @@ def main():
             per_run = []
             for run in runs:
                 ref, own = blocks.get(('ref', run), {}), blocks.get((variant, run), {})
-                per_run.append(median([own[b] / ref[b] for b in own if b in ref and ref[b] > 0]))
-            line = '%s%s/ref: %s' % (label, variant, text(median([v for v in per_run if v is not None]), 3))
+                per_run.append(median_or_none([own[b] / ref[b] for b in own if b in ref and ref[b] > 0]))
+            line = '%s%s/ref: %s' % (label, variant, text(median_or_none([v for v in per_run if v is not None]), 3))
             if len(runs) > 1:
                 line += '   (runs: %s)' % ' '.join(text(v, 3) for v in per_run)
             print(line)
