@@ -1005,7 +1005,7 @@ static VkResult VKAPI_CALL Hooked_vkResetDescriptorPool(VkDevice device, VkDescr
 {
 	VkResult result = next_ResetDescriptorPool(device)(device, pool, flags);
 	if (result == VK_SUCCESS)
-		VkModsForgetDescriptorPool(device, pool);
+		VkModsDescriptorPoolReset(device, pool);
 	return result;
 }
 

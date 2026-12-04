@@ -4151,8 +4151,11 @@ static VkImageView bound_image(const DescriptorSet *set, UINT binding)
 static SRWLOCK descriptor_lock = SRWLOCK_INIT;
 static std::unordered_map<VkDescriptorSetLayout, std::shared_ptr<const DescriptorLayout>> set_layouts;
 static std::unordered_map<VkDescriptorSet, DescriptorSet> descriptor_sets;
-// Kept until the device goes, as sets of a pool destroyed point to it
-static std::map<std::pair<VkDevice, VkDescriptorPool>, DescriptorPool> descriptor_pools;
+// Never freed, as sets of a pool destroyed point to it: one destroyed is given
+// to the next pool made, its count of resets going on
+static std::deque<DescriptorPool> descriptor_pool_storage;
+static std::vector<DescriptorPool*> free_descriptor_pools;
+static std::map<std::pair<VkDevice, VkDescriptorPool>, DescriptorPool*> descriptor_pools;
 static UINT64 descriptor_set_generation;
 
 // For the report, with descriptor_lock held: sets allocated, and updates of
@@ -4254,12 +4257,18 @@ void VkModsSetsAllocated(VkDevice device, const VkDescriptorSetAllocateInfo *inf
 {
 	AcquireSRWLockExclusive(&descriptor_lock);
 	sets_allocated += info->descriptorSetCount;
-	const DescriptorPool &pool = descriptor_pools[{ device, info->descriptorPool }];
+	DescriptorPool *&pool = descriptor_pools[{ device, info->descriptorPool }];
+	if (!pool && free_descriptor_pools.empty()) {
+		pool = &descriptor_pool_storage.emplace_back();
+	} else if (!pool) {
+		pool = free_descriptor_pools.back();
+		free_descriptor_pools.pop_back();
+	}
 	for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
 		auto &set = descriptor_sets[sets[i]];
 		set.device = device;
-		set.pool = &pool;
-		set.pool_resets = pool.resets;
+		set.pool = pool;
+		set.pool_resets = pool->resets;
 		auto layout = set_layouts.find(info->pSetLayouts[i]);
 		set.layout = layout != set_layouts.end() ? layout->second : nullptr;
 		set.layout_handle = info->pSetLayouts[i];
@@ -4276,18 +4285,36 @@ void VkModsFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t c
 	auto owner = descriptor_pools.find({ device, pool });
 	for (uint32_t i = 0; owner != descriptor_pools.end() && i < count; i++) {
 		auto found = descriptor_sets.find(sets[i]);
-		if (found != descriptor_sets.end() && found->second.pool == &owner->second)
+		if (found != descriptor_sets.end() && found->second.pool == owner->second)
 			found->second.layout.reset();
 	}
 	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+void VkModsDescriptorPoolReset(VkDevice device, VkDescriptorPool pool)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto found = descriptor_pools.find({ device, pool });
+	if (found != descriptor_pools.end())
+		found->second->resets++;
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+// With descriptor_lock held
+static void free_descriptor_pool(DescriptorPool *pool)
+{
+	pool->resets++;
+	free_descriptor_pools.push_back(pool);
 }
 
 void VkModsForgetDescriptorPool(VkDevice device, VkDescriptorPool pool)
 {
 	AcquireSRWLockExclusive(&descriptor_lock);
 	auto found = descriptor_pools.find({ device, pool });
-	if (found != descriptor_pools.end())
-		found->second.resets++;
+	if (found != descriptor_pools.end()) {
+		free_descriptor_pool(found->second);
+		descriptor_pools.erase(found);
+	}
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
 
@@ -4421,7 +4448,14 @@ static void forget_device_descriptors(VkDevice device)
 {
 	AcquireSRWLockExclusive(&descriptor_lock);
 	std::erase_if(descriptor_sets, [device](const auto &entry) { return entry.second.device == device; });
-	std::erase_if(descriptor_pools, [device](const auto &entry) { return entry.first.first == device; });
+	for (auto pool = descriptor_pools.begin(); pool != descriptor_pools.end();) {
+		if (pool->first.first == device) {
+			free_descriptor_pool(pool->second);
+			pool = descriptor_pools.erase(pool);
+		} else {
+			++pool;
+		}
+	}
 	std::erase_if(descriptor_templates, [device](const auto &entry) { return entry.second.device == device; });
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }

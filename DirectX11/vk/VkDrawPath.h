@@ -203,6 +203,7 @@ void VkModsSetLayoutKept();
 void VkModsForgetSetLayout(VkDescriptorSetLayout layout);
 void VkModsSetsAllocated(VkDevice device, const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets);
 void VkModsFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count, const VkDescriptorSet *sets);
+void VkModsDescriptorPoolReset(VkDevice device, VkDescriptorPool pool);
 void VkModsForgetDescriptorPool(VkDevice device, VkDescriptorPool pool);
 void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes, uint32_t copy_count, const VkCopyDescriptorSet *copies);
 void VkModsUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate update_template, const VkDescriptorUpdateTemplateCreateInfo *info);
