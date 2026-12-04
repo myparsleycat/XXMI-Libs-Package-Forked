@@ -743,10 +743,11 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 	VideoFrameEnd(nullptr);
 	if (G->gReloadConfigPending) {
 		config_changed();
-		ReloadConfig(device);
-		Dx12DrawPathConfigReloaded();
-		VkModsConfigReloaded();
-		Dx12WatchDevice(dx12_shim->device);
+		if (ReloadConfig(device)) {
+			Dx12DrawPathConfigReloaded();
+			VkModsConfigReloaded();
+			Dx12WatchDevice(dx12_shim->device);
+		}
 	}
 
 	if (G->gConfigInitialized) {
@@ -755,10 +756,11 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 	} else if (G->gTime.load(std::memory_order_relaxed) > G->gConfigInitializationDelay) {
 		G->gConfigInitialized = true;
 		config_changed();
-		ReloadConfig(device);
-		Dx12DrawPathConfigReloaded();
-		VkModsConfigReloaded();
-		Dx12WatchDevice(dx12_shim->device);
+		if (ReloadConfig(device)) {
+			Dx12DrawPathConfigReloaded();
+			VkModsConfigReloaded();
+			Dx12WatchDevice(dx12_shim->device);
+		}
 	}
 	// Only once ReloadConfig has parsed the mods' ShaderRegex sections
 	if (G->gConfigInitialized)

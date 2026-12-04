@@ -192,6 +192,46 @@ def check_disk_cache(directory):
     assert compiles == [True, False, False, False], f"compiled after disk cache save and write failure: {compiles}"
 
 
+def check_locked_user_config(directory):
+    ini = directory / "d3dx.ini"
+    settings = directory / "d3dx_user.ini"
+    config = """[Logging]
+log_level = info
+[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $probe = 0
+"""
+    ini.write_text(config + "[Present]\n$probe = 9\n")
+    settings.write_text("[Constants]\n$probe = 1\n")
+
+    # A reader allows the reload to read stale settings but blocks replacing the file.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    with harness(directory) as reload:
+        ini.write_text(config)
+        reader = kernel.CreateFileW(str(settings), 0x80000000, 0x3, None, 3, 0x80, None)
+        if reader == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            reload()
+        finally:
+            kernel.CloseHandle(reader)
+        reload()
+    assert len(reload_logs(directory)) == 2, "F10 was canceled because the persistent settings could not be saved"
+    assert "$probe = 9" in settings.read_text(), "F10 lost the pending value after the failed save"
+
+
+
 if __name__ == "__main__":
     dll = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "x64/Release/d3d11.dll"
     with tempfile.TemporaryDirectory() as temp:
@@ -206,4 +246,5 @@ if __name__ == "__main__":
         check_locked_include(directory)
         check_volume_guid_include(directory)
         check_disk_cache(directory)
-    print("F10 shader reuse, nested includes, working-directory fallback and disk cache checks passed")
+        check_locked_user_config(directory)
+    print("F10 custom shaders and persistent settings checks passed")
