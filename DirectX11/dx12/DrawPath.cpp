@@ -5257,7 +5257,7 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 	if (stages & 1u << DX12_STAGE_PS) {
 		static const Dx12ShaderStage upstream_stages[] = { DX12_STAGE_GS, DX12_STAGE_DS, DX12_STAGE_VS };
 		const Dx12ShaderInfo *upstream = NULL, *fitted = NULL;
-		const char *unfit = NULL;
+		std::string unfit;
 
 		for (Dx12ShaderStage stage : upstream_stages) {
 			if (wanted.removed_stages & 1u << stage)
@@ -5266,13 +5266,14 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 			if (upstream)
 				break;
 		}
-		if (upstream && Dx12DxcFitPixelShader(wanted.shaders[DX12_STAGE_PS], upstream, &fitted, &unfit) < 0) {
+		if (upstream && Dx12DxcFitPixelShader(wanted.shaders[DX12_STAGE_PS], upstream, &fitted,
+				G->dx12_dump_hashes ? &unfit : NULL) < 0) {
 			wanted.shaders[DX12_STAGE_PS] = NULL;
 			stages &= ~(1u << DX12_STAGE_PS);
 			stats.custom_failed++;
 			scope->custom_failed = true;
 			if (G->dx12_dump_hashes)
-				note_custom_shader_failure(1u << DX12_STAGE_PS, unfit);
+				note_custom_shader_failure(1u << DX12_STAGE_PS, unfit.c_str());
 		} else if (fitted) {
 			wanted.shaders[DX12_STAGE_PS] = fitted;
 		}

@@ -10,16 +10,23 @@ import subprocess
 from check import execute, fnv64, text
 
 
-def check_draw_srv_range(exe, dll_name, dxc, directory, ini):
+def compile_draw_shaders(dxc, directory, vertex_source):
     for stage, source in (
-        ("vs", "float4 main(uint id : SV_VertexID) : SV_Position {\n"
-               "    return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1);\n}\n"),
+        ("vs", vertex_source),
         ("ps", "float4 main() : SV_Target { return float4(1, 0, 0, 1); }\n"),
     ):
         shader = directory / f"{stage}.hlsl"
         text(shader, source)
         execute(dxc, ["-T", f"{stage}_6_0", "-E", "main", "-Fo", directory / f"{stage}.bin", shader], directory)
-    pixel_hash = fnv64((directory / "ps.bin").read_bytes())
+    return fnv64((directory / "ps.bin").read_bytes())
+
+
+def check_draw_srv_range(exe, dll_name, dxc, directory, ini):
+    pixel_hash = compile_draw_shaders(dxc, directory, """float4 main(uint id : SV_VertexID) : SV_Position
+{
+    return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1);
+}
+""")
     text(directory / "overflow.hlsl", """#if __SHADER_TARGET_MAJOR >= 6
 Texture2D<float4> images[2] : register(t127);
 float4 main(float4 pos : SV_Position) : SV_Target
@@ -52,6 +59,50 @@ draw = from_caller
             or len(draws) != 1 or "(the mod's could not be)" not in draws[0]
             or json.loads(result) != dict(red=256, green=0, black=0, other=0)):
         raise RuntimeError("Expected DrawPath to reject the DXIL shader and draw with the game shader")
+    return result
+
+
+def check_pixel_input_fit(exe, dll_name, dxc, directory, ini):
+    pixel_hash = compile_draw_shaders(dxc, directory, """struct Vertex {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+Vertex main(uint id : SV_VertexID)
+{
+    Vertex v;
+    v.position = float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1);
+    v.uv = float2(0.25, 0.5);
+    return v;
+}
+""")
+    text(directory / "fit.hlsli", "#define INPUT_TEXCOORD TEXCOORD0\n")
+    text(directory / "fit.hlsl", """#include "fit.hlsli"
+// Example entry: main()
+float4 main(float4 position : SV_Position, float missing : TEXCOORD1,
+            linear float4 uv : INPUT_TEXCOORD) : SV_Target
+{
+    return all(uv == float4(0.25, 0.5, 0, 0)) && missing == 0 && position.x >= 0
+        ? float4(0, 1, 0, 1) : float4(0, 0, 1, 1);
+}
+""")
+    text(directory / "d3dx.ini", ini + f"""shader_hash = 3dmigoto
+recursive_include = 1
+cache_shaders = 0
+[Hunting]
+hunting = 0
+dx12_dump_hashes = true
+[ShaderOverridePS]
+hash = {pixel_hash}
+handling = skip
+run = CustomShaderFit
+[CustomShaderFit]
+ps = fit.hlsl
+draw = from_caller
+""")
+    result = execute(exe, ["dx12", directory / dll_name, directory], directory)
+    pixels = json.loads(result)
+    if pixels != dict(red=0, green=256, black=0, other=0):
+        raise RuntimeError(f"expected a green triangle with zero-filled inputs, got {pixels}")
     return result
 
 
@@ -101,6 +152,7 @@ def main():
         ("present-queues", "present-queues", dxbc),
         ("removed-resize", "removed-resize", dxbc),
         ("draw-srv-overflow", "draw-srv-overflow", None),
+        ("pixel-input-fit", "pixel-input-fit", None),
     ):
         directory = output / name
         directory.mkdir()
@@ -120,6 +172,8 @@ extended_rendering = true
         try:
             if mode == "draw-srv-overflow":
                 result = check_draw_srv_range(exe, dll.name, dxc, directory, ini)
+            elif mode == "pixel-input-fit":
+                result = check_pixel_input_fit(exe, dll.name, dxc, directory, ini)
             else:
                 text(directory / "d3dx.ini", ini)
                 result = execute(exe, [f"shim-{mode}", directory / dll.name, shader], directory)

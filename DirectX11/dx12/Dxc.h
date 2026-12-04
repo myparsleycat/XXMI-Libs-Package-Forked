@@ -40,6 +40,6 @@ struct Dx12ShaderInfo;
 // inputs cut down to what upstream (the stage before it) writes, the missing
 // components read as 0. Returns 0 where the shader fits as it is, 1 with
 // *fitted set to one that does (kept for good, with the hash, size and
-// bytecode of the new one and the rest of ps), -1 with *why set if it cannot
-// be done.
-int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstream, const Dx12ShaderInfo **fitted, const char **why);
+// bytecode of the new one and the rest of ps), -1 if it cannot be done, with
+// *why set unless why is NULL.
+int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstream, const Dx12ShaderInfo **fitted, std::string *why);
