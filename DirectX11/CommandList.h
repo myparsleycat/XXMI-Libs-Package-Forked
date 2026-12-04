@@ -323,6 +323,7 @@ struct InitialTexturesSnapshot
 	std::array<DXGI_FORMAT, SLOT_COUNT> srv_format{};
 
 	bool active = false;
+	unsigned frame_number = 0;
 	unsigned call_number = 0;
 
 	UINT first_srv_slot = 0;
