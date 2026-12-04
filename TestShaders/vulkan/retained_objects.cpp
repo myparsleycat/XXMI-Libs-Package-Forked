@@ -1,6 +1,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
 #include <Windows.h>
 
@@ -12,6 +13,8 @@ std::atomic<bool> vk_mods_active;
 bool vk_dump_active;
 static std::atomic<bool> d3d11;
 static std::atomic<unsigned> destroyed, forgotten;
+static std::recursive_mutex shim_lock;
+static bool check_variant_lock;
 static VkDevice first_device = (VkDevice)1;
 static VkDevice second_device = (VkDevice)2;
 struct AllocatorState {
@@ -20,6 +23,9 @@ struct AllocatorState {
 
 bool Dx12IsD3D11Game() { return d3d11; }
 void VkModsForgetShaderModule(VkShaderModule) { forgotten++; }
+void VkModsForgetSetLayout(VkDescriptorSetLayout) {}
+void Dx12ShimLock() { shim_lock.lock(); }
+void Dx12ShimUnlock() { shim_lock.unlock(); }
 void VkDumpForgetShaderModule(VkShaderModule) {}
 
 static void require(bool condition)
@@ -35,6 +41,12 @@ static void VKAPI_CALL destroy(VkDevice device, Handle handle, const VkAllocatio
 {
 	require(device == first_device || device == second_device);
 	require(handle != VK_NULL_HANDLE);
+	if (check_variant_lock && !allocator) {
+		const bool can_start_variant = TryAcquireSRWLockShared(&vk_variant_build_lock);
+		if (can_start_variant)
+			ReleaseSRWLockShared(&vk_variant_build_lock);
+		require(!can_start_variant);
+	}
 	if (allocator) {
 		auto state = static_cast<AllocatorState*>(allocator->pUserData);
 		require(state != NULL);
@@ -78,7 +90,9 @@ int main()
 	VkDisableModsForD3D11();
 	require(vk_mods_active && destroyed == 0);
 	d3d11 = true;
+	check_variant_lock = true;
 	VkDisableModsForD3D11();
+	check_variant_lock = false;
 	require(!vk_mods_active && destroyed == 4 && forgotten == 1);
 	VkDisableModsForD3D11();
 	require(destroyed == 4);
@@ -92,9 +106,13 @@ int main()
 	vk_mods_active = true;
 	game_destroy(&retained_shaders, first_device, (VkShaderModule)9, NULL);
 	game_destroy(&retained_shaders, second_device, (VkShaderModule)10, NULL);
+	AcquireSRWLockExclusive(&vk_variant_build_lock);
+	Dx12ShimLock();
 	AcquireSRWLockExclusive(&retained_lock);
 	release_retained(first_device);
 	ReleaseSRWLockExclusive(&retained_lock);
+	Dx12ShimUnlock();
+	ReleaseSRWLockExclusive(&vk_variant_build_lock);
 	require(destroyed == 9);
 	d3d11 = true;
 	VkDisableModsForD3D11();

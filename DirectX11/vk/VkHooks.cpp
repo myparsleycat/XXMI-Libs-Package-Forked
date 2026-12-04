@@ -179,9 +179,13 @@ static void VKAPI_CALL Hooked_vkDestroyDevice(VkDevice device, const VkAllocatio
 		VkDHashForgetDevice(device);
 		VkModsForgetDevice(device);
 		VkGpuTimingForgetDevice(device);
+		AcquireSRWLockExclusive(&vk_variant_build_lock);
+		Dx12ShimLock();
 		AcquireSRWLockExclusive(&retained_lock);
 		release_retained(device);
 		ReleaseSRWLockExclusive(&retained_lock);
+		Dx12ShimUnlock();
+		ReleaseSRWLockExclusive(&vk_variant_build_lock);
 		VkLogInfo("vkDestroyDevice(%p)\n", device);
 	}
 

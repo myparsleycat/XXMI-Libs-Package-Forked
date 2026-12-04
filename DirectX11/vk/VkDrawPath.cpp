@@ -807,17 +807,13 @@ void VkModsForgetPipeline(VkPipeline pipeline)
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
-// Held shared by the thread that makes the pipelines of patched shaders while
-// it makes one of a recipe, for the game not to destroy what that has
-static SRWLOCK variant_build_lock = SRWLOCK_INIT;
-
 void VkModsRetirePipelineObject(VkObjectType type, uint64_t handle)
 {
 	if (!handle)
 		return;
 	// A draw may already have copied a recipe or bound-layout state. Wait
 	// for it before retiring the handle, and keep later draws on the game path.
-	AcquireSRWLockExclusive(&variant_build_lock);
+	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
 	AcquireSRWLockExclusive(&registry_lock);
 	if (type == VK_OBJECT_TYPE_PIPELINE_LAYOUT) {
@@ -837,7 +833,7 @@ void VkModsRetirePipelineObject(VkObjectType type, uint64_t handle)
 	}
 	ReleaseSRWLockExclusive(&registry_lock);
 	Dx12ShimUnlock();
-	ReleaseSRWLockExclusive(&variant_build_lock);
+	ReleaseSRWLockExclusive(&vk_variant_build_lock);
 }
 
 // What the game's pipeline layouts are made of, and the one of ours made of
@@ -4024,7 +4020,7 @@ static void reset_frame_submission();
 void VkModsForgetDevice(VkDevice device)
 {
 	// Before the lock of dx12/Bridge.h, as VkModsRetirePipelineObject
-	AcquireSRWLockExclusive(&variant_build_lock);
+	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
 	if (device == mods_device) {
 		forget_patching();
@@ -4076,7 +4072,7 @@ void VkModsForgetDevice(VkDevice device)
 		mods_device_key = NULL;
 	}
 	Dx12ShimUnlock();
-	ReleaseSRWLockExclusive(&variant_build_lock);
+	ReleaseSRWLockExclusive(&vk_variant_build_lock);
 }
 
 // -----------------------------------------------------------------------------
@@ -7895,9 +7891,9 @@ static void patch_pipeline_job(PatchJob &job)
 	UINT64 start = ticks();
 	size_t i;
 
-	AcquireSRWLockShared(&variant_build_lock);
+	AcquireSRWLockShared(&vk_variant_build_lock);
 	AcquireSRWLockShared(&registry_lock);
-	alive = job.pipeline->recipe == job.recipe && job.generation == patch_generation;
+	alive = vk_mods_active && job.pipeline->recipe == job.recipe && job.generation == patch_generation;
 	ReleaseSRWLockShared(&registry_lock);
 	for (i = 0; alive && ready && i < ARRAYSIZE(shaders); i++) {
 		VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -7921,7 +7917,7 @@ static void patch_pipeline_job(PatchJob &job)
 			api.DestroyShaderModule(mods_device, module, NULL);
 	}
 	if (!alive) {
-		ReleaseSRWLockShared(&variant_build_lock);
+		ReleaseSRWLockShared(&vk_variant_build_lock);
 		return;
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
@@ -7973,7 +7969,7 @@ static void patch_pipeline_job(PatchJob &job)
 	ReleaseSRWLockExclusive(&registry_lock);
 	// Until here, for the device not to go before what was made of it is
 	// where forgetting the device finds it
-	ReleaseSRWLockShared(&variant_build_lock);
+	ReleaseSRWLockShared(&vk_variant_build_lock);
 }
 
 static DWORD WINAPI patch_thread(void *param)
@@ -8420,7 +8416,7 @@ static void destroy_retired_objects(bool all)
 	// A pipeline being made may still use a retired layout: a finished frame
 	// says nothing of that, so wait for a frame with no pipeline being made.
 	// With all, the caller holds the lock already.
-	if (!all && !TryAcquireSRWLockExclusive(&variant_build_lock))
+	if (!all && !TryAcquireSRWLockExclusive(&vk_variant_build_lock))
 		return;
 	AcquireSRWLockExclusive(&registry_lock);
 	for (size_t i = 0; i < retired_objects.size();) {
@@ -8449,10 +8445,10 @@ static void destroy_retired_objects(bool all)
 	}
 	ReleaseSRWLockExclusive(&registry_lock);
 	if (!all)
-		ReleaseSRWLockExclusive(&variant_build_lock);
+		ReleaseSRWLockExclusive(&vk_variant_build_lock);
 }
 
-// The device goes, with the lock of dx12/Bridge.h and variant_build_lock held
+// The device goes, with the lock of dx12/Bridge.h and vk_variant_build_lock held
 static void forget_patching()
 {
 	retire_patching();
@@ -8778,7 +8774,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	if (timed)
 		times[0] = ticks();
 	Dx12ShimLock();
-	if (!dx12_shim || dx12_mods_disabled || Dx12InDrawScope() || !state->pipeline->can_modify) {
+	if (!vk_mods_active || !dx12_shim || dx12_mods_disabled || Dx12InDrawScope() || !state->pipeline->can_modify) {
 		Dx12ShimUnlock();
 		return false;
 	}

@@ -142,6 +142,9 @@ struct VkModsApi {
 void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
+// Held shared by the thread that makes the pipelines of patched shaders while
+// it makes one of a recipe, for the game not to destroy what that has
+inline SRWLOCK vk_variant_build_lock = SRWLOCK_INIT;
 // The device was made with the nullDescriptor of VK_EXT_robustness2: a texture
 // a patched shader is given and the mod has not set can be none
 void VkModsNullDescriptor(VkDevice device);

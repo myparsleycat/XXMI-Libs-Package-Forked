@@ -35,8 +35,7 @@ static bool retain_object(std::vector<RetainedObject<Handle>> *objects, VkDevice
 	return keep;
 }
 
-// With retained_lock held: device destruction and the D3D11 transition must
-// not both release an object, or release it after its device has gone away.
+// Callers hold the variant and shim locks before retained_lock while draining.
 template <typename Handle>
 static void release_objects(std::vector<RetainedObject<Handle>> *objects, VkDevice device)
 {
@@ -61,6 +60,10 @@ static void release_retained(VkDevice device)
 		if (vk_dump_active)
 			VkDumpForgetShaderModule(shader.handle);
 	}
+	for (const auto &layout : retained_set_layouts) {
+		if (!device || layout.device == device)
+			VkModsForgetSetLayout(layout.handle);
+	}
 	release_objects(&retained_shaders, device);
 	release_objects(&retained_pipeline_layouts, device);
 	release_objects(&retained_render_passes, device);
@@ -71,8 +74,12 @@ void VkDisableModsForD3D11()
 {
 	if (!Dx12IsD3D11Game())
 		return;
+	AcquireSRWLockExclusive(&vk_variant_build_lock);
+	Dx12ShimLock();
 	AcquireSRWLockExclusive(&retained_lock);
 	vk_mods_active = false;
 	release_retained(VK_NULL_HANDLE);
 	ReleaseSRWLockExclusive(&retained_lock);
+	Dx12ShimUnlock();
+	ReleaseSRWLockExclusive(&vk_variant_build_lock);
 }
