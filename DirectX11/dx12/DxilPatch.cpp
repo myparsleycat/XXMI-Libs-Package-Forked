@@ -551,22 +551,12 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 	std::string declaration_failure, pattern_failure;
 	for (const ShaderRegexGroup *group : groups) {
 		std::string saved = text;
-		UINT64 saved_srv[2] = { patched->srv[0], patched->srv[1] };
-		UINT64 saved_uav = patched->uav;
-		UINT saved_samplers = patched->samplers;
-		BYTE saved_dimensions[128];
-		memcpy(saved_dimensions, patched->srv_dimension, sizeof(saved_dimensions));
 		bool match = true;
 
 		for (const DxilDeclaration &declaration : group->dxil_declarations) {
 			std::string declaration_error;
 			if (!add_declaration(&text, declaration, &declaration_error)) {
 				text = saved;
-				patched->srv[0] = saved_srv[0];
-				patched->srv[1] = saved_srv[1];
-				patched->uav = saved_uav;
-				patched->samplers = saved_samplers;
-				memcpy(patched->srv_dimension, saved_dimensions, sizeof(saved_dimensions));
 				declaration_failure = declaration_error;
 				match = false;
 				break;
@@ -586,11 +576,6 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 		}
 		if (!match) {
 			text = saved;
-			patched->srv[0] = saved_srv[0];
-			patched->srv[1] = saved_srv[1];
-			patched->uav = saved_uav;
-			patched->samplers = saved_samplers;
-			memcpy(patched->srv_dimension, saved_dimensions, sizeof(saved_dimensions));
 			continue;
 		}
 		for (const DxilDeclaration &declaration : group->dxil_declarations) {

@@ -5655,16 +5655,6 @@ static bool ReplaceUserConfigLocked(const std::string &text)
 	return false;
 }
 
-// Caller holds user_config_write_lock:
-static bool AppendUserConfigLocked(const std::string &text)
-{
-	if (WriteTextFile(G->user_config.c_str(), text, L"a"))
-		return true;
-
-	LogWarning("Unable to save unknown settings in %S\n", G->user_config.c_str());
-	return false;
-}
-
 static void WriteUserConfigWithTicket(const std::string &text, unsigned ticket)
 {
 	std::lock_guard<std::mutex> guard(user_config_write_lock);
@@ -5713,15 +5703,16 @@ bool SavePersistentSettings(bool force)
 // SavePersistentSettings() rewrites the file before every config reload, so
 // anything appended here is temporary: it will disappear on the next reload
 // unless HandleUnknownPersistentSettings() appends it again.
-bool SaveUnknownPersistentSettings()
+static void SaveUnknownPersistentSettings()
 {
 	if (unknown_variables.empty())
-		return false;
+		return;
 
 	std::lock_guard<std::mutex> guard(user_config_write_lock);
 
 	LogInfo("Saving unknown user settings to %S\n", G->user_config.c_str());
-	return AppendUserConfigLocked(FormatUnknownPersistentSettings());
+	if (!WriteTextFile(G->user_config.c_str(), FormatUnknownPersistentSettings(), L"a"))
+		LogWarning("Unable to save unknown settings in %S\n", G->user_config.c_str());
 }
 
 struct UserConfigSave {

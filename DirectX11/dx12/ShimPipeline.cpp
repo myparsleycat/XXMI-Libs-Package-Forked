@@ -119,11 +119,6 @@ bool Dx12ShimPipelineInit()
 	return true;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE Dx12ShimDefaultSampler()
-{
-	return default_sampler;
-}
-
 void Dx12ShimForgetPipelines(UINT64 id)
 {
 	bool uses;

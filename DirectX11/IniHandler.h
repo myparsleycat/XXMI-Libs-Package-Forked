@@ -10,7 +10,6 @@ void LoadSkippedIncludes();
 bool IniDx12HashesProvisional();
 void RegisterUnknownSetting(const wchar_t* name, float value);
 bool SavePersistentSettings(bool force = false);
-bool SaveUnknownPersistentSettings();
 void SavePersistentSettingsInBackground();
 void CleanUpPersistentSettingsSaves();
 
