@@ -456,10 +456,22 @@ static bool get_bytecode(IDxcResult *result, ID3DBlob **bytecode)
 }
 
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, ID3DBlob **bytecode, std::string *errors)
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors)
 {
-	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Original, errors);
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags,
+		preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors);
 	return get_bytecode(result.Get(), bytecode);
+}
+
+bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors)
+{
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Preprocess, errors);
+	ComPtr<IDxcBlobUtf8> preprocessed;
+	if (!result || FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(&preprocessed), nullptr)) || !preprocessed)
+		return false;
+	text->assign(preprocessed->GetStringPointer(), preprocessed->GetStringLength());
+	return true;
 }
 
 bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection)
@@ -775,7 +787,7 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 	std::string source, errors, cut;
 	Origin origin;
 	ComPtr<ID3DBlob> blob;
-	ComPtr<IDxcBlobUtf8> preprocessed;
+	std::string preprocessed;
 	ComPtr<IDxcResult> result;
 	bool known;
 
@@ -856,13 +868,12 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 	for (const auto &macro : origin.macros)
 		macros.push_back({ macro.first.c_str(), macro.second.c_str() });
 	macros.push_back({ nullptr, nullptr });
-	result = compile_hlsl(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), macros.data(),
-		origin.compile_flags, HlslSource::Preprocess, &errors);
-	if (!result || FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(&preprocessed), nullptr)) || !preprocessed) {
+	if (!Dx12DxcPreprocess(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), macros.data(),
+			origin.compile_flags, &preprocessed, &errors)) {
 		entry->why = "preprocessing its source failed: " + errors;
 		goto failed;
 	}
-	source.assign(preprocessed->GetStringPointer(), preprocessed->GetStringLength());
+	source = std::move(preprocessed);
 	if (!fit_source(&source, origin.target, fits, &entry->why))
 		goto failed;
 
