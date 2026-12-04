@@ -1607,6 +1607,14 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		next.CmdCopyImage2 = (PFN_vkCmdCopyImage2)get(device, "vkCmdCopyImage2KHR");
 	if (!next.CmdBindVertexBuffers2)
 		next.CmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)get(device, "vkCmdBindVertexBuffers2EXT");
+	if (!next.BindBufferMemory2)
+		next.BindBufferMemory2 = (PFN_vkBindBufferMemory2)get(device, "vkBindBufferMemory2KHR");
+	if (!next.CreateDescriptorUpdateTemplate)
+		next.CreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)get(device, "vkCreateDescriptorUpdateTemplateKHR");
+	if (!next.DestroyDescriptorUpdateTemplate)
+		next.DestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)get(device, "vkDestroyDescriptorUpdateTemplateKHR");
+	if (!next.UpdateDescriptorSetWithTemplate)
+		next.UpdateDescriptorSetWithTemplate = (PFN_vkUpdateDescriptorSetWithTemplate)get(device, "vkUpdateDescriptorSetWithTemplateKHR");
 	// And these by their Vulkan 1.4 names
 	if (!next.CmdBindIndexBuffer2KHR)
 		next.CmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)by_core_name(get, device, vulkan,
@@ -2150,94 +2158,74 @@ static PFN_vkVoidFunction instance_alias(PFN_vkVoidFunction real, Ret (VKAPI_PTR
 	return reinterpret_cast<PFN_vkVoidFunction>(route);
 }
 
+#define VK_DEVICE_ALIASES(X) \
+	X(BindBufferMemory2KHR, BindBufferMemory2) \
+	X(CmdCopyBuffer2KHR, CmdCopyBuffer2) \
+	X(CmdBlitImage2KHR, CmdBlitImage2) \
+	X(CmdResolveImage2KHR, CmdResolveImage2) \
+	X(CmdCopyImage2KHR, CmdCopyImage2) \
+	X(CmdBindVertexBuffers2EXT, CmdBindVertexBuffers2) \
+	X(CreateDescriptorUpdateTemplateKHR, CreateDescriptorUpdateTemplate) \
+	X(DestroyDescriptorUpdateTemplateKHR, DestroyDescriptorUpdateTemplate) \
+	X(UpdateDescriptorSetWithTemplateKHR, UpdateDescriptorSetWithTemplate) \
+	X(QueueSubmit2KHR, QueueSubmit2) \
+	X(CmdDrawIndirectCountKHR, CmdDrawIndirectCount) \
+	X(CmdDrawIndirectCountAMD, CmdDrawIndirectCount) \
+	X(CmdDrawIndexedIndirectCountKHR, CmdDrawIndexedIndirectCount) \
+	X(CmdDrawIndexedIndirectCountAMD, CmdDrawIndexedIndirectCount) \
+	X(MapMemory2, MapMemory2KHR) \
+	X(UnmapMemory2, UnmapMemory2KHR) \
+	X(CmdPipelineBarrier2KHR, CmdPipelineBarrier2) \
+	X(CmdWaitEvents2KHR, CmdWaitEvents2) \
+	X(CmdCopyBufferToImage2KHR, CmdCopyBufferToImage2) \
+	X(CmdBindIndexBuffer2, CmdBindIndexBuffer2KHR) \
+	X(CmdBindDescriptorSets2, CmdBindDescriptorSets2KHR) \
+	X(CmdPushDescriptorSet, CmdPushDescriptorSetKHR) \
+	X(CmdPushDescriptorSetWithTemplate, CmdPushDescriptorSetWithTemplateKHR) \
+	X(CmdPushDescriptorSet2, CmdPushDescriptorSet2KHR) \
+	X(CmdPushDescriptorSetWithTemplate2, CmdPushDescriptorSetWithTemplate2KHR)
+
 static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetInstanceProcAddr(VkInstance instance, const char *name)
 {
 	auto real = fnOrigGetInstanceProcAddr(instance, name);
-	if (!real || !instance || !name) return real;
-#define KHR_ALIAS(func) \
-	if (!strcmp(name, "vk" #func "KHR")) \
+	if (!real || !instance || !name)
+		return real;
+
+#define X(name) INSTANCE_ENTRY(name, name)
+#define INSTANCE_ENTRY(entry, func) \
+	if (!strcmp(name, "vk" #entry)) \
 		return instance_alias<Hooked_vk##func, &VkFuncs::func>(real, Hooked_vk##func);
-	KHR_ALIAS(CmdCopyBufferToImage2)
-	KHR_ALIAS(CmdCopyImage2)
-	KHR_ALIAS(CmdBlitImage2)
-	KHR_ALIAS(CmdResolveImage2)
-	KHR_ALIAS(CmdPipelineBarrier2)
-	KHR_ALIAS(CmdWaitEvents2)
-	KHR_ALIAS(QueueSubmit2)
-#undef KHR_ALIAS
+	VK_DEVICE_FUNCS(X)
+	VK_DEVICE_ALIASES(INSTANCE_ENTRY)
+#undef INSTANCE_ENTRY
+#undef X
 	return real;
 }
 
 static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device, const char *name)
 {
 	PFN_vkVoidFunction real = fnOrigGetDeviceProcAddr(device, name);
-	const VkDispatch *dispatch;
-
 	if (!real || !name || !device)
 		return real;
 
-	dispatch = find_dispatch(device);
+	const VkDispatch *dispatch = find_dispatch(device);
 	if (!dispatch)
 		return real;
 
-#define X(func) \
-	if (!strcmp(name, "vk" #func)) \
+#define X(name) DEVICE_ENTRY(name, name)
+#define DEVICE_ENTRY(entry, func) \
+	if (!strcmp(name, "vk" #entry)) \
 		return dispatch->next.func ? (PFN_vkVoidFunction)Hooked_vk##func : real;
 	VK_DEVICE_FUNCS(X)
+	VK_DEVICE_ALIASES(DEVICE_ENTRY)
+#undef DEVICE_ENTRY
 #undef X
-
-	// The name it had as an extension, for the same function
-	if (!strcmp(name, "vkBindBufferMemory2KHR") && dispatch->next.BindBufferMemory2)
-		return (PFN_vkVoidFunction)Hooked_vkBindBufferMemory2;
-	if (!strcmp(name, "vkCmdCopyBuffer2KHR") && dispatch->next.CmdCopyBuffer2)
-		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBuffer2;
-	if (!strcmp(name, "vkCmdBlitImage2KHR") && dispatch->next.CmdBlitImage2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBlitImage2;
-	if (!strcmp(name, "vkCmdResolveImage2KHR") && dispatch->next.CmdResolveImage2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdResolveImage2;
-	if (!strcmp(name, "vkCmdCopyImage2KHR") && dispatch->next.CmdCopyImage2)
-		return (PFN_vkVoidFunction)Hooked_vkCmdCopyImage2;
-	if (!strcmp(name, "vkCmdBindVertexBuffers2EXT") && dispatch->next.CmdBindVertexBuffers2)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBindVertexBuffers2;
-	if (!strcmp(name, "vkCreateDescriptorUpdateTemplateKHR") && dispatch->next.CreateDescriptorUpdateTemplate)
-		return (PFN_vkVoidFunction)Hooked_vkCreateDescriptorUpdateTemplate;
-	if (!strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR") && dispatch->next.UpdateDescriptorSetWithTemplate)
-		return (PFN_vkVoidFunction)Hooked_vkUpdateDescriptorSetWithTemplate;
-	if (!strcmp(name, "vkQueueSubmit2KHR") && dispatch->next.QueueSubmit2)
-		return (PFN_vkVoidFunction)Hooked_vkQueueSubmit2;
-	if ((!strcmp(name, "vkCmdDrawIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndirectCountAMD")) && dispatch->next.CmdDrawIndirectCount)
-		return (PFN_vkVoidFunction)Hooked_vkCmdDrawIndirectCount;
-	if ((!strcmp(name, "vkCmdDrawIndexedIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndexedIndirectCountAMD"))
-	    && dispatch->next.CmdDrawIndexedIndirectCount)
-		return (PFN_vkVoidFunction)Hooked_vkCmdDrawIndexedIndirectCount;
 	if (!strcmp(name, "vkSetLatencyMarkerNV") && dispatch->next_set_latency_marker)
 		return (PFN_vkVoidFunction)Hooked_vkSetLatencyMarkerNV;
-	// And the name it has in Vulkan 1.4
-	if (!strcmp(name, "vkMapMemory2") && dispatch->next.MapMemory2KHR && real)
-		return (PFN_vkVoidFunction)Hooked_vkMapMemory2KHR;
-	if (!strcmp(name, "vkUnmapMemory2") && dispatch->next.UnmapMemory2KHR && real)
-		return (PFN_vkVoidFunction)Hooked_vkUnmapMemory2KHR;
-	if (!strcmp(name, "vkCmdPipelineBarrier2KHR") && dispatch->next.CmdPipelineBarrier2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPipelineBarrier2;
-	if (!strcmp(name, "vkCmdWaitEvents2KHR") && dispatch->next.CmdWaitEvents2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdWaitEvents2;
-	if (!strcmp(name, "vkCmdCopyBufferToImage2KHR") && dispatch->next.CmdCopyBufferToImage2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBufferToImage2;
-	if (!strcmp(name, "vkCmdBindIndexBuffer2") && dispatch->next.CmdBindIndexBuffer2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBindIndexBuffer2KHR;
-	if (!strcmp(name, "vkCmdBindDescriptorSets2") && dispatch->next.CmdBindDescriptorSets2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBindDescriptorSets2KHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSet") && dispatch->next.CmdPushDescriptorSetKHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetKHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplate") && dispatch->next.CmdPushDescriptorSetWithTemplateKHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetWithTemplateKHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSet2") && dispatch->next.CmdPushDescriptorSet2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSet2KHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplate2") && dispatch->next.CmdPushDescriptorSetWithTemplate2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetWithTemplate2KHR;
-
 	return real;
 }
+
+#undef VK_DEVICE_ALIASES
 
 static ExportHook loader_export_hooks[] = {
 	{ { "vkCreateInstance", (void**)&fnOrigCreateInstance, (void*)Hooked_vkCreateInstance } },
