@@ -26,7 +26,7 @@ See [Extended INI Language](docs/ini-language-extensions/README.md) for the comp
 * **Background persistence**: Non-blocking atomic `d3dx_user.ini` autosaves and configurable `persistent_variable_key` (`namespace` vs. `path`) for namespace-overriding mods.
 
 ### Nahida Desktop Integration
-* **Desktop channel (`[Desktop] channel = 1`)**: Optional local named-pipe server (`\\.\pipe\nahida-migoto-<pid>`) for live INI variable read/write, D3D11 draw picking, and overlay compositing. See [Desktop Channel Protocol](docs/desktop-channel.md).
+* **Desktop channel (`[Desktop] channel = 1`)**: Optional local named-pipe server (`\\.\pipe\nahida-migoto-<pid>`) for live INI variable read/write and D3D11 overlay compositing. See [Desktop Channel Protocol](docs/desktop-channel.md).
 
 ## Inherited from Upstream XXMI / 3DMigoto
 
@@ -85,7 +85,7 @@ Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and de
 | --- | --- |
 | [Extended INI Language](docs/ini-language-extensions/README.md) | Commands, expressions, filters, pools, video textures, sampler states, and DXIL/SPIR-V `ShaderRegex` |
 | [Runtime Dependencies](docs/runtime-dependencies.md) | Sidecar DLL manifest schema, launcher installation rules, and release asset packaging |
-| [Desktop Channel Protocol](docs/desktop-channel.md) | Named-pipe IPC protocol v1 for Nahida Desktop (variables, D3D11 picking, overlay) |
+| [Desktop Channel Protocol](docs/desktop-channel.md) | Named-pipe IPC protocol v1 for Nahida Desktop (INI variables and D3D11 overlay) |
 | [Test Harnesses](tools/harness/README.md) | Standalone D3D11, D3D12, Vulkan, video, sampler, cache, and CPU regression harnesses |
 
 ## Credits & License
