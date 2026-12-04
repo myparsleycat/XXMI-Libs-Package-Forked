@@ -1,7 +1,7 @@
 #!/bin/bash
 # check.sh: every mode of make_mod.py with the skin.exe arguments it is for,
-# against what each has to show, then queuelife, queuegone and devicelife,
-# in the run folder setup.sh makes. Exits with 1 when one fails.
+# against what each has to show, then queuelife, queuegone, queuegone rtss and
+# devicelife, in the run folder setup.sh makes. Exits with 1 when one fails.
 cd "$(dirname "$0")" || exit 1
 [ -x run/skin.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
 ok=1
@@ -85,15 +85,15 @@ while IFS='|' read -r mode args want colour; do
 done <<< "$cases"
 
 rm -rf run/Mods/skin
-for life in queuelife queuegone devicelife; do
+for life in queuelife queuegone "queuegone rtss" devicelife; do
 	out=$(cd run && ./skin.exe frames=30 $life 2>&1); status=$?
-	# The queue the swap chain presented on before it was made again
+	# RTSS's queue that the swap chain presented on before it was made again
 	replaced=1
-	[ $life = queuegone ] && ! grep -q "no swap chain presents on ID3D12CommandQueue" run/d3d11_log.txt && replaced=0
+	[ "$life" = "queuegone rtss" ] && ! grep -q "no swap chain presents on ID3D12CommandQueue" run/d3d11_log.txt && replaced=0
 	if [ $status = 0 ] && [ $replaced = 1 ] && echo "$out" | grep -q "^frame"; then
-		echo "$life: OK ($(echo "$out" | grep "^$life" | head -1))"
+		echo "$life: OK ($(echo "$out" | grep "^${life%% *}" | head -1))"
 	else
-		echo "$life: FAILED (exit $status)"; echo "$out" | grep "^$life\|FAILED" | head -3 | sed 's/^/  /'
+		echo "$life: FAILED (exit $status)"; echo "$out" | grep "^${life%% *}\|FAILED" | head -3 | sed 's/^/  /'
 		ok=0
 	fi
 done

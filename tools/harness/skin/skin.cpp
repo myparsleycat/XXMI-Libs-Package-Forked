@@ -7,18 +7,18 @@
 // skinned there: the game mesh is a small square on the left, the mod's a
 // wide bar on the right.
 //
-// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings]
+// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone [rtss]] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings]
 // Prints what is drawn where the game's and the mod's meshes go. Exits with 1
 // when D3D12 fails, an argument is unknown or a lifetime case goes wrong.
 // queuelife: before that, does what RTSS did to ZZZ: holds a queue by an
 // interface the queue proxy forwards, lets go of the proxy, then hands the
 // proxy to D3D11On12CreateDevice (needs dx12_debug_layer for the interface).
-// queuegone: what RTSS did to ZZZ after the game made its swap chain again:
-// hands D3D11On12CreateDevice a queue that has been destroyed, which is to be
-// refused without being touched, and once the swap chain presented, to be
-// taken as the queue it presents on; then, with the swap chain made again on
-// another queue, the queue it presented on before, still alive, to be
-// replaced by the new one.
+// queuegone: an ordinary caller supplies a destroyed queue before and after
+// Present, then supplies the first live queue after recreating the swap chain.
+// rtss: queuegone with the calls made from RTSSHooks64.dll (rtss_hooks.cpp),
+// as RTSS does: the destroyed queue is refused before Present and replaced by
+// the presenting queue after it, and the first queue is replaced by the queue
+// of the recreated swap chain (check.sh looks for that in the log).
 // devicelife: the same with the device, before the one the frames use is made.
 // second: another game mesh above the square, of as many vertices but with
 // weights and indices of its own, which no mod is for.
@@ -314,10 +314,23 @@ static void check_picture(ID3D12Resource *back_buffer, const char *dump)
 	allocator->Release();
 }
 
+typedef HRESULT (*RtssCreateOn12)(PFN_D3D11ON12_CREATE_DEVICE create, IUnknown *device, UINT flags,
+	const D3D_FEATURE_LEVEL *levels, UINT level_count, IUnknown *const *queues, UINT queue_count, UINT node_mask,
+	ID3D11Device **on12, ID3D11DeviceContext **context, D3D_FEATURE_LEVEL *chosen);
+static PFN_D3D11ON12_CREATE_DEVICE on12_direct;
+static RtssCreateOn12 on12_from_rtss;
+
+static HRESULT WINAPI create_on12_as_rtss(IUnknown *device, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT level_count,
+	IUnknown *const *queues, UINT queue_count, UINT node_mask, ID3D11Device **on12, ID3D11DeviceContext **context,
+	D3D_FEATURE_LEVEL *chosen)
+{
+	return on12_from_rtss(on12_direct, device, flags, levels, level_count, queues, queue_count, node_mask, on12, context, chosen);
+}
+
 int main(int argc, char **argv)
 {
 	UINT frame_count = 120, i, f;
-	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, device_life = false, second = false;
+	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	const char *dump = NULL;
@@ -331,6 +344,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "queuelife")) queue_life = true;
 		else if (!strcmp(argv[a], "devicelife")) device_life = true;
 		else if (!strcmp(argv[a], "queuegone")) queue_gone = true;
+		else if (!strcmp(argv[a], "rtss")) rtss = true;
 		else if (!strcmp(argv[a], "second")) second = true;
 		else if (!strncmp(argv[a], "others=", 7)) others = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "second_at=", 10)) second_at = atoi(argv[a] + 10);
@@ -443,6 +457,22 @@ int main(int argc, char **argv)
 
 		create_on12 = (PFN_D3D11ON12_CREATE_DEVICE)GetProcAddress(
 			dll ? dll : LoadLibraryW(L"d3d11.dll"), "D3D11On12CreateDevice");
+		if (rtss) {
+			wchar_t path[MAX_PATH];
+			GetModuleFileNameW(NULL, path, MAX_PATH);
+			wchar_t *name = wcsrchr(path, L'\\') + 1;
+			wcscpy_s(name, path + MAX_PATH - name, L"RTSSHooks64.dll");
+			// By its path: a running RTSS puts its own RTSSHooks64.dll into
+			// this process, which LoadLibraryW of the name alone would return
+			HMODULE hooks = LoadLibraryW(path);
+			on12_direct = create_on12;
+			on12_from_rtss = hooks ? (RtssCreateOn12)GetProcAddress(hooks, "create_on12") : NULL;
+			if (!on12_from_rtss) {
+				printf("queuegone: %ls or its create_on12 was not found (error %lu)\n", path, GetLastError());
+				return 1;
+			}
+			create_on12 = create_on12_as_rtss;
+		}
 		CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&gone)));
 		gone->Release();
 
@@ -931,17 +961,18 @@ int main(int argc, char **argv)
 		ID3D11Device *on12 = NULL;
 		HRESULT hr = create_on12(device, 0, NULL, 0, queues, 1, 0, &on12, NULL, NULL);
 
+		const bool expected = rtss ? SUCCEEDED(hr) && on12 : hr == E_INVALIDARG && !on12;
 		printf("queuegone: after the swap chain presented, D3D11On12CreateDevice with the destroyed queue returned 0x%x%s\n",
-			hr, SUCCEEDED(hr) && on12 ? "" : " (expected a device on the presenting queue)");
+			hr, expected ? "" : rtss ? " (expected a device on the presenting queue)" : " (expected E_INVALIDARG and no device)");
 		fflush(stdout);
-		if (FAILED(hr) || !on12)
+		if (!expected)
 			return 1;
-		on12->Release();
-		on12 = NULL;
+		if (on12) {
+			on12->Release();
+			on12 = NULL;
+		}
 
-		// Then the swap chain is made again on another queue, while the
-		// first one stays alive; check.sh looks in the log for the first
-		// queue being replaced by the new one
+		// The game's first queue is still live after the swap chain moves to the next one.
 		ID3D12CommandQueue *next_queue;
 		IDXGISwapChain1 *next;
 		for (i = 0; i < BACK_BUFFERS; i++)

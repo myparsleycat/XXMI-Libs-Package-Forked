@@ -316,7 +316,7 @@ static HRESULT WINAPI Hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, voi
 	return hr;
 }
 
-HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pDevice, UINT Flags,
+HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, bool rtss_queue_recovery, IUnknown *pDevice, UINT Flags,
 		const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, IUnknown *const *ppCommandQueues,
 		UINT NumQueues, UINT NodeMask, ID3D11Device **ppDevice, ID3D11DeviceContext **ppImmediateContext,
 		D3D_FEATURE_LEVEL *pChosenFeatureLevel)
@@ -347,7 +347,7 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 			// again, and draws its OSD only on a device made on the queue
 			// presenting now
 			if (Dx12IsGone(ppCommandQueues[i])) {
-				if (!present_queue) {
+				if (rtss_queue_recovery) {
 					Dx12ShimLock();
 					if (dx12_shim && dx12_shim->device == pDevice) {
 						present_queue = dx12_shim->queue;
@@ -371,8 +371,8 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 			// since made again. In ZZZ with frame generation the device
 			// was removed (DXGI_ERROR_ACCESS_DENIED) right after RTSS
 			// made its device on that queue.
-			ID3D12CommandQueue *replacement = Dx12SwapChainQueueReplacing((ID3D12Device*)pDevice,
-				(ID3D12CommandQueue*)queue);
+			ID3D12CommandQueue *replacement = rtss_queue_recovery
+				? Dx12SwapChainQueueReplacing((ID3D12Device*)pDevice, (ID3D12CommandQueue*)queue) : nullptr;
 			if (replacement) {
 				Dx12LogInfo("*** D3D11On12CreateDevice: no swap chain presents on ID3D12CommandQueue %p any more, using ID3D12CommandQueue %p of the newest one\n",
 					queue, replacement);

@@ -512,16 +512,25 @@ HRESULT WINAPI D3D11On12CreateDevice(
 	_Out_opt_ D3D_FEATURE_LEVEL* pChosenFeatureLevel)
 {
 	InitD311();
-	if (LogFile) {
-		wchar_t caller[MAX_PATH] = L"an unknown module";
-		HMODULE module;
-		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				(LPCWSTR)_ReturnAddress(), &module))
-			GetModuleFileNameW(module, caller, MAX_PATH);
-		LogInfo("D3D11On12CreateDevice called from %S on thread %u.\n", caller, GetCurrentThreadId());
-	}
+	wchar_t caller[MAX_PATH] = {};
+	HMODULE module;
+	DWORD length = 0;
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			(LPCWSTR)_ReturnAddress(), &module))
+		length = GetModuleFileNameW(module, caller, ARRAYSIZE(caller));
+	const bool known_caller = length && length < ARRAYSIZE(caller);
+	if (LogFile)
+		LogInfo("D3D11On12CreateDevice called from %S on thread %u.\n",
+			known_caller ? caller : L"an unknown module", GetCurrentThreadId());
 
-	return Dx12D3D11On12CreateDevice(_D3D11On12CreateDevice, pDevice, Flags, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask, ppDevice, ppImmediateContext, pChosenFeatureLevel);
+	const wchar_t *separator = known_caller ? wcsrchr(caller, L'\\') : nullptr;
+	const wchar_t *name = separator ? separator + 1 : caller;
+	const bool rtss_queue_recovery = known_caller && NumQueues == 1 &&
+		(!_wcsicmp(name, L"RTSSHooks64.dll") || !_wcsicmp(name, L"RTSSHooks.dll"));
+
+	return Dx12D3D11On12CreateDevice(_D3D11On12CreateDevice, rtss_queue_recovery, pDevice, Flags,
+		pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask, ppDevice,
+		ppImmediateContext, pChosenFeatureLevel);
 }
 
 int WINAPI D3DKMTQueryAdapterInfo(_D3DKMT_QUERYADAPTERINFO *info)
