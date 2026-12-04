@@ -115,7 +115,8 @@ template <class M> static bool show(const char *name, const FrameHeader &h, cons
 		print("MALFORMED %s of %u bytes\n", name, h.payload_size);
 		return false;
 	}
-	print("{\"type\":\"%s\",\"requestId\":%u,\"message\":%s}\n", name, h.request_id, ToJson(m).c_str());
+	JsonValue result = { { "type", name }, { "requestId", h.request_id }, { "message", ToJson(m) } };
+	print("%s\n", result.dump(-1, ' ', false, JsonValue::error_handler_t::replace).c_str());
 	return true;
 }
 

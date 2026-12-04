@@ -10,6 +10,7 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include "../../../../../DirectX11/desktop/Protocol.h"
@@ -32,7 +33,7 @@ static std::vector<uint8_t> read_file(const std::string &path)
 }
 
 template <class M> static bool check(const char *name, MessageType type, const FrameHeader &header,
-		const std::vector<uint8_t> &frame, std::string *json)
+		const std::vector<uint8_t> &frame, JsonValue *message_json)
 {
 	M message;
 	if (!DecodePayload(frame.data() + HEADER_SIZE, header.payload_size, &message)) {
@@ -48,7 +49,7 @@ template <class M> static bool check(const char *name, MessageType type, const F
 		printf("FAIL %s: encodes to %zu other bytes\n", name, again.size());
 		return false;
 	}
-	*json = ToJson(message);
+	*message_json = ToJson(message);
 	return true;
 }
 
@@ -78,11 +79,12 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		std::string json, type_name;
+		JsonValue message;
+		const char *type_name = nullptr;
 		bool ok = false;
 		const char *name = file.c_str();
 		switch ((MessageType)header.type) {
-#define CASE(T, N) case MessageType::T: type_name = N; ok = check<T>(name, MessageType::T, header, frame, &json); break
+#define CASE(T, N) case MessageType::T: type_name = N; ok = check<T>(name, MessageType::T, header, frame, &message); break
 			CASE(Hello, "Hello");
 			CASE(HelloReply, "HelloReply");
 			CASE(Ping, "Ping");
@@ -112,8 +114,14 @@ int main(int argc, char **argv)
 			failures++;
 			continue;
 		}
-		printf("{\"file\":\"%s\",\"type\":\"%s\",\"requestId\":%u,\"message\":%s}\n",
-			name, type_name.c_str(), header.request_id, json.c_str());
+		auto utf8 = std::filesystem::path(file).u8string();
+		JsonValue result = {
+			{ "file", std::string(utf8.begin(), utf8.end()) },
+			{ "type", type_name },
+			{ "requestId", header.request_id },
+			{ "message", std::move(message) },
+		};
+		puts(result.dump(-1, ' ', false, JsonValue::error_handler_t::replace).c_str());
 	} while (FindNextFileA(find, &fd));
 	FindClose(find);
 
