@@ -50,6 +50,10 @@ _ls_end() {
 
 lockstep_rounds() {
 	local _ls_runs=$1 _ls_r _ls_v _ls_failed=0
+	if ! [[ $_ls_runs =~ ^[1-9][0-9]*$ ]]; then
+		printf '%s: expected a positive run count, got %s\n' "lockstep" "$_ls_runs" >&2
+		return 1
+	fi
 	shift
 	local _ls_variants="$*" _ls_count=$# _ls_ring=$$-$RANDOM
 	local -A _ls_pids=()

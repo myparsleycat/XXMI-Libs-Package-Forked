@@ -27,9 +27,8 @@
 // started.
 //
 // A member ends only after every member of its ring has drawn its last
-// block. The waits have no time limit: they fail when a member of the ring
-// waited on ends before that, or has not started 60 s after this process
-// joined the ring.
+// block. A missing participant has 60 s to join. A wait for a turn,
+// warmup or run completion has a five minute deadline.
 //
 // Without lockstep= every call does nothing.
 struct Lockstep {
@@ -81,6 +80,7 @@ struct Lockstep {
 		// or_ended: the ring's marker file also ends the wait
 		bool wait(HANDLE event, const char *what, bool or_ended)
 		{
+			const ULONGLONG deadline = GetTickCount64() + 300000;
 			for (;;) {
 				if (or_ended && ended())
 					return true;
@@ -131,8 +131,13 @@ struct Lockstep {
 					printf("lockstep: waiting for %s failed (Win32 error %lu)\n", what, GetLastError());
 					return false;
 				}
-				if (missing && GetTickCount64() - joined > 60000) {
+				const ULONGLONG now = GetTickCount64();
+				if (missing && now - joined > 60000) {
 					printf("lockstep: a member of ring %s did not start in 60 s, while waiting for %s\n", name.c_str(), what);
+					return false;
+				}
+				if (now >= deadline) {
+					printf("lockstep: timed out waiting for %s in ring %s\n", what, name.c_str());
 					return false;
 				}
 			}

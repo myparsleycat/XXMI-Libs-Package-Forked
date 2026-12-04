@@ -34,7 +34,7 @@ def read_blocks(path, column):
         for line in f:
             fields = line.split()
             frames[int(fields[0])].append(float(fields[column]))
-    return {block: median_or_none(times[1:] or times) for block, times in frames.items()}
+    return {block: median(times[1:]) for block, times in frames.items() if len(times) > 1}
 
 
 def text(value, digits):
@@ -85,7 +85,11 @@ def main():
             per_run = []
             for run in runs:
                 ref, own = blocks.get(('ref', run), {}), blocks.get((variant, run), {})
-                per_run.append(median_or_none([own[b] / ref[b] for b in own if b in ref and ref[b] > 0]))
+                if not ref or own.keys() != ref.keys() or any(time <= 0 for time in ref.values()):
+                    failed = True
+                    per_run.append(None)
+                    continue
+                per_run.append(median(own[b] / ref[b] for b in own))
             line = '%s%s/ref: %s' % (label, variant, text(median_or_none([v for v in per_run if v is not None]), 3))
             if len(runs) > 1:
                 line += '   (runs: %s)' % ' '.join(text(v, 3) for v in per_run)
