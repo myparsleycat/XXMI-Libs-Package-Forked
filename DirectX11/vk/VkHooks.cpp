@@ -274,9 +274,9 @@ static VkResult VKAPI_CALL Hooked_vkCreateGraphicsPipelines(VkDevice device, VkP
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
 	uint32_t i;
 
-	// Also where only some were created
+	// Vulkan returns any successful handles even when the batch fails.
 	for (i = 0; pipelines && i < count; i++) {
-		if (result < 0 || !pipelines[i])
+		if (!pipelines[i])
 			continue;
 		if (vk_dump_active)
 			VkDumpGraphicsPipeline(pipelines[i], &infos[i]);
@@ -293,7 +293,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateComputePipelines(VkDevice device, VkPi
 	uint32_t i;
 
 	for (i = 0; pipelines && i < count; i++) {
-		if (result >= 0 && pipelines[i] && vk_dump_active)
+		if (pipelines[i] && vk_dump_active)
 			VkDumpComputePipeline(pipelines[i], &infos[i]);
 	}
 	return result;
