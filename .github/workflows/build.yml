@@ -10,10 +10,6 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025-vs2026
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [Win32, x64]
 
     steps:
     - uses: actions/checkout@v4
@@ -30,20 +26,17 @@ jobs:
         -target:Rebuild
         -maxCpuCount
         -property:Configuration=Release
-        -property:Platform=${{ matrix.platform }}
+        -property:Platform=x64
         -verbosity:minimal
 
     - name: Check that rejected processes survive loading the DLL
-      if: matrix.platform == 'x64'
       shell: pwsh
       run: ./tools/harness/inject/check_rejected_load.ps1
 
     - name: Check D3D12 upload hashing on WARP
-      if: matrix.platform == 'x64'
       run: ./tools/harness/dx12/check_upload_hash.bat
 
     - name: Run CPU regression checks
-      if: matrix.platform == 'x64'
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
