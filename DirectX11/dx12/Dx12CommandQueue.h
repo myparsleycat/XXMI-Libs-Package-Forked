@@ -30,6 +30,10 @@ public:
 #include "generated/Dx12CommandQueue.decl.inl"
 };
 
+// The proxy of the queue a swap chain is made on, with a reference, or NULL
+// for a queue that is not ours. *queue is set to what DXGI is to be given.
+Dx12CommandQueue* Dx12UnwrapSwapChainQueue(IUnknown **queue);
+
 // For telling whether a queue can be made to wait for a fence without two
 // queues ending up waiting for each other. That takes knowing every signal and
 // wait the queues were handed. Register a signal after the queue accepts it.

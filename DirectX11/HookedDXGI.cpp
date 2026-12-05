@@ -600,11 +600,11 @@ static HRESULT create_swap_chain_for_hwnd(CreateSwapChainForHwnd_t orig,
 	LogInfo("  Description1 = %p\n", pDesc);
 	LogInfo("  FullScreenDescription = %p\n", pFullscreenDesc);
 
-	Dx12CommandQueue *dx12Queue = Dx12QueryProxy<Dx12CommandQueue>(pDevice);
+	Dx12CommandQueue *dx12Queue = Dx12UnwrapSwapChainQueue(&pDevice);
 	if (dx12Queue) {
 		G->hWnd = hWnd;
 		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = orig(This, dx12Queue->mOrig, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+		HRESULT hr = orig(This, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
 		get_tls()->hooking_quirk_protection = false;
 		return dx12_swap_chain_created(dx12Queue, hr, (IDXGISwapChain**)ppSwapChain);
 	}
@@ -711,10 +711,10 @@ static HRESULT create_swap_chain_for_core_window(CreateSwapChainForCoreWindow_t 
 
 	// FIXME: Need the hWnd for mouse support
 
-	Dx12CommandQueue *dx12Queue = Dx12QueryProxy<Dx12CommandQueue>(pDevice);
+	Dx12CommandQueue *dx12Queue = Dx12UnwrapSwapChainQueue(&pDevice);
 	if (dx12Queue) {
 		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = orig(This, dx12Queue->mOrig, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
+		HRESULT hr = orig(This, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
 		get_tls()->hooking_quirk_protection = false;
 		return dx12_swap_chain_created(dx12Queue, hr, (IDXGISwapChain**)ppSwapChain);
 	}
@@ -806,10 +806,10 @@ static HRESULT create_swap_chain_for_composition(CreateSwapChainForComposition_t
 
 	// FIXME: Need the hWnd for mouse support
 
-	Dx12CommandQueue *dx12Queue = Dx12QueryProxy<Dx12CommandQueue>(pDevice);
+	Dx12CommandQueue *dx12Queue = Dx12UnwrapSwapChainQueue(&pDevice);
 	if (dx12Queue) {
 		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = orig(This, dx12Queue->mOrig, pDesc, pRestrictToOutput, ppSwapChain);
+		HRESULT hr = orig(This, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
 		get_tls()->hooking_quirk_protection = false;
 		return dx12_swap_chain_created(dx12Queue, hr, (IDXGISwapChain**)ppSwapChain);
 	}
@@ -967,12 +967,12 @@ static HRESULT create_swap_chain(CreateSwapChain_t orig,
 	HackerDevice *hackerDevice = NULL;
 	DXGI_SWAP_CHAIN_DESC origSwapChainDesc;
 
-	Dx12CommandQueue *dx12Queue = Dx12QueryProxy<Dx12CommandQueue>(pDevice);
+	Dx12CommandQueue *dx12Queue = Dx12UnwrapSwapChainQueue(&pDevice);
 	if (dx12Queue) {
 		if (pDesc)
 			G->hWnd = pDesc->OutputWindow;
 		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = orig(This, dx12Queue->mOrig, pDesc, ppSwapChain);
+		HRESULT hr = orig(This, pDevice, pDesc, ppSwapChain);
 		get_tls()->hooking_quirk_protection = false;
 		return dx12_swap_chain_created(dx12Queue, hr, ppSwapChain);
 	}
