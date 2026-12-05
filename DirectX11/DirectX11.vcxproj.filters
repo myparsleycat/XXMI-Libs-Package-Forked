@@ -1,18 +1,6 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook.cpp">
-      <Filter>Third-Party Dependencies\ReShade\core\hook</Filter>
-    </ClCompile>
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook_manager.cpp">
-      <Filter>Third-Party Dependencies\ReShade\core\hook</Filter>
-    </ClCompile>
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp">
-      <Filter>Third-Party Dependencies\ReShade\core</Filter>
-    </ClCompile>
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp">
-      <Filter>Third-Party Dependencies\ReShade\core</Filter>
-    </ClCompile>
     <ClCompile Include="cursor.cpp">
       <Filter>Input</Filter>
     </ClCompile>
@@ -108,9 +96,6 @@
     <ClCompile Include="profiling.cpp">
       <Filter>Overlay</Filter>
     </ClCompile>
-    <ClCompile Include="ReShadeRuntime.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
     <ClCompile Include="desktop\Channel.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
@@ -162,21 +147,6 @@
   <ItemGroup>
     <ClInclude Include="Globals.h" />
     <ClInclude Include="..\version.h" />
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook.hpp">
-      <Filter>Third-Party Dependencies\ReShade\core\hook</Filter>
-    </ClInclude>
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook_manager.hpp">
-      <Filter>Third-Party Dependencies\ReShade\core\hook</Filter>
-    </ClInclude>
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_log.hpp">
-      <Filter>Third-Party Dependencies\ReShade\core</Filter>
-    </ClInclude>
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_main.h">
-      <Filter>Third-Party Dependencies\ReShade\core</Filter>
-    </ClInclude>
-    <ClInclude Include="ReShadeRuntime.hpp">
-      <Filter>Hooking</Filter>
-    </ClInclude>
     <ClInclude Include="cursor.h">
       <Filter>Input</Filter>
     </ClInclude>
@@ -329,15 +299,6 @@
     </Filter>
     <Filter Include="Third-Party Dependencies\CRC32C">
       <UniqueIdentifier>{3c6996cb-1a2f-4360-ba3d-36fa93b4a946}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Third-Party Dependencies\ReShade">
-      <UniqueIdentifier>{849b646f-b11c-4f5a-93c4-097db93c8d76}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Third-Party Dependencies\ReShade\core">
-      <UniqueIdentifier>{83303763-7728-4e6c-bfea-38be0b5348e5}</UniqueIdentifier>
-    </Filter>
-    <Filter Include="Third-Party Dependencies\ReShade\core\hook">
-      <UniqueIdentifier>{87a705fd-cd79-44cb-8318-8de9b39ed35c}</UniqueIdentifier>
     </Filter>
     <Filter Include="Third-Party Dependencies\WindowsSDK">
       <UniqueIdentifier>{bd050703-9e5d-4a0c-b115-09c1c8e73d25}</UniqueIdentifier>

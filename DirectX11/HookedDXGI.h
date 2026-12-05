@@ -11,7 +11,7 @@
 // of calls to be hooked, instead of needing to wrap every single call the class
 // supports. 
 //
-// This is going to use MinHook to hook the three
+// This is going to install inline hooks on the three
 // primary factory creation calls in the dxgi.dll.  Using this technique will allow
 // us access to the factory creation without having to wrap the entire thing, and
 // ship a dxgi.dll as well.

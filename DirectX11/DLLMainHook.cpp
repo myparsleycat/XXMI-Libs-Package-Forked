@@ -6,7 +6,6 @@
 #include "dx12/Dx12Hooks.h"
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
-#include "ReShadeRuntime.hpp"
 #include "HookSupport.h"
 
 HINSTANCE migoto_handle;
@@ -350,7 +349,6 @@ BOOL WINAPI DllMain(
 			if (tls_idx == TLS_OUT_OF_INDEXES)
 				return false;
 
-			InitializeHooking(hinstDLL);
 			hooks_initialized = true;
 
 			// Removed here as well: a failed attach may be followed

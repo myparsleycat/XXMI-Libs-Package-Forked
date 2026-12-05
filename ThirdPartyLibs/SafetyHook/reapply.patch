@@ -1,0 +1,38 @@
+--- a/include/safetyhook/inline_hook.hpp
++++ b/include/safetyhook/inline_hook.hpp
+@@ -340,6 +340,9 @@
+     /// @brief Enable the hook.
+     [[nodiscard]] std::expected<void, Error> enable();
+
++    /// @brief Reapply an enabled hook after its original bytes have been restored.
++    [[nodiscard]] std::expected<void, Error> reapply();
++
+     /// @brief Disable the hook.
+     [[nodiscard]] std::expected<void, Error> disable();
+
+@@ -372,6 +375,7 @@
+     std::expected<void, Error> ff_hook(const std::shared_ptr<Allocator>& allocator);
+ #endif
+
++    std::expected<void, Error> apply();
+     void destroy();
+ };
+ } // namespace safetyhook
+--- a/src/inline_hook.cpp
++++ b/src/inline_hook.cpp
+@@ -422,6 +422,15 @@
+         return {};
+     }
+
++    return apply();
++}
++
++std::expected<void, InlineHook::Error> InlineHook::reapply() {
++    std::scoped_lock lock{m_mutex};
++    return apply();
++}
++
++std::expected<void, InlineHook::Error> InlineHook::apply() {
+     std::optional<Error> error;
+
+     // jmp from original to trampoline.

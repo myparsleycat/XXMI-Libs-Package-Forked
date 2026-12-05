@@ -523,7 +523,7 @@ void enable_lock_dependency_checks()
 		lock_dependency_checks_enabled = true;
 	}
 
-	// MinHook takes critical sections of its own while hooking, so protect against re-entrancy:
+	// The hook backend takes locks while installing hooks, so protect against re-entrancy:
 	get_tls()->hooking_quirk_protection = true;
 
 	{

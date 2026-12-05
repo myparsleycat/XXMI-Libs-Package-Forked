@@ -36,6 +36,8 @@ def harness(directory, *args):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         def wait_for(prefix):
             for line in proc.stdout:
+                if line.startswith("FAIL"):
+                    raise AssertionError(line.rstrip())
                 if line.startswith(prefix):
                     return
             raise AssertionError(f"harness stopped before {prefix}")
@@ -55,6 +57,25 @@ def harness(directory, *args):
             proc.wait()
             timeout.cancel()
         assert proc.returncode == 0, proc.returncode
+
+
+def check_user32_reload(directory):
+    ini = directory / "d3dx.ini"
+    config = """[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Device]
+hide_cursor = 1
+width = 640
+height = 480
+"""
+    ini.write_text(config + "upscaling = 1\n")
+    with harness(directory, "user32-hooks") as reload:
+        ini.write_text(config + "full_screen = 2\n")
+        reload()
+        reload()
 
 
 def reload_logs(directory):
@@ -259,6 +280,7 @@ if __name__ == "__main__":
         shutil.copy2(dll, directory / "d3d11.dll")
         for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
             shutil.copy2(ROOT / "Dependencies" / name, directory)
+        check_user32_reload(directory)
         check_nested(directory)
         check_working_directory(directory)
         check_long_working_directory(directory)
@@ -267,4 +289,4 @@ if __name__ == "__main__":
         check_disk_cache(directory)
         check_disk_cache_preprocessor_warning(directory)
         check_locked_user_config(directory)
-    print("F10 custom shaders and persistent settings checks passed")
+    print("F10 cursor, window position, custom shader and persistent settings checks passed")

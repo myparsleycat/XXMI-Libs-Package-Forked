@@ -1,19 +1,17 @@
 #include "cursor.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <vector>
 
 #include "log.h"
 #include "globals.h"
-#include "ReShadeRuntime.hpp"
 #include "HookSupport.h"
 
 #pragma region State
 
-static bool hook_installed = false;
-static bool set_cursor_hooked = false;
-
+static std::atomic<bool> set_cursor_hooked{ false };
 
 static std::atomic<HCURSOR> current_cursor{ nullptr };
 static std::atomic<HCURSOR> invisible_cursor{ nullptr };
@@ -36,24 +34,16 @@ static decltype(&::GetClientRect) trampoline_GetClientRect = ::GetClientRect;
 // Create a fully transparent cursor using the system cursor dimensions.
 static HCURSOR InvisibleCursor()
 {
-	static HCURSOR cursor = []() -> HCURSOR
-	{
-		const int width = GetSystemMetrics(SM_CXCURSOR);
-		const int height = GetSystemMetrics(SM_CYCURSOR);
+	const int width = GetSystemMetrics(SM_CXCURSOR);
+	const int height = GetSystemMetrics(SM_CYCURSOR);
+	if (width <= 0 || height <= 0)
+		return nullptr;
 
-		if (width <= 0 || height <= 0)
-			return nullptr;
-
-		const size_t pitch = ((width + 31) / 32) * 4;
-		const size_t size = pitch * height;
-
-		std::vector<BYTE> andMask(size, 0xFF);
-		std::vector<BYTE> xorMask(size, 0x00);
-
-		return CreateCursor(GetModuleHandleW(nullptr), 0, 0, width, height, andMask.data(), xorMask.data());
-	}();
-
-	return cursor;
+	const size_t pitch = ((width + 31) / 32) * 4;
+	const size_t size = pitch * height;
+	std::vector<BYTE> andMask(size, 0xFF);
+	std::vector<BYTE> xorMask(size, 0x00);
+	return CreateCursor(GetModuleHandleW(nullptr), 0, 0, width, height, andMask.data(), xorMask.data());
 }
 
 #pragma endregion
@@ -293,54 +283,65 @@ static LRESULT WINAPI Hooked_DefWindowProcW(_In_ HWND hWnd, _In_ UINT Msg, _In_ 
 
 void InstallMouseHooks(bool hide)
 {
-	// Only install the hooks once.
-	if (hook_installed)
+	static FunctionHook hooks[] = {
+		{ "SetCursor", (void**)&trampoline_SetCursor, (void*)Hooked_SetCursor },
+		{ "GetCursor", (void**)&trampoline_GetCursor, (void*)Hooked_GetCursor },
+		{ "GetCursorInfo", (void**)&trampoline_GetCursorInfo, (void*)Hooked_GetCursorInfo },
+		{ "DefWindowProcA", (void**)&trampoline_DefWindowProcA, (void*)Hooked_DefWindowProcA },
+		{ "DefWindowProcW", (void**)&trampoline_DefWindowProcW, (void*)Hooked_DefWindowProcW },
+		{ "SetCursorPos", (void**)&trampoline_SetCursorPos, (void*)Hooked_SetCursorPos },
+		{ "GetCursorPos", (void**)&trampoline_GetCursorPos, (void*)Hooked_GetCursorPos },
+		{ "ScreenToClient", (void**)&trampoline_ScreenToClient, (void*)Hooked_ScreenToClient },
+		{ "GetClientRect", (void**)&trampoline_GetClientRect, (void*)Hooked_GetClientRect },
+	};
+	static std::atomic<bool> installed;
+	if (installed)
 		return;
 
 	HMODULE user32 = GetModuleHandleW(L"user32.dll");
-	if (!user32)
-	{
-		LogInfo("Failed to get user32.dll module handle\n");
-		return;
+	void *targets[ARRAYSIZE(hooks)] = {};
+	if (user32) {
+		for (size_t i = 0; i < ARRAYSIZE(hooks); i++)
+			targets[i] = (void*)GetProcAddress(user32, hooks[i].name);
+	}
+	HCURSOR invisible = nullptr, cursor = nullptr;
+	if (!invisible_cursor.load()) {
+		invisible = InvisibleCursor();
+		if (!invisible) {
+			LogInfo("Failed to create invisible cursor\n");
+			return;
+		}
+		cursor = ::GetCursor();
 	}
 
-	HCURSOR invisible = InvisibleCursor();
-	if (!invisible)
+	decltype(&::SetCursor) set_invisible = nullptr;
 	{
-		LogInfo("Failed to create invisible cursor\n");
-		return;
+		HookLockGuard lock;
+		if (!installed) {
+			if (invisible && !invisible_cursor.load()) {
+				current_cursor.store(cursor);
+				invisible_cursor.store(invisible);
+				invisible = nullptr;
+				if (hide)
+					set_invisible = ::SetCursor;
+			}
+			for (size_t i = 0; i < ARRAYSIZE(hooks); i++) {
+				if (!hooks[i].inline_hook)
+					CreateFunctionHook(&hooks[i], targets[i]);
+			}
+			ApplyFunctionHooks();
+			set_cursor_hooked.store(hooks[0].enabled);
+			if (set_invisible && hooks[0].enabled)
+				set_invisible = trampoline_SetCursor;
+			installed = std::ranges::all_of(hooks, &FunctionHook::enabled);
+			LogInfo("Cursor: hook installation %s (hide_cursor=%d)\n",
+				installed ? "successful" : "incomplete", hide ? 1 : 0);
+		}
 	}
-
-	invisible_cursor.store(invisible);
-
-	// Initialize the logical cursor before installing the hooks.
-	// From now on it will be kept up to date by Hooked_SetCursor.
-	current_cursor.store(::GetCursor());
-
-	// Hide the hardware cursor before installing the hooks.
-	if (hide)
-		::SetCursor(invisible);
-
-	HookLockGuard hook_lock;
-	bool success = true;
-
-	bool set_cursor_queued = QueueHook(user32, "SetCursor", Hooked_SetCursor, &trampoline_SetCursor);
-	success &= set_cursor_queued;
-	success &= QueueHook(user32, "GetCursor", Hooked_GetCursor, &trampoline_GetCursor);
-	success &= QueueHook(user32, "GetCursorInfo", Hooked_GetCursorInfo, &trampoline_GetCursorInfo);
-	success &= QueueHook(user32, "DefWindowProcA", Hooked_DefWindowProcA, &trampoline_DefWindowProcA);
-	success &= QueueHook(user32, "DefWindowProcW", Hooked_DefWindowProcW, &trampoline_DefWindowProcW);
-	success &= QueueHook(user32, "SetCursorPos", Hooked_SetCursorPos, &trampoline_SetCursorPos);
-	success &= QueueHook(user32, "GetCursorPos", Hooked_GetCursorPos, &trampoline_GetCursorPos);
-	success &= QueueHook(user32, "ScreenToClient", Hooked_ScreenToClient, &trampoline_ScreenToClient);
-	success &= QueueHook(user32, "GetClientRect", Hooked_GetClientRect, &trampoline_GetClientRect);
-
-	bool applied = InstallQueuedHooks();
-	hook_installed = success && applied;
-	set_cursor_hooked = set_cursor_queued && applied;
-
-	LogInfo("Cursor: hook installation %s (hide_cursor=%d)\n",
-		hook_installed ? "successful" : "incomplete", hide ? 1 : 0);
+	if (invisible)
+		DestroyCursor(invisible);
+	if (set_invisible)
+		set_invisible(invisible_cursor.load());
 }
 
 #pragma endregion

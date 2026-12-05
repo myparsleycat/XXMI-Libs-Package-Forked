@@ -10,7 +10,8 @@
 #include <string_view>
 #include <winternl.h>
 
-#include <hook_manager.hpp>
+#include <safetyhook/inline_hook.hpp>
+#include <new>
 
 #include "log.h"
 
@@ -63,19 +64,29 @@ static bool committed(const void *address, size_t size, DWORD protections)
 	return (const BYTE*)address + size <= (const BYTE*)info.BaseAddress + info.RegionSize;
 }
 
+static const FunctionHook* hook_made_at(const void *site)
+{
+	for (size_t i = 0; i < created_count; i++) {
+		if (created_hooks[i]->target == site)
+			return created_hooks[i];
+	}
+	return nullptr;
+}
+
 static const DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 static const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ
 	| PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 
 // Where the jumps the code at target starts with lead, if that is in a module
-// other than this one, as Nektra hooked, which these hooks replaced. A hook
-// of another program is such a jump, and RTSS writes its jump again over one
-// put on top of it, leaving ours out of the calls.
+// other than this one. A hook of another program is such a jump, and RTSS
+// writes its jump again over one put on top of it, leaving ours out of the
+// calls.
 //
 // The jumps are followed until they reach code in another module, and the
 // hook goes there. A jump that code starts with is not followed: ReShade's
 // CreateDXGIFactory starts with a jump to its CreateDXGIFactory1, and
 // following it would put two of our hooks on one function.
+//
 static void* hook_site(void *target)
 {
 	BYTE *at = (BYTE*)target;
@@ -89,6 +100,8 @@ static void* hook_site(void *target)
 	for (int jumps = 0; jumps < 8 && committed(at, 6, executable); jumps++) {
 		BYTE *next;
 
+		if (hook_made_at(at))
+			break;
 		if (at != target
 		    && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 				(LPCWSTR)at, &owner)
@@ -119,10 +132,34 @@ static void* hook_site(void *target)
 	return at;
 }
 
+static bool prepare_inline_hook(FunctionHook *hook)
+{
+	const BYTE *code = (const BYTE*)hook->target;
+
+	// SafetyHook can start a 15-byte decode 13 bytes into its 14-byte fallback jump.
+	// Its patch operation restores one protection value for the whole range.
+	constexpr size_t decode_span = 14 + 15 - 1;
+	if (!committed(code, decode_span, readable & executable)) {
+		LogInfo("Failed to hook %s: insufficient readable executable code at %p\n", hook->name, code);
+		return false;
+	}
+	auto result = safetyhook::InlineHook::create(hook->target, hook->replacement, safetyhook::InlineHook::StartDisabled);
+	if (!result) {
+		LogInfo("Failed to hook %s: SafetyHook error %d\n", hook->name, int(result.error().type));
+		return false;
+	}
+	auto handle = new (std::nothrow) safetyhook::InlineHook(std::move(*result));
+	if (!handle)
+		return false;
+	InterlockedExchangePointer(hook->trampoline, handle->original<void*>());
+	hook->inline_hook = handle;
+	return true;
+}
+
 bool CreateFunctionHook(FunctionHook *hook, void *target)
 {
-	if (hook->hook.installed())
-		return true;
+	if (hook->inline_hook)
+		return !hook->enable_failed;
 	if (!target) {
 		LogInfo("Failed to hook %s: no address\n", hook->name);
 		return false;
@@ -132,83 +169,102 @@ bool CreateFunctionHook(FunctionHook *hook, void *target)
 		LogInfo("Hooking %s at %p, where the jumps at %p lead\n", hook->name, site, target);
 		target = site;
 	}
+	if (const FunctionHook *made = hook_made_at(target)) {
+		LogInfo("Failed to hook %s: %s is hooked at %p already\n", hook->name, made->name, target);
+		return false;
+	}
 	if (created_count == ARRAYSIZE(created_hooks)) {
 		LogInfo("Failed to hook %s: too many hooks\n", hook->name);
 		return false;
 	}
 
-	hook->hook.target = target;
-	hook->hook.replacement = hook->replacement;
-	hook->hook.trampoline = nullptr;
-	const reshade::hook::status status = hook->hook.install();
-	if (status != reshade::hook::status::success) {
-		LogInfo("Failed to hook %s: MinHook status %d\n", hook->name, (int)status);
+	hook->target = target;
+	if (!prepare_inline_hook(hook)) {
+		hook->target = nullptr;
 		return false;
 	}
-	InterlockedExchangePointer(hook->trampoline, hook->hook.trampoline);
 	created_hooks[created_count++] = hook;
 	return true;
 }
 
 bool ShareFunctionHook(FunctionHook *hook, const FunctionHook *created, void *target)
 {
-	if (!target || !created->hook.installed() || hook_site(target) != created->hook.target)
+	if (!target || !created->inline_hook || created->enable_failed || hook_site(target) != created->target)
 		return false;
-	LogInfo("Hooking %s through the hook of %s, both lead to %p\n", hook->name, created->name, created->hook.target);
-	InterlockedExchangePointer(hook->trampoline, created->hook.trampoline);
+	LogInfo("Hooking %s through the hook of %s, both lead to %p\n", hook->name, created->name, created->target);
+	InterlockedExchangePointer(hook->trampoline, *created->trampoline);
+	return true;
+}
+
+bool EnableFunctionHook(FunctionHook *hook)
+{
+	if (hook->enabled)
+		return true;
+	if (hook->enable_failed)
+		return false;
+	const auto &original = hook->inline_hook->original_bytes();
+	if (!committed(hook->target, original.size(), readable & executable)
+	    || memcmp(hook->target, original.data(), original.size())) {
+		LogInfo("Failed to enable the hook of %s: the code at %p changed\n", hook->name, hook->target);
+		hook->enable_failed = true;
+		return false;
+	}
+	auto status = hook->inline_hook->enable();
+	if (!status) {
+		LogInfo("Failed to enable the hook of %s: SafetyHook error %d\n", hook->name, int(status.error().type));
+		hook->enable_failed = true;
+		return false;
+	}
+	hook->enabled = true;
 	return true;
 }
 
 bool ApplyFunctionHooks()
 {
-	if (reshade::hook::apply_queued_actions()) {
-		for (size_t i = 0; i < created_count; i++)
-			created_hooks[i]->enabled = true;
-		return true;
+	bool applied = true;
+
+	for (size_t i = 0; i < created_count; i++) {
+		FunctionHook *hook = created_hooks[i];
+		if (!hook->enabled && !hook->enable_failed)
+			applied &= EnableFunctionHook(hook);
 	}
-	LogInfo("Failed to enable the queued hooks\n");
-	return false;
+	return applied;
 }
 
 bool InstallFunctionHook(FunctionHook *hook, void *target)
 {
 	HookLockGuard lock;
 
-	if (hook->enabled)
-		return true;
-	return CreateFunctionHook(hook, target) && ApplyFunctionHooks();
+	return CreateFunctionHook(hook, target) && EnableFunctionHook(hook);
 }
 
-bool ReenableFunctionHook(FunctionHook *hook)
+HookRefresh ReenableFunctionHook(FunctionHook *hook)
 {
-	if (!hook->hook.installed())
-		return false;
-
-	// MinHook still counts the hook as enabled, and would not write the jump
-	// again for an enable alone
-	hook->hook.disable();
-	bool disabled = reshade::hook::apply_queued_actions();
-	hook->enabled = false;
-	hook->hook.enable();
-	return ApplyFunctionHooks() && disabled;
+	const auto &original = hook->inline_hook->original_bytes();
+	if (!committed(hook->target, original.size(), readable & executable))
+		return HookRefresh::Failed;
+	if (memcmp(hook->target, original.data(), original.size()))
+		return HookRefresh::Unchanged;
+	auto status = hook->inline_hook->reapply();
+	if (!status) {
+		LogInfo("Failed to reenable the hook of %s: SafetyHook error %d\n", hook->name, int(status.error().type));
+		return HookRefresh::Failed;
+	}
+	return HookRefresh::Restored;
 }
 
 void RemoveFunctionHooks()
 {
 	HookLockGuard lock;
-	size_t i;
 
-	for (i = 0; i < created_count; i++)
-		created_hooks[i]->hook.disable();
-	reshade::hook::apply_queued_actions();
-	for (i = 0; i < created_count; i++) {
-		created_hooks[i]->hook.uninstall();
+	for (size_t i = created_count; i-- > 0;) {
+		delete created_hooks[i]->inline_hook;
+		created_hooks[i]->target = nullptr;
+		created_hooks[i]->inline_hook = nullptr;
 		created_hooks[i]->enabled = false;
+		created_hooks[i]->enable_failed = false;
 	}
 	created_count = 0;
-
-	// The hooks of QueueHook
-	reshade::hooks::uninstall();
 }
 
 // The prefix of ntdll's LDR_DATA_TABLE_ENTRY through Flags.

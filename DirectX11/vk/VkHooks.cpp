@@ -1415,10 +1415,8 @@ static VkResult VKAPI_CALL Hooked_vkQueuePresentKHR(VkQueue queue, const VkPrese
 // changed can undo the hooks.
 struct ExportHook {
 	FunctionHook function;
-	// Where the hook's jump went, and what was there before, which is how
-	// a hook that was undone is told apart
-	BYTE *site;
-	BYTE original[8];
+	// An export whose hook could not be installed is left alone.
+	bool refused;
 };
 
 static ExportHook device_export_hooks[] = {
@@ -1461,7 +1459,7 @@ static int jump_chain(HINSTANCE module, BYTE *at, BYTE **chain)
 			next = at + 2 + *(INT8*)(at + 1);
 		else
 			break;
-		if (next < start || next + sizeof(ExportHook::original) > end)
+		if (next < start || next > end - (1 + sizeof(INT32)))
 			break;
 		chain[count++] = at = next;
 	}
@@ -1472,58 +1470,47 @@ static int jump_chain(HINSTANCE module, BYTE *at, BYTE **chain)
 // or no longer, are hooked.
 static void refresh_export_hooks(HINSTANCE vulkan, ExportHook *hooks, size_t count, const char *what)
 {
-	unsigned hooked = 0, pending = 0, restored = 0, failed = 0;
+	unsigned hooked = 0, restored = 0, failed = 0;
 	BYTE *chain[MAX_JUMPS];
 	size_t i;
 	int jumps;
 
 	for (i = 0; i < count; i++) {
 		ExportHook *hook = &hooks[i];
+		FunctionHook *function = &hook->function;
 
-		if (hook->function.hook.installed()) {
-			if (!hook->function.enabled) {
-				pending++;
-				continue;
-			}
-			if (memcmp(hook->site, hook->original, sizeof(hook->original)))
-				continue;
-			if (ReenableFunctionHook(&hook->function))
-				restored++;
-			else
-				failed++;
+		if (function->enabled) {
+			auto refresh = ReenableFunctionHook(function);
+			restored += refresh == HookRefresh::Restored;
+			failed += refresh == HookRefresh::Failed;
 			continue;
 		}
-		// A hook that could not be made is not tried again at the same
-		// address
-		if (hook->site)
+		if (hook->refused)
 			continue;
 
-		auto entry = ResolvePinnedExport(vulkan, hook->function.name);
+		auto entry = ResolvePinnedExport(vulkan, function->name);
 		if (!entry.address)
 			continue;
 		jumps = jump_chain(entry.owner, static_cast<BYTE*>(entry.address), chain);
-		hook->site = chain[jumps - 1];
-		memcpy(hook->original, hook->site, sizeof(hook->original));
-		if (!CreateFunctionHook(&hook->function, hook->site)) {
+		if (!CreateFunctionHook(function, chain[jumps - 1])) {
+			hook->refused = true;
 			failed++;
-			VkDumpNote("*** Failed to hook the export %s\n", hook->function.name);
-			continue;
+			VkDumpNote("*** Failed to hook the export %s\n", function->name);
 		}
-		// Further on, where a jump jump_chain does not follow leads, as
-		// another program's hook does. Our jump is only written when the
-		// hook is applied.
-		if (hook->function.hook.target != hook->site) {
-			hook->site = (BYTE*)hook->function.hook.target;
-			memcpy(hook->original, hook->site, sizeof(hook->original));
-		}
-		pending++;
 	}
 
-	if (pending) {
-		if (ApplyFunctionHooks())
-			hooked = pending;
-		else
-			failed += pending;
+	for (i = 0; i < count; i++) {
+		ExportHook *hook = &hooks[i];
+		FunctionHook *function = &hook->function;
+		if (!function->target || function->enabled || hook->refused)
+			continue;
+		if (EnableFunctionHook(function)) {
+			hooked++;
+		} else {
+			hook->refused = true;
+			failed++;
+			VkDumpNote("*** Failed to enable the hook of %s\n", function->name);
+		}
 	}
 
 	if (hooked || failed || restored)

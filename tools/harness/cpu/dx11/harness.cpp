@@ -17,6 +17,8 @@
 // reload: present an F10 press and release for each newline on stdin, and
 // report the elapsed time of the press. reload-cwd=<dir> changes the working
 // directory after the initial Present. EOF ends the run.
+// user32-hooks: during reload, check a partial cursor hook installation and
+// SetWindowPos with upscaling before F10 and full_screen=2 after it.
 // appear: every object of the scene comes on screen `chars` at a time for
 // `rotate` frames (at least 4); prints what its first frames cost over the rest.
 // newer: asks the device for ID3D11Device5 and the context for
@@ -46,6 +48,7 @@
 #include <d3dcompiler.h>
 #include <dbghelp.h>
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <vector>
@@ -97,6 +100,14 @@ static DWORD WINAPI my_GetTickCount() { return (DWORD)(virtual_us / 1000); }
 static ULONGLONG WINAPI my_GetTickCount64() { return virtual_us / 1000; }
 static SHORT WINAPI my_GetAsyncKeyState(int vk) { return key_down[vk & 0xff] ? (SHORT)0x8000 : 0; }
 static HWND WINAPI my_GetForegroundWindow() { return window; }
+static std::atomic<bool> refuse_get_cursor;
+static FARPROC WINAPI user32_test_proc(HMODULE module, LPCSTR name)
+{
+	if (refuse_get_cursor && module == GetModuleHandleW(L"user32.dll")
+		&& !IS_INTRESOURCE(name) && !strcmp(name, "GetCursor"))
+		return nullptr;
+	return GetProcAddress(module, name);
+}
 static BOOL WINAPI my_GetCursorPos(POINT *p) { p->x = 200; p->y = 150; return TRUE; }
 static BOOL WINAPI my_GetCursorInfo(CURSORINFO *info)
 {
@@ -180,7 +191,7 @@ static void restore_export(HMODULE module, DWORD *slot, void *real)
 	VirtualProtect(slot, 4, old, &old);
 }
 
-static void patch_imports(HMODULE module, bool clock)
+static void patch_imports(HMODULE module, bool clock, bool user32_test)
 {
 	struct { const char *name; void *hook; bool clock; } hooks[] = {
 		{ "QueryPerformanceCounter", my_QueryPerformanceCounter, true },
@@ -190,6 +201,7 @@ static void patch_imports(HMODULE module, bool clock)
 		{ "GetCursorInfo", my_GetCursorInfo, true },
 		{ "GetAsyncKeyState", my_GetAsyncKeyState, false },
 		{ "GetForegroundWindow", my_GetForegroundWindow, false },
+		{ "GetProcAddress", user32_test ? user32_test_proc : nullptr, false },
 	};
 	uint8_t *base = (uint8_t*)module;
 	IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
@@ -203,7 +215,7 @@ static void patch_imports(HMODULE module, bool clock)
 				continue;
 			const char *name = ((IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData))->Name;
 			for (auto &h : hooks) {
-				if (strcmp(name, h.name) || (h.clock && !clock))
+				if (!h.hook || strcmp(name, h.name) || (h.clock && !clock))
 					continue;
 				DWORD old;
 				VirtualProtect(&slots->u1.Function, 8, PAGE_READWRITE, &old);
@@ -1153,6 +1165,7 @@ int main(int argc, char **argv)
 	bool analysis_keys = false, log_markers = false;
 	bool warp = false;
 	bool reload = false;
+	bool user32_test = false;
 	const char *reload_cwd = nullptr;
 	bool check = false, nodll = false, profile = false, appear = false, profile_steady = false, newer = false, contracts = false;
 	unsigned text_first = 1, text_last = 0;
@@ -1176,6 +1189,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "check")) check = true;
 		else if (!strcmp(a, "warp")) warp = true;
 		else if (!strcmp(a, "reload")) reload = true;
+		else if (!strcmp(a, "user32-hooks")) user32_test = true;
 		else if (!strncmp(a, "reload-cwd=", 11)) {
 			reload = true;
 			reload_cwd = a + 11;
@@ -1282,7 +1296,8 @@ int main(int argc, char **argv)
 			printf("no d3d11.dll next to the harness\n");
 			return 1;
 		}
-		patch_imports(lib, check);
+		refuse_get_cursor = user32_test;
+		patch_imports(lib, check, user32_test);
 	}
 
 	DXGI_SWAP_CHAIN_DESC scd = {};
@@ -1361,6 +1376,26 @@ int main(int argc, char **argv)
 
 	if (reload) {
 		CHECK(swap->Present(0, 0), "initial Present");
+		HWND probe = nullptr;
+		HCURSOR game_cursor = nullptr;
+		RECT scaled = {};
+		if (user32_test) {
+			probe = CreateWindowW(L"STATIC", L"", WS_POPUP, 10, 20, 40, 30,
+				nullptr, nullptr, wc.hInstance, nullptr);
+			game_cursor = LoadCursor(nullptr, IDC_CROSS);
+			SetCursor(game_cursor);
+			if (!game_cursor || GetCursor() == game_cursor) {
+				puts("FAIL: SetCursor did not hide the game cursor before retry");
+				return 1;
+			}
+			const RECT expected = { 0, 0, 640, 480 };
+			if (!SetWindowPos(probe, nullptr, 31, 47, 83, 59, SWP_NOZORDER | SWP_NOACTIVATE)
+				|| !GetWindowRect(probe, &scaled) || !EqualRect(&scaled, &expected)) {
+				puts("FAIL: upscaling did not apply the configured window position and size");
+				return 1;
+			}
+			refuse_get_cursor = false;
+		}
 		if (reload_cwd && !SetCurrentDirectoryA(reload_cwd)) {
 			printf("Cannot change directory to %s: %lu\n", reload_cwd, GetLastError());
 			return 1;
@@ -1374,6 +1409,19 @@ int main(int argc, char **argv)
 			QueryPerformanceCounter(&end);
 			key_down[VK_F10] = false;
 			CHECK(swap->Present(0, 0), "key release Present");
+			if (user32_test) {
+				if (GetCursor() != game_cursor) {
+					puts("FAIL: retrying the partial installation lost the game's cursor");
+					return 1;
+				}
+				RECT after;
+				if (!SetWindowPos(probe, nullptr, 12, 24, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+					|| !SetWindowPos(probe, nullptr, 0, 0, 0, 72, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+					|| !GetWindowRect(probe, &after) || !EqualRect(&scaled, &after)) {
+					puts("FAIL: full_screen=2 allowed the window to move or resize");
+					return 1;
+				}
+			}
 			printf("F10 Present %.3f ms\n", (end.QuadPart - start.QuadPart) * 1000.0 / qpf.QuadPart);
 		}
 		CHECK(dev->GetDeviceRemovedReason(), "device health after reload");

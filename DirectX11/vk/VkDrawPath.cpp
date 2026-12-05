@@ -6045,7 +6045,13 @@ static volatile LONG64 uploads_hashed_bytes, upload_ticks;
 static MappedHere uploads_mapped_here;
 // What the command buffers being handed to a queue on this thread write, with
 // the hashes of their sources as they are now
-static thread_local std::vector<IndexWrite> submitting;
+static std::vector<IndexWrite>& pending_index_writes()
+{
+	// Debug iterators allocate even for an empty vector. A rejected DLL load
+	// must not register its destructor before DllMain checks the target.
+	static thread_local std::vector<IndexWrite> writes;
+	return writes;
+}
 
 // Whether a section can be for this many bytes of indices. Hashing every copy
 // would read all the game uploads, hundreds of MB, from write-combined memory.
@@ -6197,6 +6203,7 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 		return;
 
 	start = G->vk_dump_hashes ? ticks() : 0;
+	auto &submitting = pending_index_writes();
 	for (IndexWrite write : *state->index_writes) {
 		AcquireSRWLockShared(&memory_lock);
 		fits = index_buffer(write.dst, &size) && write.offset + write.bytes <= size;
@@ -6219,6 +6226,7 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 
 void VkModsIndexWritesSubmitted(bool taken)
 {
+	auto &submitting = pending_index_writes();
 	if (submitting.empty())
 		return;
 

@@ -27,13 +27,6 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp" />
     <ClCompile Include="..\HLSLDecompiler\DecompileHLSL.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook_manager.cpp">
-      <!-- hook_manager.hpp uses STDMETHODCALLTYPE before hook_manager.cpp includes Windows.h, which only builds without two-phase name lookup -->
-      <ForcedIncludeFiles>Windows.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
-    </ClCompile>
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="..\iid.cpp" />
@@ -124,7 +117,6 @@
     <ClCompile Include="HookAddresses.c" />
     <ClCompile Include="BindingProxy.cpp" />
     <ClCompile Include="HookedDXGI.cpp" />
-    <ClCompile Include="ReShadeRuntime.cpp" />
     <ClCompile Include="Hunting.cpp" />
     <ClCompile Include="IniHandler.cpp" />
     <ClCompile Include="Input.cpp" />
@@ -145,10 +137,6 @@
     <ClInclude Include="..\log.h" />
     <ClInclude Include="..\shader.h" />
     <ClInclude Include="..\ThirdPartyLibs\CRC32C\crc32c.h" />
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_log.hpp" />
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_main.h" />
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook.hpp" />
-    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook_manager.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\WindowsSDK\um\d3d11TokenizedProgramFormat.hpp" />
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
@@ -215,7 +203,6 @@
     <ClInclude Include="HookSupport.h" />
     <ClInclude Include="WaitTiming.h" />
     <ClInclude Include="D3D11GpuTiming.h" />
-    <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />
     <ClInclude Include="Input.h" />
@@ -305,21 +292,19 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;_DEBUG_LAYER=1;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;_DEBUG_LAYER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
 		$(SolutionDir)Vulkan-Headers\include;
       </AdditionalIncludeDirectories>
@@ -331,8 +316,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8.lib;
+        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8d.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\debug\lib\DirectXTex.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\debug\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
@@ -360,20 +344,18 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
 		$(SolutionDir)Vulkan-Headers\include;
       </AdditionalIncludeDirectories>
@@ -388,7 +370,6 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
@@ -416,20 +397,18 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
 		$(SolutionDir)Vulkan-Headers\include;
       </AdditionalIncludeDirectories>
@@ -444,7 +423,6 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
@@ -463,6 +441,7 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
+  <Import Project="..\tools\msbuild\SafetyHook.targets" />
   <Target Name="CompileTextureDHashSpirv" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)vk\DHash64.spv;$(ProjectDir)..\tools\build-dhash-spirv.py" Outputs="$(IntDir)DHash64Spv.h">
     <Exec Command="python &quot;$(ProjectDir)..\tools\build-dhash-spirv.py&quot; &quot;$(IntDir)DHash64Spv.h&quot;" />
   </Target>

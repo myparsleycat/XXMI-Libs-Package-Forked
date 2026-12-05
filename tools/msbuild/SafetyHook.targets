@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <SafetyHookConfiguration>Release</SafetyHookConfiguration>
+    <SafetyHookConfiguration Condition="'$(Configuration)' == 'Debug'">Debug</SafetyHookConfiguration>
+    <SafetyHookBuild>$(SolutionDir)build\safetyhook\$(SafetyHookConfiguration)</SafetyHookBuild>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(SafetyHookBuild)\_deps\safetyhook-src\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(SafetyHookBuild)\lib\safetyhook.lib;$(SafetyHookBuild)\lib\Zydis.lib;$(SafetyHookBuild)\lib\Zycore.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="BuildSafetyHook" BeforeTargets="ClCompile">
+    <Exec Command="&quot;$(MSBuildThisFileDirectory)build-safetyhook.bat&quot; $(SafetyHookConfiguration)" />
+  </Target>
+</Project>

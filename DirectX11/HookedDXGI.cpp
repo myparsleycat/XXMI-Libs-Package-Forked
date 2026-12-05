@@ -32,7 +32,7 @@
 // may only care about a 5 calls, but we have to wrap all 150 calls. 
 //
 // Rather than do that with DXGI, this approach will be to singly hook the calls we
-// are interested in, using MinHook.  We'll still create
+// are interested in, using inline hooks.  We'll still create
 // objects for encapsulation where necessary, by returning HackerDXGIFactory1
 // and HackerDXGIFactory2 when platform_update is set.  We won't ever return
 // HackerDXGIFactory because the minimum on Win7 is IDXGIFactory1.
@@ -866,7 +866,7 @@ static FunctionHook create_swap_chain_for_core_window_hook = { "IDXGIFactory2::C
 static FunctionHook create_swap_chain_for_composition_hook = { "IDXGIFactory2::CreateSwapChainForComposition",
 	(void**)&fnOrigCreateSwapChainForComposition, (void*)Hooked_CreateSwapChainForComposition };
 
-// Each hook is retried with the next factory if it failed
+// The next factory can supply targets for hooks that could not be created.
 static void HookFactory2CreateSwapChainMethods(IDXGIFactory2* dxgiFactory)
 {
 	HookLockGuard hook_lock;

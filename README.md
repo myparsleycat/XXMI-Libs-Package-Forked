@@ -2,7 +2,7 @@
 
 An actively maintained fork of [SpectrumQT/XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package) (itself a fork of [bo3b/3Dmigoto](https://github.com/bo3b/3Dmigoto/)), providing the modded `d3d11.dll` runtime used by Nahida Desktop and compatible XXMI setups.
 
-This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan modding paths, extended INI scripting features (such as video textures, sampler states, and DXIL/SPIR-V `ShaderRegex`), hot-path performance optimizations, a MinHook-based hooking layer, and an optional IPC channel for desktop integration.
+This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan modding paths, extended INI scripting features (such as video textures, sampler states, and DXIL/SPIR-V `ShaderRegex`), hot-path performance optimizations, a reworked hooking layer, and an optional IPC channel for desktop integration.
 
 ## What's New in This Fork
 
@@ -20,7 +20,7 @@ See [Extended INI Language](docs/ini-language-extensions/README.md) for the comp
 * **Shader draw scope & shader resources**: Fine-grained control over shader draw callbacks and custom shader bindings ([Shader Draw Scope](docs/ini-language-extensions/command-lists/shader-draw-scope.md)).
 
 ### Performance & Runtime Improvements
-* **MinHook hooking architecture**: Nektra hooks and the legacy `hook=` INI option have been removed in favor of MinHook, with hooks that stay in place when other programs such as RTSS or ReShade hook the same functions and hardened DLL load/unload lifetimes.
+* **SafetyHook function hooks**: Graphics, cursor and window hooks use SafetyHook. The runtime handles shared hook targets and keeps forwarded exports available while their hooks are installed. Hook diagnostics use `d3d11_log.txt`.
 * **Faster startup and reloads**: Optional background `ShaderRegex` analysis/compilation (`shader_regex_background`), in-memory caching of `ShaderRegex` results and unchanged custom shaders across `F10` reloads, shared GPU allocations for identical read-only `[Resource]` files (`share_duplicate_resources`), and OS file-cache prefetching (`prefetch_resource_files`).
 * **Hot-path overhead reductions**: Batched command-list constant assignments and `checktextureoverride` lookups, per-draw override/miss caching, and reduced per-call overhead across D3D11, D3D12, and Vulkan paths.
 * **Background persistence**: Non-blocking atomic `d3dx_user.ini` autosaves and configurable `persistent_variable_key` (`namespace` vs. `path`) for namespace-overriding mods.
@@ -40,7 +40,7 @@ This fork retains the core changes introduced by [XXMI-Libs-Package](https://git
 ## Compatibility Notes
 
 * **Operating system**: Targets **Windows 10 or later**.
-* **Removed `hook=` option**: Hooking is exclusively handled by MinHook; legacy Nektra `hook=` configurations are no longer supported.
+* **Removed `hook=` option**: Legacy `hook=` configurations are no longer supported.
 * **Experimental APIs**: DirectX 12 and Vulkan paths are under active development and carry API-specific caveats documented in [`Dependencies/d3dx.ini`](Dependencies/d3dx.ini) and the relevant docs below.
 
 ## Releases & Runtime Dependencies
@@ -61,6 +61,7 @@ If an optional library is absent, only its corresponding feature is disabled and
 ### Requirements
 * **Visual Studio 2026 18.12 or later** with **MSVC 14.52 or later** (C++23)
 * **Windows SDK 10.0.26100.0**
+* **CMake 3.28 or later** and Git for building the pinned SafetyHook and Zydis dependencies. The first build downloads their sources.
 * **Visual Studio LLVM component (Clang 22 or later)** — required only for the `x64` Zip Release build of `InjectorLib`
 
 ### Build
@@ -74,6 +75,14 @@ Or use the helper script from Git Bash:
 
 ```bash
 bash tools/harness/common/build_dll.sh
+```
+
+The bundled x64 Debug libraries for PCRE2, DirectXTex and DirectXTK were built
+with MSVC 14.52 and vcpkg at `93ad765c7b66ab9ce97469ec23a90b15c3a14ee5`.
+Use that vcpkg checkout to run the following command from the repository root.
+
+```powershell
+vcpkg install --classic --triplet x64-windows-static --overlay-triplets=vcpkg-overlays/triplets 'pcre2[jit]' 'directxtex[core,dx11]' directxtk
 ```
 
 ### Testing

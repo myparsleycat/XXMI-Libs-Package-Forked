@@ -352,11 +352,6 @@ void take_results()
 	}
 }
 
-thread_local std::vector<VkSubmitInfo> marked_submits;
-thread_local std::vector<VkSubmitInfo2> marked_submits2;
-thread_local std::vector<VkCommandBuffer> marked_cmds;
-thread_local std::vector<VkCommandBufferSubmitInfo> marked_cmd_infos;
-
 }
 
 void VkGpuTimingDevice(VkDevice device, VkPhysicalDevice physical_device, const VkGpuTimingApi *timing_api)
@@ -433,6 +428,8 @@ const VkSubmitInfo* VkGpuTimingSubmit(VkQueue queue, uint32_t count, const VkSub
 		return submits;
 	}
 
+	static thread_local std::vector<VkSubmitInfo> marked_submits;
+	static thread_local std::vector<VkCommandBuffer> marked_cmds;
 	for (i = 0; i < count; i++)
 		cmds += submits[i].commandBufferCount + 3;
 	marked_submits.assign(submits, submits + count);
@@ -491,6 +488,8 @@ const VkSubmitInfo2* VkGpuTimingSubmit2(VkQueue queue, uint32_t count, const VkS
 		return submits;
 	}
 
+	static thread_local std::vector<VkSubmitInfo2> marked_submits2;
+	static thread_local std::vector<VkCommandBufferSubmitInfo> marked_cmd_infos;
 	for (i = 0; i < count; i++)
 		cmds += submits[i].commandBufferInfoCount + 3;
 	marked_submits2.assign(submits, submits + count);

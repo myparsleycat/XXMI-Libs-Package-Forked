@@ -14,6 +14,7 @@
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
 //             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
+//             [preload=file.dll]
 // Prints the median frame time of the frames after the first `warmup`.
 //   lockstep=...   the frames after the warmup take turns with other
 //                  harness processes, block (4) frames at a time
@@ -26,6 +27,9 @@
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
+//   preload=file.dll  loads that DLL from the harness's folder before
+//                  d3d11.dll, as a program injected before the DLL is
+//                  (check.sh reshade)
 //   uploads, churn the buffers handed out from the upload ring each frame
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
 //   video          a 1080p texture written whole every frame
@@ -1559,7 +1563,7 @@ int main(int argc, char **argv)
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
-	const char *dump = NULL;
+	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
 	WNDCLASSW window_class = {};
 	DXGI_SWAP_CHAIN_DESC1 swap_desc = {};
@@ -1604,6 +1608,7 @@ int main(int argc, char **argv)
 		}
 		else if (!strncmp(argv[a], "passes=", 7)) passes = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
+		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
 			if (sscanf(argv[a] + 6, "%u,%u%c", &pause_frame, &pause_ms, &extra) != 2 || !pause_ms) {
@@ -1729,6 +1734,18 @@ int main(int argc, char **argv)
 	if (!capture_frames.empty() && capture_frames.back() >= frame_count) {
 		printf("capture frames must be less than frames=%u\n", frame_count);
 		return 1;
+	}
+
+	if (preload) {
+		char path[MAX_PATH];
+
+		GetModuleFileNameA(NULL, path, MAX_PATH);
+		char *name = strrchr(path, '\\') + 1;
+		strcpy_s(name, path + MAX_PATH - name, preload);
+		if (!LoadLibraryA(path)) {
+			printf("could not load %s: %lu\n", path, GetLastError());
+			return 1;
+		}
 	}
 
 	if (load_dll) {

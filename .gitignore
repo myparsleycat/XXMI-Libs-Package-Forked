@@ -20,6 +20,7 @@ CopyToGamesLocal.bat
 # Build results
 
 [Dd]ebug/
+!/ThirdPartyLibs/*-lib/x64-windows-static/debug/
 [Rr]elease/
 x64/
 Zip Release/

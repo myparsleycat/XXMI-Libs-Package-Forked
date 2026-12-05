@@ -2,12 +2,6 @@
 
 #include <Windows.h>
 
-#include <hook.hpp>
-
-// MH_ApplyQueued enables every hook queued in the process, including one
-// another thread has queued but whose trampoline it has not stored yet. So
-// creating a hook, storing its trampoline and applying it all happen under
-// this lock, for the hooks of hook_manager (QueueHook) as well.
 void AcquireHookLock();
 bool AcquireExportHookLock();
 void ReleaseHookLock();
@@ -20,35 +14,41 @@ public:
 	HookLockGuard& operator=(const HookLockGuard&) = delete;
 };
 
-// A MinHook hook of one function. Each hook has its own object rather than an
-// entry in hook_manager's list, which finds hooks by the address of the
-// replacement: identical replacements may be folded into one function by the
-// linker.
+namespace safetyhook { class InlineHook; }
+
 struct FunctionHook {
 	const char *name;
 	// Receives the trampoline before the hook is enabled. Left as it is if the
 	// hook cannot be made.
 	void **trampoline;
 	void *replacement;
-	reshade::hook hook;
+	// Where the hook's jump goes, once the hook was created
+	void *target;
+	safetyhook::InlineHook *inline_hook;
 	bool enabled;
+	bool enable_failed;
 };
 
-// With the hook lock held. Creates the hook and queues it for the next
-// ApplyFunctionHooks(). Does nothing for a hook that is already installed.
+// With the hook lock held. Creates the hook, which the next
+// ApplyFunctionHooks() enables. Does nothing for a hook that is already
+// created, and refuses a function another hook was put on.
 bool CreateFunctionHook(FunctionHook *hook, void *target);
 // With the hook lock held, before ApplyFunctionHooks(). For a target whose
 // jumps lead to the code an already created hook was put on: gives hook that
 // hook's trampoline and returns true. Only for functions called the same way,
 // as the trampoline then runs the code both of them reach.
 bool ShareFunctionHook(FunctionHook *hook, const FunctionHook *created, void *target);
+// With the hook lock held, for a created hook
+bool EnableFunctionHook(FunctionHook *hook);
 // With the hook lock held
 bool ApplyFunctionHooks();
 // Takes the hook lock, creates the hook and applies it
 bool InstallFunctionHook(FunctionHook *hook, void *target);
-// With the hook lock held. Writes the hook's jump again after something
-// restored the code it replaced. The trampoline stays the same.
-bool ReenableFunctionHook(FunctionHook *hook);
+enum class HookRefresh { Unchanged, Restored, Failed };
+// With the hook lock held, for an enabled hook. Hooks the function again after
+// something restored the code the hook replaced. Keeps the existing trampoline
+// available to callbacks already running.
+HookRefresh ReenableFunctionHook(FunctionHook *hook);
 // Removes every hook, for a DLL that is unloaded while the process goes on
 void RemoveFunctionHooks();
 

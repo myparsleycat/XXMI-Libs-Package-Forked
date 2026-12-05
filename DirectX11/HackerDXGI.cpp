@@ -75,9 +75,9 @@
 #include "dx12/Bridge.h"
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
-#include "ReShadeRuntime.hpp"
 #include "HookSupport.h"
 
+#include <atomic>
 
 // -----------------------------------------------------------------------------
 // SetWindowPos hook, activated by full_screen=2 in d3dx.ini
@@ -112,26 +112,12 @@ static BOOL WINAPI Hooked_SetWindowPos(
 
 void InstallSetWindowPosHook()
 {
-	// Only attempt to hook it once:
-	if (fnOrigSetWindowPos != nullptr)
-		return;
-
+	static FunctionHook hook = { "SetWindowPos", (void**)&fnOrigSetWindowPos, (void*)Hooked_SetWindowPos };
+	static std::atomic_flag failure_logged;
 	HMODULE user32 = GetModuleHandleW(L"user32.dll");
-	bool success;
-	{
-		HookLockGuard hook_lock;
-		success = QueueHook(user32, "SetWindowPos", Hooked_SetWindowPos, &fnOrigSetWindowPos);
-		if (success)
-			success = InstallQueuedHooks();
-	}
-
-	if (!success)
-	{
-		LogOverlay(LOG_DIRE, "Failed to hook SetWindowPos for full_screen=2\n");
-		return;
-	}
-
-	LogInfo("Successfully hooked SetWindowPos for full_screen=2\n");
+	void *target = user32 ? (void*)GetProcAddress(user32, hook.name) : nullptr;
+	if (!InstallFunctionHook(&hook, target) && !failure_logged.test_and_set())
+		LogOverlay(LOG_DIRE, "Failed to hook SetWindowPos\n");
 }
 
 // -----------------------------------------------------------------------------

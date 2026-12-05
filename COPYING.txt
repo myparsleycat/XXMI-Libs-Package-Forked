@@ -7,11 +7,8 @@ covered by the license of 3Dmigoto, and are owned by their respective copyright
 holders - these are modified and distributed in good faith for the sole purpose
 of fixing problems in the original games.
 
-3Dmigoto makes use of MinHook by Tsuda Kageyu, which is licensed under the
-2-clause BSD license - refer to
-ThirdPartyLibs\MinHook-lib\x64-windows-static\share\minhook\copyright for
-details.
+3Dmigoto uses SafetyHook (Boost Software License 1.0), Zydis (MIT), and
+Zycore (MIT). Their license notices are in ThirdPartyLibs/SafetyHook.
 
-3Dmigoto makes use of the hooking code of ReShade by Patrick Mours, which is
-licensed under the 3-clause BSD license - refer to ThirdPartyLibs\ReShade\LICENSE.md
-for details.
+The export lookup in HookSupport.cpp is derived from ReShade by Patrick Mours.
+Refer to ThirdPartyLibs\ReShade\LICENSE.md for its 3-clause BSD license.

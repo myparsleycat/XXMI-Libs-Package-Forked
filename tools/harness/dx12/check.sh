@@ -4,6 +4,9 @@
 # move lowmip filter present rename).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
+#   reshade  test with ReShade injected before the DLL, hooking the same exports
+#          of dxgi.dll and d3d12.dll, and with ReShade as the dxgi.dll the
+#          harness imports; RESHADE_DLL names a ReShade64.dll
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
@@ -121,6 +124,34 @@ run_test() {
 		echo "test: OK ($got)"
 	else
 		echo "test: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
+		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
+		ok=0
+	fi
+}
+
+# ReShade64.dll is injected before the DLL. dxgi.dll is the proxy the harness
+# imports. Each pass removes the ReShade files it leaves in run.
+run_reshade() {
+	local name=$1 out status got
+	cp "$RESHADE_DLL" "run/$name" || { ok=0; return; }
+	cp case/test.ini run/Mods/test.ini
+	if [ "$name" = ReShade64.dll ]; then
+		# ReShade's loading check refuses a load that is not from its own injector
+		out=$(cd run && RESHADE_DISABLE_LOADING_CHECK=1 timeout 60 ./harness.exe frames=900 test \
+			preload=$name dump=reshade.bmp 2>&1); status=$?
+	else
+		out=$(cd run && timeout 60 ./harness.exe frames=900 test dump=reshade.bmp 2>&1); status=$?
+	fi
+	if ! rm -f run/Mods/test.ini "run/$name" run/ReShade.ini run/ReShade.log run/reshade.bmp; then
+		echo "reshade $name: FAILED to clean up run files"
+		ok=0
+		return 1
+	fi
+	got=$(echo "$out" | watched)
+	if [ $status = 0 ] && [ "$got" = "$expect_test" ]; then
+		echo "reshade $name: OK ($got)"
+	else
+		echo "reshade $name: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
 		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
 		ok=0
 	fi
@@ -1221,6 +1252,15 @@ run = RestoreInitialTextures
 for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	case $what in
 	test) run_test; run_null_ib ;;
+	reshade)
+		# The harness imports a dxgi.dll in run in either case
+		if [ ! -f "$RESHADE_DLL" ]; then
+			echo "reshade: FAILED (RESHADE_DLL must name a ReShade64.dll)"; ok=0
+		elif [ -e run/ReShade64.dll ] || [ -e run/dxgi.dll ]; then
+			echo "reshade: FAILED (run has a ReShade64.dll or dxgi.dll, move it away first)"; ok=0
+		else
+			run_reshade ReShade64.dll && run_reshade dxgi.dll
+		fi ;;
 	decay) run_decay ;;
 	refetch) run_refetch ;;
 	fold) run_fold ;;
