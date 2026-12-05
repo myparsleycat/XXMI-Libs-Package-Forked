@@ -58,6 +58,16 @@ static ID3D12GraphicsCommandList *shim_list;
 static bool list_open;
 // Read without the lock by Dx12ShimFlush
 static volatile bool list_used;
+// Of transitions, recorded to the list in one call before whatever is recorded
+// next (Dx12ShimList), or before it is closed
+static std::vector<D3D12_RESOURCE_BARRIER> pending_barriers;
+
+static void add_barrier(const D3D12_RESOURCE_BARRIER &barrier);
+
+static ID3D12Resource* barrier_resource(const D3D12_RESOURCE_BARRIER &barrier)
+{
+	return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : barrier.Transition.pResource;
+}
 
 // See Dx12ShimEarlyList
 static ID3D12GraphicsCommandList *early_list;
@@ -826,8 +836,7 @@ static void uav_barrier(ShimResource *resource)
 	D3D12_RESOURCE_BARRIER barrier = {};
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 	barrier.UAV.pResource = resource->resource;
-	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_BARRIER);
-	Dx12ShimList()->ResourceBarrier(1, &barrier);
+	add_barrier(barrier);
 }
 
 static bool transition_state(ShimResource *resource, UINT index, D3D12_RESOURCE_STATES &before,
@@ -851,8 +860,7 @@ static bool transition_state(ShimResource *resource, UINT index, D3D12_RESOURCE_
 	barrier.Transition.Subresource = index;
 	barrier.Transition.StateBefore = before;
 	barrier.Transition.StateAfter = state;
-	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_BARRIER);
-	Dx12ShimList()->ResourceBarrier(1, &barrier);
+	add_barrier(barrier);
 	before = state;
 	return false;
 }
@@ -1999,13 +2007,11 @@ static size_t free_allocator(std::vector<Allocator> *pool)
 	return i;
 }
 
-ID3D12GraphicsCommandList* Dx12ShimList()
+static void open_list()
 {
 	list_used = true;
-	if (list_open) {
-		Dx12GpuTimingShimLine(shim_list);
-		return shim_list;
-	}
+	if (list_open)
+		return;
 
 	current_allocator = free_allocator(&allocators);
 	// Every caller records to the list it is given
@@ -2015,7 +2021,36 @@ ID3D12GraphicsCommandList* Dx12ShimList()
 	list_open = true;
 	bound_view_heap = NULL;
 	bound_sampler_heap = NULL;
+}
+
+static void flush_barriers()
+{
+	if (pending_barriers.empty())
+		return;
+	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_BARRIER);
+	shim_list->ResourceBarrier((UINT)pending_barriers.size(), pending_barriers.data());
+	pending_barriers.clear();
+}
+
+static void add_barrier(const D3D12_RESOURCE_BARRIER &barrier)
+{
+	open_list();
+	// Two of one resource go to separate calls, not to rely on one call
+	// applying its barriers in order
+	for (const D3D12_RESOURCE_BARRIER &pending : pending_barriers) {
+		if (barrier_resource(pending) == barrier_resource(barrier)) {
+			flush_barriers();
+			break;
+		}
+	}
+	pending_barriers.push_back(barrier);
+}
+
+ID3D12GraphicsCommandList* Dx12ShimList()
+{
+	open_list();
 	Dx12GpuTimingShimLine(shim_list);
+	flush_barriers();
 	return shim_list;
 }
 
@@ -2123,6 +2158,7 @@ void Dx12ShimSubmit()
 		resource->promoted = false;
 	}
 	touched.clear();
+	flush_barriers();
 
 	if (early_open) {
 		hr = early_list->Close();
