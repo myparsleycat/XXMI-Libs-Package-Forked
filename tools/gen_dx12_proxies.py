@@ -52,6 +52,7 @@ CLASSES = {
         'CreateRenderTargetView', 'CreateDepthStencilView',
         'CreateRootSignature', 'CreateGraphicsPipelineState', 'CreateComputePipelineState',
         'CreatePipelineState', 'CreatePipelineLibrary',
+        'SetEventOnMultipleFenceCompletion',
     ]),
     'Dx12CommandQueue': ('ID3D12CommandQueue', [
         'GetDevice', 'ExecuteCommandLists', 'Signal', 'Wait',
@@ -81,6 +82,7 @@ CLASSES = {
     ]),
     'Dx12SwapChain': ('IDXGISwapChain4', [
         'GetDevice', 'Present', 'Present1', 'ResizeBuffers', 'ResizeBuffers1',
+        'GetFrameLatencyWaitableObject',
     ]),
 }
 

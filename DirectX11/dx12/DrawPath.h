@@ -130,6 +130,8 @@ void Dx12DrawPathEngineRan();
 // nothing of the mods is to reach a frame, neither through the game's draws
 // nor at present
 extern bool dx12_mods_disabled;
+// Diagnostic: with mods disabled, the draw filter is still run on every draw
+extern bool dx12_filter_only;
 void Dx12ToggleMods();
 // A list of ours failed to close: mods stay off until the game restarts, as
 // what failed would fail again

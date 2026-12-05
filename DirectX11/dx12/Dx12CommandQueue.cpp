@@ -277,17 +277,21 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		Dx12ShimLock();
 		AcquireSRWLockExclusive(&mSubmissionLock);
 	}
-	for (i = 0; i < NumCommandLists; ++i) {
-		if (lists[i] == ppCommandLists[i])
-			continue;
-		auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
-		for (const Dx12Transition &transition : proxy->mTransitions)
-			Dx12ApplyTransition(transition.resource, transition.subresource, transition.state, mCopyQueue);
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_STATES);
+		for (i = 0; i < NumCommandLists; ++i) {
+			if (lists[i] == ppCommandLists[i])
+				continue;
+			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+			for (const Dx12Transition &transition : proxy->mTransitions)
+				Dx12ApplyTransition(transition.resource, transition.subresource, transition.state, mCopyQueue);
+		}
 	}
 	locked = buffer_writes || !texture_uploads.empty();
 	if (locked)
 		Dx12QueueLock(mOrig);
 	if (buffer_writes) {
+		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_WRITES);
 		order = Dx12QueueExecutes(mOrig);
 		for (i = 0; i < NumCommandLists; i++) {
 			if (lists[i] == ppCommandLists[i])

@@ -116,11 +116,6 @@ LUID STDMETHODCALLTYPE Dx12Device::GetAdapterLuid()
 	return mOrig->GetAdapterLuid();
 }
 
-HRESULT STDMETHODCALLTYPE Dx12Device::SetEventOnMultipleFenceCompletion(ID3D12Fence *const *ppFences, const UINT64 *pFenceValues, UINT NumFences, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags, HANDLE hEvent)
-{
-	return mOrig->SetEventOnMultipleFenceCompletion(ppFences, pFenceValues, NumFences, Flags, hEvent);
-}
-
 HRESULT STDMETHODCALLTYPE Dx12Device::OpenExistingHeapFromAddress(const void *pAddress, REFIID riid, void **ppvHeap)
 {
 	return mOrig->OpenExistingHeapFromAddress(pAddress, riid, ppvHeap);

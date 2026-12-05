@@ -34,6 +34,10 @@
     <ClCompile Include="HookSupport.cpp">
       <Filter>Hooking</Filter>
     </ClCompile>
+    <ClCompile Include="WaitTiming.cpp">
+      <Filter>Hooking</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D11GpuTiming.cpp" />
     <ClCompile Include="HookedDXGI.cpp">
       <Filter>Hooking</Filter>
     </ClCompile>
@@ -194,6 +198,10 @@
     <ClInclude Include="HookSupport.h">
       <Filter>Hooking</Filter>
     </ClInclude>
+    <ClInclude Include="WaitTiming.h">
+      <Filter>Hooking</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D11GpuTiming.h" />
     <ClInclude Include="HookedDXGI.h">
       <Filter>Hooking</Filter>
     </ClInclude>

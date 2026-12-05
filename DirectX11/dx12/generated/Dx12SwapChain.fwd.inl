@@ -131,11 +131,6 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::GetMaximumFrameLatency(UINT *pMaxLatenc
 	return mOrig->GetMaximumFrameLatency(pMaxLatency);
 }
 
-HANDLE STDMETHODCALLTYPE Dx12SwapChain::GetFrameLatencyWaitableObject()
-{
-	return mOrig->GetFrameLatencyWaitableObject();
-}
-
 HRESULT STDMETHODCALLTYPE Dx12SwapChain::SetMatrixTransform(const DXGI_MATRIX_3X2_F *pMatrix)
 {
 	return mOrig->SetMatrixTransform(pMatrix);

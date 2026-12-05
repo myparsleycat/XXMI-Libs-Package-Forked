@@ -37,6 +37,7 @@
 volatile bool dx12_draw_path_active;
 std::atomic<UINT> dx12_draw_generation{1};
 bool dx12_mods_disabled;
+bool dx12_filter_only;
 static bool mods_faulted;
 
 // What the engine did with the game's draws since the last report
@@ -2399,6 +2400,8 @@ static void game_wrote_buffers(Dx12GraphicsCommandList *list, UINT64 written_sco
 
 void Dx12GameDispatched(Dx12GraphicsCommandList *list)
 {
+	Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_GAME_DISPATCHED);
+	Profiling::Spike::reason(15, L"dispatches of the game while mods write buffers of the game's");
 	Dx12ShimLock();
 	// No scope of this dispatch has a number: 0 is none
 	if (dx12_standins_live)
@@ -6402,40 +6405,50 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	if (signature && ini_params_reach_shaders(signature))
 		return SLOW_INI_PARAMS;
 
-	// What is not there is not looked up, see the Dx12Scope functions
-	memo_key.ib = game->index_buffer;
-	memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
-	for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
-		if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
-			continue;
-		if (memo_buffers == DRAW_MEMO_BUFFERS) {
-			stamps.whole = false;
-			break;
-		}
-		memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
-		memo_key.vb_slots |= 1u << slot;
-		memo_buffers++;
-	}
-	UINT64 tag = 0;
-	DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
-	if (!bucket || !draw_memo_holds(bucket, tag, &memo_key, &list->mBufferWrites)) {
+	{
+		Profiling::Spike::SampledScope spike_buffers(Profiling::Spike::DX12_FILTER_BUFFERS);
+
+		// What is not there is not looked up, see the Dx12Scope functions
+		memo_key.ib = game->index_buffer;
+		memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
 		for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 			if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 				continue;
-			reason = buffer_is_boring(&list->mBufferWrites, game->vertex_buffers[slot].BufferLocation,
-					game->vertex_buffers[slot].SizeInBytes, PUBLISHED_VERTEX_BUFFER, game->vertex_buffers[slot].StrideInBytes,
-					&game->index_buffer, &stamps);
-			if (reason != SLOW_NOT)
-				return reason;
+			if (memo_buffers == DRAW_MEMO_BUFFERS) {
+				stamps.whole = false;
+				break;
+			}
+			memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
+			memo_key.vb_slots |= 1u << slot;
+			memo_buffers++;
 		}
-		if (worked_out.ib && game->index_buffer.BufferLocation
-		    && buffer_is_boring(&list->mBufferWrites, game->index_buffer.BufferLocation, game->index_buffer.SizeInBytes,
-				PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
-			return SLOW_IB;
-		if (stamps.whole)
-			remember_draw(bucket, tag, &memo_key, &stamps);
+		UINT64 tag = 0;
+		DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
+		if (!list->mBufferWrites.recorded.empty())
+			Profiling::Spike::reason(14, L"draws on a list that copied to buffers before them");
+		if (bucket && draw_memo_holds(bucket, tag, &memo_key, &list->mBufferWrites)) {
+			Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
+		} else {
+			Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
+			for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+				if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
+					continue;
+				reason = buffer_is_boring(&list->mBufferWrites, game->vertex_buffers[slot].BufferLocation,
+						game->vertex_buffers[slot].SizeInBytes, PUBLISHED_VERTEX_BUFFER, game->vertex_buffers[slot].StrideInBytes,
+						&game->index_buffer, &stamps);
+				if (reason != SLOW_NOT)
+					return reason;
+			}
+			if (worked_out.ib && game->index_buffer.BufferLocation
+			    && buffer_is_boring(&list->mBufferWrites, game->index_buffer.BufferLocation, game->index_buffer.SizeInBytes,
+					PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
+				return SLOW_IB;
+			if (stamps.whole)
+				remember_draw(bucket, tag, &memo_key, &stamps);
+		}
 	}
 
+	Profiling::Spike::SampledScope spike_views(Profiling::Spike::DX12_FILTER_VIEWS);
 	for (i = 0; i < worked_out.cb_count; i++) {
 		Dx12ShaderStage stage = (Dx12ShaderStage)worked_out.cbs[i].stage;
 		const Dx12ShaderInfo *shader = stage == DX12_STAGE_CS ? NULL : pipeline->shaders[stage];
@@ -6680,6 +6693,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		list->mFastDraws++;
 		return false;
 	}
+	if (dx12_mods_disabled)
+		return false;
 	Dx12FlushFastDraws(list);
 	if (timed)
 		InterlockedIncrement(&slow_draws[reason]);
@@ -6802,6 +6817,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	} else {
 		Profiling::Spike::reason(31, L"dispatch that does not skin");
 	}
+	if (dx12_mods_disabled)
+		return false;
 
 	Dx12FlushFastDraws(list);
 
@@ -6882,8 +6899,17 @@ void Dx12ToggleMods()
 		Dx12LogInfo("disable_dx12_mods pressed - mods stay off: a command list of theirs failed to close\n");
 		return;
 	}
-	dx12_mods_disabled = !dx12_mods_disabled;
-	Dx12LogInfo("disable_dx12_mods pressed - mods %s\n", dx12_mods_disabled ? "disabled" : "enabled");
+	// Diagnostic cycle: on, off, off with the draw filter still run, on
+	if (!dx12_mods_disabled) {
+		dx12_mods_disabled = true;
+	} else if (!dx12_filter_only) {
+		dx12_filter_only = true;
+	} else {
+		dx12_filter_only = false;
+		dx12_mods_disabled = false;
+	}
+	Dx12LogInfo("disable_dx12_mods pressed - mods %s\n",
+		!dx12_mods_disabled ? "enabled" : dx12_filter_only ? "disabled, draw filter running" : "disabled");
 }
 
 void Dx12ModsFaulted(HRESULT hr)
@@ -6892,6 +6918,7 @@ void Dx12ModsFaulted(HRESULT hr)
 		return;
 	mods_faulted = true;
 	dx12_mods_disabled = true;
+	dx12_filter_only = false;
 	dx12_draw_path_active = false;
 
 	Dx12DumpNote("*** Frame %u: a command list of the mods failed to close (0x%x) and was not executed. "
@@ -7156,7 +7183,7 @@ void Dx12DrawPathFrameEnded()
 
 	// The key for comparing against the game as it is switches the
 	// overrides off, but hunting carries on
-	dx12_draw_path_active = all || (!dx12_mods_disabled && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
+	dx12_draw_path_active = all || ((!dx12_mods_disabled || dx12_filter_only) && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
 
 	if (!(G->frame_no & 255)) {
 		forget_unused_published();

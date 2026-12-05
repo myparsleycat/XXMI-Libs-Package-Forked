@@ -98,3 +98,13 @@ LPVOID* lpvtbl_slot_CreateSwapChainForComposition(IDXGIFactory2* pFactory2)
 
 
 #undef CINTERFACE
+
+#include <d3d12.h>
+
+LPVOID lpvtbl_SetEventOnCompletion(ID3D12Fence* pFence)
+{
+	if (!pFence)
+		return NULL;
+
+	return pFence->lpVtbl->SetEventOnCompletion;
+}

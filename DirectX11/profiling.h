@@ -166,6 +166,11 @@ namespace Profiling {
 			DX12_FILTER,
 			DX12_DESCRIPTORS,
 			DX12_MIRROR,
+			DX12_FILTER_BUFFERS,
+			DX12_FILTER_VIEWS,
+			DX12_GAME_DISPATCHED,
+			DX12_EXECUTE_STATES,
+			DX12_EXECUTE_WRITES,
 			RESOURCE_FILE_READ,
 			RESOURCE_FILE_SHARE,
 			DX12_UPLOAD_COPY,
@@ -191,6 +196,11 @@ namespace Profiling {
 			VK_MOD_BINDINGS,
 			VK_RECORD_DRAWS,
 			VK_FORGET_CONSTANTS,
+			// Blocking waits, see WaitTiming.h:
+			WAIT_D3D12_FENCE,
+			WAIT_FRAME_LATENCY,
+			WAIT_RENDER_INSIDE,
+			WAIT_RENDER_OUTSIDE,
 			// With spike_log_command_detail, see SelfTime:
 			CL_OTHER,
 			CL_CHECK_BATCH,
@@ -236,7 +246,9 @@ namespace Profiling {
 		void add_dx12_rename(INT64 start, UINT64 width, bool keep_contents, bool succeeded,
 				size_t spares_before, size_t busy_spares_checked,
 				const Dx12ResourceCreationTiming &creation);
-		void frame(bool mods_disabled = false);
+		// filter_only: diagnostic state, mods off but the D3D12 draw
+		// filter still run on every draw
+		void frame(bool mods_disabled = false, bool filter_only = false);
 		// What a queue did in a frame, known a few frames after its
 		// Present, see Dx12GpuTiming and VkGpuTiming
 		enum GpuApi { GPU_D3D12, GPU_VULKAN, NUM_GPU_APIS };
@@ -263,6 +275,13 @@ namespace Profiling {
 			unsigned count;
 		};
 		void gpu_lines(const GpuLine *lines, size_t count);
+		// D3D11: GPU time of the frame actions before Present of a
+		// frame, known a few frames later
+		void d3d11_frame_actions_gpu(double ms);
+		// A wait on the render thread outside 3DMigoto, by the module
+		// whose code called it
+		void wait_caller(HMODULE module, INT64 ticks);
+		bool on_render_thread();
 		void configure_mod_state(const wchar_t *variable);
 		void sample_mod_state();
 
@@ -280,6 +299,10 @@ namespace Profiling {
 		}
 
 		extern thread_local const wchar_t *command_line;
+		// Scopes of the categories before FIRST_NESTED the thread is
+		// in, which is time the summaries do not count as outside
+		// 3DMigoto
+		extern thread_local unsigned top_level_scopes;
 
 		class CommandScope {
 			const wchar_t *previous = nullptr;
@@ -313,14 +336,20 @@ namespace Profiling {
 				category(category), name(name), id(id), bytes(0)
 			{
 				start.QuadPart = 0;
-				if (threshold)
+				if (threshold) {
 					QueryPerformanceCounter(&start);
+					if (category < FIRST_NESTED)
+						top_level_scopes++;
+				}
 			}
 
 			~Scope()
 			{
-				if (start.QuadPart)
+				if (start.QuadPart) {
+					if (category < FIRST_NESTED)
+						top_level_scopes--;
 					add(category, start.QuadPart, name, id, bytes);
+				}
 			}
 
 			void add_bytes(UINT64 count) { bytes += count; }
@@ -334,8 +363,11 @@ namespace Profiling {
 				Paused(Scope &scope) : scope(scope)
 				{
 					at.QuadPart = 0;
-					if (scope.start.QuadPart)
+					if (scope.start.QuadPart) {
 						QueryPerformanceCounter(&at);
+						if (scope.category < FIRST_NESTED)
+							top_level_scopes--;
+					}
 				}
 
 				~Paused()
@@ -344,6 +376,8 @@ namespace Profiling {
 
 					if (!at.QuadPart)
 						return;
+					if (scope.category < FIRST_NESTED)
+						top_level_scopes++;
 					QueryPerformanceCounter(&now);
 					scope.start.QuadPart += now.QuadPart - at.QuadPart;
 				}

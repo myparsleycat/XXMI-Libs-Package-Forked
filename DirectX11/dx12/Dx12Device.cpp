@@ -14,6 +14,7 @@
 #include "PipelineRegistry.h"
 #include "ResourceTracker.h"
 #include "../profiling.h"
+#include "../WaitTiming.h"
 
 // {B7EFF590-BAC0-4B25-A617-9374404C9211}
 const GUID Dx12Device::ProxyIID = { 0xb7eff590, 0xbac0, 0x4b25, { 0xa6, 0x17, 0x93, 0x74, 0x40, 0x4c, 0x92, 0x11 } };
@@ -124,6 +125,7 @@ void Dx12WrapDevice(REFIID riid, void **ppDevice)
 
 	ReleaseSRWLockExclusive(&device_lock);
 
+	WaitTimingHookFences(device);
 	device->Release();
 }
 
@@ -724,6 +726,18 @@ HRESULT STDMETHODCALLTYPE Dx12Device::EnqueueMakeResident(D3D12_RESIDENCY_FLAGS 
 
 	if (objects)
 		made_resident(NumObjects, objects, hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Dx12Device::SetEventOnMultipleFenceCompletion(ID3D12Fence *const *ppFences, const UINT64 *pFenceValues, UINT NumFences, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags, HANDLE hEvent)
+{
+	if (hEvent) {
+		WaitTimingAddFenceEvent(hEvent);
+		return mOrig->SetEventOnMultipleFenceCompletion(ppFences, pFenceValues, NumFences, Flags, hEvent);
+	}
+	INT64 start = WaitTimingBeginFenceWait();
+	HRESULT hr = mOrig->SetEventOnMultipleFenceCompletion(ppFences, pFenceValues, NumFences, Flags, hEvent);
+	WaitTimingEndFenceWait(start);
 	return hr;
 }
 

@@ -1,6 +1,7 @@
 #include "profiling.h"
 #include "globals.h"
 #include "dx12/Bridge.h"
+#include "WaitTiming.h"
 
 #include <algorithm>
 #include <atomic>
@@ -549,6 +550,7 @@ namespace Profiling {
 		volatile LONG reason_counts[NUM_REASONS];
 		thread_local UINT32 sample_state;
 		thread_local const wchar_t *command_line;
+		thread_local unsigned top_level_scopes;
 	}
 }
 
@@ -599,6 +601,11 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 	L"D3D12: deciding without the lock whether a draw or dispatch concerns the mods",
 	L"D3D12: noting what the game writes to a descriptor",
 	L"D3D12: writing a descriptor of the game to the mirror as well (driver)",
+	L"D3D12: draw filter, vertex and index buffers",
+	L"D3D12: draw filter, constant buffers and textures",
+	L"D3D12: a dispatch of the game while mods write buffers of the game's",
+	L"D3D12: ExecuteCommandLists, the resource states the lists leave",
+	L"D3D12: ExecuteCommandLists, the buffer copies of the lists",
 	L"[Resource] files: reading the file",
 	L"[Resource] files: comparing with identical files already loaded",
 	L"D3D12: copying what a mod uploads to upload memory",
@@ -624,6 +631,10 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 	L"Vulkan: preparing mod draw bindings (inclusive)",
 	L"Vulkan: recording mod draws",
 	L"Vulkan: forgetting unused published buffers",
+	L"waiting for a D3D12 fence of the game, signalled event or blocking SetEventOnCompletion",
+	L"waiting on a swap chain's frame latency object",
+	L"other waits on the render thread within the 3DMigoto times above (Present included)",
+	L"other waits on the render thread outside 3DMigoto (by caller below)",
 	L"command list self time: interpreter, conditions, other commands",
 	L"command list self time: checktextureoverride batches",
 	L"command list self time: resource copy commands",
@@ -719,6 +730,7 @@ static wstring spike_mod_variable;
 static std::atomic<int> spike_observed_mod_state(-1);
 static int spike_window_mod_state = -1;
 static bool spike_window_shim_disabled;
+static bool spike_window_filter_only;
 static bool spike_mod_state_logged;
 
 struct SpikeGpuQueueFrames {
@@ -746,6 +758,15 @@ static const size_t spike_gpu_lines_logged = 30;
 // is known
 static unsigned spike_slow_frames[64];
 static unsigned spike_slow_frames_next;
+// Filled by d3d11_frame_actions_gpu and wait_caller, under spike_events_lock
+static double spike_d3d11_actions_gpu_ms, spike_window_d3d11_actions_gpu_ms;
+static unsigned spike_d3d11_actions_gpu_frames, spike_window_d3d11_actions_gpu_frames;
+struct SpikeWaitCaller {
+	INT64 ticks;
+	unsigned count;
+};
+static std::unordered_map<HMODULE, SpikeWaitCaller> spike_wait_callers, spike_window_wait_callers;
+static const size_t spike_wait_callers_logged = 12;
 
 void Profiling::Spike::configure_mod_state(const wchar_t *variable)
 {
@@ -766,6 +787,25 @@ void Profiling::Spike::sample_mod_state()
 	int state = parse_command_list_var_name(spike_mod_variable, &ini_namespace, &variable)
 		? (variable->fval != 0 ? 1 : 0) : -1;
 	spike_observed_mod_state.store(state, std::memory_order_relaxed);
+}
+
+// What a measurement adds to what it measures: the time between two calls to
+// QueryPerformanceCounter with nothing in between, in ticks. A mean, as most
+// such pairs fall within one tick.
+static double spike_timer_ticks;
+
+static void measure_timer_cost()
+{
+	const int pairs = 4096;
+	LARGE_INTEGER a, b;
+	INT64 sum = 0;
+
+	for (int i = 0; i < pairs; i++) {
+		QueryPerformanceCounter(&a);
+		QueryPerformanceCounter(&b);
+		sum += b.QuadPart - a.QuadPart;
+	}
+	spike_timer_ticks = (double)sum / pairs;
 }
 
 void Profiling::Spike::init(float threshold_ms, float relative, bool detail, const wchar_t *log_dir)
@@ -835,9 +875,38 @@ void Profiling::Spike::init(float threshold_ms, float relative, bool detail, con
 	fflush(spike_log);
 
 enable:
+	if (!spike_timer_ticks)
+		measure_timer_cost();
 	spike_relative = relative;
 	command_detail = detail;
 	threshold = threshold_ms ? (INT64)((double)threshold_ms * freq.QuadPart / 1000.0) : INT64_MAX;
+	WaitTimingInstall();
+}
+
+bool Profiling::Spike::on_render_thread()
+{
+	return GetCurrentThreadId() == spike_present_thread.load(std::memory_order_relaxed);
+}
+
+void Profiling::Spike::d3d11_frame_actions_gpu(double ms)
+{
+	if (!threshold)
+		return;
+	AcquireSRWLockExclusive(&spike_events_lock);
+	spike_d3d11_actions_gpu_ms += ms;
+	spike_d3d11_actions_gpu_frames++;
+	ReleaseSRWLockExclusive(&spike_events_lock);
+}
+
+void Profiling::Spike::wait_caller(HMODULE module, INT64 ticks)
+{
+	if (!threshold)
+		return;
+	AcquireSRWLockExclusive(&spike_events_lock);
+	SpikeWaitCaller &caller = spike_wait_callers[module];
+	caller.ticks += ticks;
+	caller.count++;
+	ReleaseSRWLockExclusive(&spike_events_lock);
 }
 
 static bool spike_add_total(Category category, INT64 ticks, UINT64 bytes = 0)
@@ -918,7 +987,7 @@ void Profiling::Spike::SelfTime::end()
 	total.count.fetch_add(1, std::memory_order_relaxed);
 }
 
-static double spike_ms(INT64 ticks)
+static double spike_ms(double ticks)
 {
 	return ticks * 1000.0 / spike_freq;
 }
@@ -1017,7 +1086,8 @@ static void spike_log_window()
 	fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] summary of %.1fs with mods %ls: %Iu frames, average %.2fms (%.1f fps), "
 			L"99th percentile %.2fms, worst %.2fms, %u logged as slow\n",
 			time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, spike_window_total_ms / 1000,
-			spike_mods_disabled ? L"OFF" : L"on", frames, spike_window_total_ms / frames,
+			spike_window_filter_only ? L"OFF, draw filter running" : spike_mods_disabled ? L"OFF" : L"on",
+			frames, spike_window_total_ms / frames,
 			frames * 1000.0 / spike_window_total_ms, percentile, worst, spike_window_spikes);
 	for (int api = 0; api < Profiling::Spike::NUM_GPU_APIS; api++) {
 		if (!spike_window_gpu_queue_frames[api])
@@ -1051,6 +1121,27 @@ static void spike_log_window()
 		if (lines.size() > spike_gpu_lines_logged)
 			fwprintf(spike_log, L"              ... and %Iu more lines\n", lines.size() - spike_gpu_lines_logged);
 	}
+	if (spike_window_d3d11_actions_gpu_frames) {
+		fwprintf(spike_log, L"  D3D11 GPU time of the frame actions before Present (input, [Present]), per frame "
+				L"(measured a few frames late): %.3fms over %u frames\n",
+				spike_window_d3d11_actions_gpu_ms / spike_window_d3d11_actions_gpu_frames,
+				spike_window_d3d11_actions_gpu_frames);
+	}
+	if (!spike_window_wait_callers.empty()) {
+		vector<std::pair<HMODULE, SpikeWaitCaller>> callers(spike_window_wait_callers.begin(), spike_window_wait_callers.end());
+		std::sort(callers.begin(), callers.end(), [](const auto &lhs, const auto &rhs) {
+			return lhs.second.ticks > rhs.second.ticks;
+		});
+		fwprintf(spike_log, L"  Other waits on the render thread outside 3DMigoto by the module that called, per frame:\n");
+		for (size_t i = 0; i < callers.size() && i < spike_wait_callers_logged; i++) {
+			wchar_t path[MAX_PATH] = L"(unknown)";
+			if (callers[i].first)
+				GetModuleFileNameW(callers[i].first, path, MAX_PATH);
+			const wchar_t *file = wcsrchr(path, L'\\');
+			fwprintf(spike_log, L"  %8.3fms (x%-7.1f)  %ls\n", spike_ms(callers[i].second.ticks) / frames,
+					(double)callers[i].second.count / frames, file ? file + 1 : path);
+		}
+	}
 	for (int i = 0; i < NUM_CATEGORIES; i++) {
 		if (!spike_window_count[i][0] && !spike_window_count[i][1])
 			continue;
@@ -1058,13 +1149,18 @@ static void spike_log_window()
 			fwprintf(spike_log, L"  Per frame, on the render thread and on other threads:\n");
 		if (i >= Profiling::Spike::FIRST_NESTED && !nested_logged) {
 			spike_log_outside((double)frames);
-			fwprintf(spike_log, L"  Nested per-frame measurements (inclusive; may overlap):\n");
+			fwprintf(spike_log, L"  Nested per-frame measurements (inclusive; may overlap), less %.0fns a measurement "
+					L"for the timer itself:\n", spike_ms(spike_timer_ticks) * 1e6);
 			nested_logged = true;
 		}
 		heading_logged = true;
+		// The self times are left as they are: they add up to their parent's
+		double timer = i >= Profiling::Spike::FIRST_NESTED && i < Profiling::Spike::CL_OTHER ? spike_timer_ticks : 0;
 		fwprintf(spike_log, L"  %8.3fms (x%-7.1f) %8.3fms (x%-7.1f)  %ls\n",
-				spike_ms(spike_window_ticks[i][0]) / frames, (double)spike_window_count[i][0] / frames,
-				spike_ms(spike_window_ticks[i][1]) / frames, (double)spike_window_count[i][1] / frames,
+				max(0.0, spike_ms(spike_window_ticks[i][0] - timer * spike_window_count[i][0])) / frames,
+				(double)spike_window_count[i][0] / frames,
+				max(0.0, spike_ms(spike_window_ticks[i][1] - timer * spike_window_count[i][1])) / frames,
+				(double)spike_window_count[i][1] / frames,
 				spike_category_names[i]);
 		if (spike_window_bytes[i][0] || spike_window_bytes[i][1])
 			fwprintf(spike_log, L"              bytes/frame: render %.1f, other %.1f\n",
@@ -1089,6 +1185,9 @@ static void spike_log_window()
 	spike_window_spikes = 0;
 	spike_window_gpu_queues.clear();
 	spike_window_gpu_lines.clear();
+	spike_window_wait_callers.clear();
+	spike_window_d3d11_actions_gpu_ms = 0;
+	spike_window_d3d11_actions_gpu_frames = 0;
 	memset(spike_window_gpu_queue_frames, 0, sizeof(spike_window_gpu_queue_frames));
 	memset(spike_window_gpu_queue_incomplete, 0, sizeof(spike_window_gpu_queue_incomplete));
 	memset(spike_window_ticks, 0, sizeof(spike_window_ticks));
@@ -1154,7 +1253,7 @@ static void spike_log_gpu_queue_frames(const vector<SpikeGpuQueueFrames> &frames
 	}
 }
 
-void Profiling::Spike::frame(bool mods_disabled)
+void Profiling::Spike::frame(bool mods_disabled, bool filter_only)
 {
 	vector<SpikeGpuQueueFrames> gpu_queue_frames;
 	vector<GpuLine> lines_timed;
@@ -1204,6 +1303,16 @@ void Profiling::Spike::frame(bool mods_disabled)
 	spike_events_dropped = 0;
 	gpu_queue_frames.swap(spike_gpu_queue_frames);
 	lines_timed.swap(spike_gpu_lines);
+	for (const auto &entry : spike_wait_callers) {
+		SpikeWaitCaller &sum = spike_window_wait_callers[entry.first];
+		sum.ticks += entry.second.ticks;
+		sum.count += entry.second.count;
+	}
+	spike_wait_callers.clear();
+	spike_window_d3d11_actions_gpu_ms += spike_d3d11_actions_gpu_ms;
+	spike_window_d3d11_actions_gpu_frames += spike_d3d11_actions_gpu_frames;
+	spike_d3d11_actions_gpu_ms = 0;
+	spike_d3d11_actions_gpu_frames = 0;
 	ReleaseSRWLockExclusive(&spike_events_lock);
 
 	for (GpuLine &line : lines_timed) {
@@ -1217,18 +1326,21 @@ void Profiling::Spike::frame(bool mods_disabled)
 	spike_log_gpu_queue_frames(gpu_queue_frames);
 
 	if (!spike_mod_state_logged || mods_disabled != spike_mods_disabled ||
-		mod_state != spike_window_mod_state || shim_disabled != spike_window_shim_disabled) {
+		mod_state != spike_window_mod_state || shim_disabled != spike_window_shim_disabled
+		|| filter_only != spike_window_filter_only) {
 		spike_log_window();
 		spike_mods_disabled = mods_disabled;
 		spike_window_mod_state = mod_state;
 		spike_window_shim_disabled = shim_disabled;
+		spike_window_filter_only = filter_only;
 		spike_mod_state_logged = true;
 		GetLocalTime(&time);
-		fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] observed mod state: %ls; shim %ls; %ls=%ls\n",
+		fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] observed mod state: %ls; shim %ls; %ls=%ls%ls\n",
 				time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
 				mods_disabled ? L"OFF" : L"ON", shim_disabled ? L"OFF" : L"ON",
 				spike_mod_variable.empty() ? L"mod state variable" : spike_mod_variable.c_str(),
-				mod_state < 0 ? L"unavailable" : mod_state ? L"ON" : L"OFF");
+				mod_state < 0 ? L"unavailable" : mod_state ? L"ON" : L"OFF",
+				filter_only ? L"; draw filter running" : L"");
 		fflush(spike_log);
 	}
 	if (first_frame)

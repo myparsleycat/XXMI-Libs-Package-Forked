@@ -57,6 +57,8 @@
     </ClCompile>
     <ClCompile Include="DLLMainHook.cpp" />
     <ClCompile Include="HookSupport.cpp" />
+    <ClCompile Include="WaitTiming.cpp" />
+    <ClCompile Include="D3D11GpuTiming.cpp" />
     <ClCompile Include="desktop\Channel.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
@@ -211,6 +213,8 @@
     <ClInclude Include="BindingProxy.h" />
     <ClInclude Include="HookedDXGI.h" />
     <ClInclude Include="HookSupport.h" />
+    <ClInclude Include="WaitTiming.h" />
+    <ClInclude Include="D3D11GpuTiming.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />
