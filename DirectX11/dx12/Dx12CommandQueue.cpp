@@ -74,6 +74,37 @@ static void queue_destroyed(void *context)
 void Dx12CommandQueue::Tie()
 {
 	mTied = Dx12NotifyDestruction(mOrig, queue_destroyed_guid, queue_destroyed, this);
+	if (mTied) {
+		Dx12CommandQueue *self = this;
+		// Another program's proxy in mOrig passes private data on to the
+		// queue it wraps, see Dx12UnwrapSwapChainQueue
+		mOrig->SetPrivateData(ProxyIID, sizeof(self), &self);
+	}
+}
+
+// ReShade as d3d12.dll next to the game, loaded after us: its device proxy is
+// below ours, and its DXGI factory proxy above our swap chain hooks. Its
+// QueryInterface for its own queue proxy, which ours forwards, finds that
+// proxy, and it passes the proxy's original on.
+Dx12CommandQueue* Dx12UnwrapSwapChainQueue(IUnknown **queue)
+{
+	Dx12CommandQueue *proxy = Dx12QueryProxy<Dx12CommandQueue>(*queue);
+	ID3D12CommandQueue *d3d12_queue;
+	UINT size = sizeof(proxy);
+
+	if (proxy) {
+		*queue = proxy->mOrig;
+		return proxy;
+	}
+	if (FAILED((*queue)->QueryInterface(IID_PPV_ARGS(&d3d12_queue))))
+		return NULL;
+	// A registered proxy lives as long as the queue, see Tie
+	if (FAILED(d3d12_queue->GetPrivateData(Dx12CommandQueue::ProxyIID, &size, &proxy)) || size != sizeof(proxy))
+		proxy = NULL;
+	else
+		proxy->AddRef();
+	d3d12_queue->Release();
+	return proxy;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12CommandQueue::QueryInterface(REFIID riid, void **ppvObject)
