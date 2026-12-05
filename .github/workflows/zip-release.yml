@@ -11,14 +11,17 @@ on:
   # Builds without creating a release
   workflow_dispatch:
 
+env:
+  ARTIFACT: d3d11-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+
 
 jobs:
+  # Runs the build without the write and OIDC tokens; the jobs after it attest
+  # its output and, for a tag, release it.
   build:
     runs-on: windows-2025-vs2026
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
 
     steps:
     - name: Checkout code
@@ -26,6 +29,7 @@ jobs:
       with:
         # generate-version.ps1, which the build runs, reads the version from the tags
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Add MSBuild for VS 2026 to PATH
       uses: microsoft/setup-msbuild@v3
@@ -41,40 +45,60 @@ jobs:
         -property:Platform=x64
         -verbosity:minimal
 
+    # The release assets and the PDBs, which are attested but not released.
+    # Copied under their own names, which the attestation gives its subjects.
+    - name: Stage release files
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $assets = @(./tools/release-assets.ps1)
+        New-Item -ItemType Directory release | Out-Null
+        Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb')) -Destination release
+
+    - name: Upload release files and symbols
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.ARTIFACT }}
+        path: release/
+        if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+
+    steps:
+    - name: Download release files and symbols
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ env.ARTIFACT }}
+        path: release
+
     # Launchers check the d3dx.ini, 3dmloader.dll, d3dcompiler_47.dll, the
     # dependency manifest and the libraries it lists against this provenance too,
     # so they are attested with the DLL under the names the release gives them.
-    - name: List attested files
-      shell: pwsh
-      env:
-        CHECKSUMS: ${{ runner.temp }}/release-checksums.txt
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $PSNativeCommandUseErrorActionPreference = $true
-        $files = @(./tools/release-assets.ps1) + @((Resolve-Path x64/Release/d3d11.pdb, x64/Release/3dmloader.pdb).Path)
-        $lines = foreach ($file in $files) {
-          '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant(), (Split-Path -Leaf $file)
-        }
-        Set-Content -LiteralPath $env:CHECKSUMS -Value $lines -Encoding ascii
-
     - name: Generate build provenance
       uses: actions/attest@v4
       with:
-        subject-checksums: ${{ runner.temp }}/release-checksums.txt
+        subject-path: release/*
 
-    - name: Upload DLLs and symbols
-      uses: actions/upload-artifact@v7
+  release:
+    needs: attest
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download release files
+      uses: actions/download-artifact@v8
       with:
-        name: d3d11-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        path: |
-          x64/Release/d3d11.dll
-          x64/Release/d3d11.pdb
-          x64/Release/3dmloader.dll
-          x64/Release/3dmloader.pdb
-        if-no-files-found: error
+        name: ${{ env.ARTIFACT }}
+        path: release
 
     - name: Create draft release
-      if: github.event_name == 'push' && github.ref_type == 'tag'
       shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}
@@ -82,11 +106,12 @@ jobs:
       run: |
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
-        $assets = @(./tools/release-assets.ps1)
+        $assets = @(Get-ChildItem release -File | Where-Object Extension -ne '.pdb' | ForEach-Object FullName)
 
-        # The package zips are not built here; every release carries over the previous release's
+        # The package zips are not built here; every release carries over the previous release's.
+        # -clike matches case-sensitively like the gh pattern below.
         $previous = gh release view -R $env:GITHUB_REPOSITORY --json tagName,assets | ConvertFrom-Json
-        if ($previous.assets.name -like '*.zip') {
+        if ($previous.assets.name -clike '*.zip') {
           gh release download $previous.tagName -R $env:GITHUB_REPOSITORY -p '*.zip' -D carry
           $assets += @(Get-ChildItem carry -Filter *.zip | ForEach-Object FullName)
         } else {
