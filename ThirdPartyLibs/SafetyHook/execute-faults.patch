@@ -1,0 +1,17 @@
+--- a/src/os.windows.cpp
++++ b/src/os.windows.cpp
+@@ -234,6 +234,6 @@
+     static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
+-        auto exception_code = exp->ExceptionRecord->ExceptionCode;
+-
+-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
++        const auto* record = exp->ExceptionRecord;
++        if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 ||
++            record->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT) {
+             return EXCEPTION_CONTINUE_SEARCH;
+         }
+@@ -241,3 +241,3 @@
+         std::scoped_lock lock{mutex};
+-        auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
++        auto* faulting_address = reinterpret_cast<uint8_t*>(record->ExceptionInformation[1]);
+         auto* trap = instance->find_trap(faulting_address);

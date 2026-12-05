@@ -18,6 +18,25 @@ FetchContent_Declare(safetyhook
     GIT_REPOSITORY https://github.com/cursey/safetyhook.git
     GIT_TAG 8cad1a1d545dadfe2944377c35c9d3cb6218c9e2
     UPDATE_DISCONNECTED TRUE
-    PATCH_COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/reapply.patch"
 )
 FetchContent_MakeAvailable(safetyhook)
+
+# FetchContent's patch stamp does not track changes to patch files.
+set(safetyhook_patches reapply.patch execute-faults.patch)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${safetyhook_patches})
+foreach(patch IN LISTS safetyhook_patches)
+    set(patch_path "${CMAKE_CURRENT_SOURCE_DIR}/${patch}")
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${patch_path}"
+        WORKING_DIRECTORY "${safetyhook_SOURCE_DIR}"
+        RESULT_VARIABLE reverse_check
+        OUTPUT_QUIET ERROR_QUIET
+    )
+    if(NOT reverse_check STREQUAL "0")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" apply "${patch_path}"
+            WORKING_DIRECTORY "${safetyhook_SOURCE_DIR}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+    endif()
+endforeach()

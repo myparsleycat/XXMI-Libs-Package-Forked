@@ -303,39 +303,65 @@ static void* __cdecl restored_replacement(unsigned id)
 
 static thread_local void *protected_trampoline;
 static thread_local DWORD trampoline_protection;
+static thread_local unsigned trampoline_faults;
 
 static LONG CALLBACK restore_trampoline_protection(EXCEPTION_POINTERS *exception)
 {
-	if (exception->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-	    && exception->ExceptionRecord->ExceptionAddress == protected_trampoline) {
-		DWORD ignored;
-		if (VirtualProtect(protected_trampoline, 1, trampoline_protection, &ignored))
-			protected_trampoline = nullptr;
-	}
+	const EXCEPTION_RECORD *record = exception->ExceptionRecord;
+	if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2
+	    || record->ExceptionInformation[1] != reinterpret_cast<ULONG_PTR>(protected_trampoline))
+		return EXCEPTION_CONTINUE_SEARCH;
+	// Recover on the second write fault so a swallowed exception cannot hang the test.
+	if (record->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT && ++trampoline_faults == 1)
+		return EXCEPTION_CONTINUE_SEARCH;
+	DWORD ignored;
+	if (VirtualProtect(protected_trampoline, 1, trampoline_protection, &ignored))
+		protected_trampoline = nullptr;
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// Deliver the same execute fault as a patch on another hook sharing this page.
-static bool trampoline_call_survives_patch(decltype(restored_original) trampoline)
+static bool trampoline_write_fault_reaches_seh(volatile BYTE *trampoline)
+{
+	__try {
+		*trampoline = *trampoline;
+	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+		return true;
+	}
+	return false;
+}
+
+static bool trampoline_faults_handled(decltype(restored_original) trampoline)
 {
 	void *handler = AddVectoredExceptionHandler(1, restore_trampoline_protection);
 	if (!handler)
 		return false;
 	protected_trampoline = reinterpret_cast<void*>(trampoline);
+	// Deliver the same execute fault as a patch on another hook sharing this page.
 	bool protected_page = VirtualProtect(protected_trampoline, 1, PAGE_READWRITE, &trampoline_protection);
 	bool called = protected_page && trampoline(1) == reinterpret_cast<void*>(2) && !protected_trampoline;
+	if (called) {
+		protected_trampoline = reinterpret_cast<void*>(trampoline);
+		trampoline_faults = 0;
+		protected_page = VirtualProtect(protected_trampoline, 1, PAGE_EXECUTE_READ, &trampoline_protection);
+	}
+	bool write_fault_reached_seh = called && protected_page
+		&& trampoline_write_fault_reaches_seh(reinterpret_cast<BYTE*>(trampoline));
 	if (protected_page && protected_trampoline) {
 		DWORD ignored;
 		VirtualProtect(protected_trampoline, 1, trampoline_protection, &ignored);
 	}
 	RemoveVectoredExceptionHandler(handler);
 	protected_trampoline = nullptr;
-	return called;
+	printf("%s: a trampoline execute fault resumes the original call after a hook is reenabled\n",
+		called ? "PASS" : "FAIL");
+	printf("%s: a write fault on a trampoline page reaches the application's exception handler\n",
+		write_fault_reached_seh ? "PASS" : "FAIL");
+	return called && write_fault_reached_seh;
 }
 
 // Something that restores the code a hook changed takes the hook out of the
 // calls, as happens to the Vulkan loader's exports, until it is enabled again
-static bool restored_hook_reenabled(bool force_execute_fault)
+static bool restored_hook_reenabled(bool check_trampoline_faults)
 {
 	HMODULE foreign = LoadLibraryW(L"foreign_hook.dll");
 	if (!foreign)
@@ -361,7 +387,7 @@ static bool restored_hook_reenabled(bool force_execute_fault)
 		reenabled = ReenableFunctionHook(&hook) == HookRefresh::Restored;
 	}
 	bool called = reenabled && restored_original == trampoline && detour(1) == reinterpret_cast<void*>(2 + 0x10)
-		&& (!force_execute_fault || trampoline_call_survives_patch(trampoline));
+		&& (!check_trampoline_faults || trampoline_faults_handled(trampoline));
 	RemoveFunctionHooks();
 	return hooked && undone && called && detour(1) == reinterpret_cast<void*>(2);
 }
@@ -420,12 +446,8 @@ static bool foreign_hook_kept()
 
 int main(int argc, char **argv)
 {
-	if (argc == 2 && !strcmp(argv[1], "trampoline-fault")) {
-		bool survived = restored_hook_reenabled(true);
-		printf("%s: a trampoline execute fault resumes the original call after a hook is reenabled\n",
-			survived ? "PASS" : "FAIL");
-		return survived ? 0 : 1;
-	}
+	if (argc == 2 && !strcmp(argv[1], "trampoline-fault"))
+		return restored_hook_reenabled(true) ? 0 : 1;
 	bool inspection = inspection_unloads();
 	bool forwarders = forwarders_keep_owner();
 	bool duplicate = duplicate_refused();
