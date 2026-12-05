@@ -23,6 +23,15 @@ static void get(Object *object, Object **out)
 	*out = object;
 }
 
+static void assign_uav(ID3D11UnorderedAccessView **uavs, UINT64 &mask, UINT slot, ID3D11UnorderedAccessView *uav)
+{
+	assign(uavs[slot], uav);
+	if (uav)
+		mask |= 1ull << slot;
+	else
+		mask &= ~(1ull << slot);
+}
+
 ShimContext::ShimContext() :
 	mRef(1),
 	mFrameState(),
@@ -115,10 +124,10 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 		for (i = 0; mState->samplers_set && i < SHIM_SAMPLER_SLOTS; i++)
 			assign(stage.samplers[i], (ID3D11SamplerState*)NULL);
 	}
-	for (i = 0; mState->cs_uavs_set && i < SHIM_UAV_SLOTS; i++)
-		assign(mState->cs_uavs[i], (ID3D11UnorderedAccessView*)NULL);
-	for (i = 0; mState->om_uavs_set && i < SHIM_UAV_SLOTS; i++)
-		assign(mState->om_uavs[i], (ID3D11UnorderedAccessView*)NULL);
+	for (UINT64 slots = mState->cs_uav_mask; _BitScanForward64(&bit, slots); slots &= slots - 1)
+		assign(mState->cs_uavs[bit], (ID3D11UnorderedAccessView*)NULL);
+	for (UINT64 slots = mState->om_uav_mask; _BitScanForward64(&bit, slots); slots &= slots - 1)
+		assign(mState->om_uavs[bit], (ID3D11UnorderedAccessView*)NULL);
 	for (i = 0; i < ARRAYSIZE(mState->rtvs); i++)
 		assign(mState->rtvs[i], (ID3D11RenderTargetView*)NULL);
 	assign(mState->dsv, (ID3D11DepthStencilView*)NULL);
@@ -234,17 +243,17 @@ void ShimContext::GetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 // a texture between the two roles without unbinding it.
 bool ShimContext::IsOutput(const ShimView *input)
 {
+	unsigned long slot;
+
 	for (auto *rtv : mState->rtvs)
 		if (ShimViewsOverlap(input, ShimViewOf(rtv), UINT_MAX))
 			return true;
-	if (mState->cs_uavs_set)
-		for (auto *uav : mState->cs_uavs)
-			if (ShimViewsOverlap(input, ShimViewOf(uav), UINT_MAX))
-				return true;
-	if (mState->om_uavs_set)
-		for (auto *uav : mState->om_uavs)
-			if (ShimViewsOverlap(input, ShimViewOf(uav), UINT_MAX))
-				return true;
+	for (UINT64 slots = mState->cs_uav_mask; _BitScanForward64(&slot, slots); slots &= slots - 1)
+		if (ShimViewsOverlap(input, ShimViewOf(mState->cs_uavs[slot]), UINT_MAX))
+			return true;
+	for (UINT64 slots = mState->om_uav_mask; _BitScanForward64(&slot, slots); slots &= slots - 1)
+		if (ShimViewsOverlap(input, ShimViewOf(mState->om_uavs[slot]), UINT_MAX))
+			return true;
 	const ShimView *dsv = ShimViewOf(mState->dsv);
 	return dsv && ShimViewsOverlap(input, dsv, ~dsv->read_only_planes);
 }
@@ -396,6 +405,16 @@ static void unbind_output(View *&bound, const ShimView *output)
 		assign(bound, (View*)NULL);
 }
 
+// Of the UAVs of the slots given
+static void unbind_output_uavs(ID3D11UnorderedAccessView **uavs, UINT64 &mask, UINT64 slots, const ShimView *output)
+{
+	unsigned long slot;
+
+	for (slots &= mask; _BitScanForward64(&slot, slots); slots &= slots - 1)
+		if (ShimViewsOverlap(ShimViewOf(uavs[slot]), output, UINT_MAX))
+			assign_uav(uavs, mask, slot, NULL);
+}
+
 static bool conflicting_outputs(const ShimView *const *views, UINT count)
 {
 	for (UINT i = 0; i < count; i++)
@@ -416,6 +435,8 @@ void STDMETHODCALLTYPE ShimContext::CSSetUnorderedAccessViews(UINT StartSlot, UI
 	if (conflicting_outputs(outputs, NumUAVs))
 		return;
 
+	// The slots being set
+	const UINT64 set = (NumUAVs == 64 ? ~0ull : (1ull << NumUAVs) - 1) << StartSlot;
 	for (UINT i = 0; i < NumUAVs; i++) {
 		const ShimView *view = outputs[i];
 		if (view) {
@@ -423,15 +444,11 @@ void STDMETHODCALLTYPE ShimContext::CSSetUnorderedAccessViews(UINT StartSlot, UI
 			for (auto &rtv : mState->rtvs)
 				unbind_output(rtv, view);
 			unbind_output(mState->dsv, view);
-			for (auto &uav : mState->om_uavs)
-				unbind_output(uav, view);
-			for (UINT slot = 0; slot < SHIM_UAV_SLOTS; slot++)
-				if (slot < StartSlot || slot - StartSlot >= NumUAVs)
-					unbind_output(mState->cs_uavs[slot], view);
+			unbind_output_uavs(mState->om_uavs, mState->om_uav_mask, ~0ull, view);
+			unbind_output_uavs(mState->cs_uavs, mState->cs_uav_mask, ~set, view);
 		}
-		assign(mState->cs_uavs[StartSlot + i], ppUnorderedAccessViews ? ppUnorderedAccessViews[i] : NULL);
+		assign_uav(mState->cs_uavs, mState->cs_uav_mask, StartSlot + i, ppUnorderedAccessViews ? ppUnorderedAccessViews[i] : NULL);
 	}
-	mState->cs_uavs_set = true;
 	mChanged = true;
 }
 
@@ -583,23 +600,19 @@ void ShimContext::SetRenderTargets(UINT count, ID3D11RenderTargetView *const *vi
 		if (!view)
 			continue;
 		UnbindInput(view);
-		for (auto &uav : mState->cs_uavs)
-			unbind_output(uav, view);
-		for (auto &uav : mState->om_uavs)
-			unbind_output(uav, view);
+		unbind_output_uavs(mState->cs_uavs, mState->cs_uav_mask, ~0ull, view);
+		unbind_output_uavs(mState->om_uavs, mState->om_uav_mask, ~0ull, view);
 	}
 
 	assign(mState->dsv, depth_stencil);
 	view = ShimViewOf(depth_stencil);
 	if (view) {
 		UnbindInput(view);
-		for (auto &uav : mState->cs_uavs)
-			unbind_output(uav, view);
-		for (auto &uav : mState->om_uavs)
-			unbind_output(uav, view);
+		unbind_output_uavs(mState->cs_uavs, mState->cs_uav_mask, ~0ull, view);
+		unbind_output_uavs(mState->om_uavs, mState->om_uav_mask, ~0ull, view);
 	}
 	for (i = 0; i < count; i++)
-		assign(mState->om_uavs[i], (ID3D11UnorderedAccessView*)NULL);
+		assign_uav(mState->om_uavs, mState->om_uav_mask, i, NULL);
 }
 
 void STDMETHODCALLTYPE ShimContext::OMSetRenderTargets(UINT NumViews, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView)
@@ -636,7 +649,6 @@ void STDMETHODCALLTYPE ShimContext::OMSetRenderTargetsAndUnorderedAccessViews(UI
 	if (keep_uavs)
 		return;
 	mChanged = true;
-	mState->om_uavs_set = NumUAVs != 0;
 
 	if (keep_targets && NumUAVs)
 		for (UINT i = UAVStartSlot; i < ARRAYSIZE(mState->rtvs); i++)
@@ -647,13 +659,12 @@ void STDMETHODCALLTYPE ShimContext::OMSetRenderTargetsAndUnorderedAccessViews(UI
 		const ShimView *view = ShimViewOf(uav);
 		if (view) {
 			UnbindInput(view);
-			for (auto &existing : mState->cs_uavs)
-				unbind_output(existing, view);
+			unbind_output_uavs(mState->cs_uavs, mState->cs_uav_mask, ~0ull, view);
 			if (keep_targets)
 				for (auto &rtv : mState->rtvs)
 					unbind_output(rtv, view);
 		}
-		assign(mState->om_uavs[i], uav);
+		assign_uav(mState->om_uavs, mState->om_uav_mask, i, uav);
 	}
 }
 
