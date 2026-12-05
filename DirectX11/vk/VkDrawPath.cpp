@@ -1751,8 +1751,19 @@ static struct Refreshing {
 	// The pages that had been read this frame before, which are not read again
 	std::vector<bool> read;
 	BYTE *stale;
+	// The workers whose done event was taken, from the first
+	size_t finished;
 } refreshing;
 static CopyWorker refresh_workers[COPY_THREADS];
+
+// Waits at most timeout for each
+static bool refresh_workers_done(DWORD timeout)
+{
+	while (refreshing.finished < ARRAYSIZE(refresh_workers)
+	    && WaitForSingleObject(refresh_workers[refreshing.finished].done, timeout) == WAIT_OBJECT_0)
+		refreshing.finished++;
+	return refreshing.finished == ARRAYSIZE(refresh_workers);
+}
 
 // The pages read with memory_lock held at a time: the game's threads that
 // create buffers or map memory wait for it
@@ -1812,6 +1823,7 @@ static bool refresh_later(ShimResource *resource, ConstantsSource *source, const
 	refreshing.pages = pages;
 	refreshing.read = read;
 	refreshing.stale = source->stale.data();
+	refreshing.finished = 0;
 
 	part = pages / ARRAYSIZE(refresh_workers);
 	for (i = 0; i < ARRAYSIZE(refresh_workers); i++) {
@@ -1843,8 +1855,7 @@ static void finish_refresh()
 	start_ticks = G->vk_dump_hashes ? ticks() : 0;
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_REFRESH_WAIT);
-		for (CopyWorker &worker : refresh_workers)
-			WaitForSingleObject(worker.done, INFINITE);
+		refresh_workers_done(INFINITE);
 	}
 	refreshing.resource = NULL;
 	resource->shadow_pending = false;
@@ -8838,6 +8849,39 @@ bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *h
 	return true;
 }
 
+// What mods record for the game's draws is run by the D3D12 device once it is
+// submitted, and the game's submission reading it has the GPU wait for that.
+// Submitted only with the game's submission, all of it runs between the game
+// handing its work over and the GPU starting on it; submitted while the game
+// still records, most of it is done by then.
+const UINT64 EARLY_SUBMIT_MS = 2;
+
+// With the lock of dx12/Bridge.h held, between draws
+static void submit_early()
+{
+	static const UINT64 interval = [] {
+		LARGE_INTEGER frequency;
+		QueryPerformanceFrequency(&frequency);
+		return frequency.QuadPart * EARLY_SUBMIT_MS / 1000;
+	}();
+	static UINT epoch;
+	static UINT64 since;
+	UINT64 now = ticks();
+
+	if (epoch != dx12_shim_epoch) {
+		epoch = dx12_shim_epoch;
+		since = now;
+		return;
+	}
+	// The submission would wait for the threads reading shadow pages, see
+	// refresh_later
+	if (now - since < interval || (refreshing.resource && !refresh_workers_done(0)))
+		return;
+	Dx12ShimSubmit();
+	epoch = dx12_shim_epoch;
+	since = now;
+}
+
 bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed)
 {
@@ -8961,6 +9005,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		stats.wait_ticks += times[1] - times[0];
 		stats.engine_ticks += times[2] - times[1];
 	}
+	submit_early();
 	Dx12ShimUnlock();
 	return true;
 }
