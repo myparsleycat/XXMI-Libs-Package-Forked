@@ -37,7 +37,6 @@
 volatile bool dx12_draw_path_active;
 std::atomic<UINT> dx12_draw_generation{1};
 bool dx12_mods_disabled;
-bool dx12_filter_only;
 static bool mods_faulted;
 
 // What the engine did with the game's draws since the last report
@@ -6693,8 +6692,6 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		list->mFastDraws++;
 		return false;
 	}
-	if (dx12_mods_disabled)
-		return false;
 	Dx12FlushFastDraws(list);
 	if (timed)
 		InterlockedIncrement(&slow_draws[reason]);
@@ -6817,8 +6814,6 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	} else {
 		Profiling::Spike::reason(31, L"dispatch that does not skin");
 	}
-	if (dx12_mods_disabled)
-		return false;
 
 	Dx12FlushFastDraws(list);
 
@@ -6899,17 +6894,8 @@ void Dx12ToggleMods()
 		Dx12LogInfo("disable_dx12_mods pressed - mods stay off: a command list of theirs failed to close\n");
 		return;
 	}
-	// Diagnostic cycle: on, off, off with the draw filter still run, on
-	if (!dx12_mods_disabled) {
-		dx12_mods_disabled = true;
-	} else if (!dx12_filter_only) {
-		dx12_filter_only = true;
-	} else {
-		dx12_filter_only = false;
-		dx12_mods_disabled = false;
-	}
-	Dx12LogInfo("disable_dx12_mods pressed - mods %s\n",
-		!dx12_mods_disabled ? "enabled" : dx12_filter_only ? "disabled, draw filter running" : "disabled");
+	dx12_mods_disabled = !dx12_mods_disabled;
+	Dx12LogInfo("disable_dx12_mods pressed - mods %s\n", dx12_mods_disabled ? "disabled" : "enabled");
 }
 
 void Dx12ModsFaulted(HRESULT hr)
@@ -6918,7 +6904,6 @@ void Dx12ModsFaulted(HRESULT hr)
 		return;
 	mods_faulted = true;
 	dx12_mods_disabled = true;
-	dx12_filter_only = false;
 	dx12_draw_path_active = false;
 
 	Dx12DumpNote("*** Frame %u: a command list of the mods failed to close (0x%x) and was not executed. "
@@ -7183,7 +7168,7 @@ void Dx12DrawPathFrameEnded()
 
 	// The key for comparing against the game as it is switches the
 	// overrides off, but hunting carries on
-	dx12_draw_path_active = all || ((!dx12_mods_disabled || dx12_filter_only) && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
+	dx12_draw_path_active = all || (!dx12_mods_disabled && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
 
 	if (!(G->frame_no & 255)) {
 		forget_unused_published();

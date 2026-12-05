@@ -246,9 +246,7 @@ namespace Profiling {
 		void add_dx12_rename(INT64 start, UINT64 width, bool keep_contents, bool succeeded,
 				size_t spares_before, size_t busy_spares_checked,
 				const Dx12ResourceCreationTiming &creation);
-		// filter_only: diagnostic state, mods off but the D3D12 draw
-		// filter still run on every draw
-		void frame(bool mods_disabled = false, bool filter_only = false);
+		void frame(bool mods_disabled = false);
 		// What a queue did in a frame, known a few frames after its
 		// Present, see Dx12GpuTiming and VkGpuTiming
 		enum GpuApi { GPU_D3D12, GPU_VULKAN, NUM_GPU_APIS };

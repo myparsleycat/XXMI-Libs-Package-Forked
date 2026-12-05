@@ -730,7 +730,6 @@ static wstring spike_mod_variable;
 static std::atomic<int> spike_observed_mod_state(-1);
 static int spike_window_mod_state = -1;
 static bool spike_window_shim_disabled;
-static bool spike_window_filter_only;
 static bool spike_mod_state_logged;
 
 struct SpikeGpuQueueFrames {
@@ -1134,7 +1133,7 @@ static void spike_log_window()
 	fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] summary of %.1fs with mods %ls: %Iu frames, average %.2fms (%.1f fps), "
 			L"99th percentile %.2fms, worst %.2fms, %u logged as slow\n",
 			time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, spike_window_total_ms / 1000,
-			spike_window_filter_only ? L"OFF, draw filter running" : spike_mods_disabled ? L"OFF" : L"on",
+			spike_mods_disabled ? L"OFF" : L"on",
 			frames, spike_window_total_ms / frames,
 			frames * 1000.0 / spike_window_total_ms, percentile, worst, spike_window_spikes);
 	for (int api = 0; api < Profiling::Spike::NUM_GPU_APIS; api++) {
@@ -1321,7 +1320,7 @@ static void spike_log_gpu_queue_frames(const vector<SpikeGpuQueueFrames> &frames
 	}
 }
 
-void Profiling::Spike::frame(bool mods_disabled, bool filter_only)
+void Profiling::Spike::frame(bool mods_disabled)
 {
 	vector<SpikeGpuQueueFrames> gpu_queue_frames;
 	vector<GpuLine> lines_timed;
@@ -1402,21 +1401,18 @@ void Profiling::Spike::frame(bool mods_disabled, bool filter_only)
 	spike_log_gpu_queue_frames(gpu_queue_frames);
 
 	if (!spike_mod_state_logged || mods_disabled != spike_mods_disabled ||
-		mod_state != spike_window_mod_state || shim_disabled != spike_window_shim_disabled
-		|| filter_only != spike_window_filter_only) {
+		mod_state != spike_window_mod_state || shim_disabled != spike_window_shim_disabled) {
 		spike_log_window();
 		spike_mods_disabled = mods_disabled;
 		spike_window_mod_state = mod_state;
 		spike_window_shim_disabled = shim_disabled;
-		spike_window_filter_only = filter_only;
 		spike_mod_state_logged = true;
 		GetLocalTime(&time);
-		fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] observed mod state: %ls; shim %ls; %ls=%ls%ls\n",
+		fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] observed mod state: %ls; shim %ls; %ls=%ls\n",
 				time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
 				mods_disabled ? L"OFF" : L"ON", shim_disabled ? L"OFF" : L"ON",
 				spike_mod_variable.empty() ? L"mod state variable" : spike_mod_variable.c_str(),
-				mod_state < 0 ? L"unavailable" : mod_state ? L"ON" : L"OFF",
-				filter_only ? L"; draw filter running" : L"");
+				mod_state < 0 ? L"unavailable" : mod_state ? L"ON" : L"OFF");
 		fflush(spike_log);
 	}
 	if (first_frame)

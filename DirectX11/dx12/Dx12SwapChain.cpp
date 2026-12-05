@@ -185,7 +185,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	if (Flags & DXGI_PRESENT_TEST)
 		return mOrig->Present(SyncInterval, Flags);
 
-	Profiling::Spike::frame(dx12_mods_disabled, dx12_mods_disabled && dx12_filter_only);
+	Profiling::Spike::frame(dx12_mods_disabled);
 	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
@@ -212,7 +212,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 	if (PresentFlags & DXGI_PRESENT_TEST)
 		return mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
 
-	Profiling::Spike::frame(dx12_mods_disabled, dx12_mods_disabled && dx12_filter_only);
+	Profiling::Spike::frame(dx12_mods_disabled);
 	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
