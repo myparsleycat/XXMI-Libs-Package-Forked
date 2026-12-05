@@ -754,6 +754,21 @@ static const wchar_t *const spike_gpu_api_names[Profiling::Spike::NUM_GPU_APIS] 
 static vector<Profiling::Spike::GpuLine> spike_gpu_lines;
 static std::unordered_map<wstring, Profiling::Spike::GpuLine> spike_window_gpu_lines;
 static const size_t spike_gpu_lines_logged = 30;
+struct SpikeSectionTime {
+	INT64 ticks;
+	unsigned count;
+};
+struct SpikeSection {
+	wstring name;
+	SpikeSectionTime time;
+};
+// Filled by SectionTime, under spike_events_lock, by the address of the
+// section's name with the low bit set for a post list. The name is copied
+// when its address is first seen in a frame: a config reload frees it.
+static std::unordered_map<UINT_PTR, SpikeSection> spike_sections;
+static std::unordered_map<wstring, SpikeSectionTime> spike_window_sections;
+static const size_t spike_sections_logged = 30;
+static thread_local Profiling::Spike::SectionTime *spike_section_top;
 // The frames logged as slow lately, for their GPU time to be written when it
 // is known
 static unsigned spike_slow_frames[64];
@@ -871,7 +886,10 @@ void Profiling::Spike::init(float threshold_ms, float relative, bool detail, con
 			spike_window_ms / 1000);
 	if (detail)
 		fwprintf(spike_log, L"The \"command list self time\" lines add up to the command list execution of the same\n"
-				L"column. They slow the frame down themselves: use them for shares, not for frame times.\n\n");
+				L"column. They slow the frame down themselves: use them for shares, not for frame times.\n"
+				L"The CPU times by ini section are those of its command lists less the command lists they run.\n"
+				L"The GPU times by ini line come from timestamps that slow the GPU down themselves, and so\n"
+				L"do the GPU times per queue.\n\n");
 	fflush(spike_log);
 
 enable:
@@ -985,6 +1003,36 @@ void Profiling::Spike::SelfTime::end()
 	SpikeTotal &total = spike_totals[category][other_thread];
 	total.ticks.fetch_add(ticks - children, std::memory_order_relaxed);
 	total.count.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Profiling::Spike::SectionTime::begin()
+{
+	parent = spike_section_top;
+	children = 0;
+	spike_section_top = this;
+	QueryPerformanceCounter(&start);
+}
+
+void Profiling::Spike::SectionTime::end()
+{
+	LARGE_INTEGER now;
+
+	QueryPerformanceCounter(&now);
+	INT64 ticks = now.QuadPart - start.QuadPart;
+	spike_section_top = parent;
+	if (parent)
+		parent->children += ticks;
+
+	AcquireSRWLockExclusive(&spike_events_lock);
+	SpikeSection &sum = spike_sections[(UINT_PTR)section | post];
+	if (sum.name.empty()) {
+		sum.name = L"[" + wstring(section) + L"]";
+		if (post)
+			sum.name += L" post";
+	}
+	sum.time.ticks += ticks - children;
+	sum.time.count++;
+	ReleaseSRWLockExclusive(&spike_events_lock);
 }
 
 static double spike_ms(double ticks)
@@ -1142,6 +1190,25 @@ static void spike_log_window()
 					(double)callers[i].second.count / frames, file ? file + 1 : path);
 		}
 	}
+	if (!spike_window_sections.empty()) {
+		vector<std::pair<const wstring*, const SpikeSectionTime*>> sections;
+		INT64 total = 0;
+		for (const auto &entry : spike_window_sections) {
+			sections.emplace_back(&entry.first, &entry.second);
+			total += entry.second.ticks;
+		}
+		std::sort(sections.begin(), sections.end(), [](const auto &lhs, const auto &rhs) {
+			return lhs.second->ticks > rhs.second->ticks;
+		});
+		fwprintf(spike_log, L"  CPU time of command lists by ini section, without the command lists they run, per frame, "
+				L"%.3fms in all:\n", spike_ms(total) / frames);
+		for (size_t i = 0; i < sections.size() && i < spike_sections_logged; i++) {
+			fwprintf(spike_log, L"  %8.3fms (x%-7.1f)  %ls\n", spike_ms(sections[i].second->ticks) / frames,
+					(double)sections[i].second->count / frames, sections[i].first->c_str());
+		}
+		if (sections.size() > spike_sections_logged)
+			fwprintf(spike_log, L"              ... and %Iu more sections\n", sections.size() - spike_sections_logged);
+	}
 	for (int i = 0; i < NUM_CATEGORIES; i++) {
 		if (!spike_window_count[i][0] && !spike_window_count[i][1])
 			continue;
@@ -1185,6 +1252,7 @@ static void spike_log_window()
 	spike_window_spikes = 0;
 	spike_window_gpu_queues.clear();
 	spike_window_gpu_lines.clear();
+	spike_window_sections.clear();
 	spike_window_wait_callers.clear();
 	spike_window_d3d11_actions_gpu_ms = 0;
 	spike_window_d3d11_actions_gpu_frames = 0;
@@ -1257,6 +1325,7 @@ void Profiling::Spike::frame(bool mods_disabled, bool filter_only)
 {
 	vector<SpikeGpuQueueFrames> gpu_queue_frames;
 	vector<GpuLine> lines_timed;
+	std::unordered_map<UINT_PTR, SpikeSection> sections;
 	INT64 ticks[NUM_CATEGORIES][2];
 	unsigned count[NUM_CATEGORIES][2];
 	UINT64 bytes[NUM_CATEGORIES][2];
@@ -1303,6 +1372,7 @@ void Profiling::Spike::frame(bool mods_disabled, bool filter_only)
 	spike_events_dropped = 0;
 	gpu_queue_frames.swap(spike_gpu_queue_frames);
 	lines_timed.swap(spike_gpu_lines);
+	sections.swap(spike_sections);
 	for (const auto &entry : spike_wait_callers) {
 		SpikeWaitCaller &sum = spike_window_wait_callers[entry.first];
 		sum.ticks += entry.second.ticks;
@@ -1314,6 +1384,12 @@ void Profiling::Spike::frame(bool mods_disabled, bool filter_only)
 	spike_d3d11_actions_gpu_ms = 0;
 	spike_d3d11_actions_gpu_frames = 0;
 	ReleaseSRWLockExclusive(&spike_events_lock);
+
+	for (const auto &entry : sections) {
+		SpikeSectionTime &sum = spike_window_sections[entry.second.name];
+		sum.ticks += entry.second.time.ticks;
+		sum.count += entry.second.time.count;
+	}
 
 	for (GpuLine &line : lines_timed) {
 		GpuLine &sum = spike_window_gpu_lines[line.line];

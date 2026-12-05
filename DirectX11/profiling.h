@@ -457,6 +457,32 @@ namespace Profiling {
 					end();
 			}
 		};
+
+		// With spike_log_command_detail: the time of a command list
+		// less that of the command lists it runs, listed by its ini
+		// section. Without a section the time is its parent's.
+		class SectionTime {
+			LARGE_INTEGER start;
+			const wchar_t *section;
+			bool post;
+			INT64 children;
+			SectionTime *parent;
+			void begin();
+			void end();
+		public:
+			SectionTime(const wchar_t *section, bool post) : section(section), post(post)
+			{
+				start.QuadPart = 0;
+				if (command_detail && section)
+					begin();
+			}
+
+			~SectionTime()
+			{
+				if (start.QuadPart)
+					end();
+			}
+		};
 	}
 
 }

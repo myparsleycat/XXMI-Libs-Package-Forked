@@ -554,7 +554,7 @@ void Dx12GpuTimingPresent()
 
 void Dx12GpuTimingShimLine(ID3D12GraphicsCommandList *list)
 {
-	if (!Profiling::Spike::threshold)
+	if (!Profiling::Spike::threshold || !Profiling::Spike::command_detail)
 		return;
 	const wchar_t *line = Profiling::Spike::command_line;
 	if (!line)

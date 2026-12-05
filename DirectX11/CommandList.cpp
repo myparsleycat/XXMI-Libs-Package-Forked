@@ -297,6 +297,9 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	if (command_list->commands.empty())
 		return;
+	// The branches of an if and linked lists are part of the section
+	// that runs them
+	Profiling::Spike::SectionTime section_time(recursive ? command_list->ini_section.c_str() : nullptr, command_list->post);
 
 	if (recursive) {
 		COMMAND_LIST_LOG(state, "%s {\n", state->post ? "post" : "pre");

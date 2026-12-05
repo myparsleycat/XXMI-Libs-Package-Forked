@@ -41,8 +41,9 @@ enum Dx12QueueEvent : unsigned {
 void Dx12GpuTimingEvent(ID3D12CommandQueue *queue, Dx12QueueEvent event);
 void Dx12GpuTimingWaited(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value, bool mods);
 
-// The mods' own list gets a timestamp whenever the ini line it is recorded for
-// changes: the GPU time from one to the next is that of the line of the first.
+// With spike_log_command_detail, the mods' own list gets a timestamp whenever
+// the ini line it is recorded for changes: the GPU time from one to the next is
+// that of the line of the first. The timestamps slow the GPU down themselves.
 // With the shim's lock held, after the list was opened.
 void Dx12GpuTimingShimLine(ID3D12GraphicsCommandList *list);
 // Before the list is closed. Its results are there once the shim's fence
