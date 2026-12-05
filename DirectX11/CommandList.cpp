@@ -11266,12 +11266,20 @@ void RestoreInitialTexturesOperation::run(CommandListState* state)
 		return;
 	}
 
+	// A slot that still has its initial SRV needs nothing
+	ID3D11ShaderResourceView* bound[InitialTexturesSnapshot::SLOT_COUNT];
+	state->mOrigContext1->PSGetShaderResources(snapshot.first_srv_slot,
+		snapshot.last_srv_slot - snapshot.first_srv_slot + 1, bound + snapshot.first_srv_slot);
+
 	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot)
 	{
 		ID3D11ShaderResourceView* initial_srv = snapshot.initial_textures[slot];
 
+		if (bound[slot])
+			bound[slot]->Release();
+
 		// Ignore undeclared slots and declared slots that had no bound SRV.
-		if (!initial_srv)
+		if (!initial_srv || bound[slot] == initial_srv)
 			continue;
 
 		// Retrieve the resource associated with the initial SRV.
