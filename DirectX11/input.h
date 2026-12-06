@@ -113,11 +113,16 @@ public:
 // an action.
 
 class InputAction {
+protected:
+	bool press_blocked = false;
+	bool ToggleLocked() const;
+
 public:
 	bool last_state;
 	InputButton *button;
 	shared_ptr<InputListener> listener;
 	InputDisableScope disable_scope = InputDisableScope::INVALID;
+	shared_ptr<const vector<wstring>> toggle_lock_directories;
 
 	InputAction(InputButton *button, shared_ptr<InputListener> listener);
 	virtual ~InputAction();
@@ -161,7 +166,8 @@ public:
 
 void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 		shared_ptr<InputListener> listener, int auto_repeat, int down_delay,
-		int up_delay, InputDisableScope input_disable_scope = InputDisableScope::INVALID);
+		int up_delay, InputDisableScope input_disable_scope = InputDisableScope::INVALID,
+		shared_ptr<const vector<wstring>> toggle_lock_directories = nullptr);
 bool RegisterIniKeyBinding(LPCWSTR app, LPCWSTR key,
 		InputCallback down_cb, InputCallback up_cb, int auto_repeat,
 		void *private_data, InputDisableScope input_disable_scope = InputDisableScope::INVALID);
