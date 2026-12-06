@@ -391,6 +391,7 @@ bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaratio
 {
 	const char *reg_text = NULL;
 	size_t reg_pos;
+	declaration->uint_buffer = false;
 	declaration->sampler = false;
 	if (!_strnicmp(line.c_str(), "dcl_sampler ", 12)) {
 		unsigned reg;
@@ -419,17 +420,33 @@ bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaratio
 	unsigned reg;
 	int len = 0;
 
-	bool one_dimensional = !_strnicmp(line.c_str(), "texture1d ", 10)
-		|| !_strnicmp(line.c_str(), "dcl_resource_texture1d ", 23);
-	if (one_dimensional || !_strnicmp(line.c_str(), "texture2d ", 10)
-	    || !_strnicmp(line.c_str(), "dcl_resource_texture2d ", 23)) {
-		declaration->dimension = one_dimensional ? D3D_SRV_DIMENSION_TEXTURE1D : D3D_SRV_DIMENSION_TEXTURE2D;
-	} else {
-		return false;
+	static constexpr struct {
+		const char *prefix;
+		D3D_SRV_DIMENSION dimension;
+		bool uint_buffer;
+	} resources[] = {
+		{ "texture1d ", D3D_SRV_DIMENSION_TEXTURE1D, false },
+		{ "texture2d ", D3D_SRV_DIMENSION_TEXTURE2D, false },
+		{ "texture2darray ", D3D_SRV_DIMENSION_TEXTURE2DARRAY, false },
+		{ "buffer<float> ", D3D_SRV_DIMENSION_BUFFER, false },
+		{ "buffer<uint> ", D3D_SRV_DIMENSION_BUFFER, true },
+	};
+	for (const auto &resource : resources) {
+		const size_t length = strlen(resource.prefix);
+		if (!_strnicmp(line.c_str(), resource.prefix, length)) {
+			declaration->dimension = resource.dimension;
+			declaration->uint_buffer = resource.uint_buffer;
+			reg_text = line.c_str() + length;
+			break;
+		}
 	}
-	if (!_strnicmp(line.c_str(), "texture1d ", 10) || !_strnicmp(line.c_str(), "texture2d ", 10)) {
-		reg_text = line.c_str() + 10;
-	} else {
+	if (!reg_text) {
+		if (!_strnicmp(line.c_str(), "dcl_resource_texture1d ", 23))
+			declaration->dimension = D3D_SRV_DIMENSION_TEXTURE1D;
+		else if (!_strnicmp(line.c_str(), "dcl_resource_texture2d ", 23))
+			declaration->dimension = D3D_SRV_DIMENSION_TEXTURE2D;
+		else
+			return false;
 		reg_pos = line.rfind(" t");
 		if (reg_pos == std::string::npos)
 			return false;

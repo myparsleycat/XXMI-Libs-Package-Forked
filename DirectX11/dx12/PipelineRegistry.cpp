@@ -1,5 +1,6 @@
 #include "PipelineRegistry.h"
 
+#include <algorithm>
 #include <unordered_map>
 #include <type_traits>
 
@@ -27,6 +28,7 @@ static volatile bool graphics_dxil;
 
 static SRWLOCK signature_lock = SRWLOCK_INIT;
 static std::unordered_map<ID3D12RootSignature*, Dx12RootSignatureInfo*> signatures;
+static std::vector<Dx12RootSignatureInfo*> retired_signatures;
 
 // -----------------------------------------------------------------------------
 // Shader and root signature blobs share the DXBC container format: a 32 byte
@@ -554,19 +556,50 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 	return true;
 }
 
+static void CALLBACK release_retired_signatures(PTP_CALLBACK_INSTANCE instance, void *module)
+{
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+	Dx12ReleaseRetiredRootSignatures();
+}
+
 static void signature_destroyed(void *object)
 {
 	Dx12RootSignatureInfo *info = NULL;
+	bool schedule_release = false;
 
 	AcquireSRWLockExclusive(&signature_lock);
 	auto i = signatures.find((ID3D12RootSignature*)object);
 	if (i != signatures.end()) {
 		info = i->second;
 		signatures.erase(i);
+		if (std::any_of(info->extended.begin(), info->extended.end(),
+				[](const Dx12ExtendedSignature &entry) { return entry.signature != NULL; })) {
+			// WARP can hold its root-signature lock while releasing private data.
+			schedule_release = retired_signatures.empty();
+			retired_signatures.push_back(info);
+			info = NULL;
+		}
 	}
 	ReleaseSRWLockExclusive(&signature_lock);
 
 	delete info;
+	if (schedule_release) {
+		HMODULE module;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+				reinterpret_cast<LPCWSTR>(&release_retired_signatures), &module)
+		    && !TrySubmitThreadpoolCallback(release_retired_signatures, module, NULL))
+			FreeLibrary(module);
+	}
+}
+
+void Dx12ReleaseRetiredRootSignatures()
+{
+	std::vector<Dx12RootSignatureInfo*> retired;
+	AcquireSRWLockExclusive(&signature_lock);
+	retired.swap(retired_signatures);
+	ReleaseSRWLockExclusive(&signature_lock);
+	for (auto *info : retired)
+		delete info;
 }
 
 void Dx12RegisterRootSignature(void **ppvRootSignature, const void *blob, SIZE_T size)

@@ -35,7 +35,9 @@ cases="0||bar low
 18||square
 19|rigid|bar low
 20|rigid|rigid
-21|unusedblend||"
+21|unusedblend||
+22||bar low
+23||bar low"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:

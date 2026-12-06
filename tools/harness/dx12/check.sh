@@ -55,6 +55,8 @@
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
 #   dxil-iniparams  a DXIL patch reads a 1D IniParams texture on a game draw
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
+#   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
+#   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
 #   dxil-uav-blocked  an ordinary build must refuse a writable DXIL UAV patch
 #   dxil-uav-replace-blocked  also refuse a UAV injected only by replacement text
 #   dxil-direct-heap-blocked  refuse quoted direct descriptor-heap handles
@@ -458,21 +460,48 @@ run_root_uav() {
 	echo 'root-uav: OK (9 combinations, GPU validation)'
 }
 
-run_dxil_iniparams() {
-	local a b args=""
-	cp case/dxil-iniparams.ini run/Mods/dxil-iniparams.ini || return 1
-	if [ "$1" = no-srv ]; then
-		sed -i '/^dx12_match_registers = /d' run/Mods/dxil-iniparams.ini
+run_dxil_red_channel_patch() {
+	local a b args="" name=$1 fixture=$1
+	if [ "$name" = dxil-iniparams-no-srv ]; then
+		fixture=dxil-iniparams
 		args=no-srv
 	fi
-	(cd run && ./harness.exe dxil $args frames=60 dump=dxil-iniparams-on.bmp >/dev/null 2>&1); a=$?
-	rm -f run/Mods/dxil-iniparams.ini
-	(cd run && ./harness.exe dxil $args frames=60 dump=dxil-iniparams-off.bmp >/dev/null 2>&1); b=$?
-	if [ "$a" = 0 ] && [ "$b" = 0 ] && python check_dxil_iniparams.py run/dxil-iniparams-on.bmp run/dxil-iniparams-off.bmp; then
-		echo "dxil-iniparams${1:+-$1}: OK"
-	else
-		echo "dxil-iniparams${1:+-$1}: FAILED (exit $a, $b)"; ok=0
+	cp "case/$fixture.ini" "run/Mods/$name.ini" || { ok=0; return; }
+	if [ "$args" = no-srv ]; then
+		sed -i '/^dx12_match_registers = /d' "run/Mods/$name.ini"
 	fi
+	(cd run && ./harness.exe dxil $args frames=60 "dump=$name-on.bmp" >"$name.log" 2>&1); a=$?
+	rm -f "run/Mods/$name.ini"
+	(cd run && ./harness.exe dxil $args frames=60 "dump=$name-off.bmp" >/dev/null 2>&1); b=$?
+	if [ "$a" = 0 ] && [ "$b" = 0 ] && python check_dxil_iniparams.py "run/$name-on.bmp" "run/$name-off.bmp"; then
+		echo "$name: OK"
+	else
+		echo "$name: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
+run_legacy_atlas() {
+	local fixture=run/Mods/legacy-atlas.ini mode baseline checksum
+	"${DXC:-dxc.exe}" -nologo -T ps_6_0 -E main -validator-version 1.8 -Fo run/legacy-atlas.dxil case/legacy-atlas.hlsl || { ok=0; return; }
+	(cd run && ./harness.exe dxil gpu-debug frames=4 probe-shader=legacy-atlas.dxil >legacy-atlas-off.log 2>&1) || { ok=0; return; }
+	baseline=$(awk '/^captured shader output / {print $4}' run/legacy-atlas-off.log)
+	for mode in original relocated; do
+		cp case/legacy-atlas.ini "$fixture" || { ok=0; return; }
+		if [ "$mode" = relocated ]; then
+			sed -i 's/AtlasFixture/OtherMaterial/; s/ShaderRegexMaterial/ShaderRegexExample/; s/t4\([1-9]\)\b/t7\1/g' "$fixture"
+		fi
+		if (cd run && ./harness.exe dxil gpu-debug frames=4 probe-shader=legacy-atlas.dxil >"legacy-atlas-$mode.log" 2>&1); then
+			checksum=$(awk '/^captured shader output / {print $4}' "run/legacy-atlas-$mode.log")
+			if [ -n "$baseline" ] && [ -n "$checksum" ] && [ "$checksum" != "$baseline" ] &&
+			    ! grep -q '^D3D12 debug error:' "run/legacy-atlas-$mode.log"; then
+				echo "dxil-legacy-atlas ($mode): OK"
+				continue
+			fi
+		fi
+		echo "dxil-legacy-atlas ($mode): FAILED"
+		ok=0
+	done
+	rm -f "$fixture"
 }
 
 run_dxil_failures() {
@@ -1278,8 +1307,8 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	rename) run_rename ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
-	dxil-iniparams) run_dxil_iniparams '' ;;
-	dxil-iniparams-no-srv) run_dxil_iniparams no-srv ;;
+	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
+	dxil-legacy-atlas) run_legacy_atlas ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;
 	dxil-matched-group) run_dxil_matched_group ;;

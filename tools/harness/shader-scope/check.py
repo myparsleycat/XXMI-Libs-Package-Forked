@@ -292,7 +292,7 @@ def main():
     ps = fnv64((shaders / "ps.bin").read_bytes())
     cases = []
     for api in (() if options.cb_only else ("dx11", "dx12")):
-        for mode in ("native", "plain", "mesh", "late", "scoped", "scoped_off"):
+        for mode in ("native", "plain", "mesh", "late", "scoped", "scoped_off", "offscreen", "offscreen_depth"):
             directory = output / f"{api}_{mode}"
             directory.mkdir()
             if mode != "native":
@@ -335,6 +335,52 @@ ib = ResourceMesh
                     if mode.startswith("scoped"):
                         ini += f"if {int(mode == 'scoped')}\n run = CustomShaderScoped\nelse\n drawindexed = 3, 0, 0\nendif\n"
                         ini += "\n[CustomShaderScoped]\nps = green.hlsl\ndrawindexed = 3, 0, 0\n"
+                    elif mode.startswith("offscreen"):
+                        depth = mode == "offscreen_depth"
+                        text(mod / "fullscreen.hlsl", """
+float4 main(uint vertex : SV_VertexID) : SV_Position {
+    return float4(vertex == 1 ? 3 : -1, vertex == 2 ? -3 : 1, 0.25, 1);
+}
+""")
+                        text(mod / "sample.hlsl", """
+Texture2D<float> Input : register(t1);
+float4 main() : SV_Target {
+    return Input.Load(int3(0, 0, 0)) == 0.25 ? float4(0,1,0,1) : float4(1,0,0,1);
+}
+""" if depth else """
+Texture2D<float4> Input : register(t1);
+float4 main() : SV_Target { return Input.Load(int3(0, 0, 0)); }
+""")
+                        targets = "o0 = null\nod = set_viewport ResourceRendered\nclear = od 1.0" if depth else (
+                            "depth_enable = false\no0 = set_viewport ResourceRendered\nclear = o0 0 0 0 1"
+                        )
+                        ini += f"""run = CustomShaderOffscreen
+run = CustomShaderReadback
+
+[CustomShaderOffscreen]
+vs = fullscreen.hlsl
+ps = {'null' if depth else 'green.hlsl'}
+topology = triangle_list
+cull = none
+{targets}
+draw = 3, 0
+
+[CustomShaderReadback]
+ps = sample.hlsl
+ps-t1 = ref ResourceRendered
+drawindexed = 3, 0, 0
+post ps-t1 = null
+
+[ResourceRendered]
+type = Texture2D
+format = {'R32_TYPELESS' if depth else 'R8G8B8A8_UNORM'}
+width = 16
+height = 16
+mips = 1
+array = 1
+msaa = 1
+bind_flags = {'depth_stencil' if depth else 'render_target'} shader_resource
+"""
                     else:
                         ini += "drawindexed = 3, 0, 0\n"
                     if mode == "late":
@@ -343,8 +389,8 @@ ib = ResourceMesh
                     text(mod / "mod.ini", ini)
             raw = execute(exe, [api, "none" if mode == "native" else directory / "d3d11.dll", shaders], directory)
             actual = json.loads(raw)
-            expected = dict(red=0 if mode == "scoped" else 256,
-                            green=256 if mode == "scoped" else 0, black=0, other=0)
+            green = mode == "scoped" or mode.startswith("offscreen")
+            expected = dict(red=0 if green else 256, green=256 if green else 0, black=0, other=0)
             if actual != expected:
                 raise AssertionError(f"{api}/{mode}: {actual}, expected {expected}")
             if mode != "native":
@@ -357,6 +403,8 @@ ib = ResourceMesh
                     encoding="utf-8", errors="replace").splitlines() if line.startswith("Mod draw:")]
                 if mode == "scoped" and (not notes or any("3 from 3 indexed" in line for line in notes)):
                     raise AssertionError("scoped shader unexpectedly replayed the parent draw")
+                if mode.startswith("offscreen") and not any("3 from 0 offscreen" in line for line in notes):
+                    raise AssertionError(f"{mode}: offscreen draw missing from the hash dump")
             late_draws = check_late_draw_order(api, log, notes) if mode == "late" else []
             cases.append(dict(api=api, mode=mode, pixels=actual, notes=notes,
                               late_draws=late_draws, passed=True))

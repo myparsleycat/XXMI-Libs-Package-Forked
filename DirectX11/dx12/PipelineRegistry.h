@@ -283,5 +283,6 @@ bool Dx12GameHasDxilShaders();
 // were first seen in
 void Dx12GetShaders(size_t from, std::vector<const Dx12ShaderInfo*> *found);
 const Dx12RootSignatureInfo* Dx12FindRootSignature(ID3D12RootSignature *signature);
+void Dx12ReleaseRetiredRootSignatures();
 
 void Dx12GetPipelineCounts(size_t *pipelines, size_t *root_signatures, size_t *shaders);

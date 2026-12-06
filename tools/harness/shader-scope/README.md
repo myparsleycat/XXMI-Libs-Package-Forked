@@ -33,6 +33,8 @@ buffer are deliberately degenerate. A green shader makes scope visible:
 | `late` | 256 red; the later PS callback cannot affect the earlier mesh draw |
 | `scoped` | 256 green; the replacement draw executes inside `CustomShader` |
 | `scoped_off` | 256 red; the conditional scoped branch is disabled |
+| `offscreen` | 256 green; a draw inside the mesh callback writes a mod render target that the following game-pipeline draw samples |
+| `offscreen_depth` | 256 green; a draw with `ps = null` writes a mod depth target that the following game-pipeline draw samples |
 
 In `late`, `draw = from_caller` submits the parent parameters (first index 3)
 with the currently bound replacement buffer, not a replay of its earlier

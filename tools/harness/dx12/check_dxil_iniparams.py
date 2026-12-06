@@ -1,4 +1,4 @@
-"""Check that the IniParams patch raises only the red output channel."""
+"""Check that a DXIL patch raises only the red output channel."""
 import struct
 import sys
 
@@ -34,8 +34,8 @@ def main():
             raise ValueError("unexpected channel changed")
         changed += r > old_r
     if not changed:
-        raise ValueError("IniParams did not affect the output")
-    print(f"{changed} pixels read IniParams")
+        raise ValueError("the patch did not raise the red channel")
+    print(f"{changed} pixels have a higher red channel")
 
 
 if __name__ == "__main__":
