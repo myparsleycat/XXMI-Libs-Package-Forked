@@ -198,9 +198,12 @@ struct DxilDeclaration {
 	unsigned dimension;
 	bool uav;
 	bool sampler;
+	bool uint_buffer;
 };
 
 bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaration);
+
+struct DxilAtlas;
 
 class ShaderRegexGroup {
 public:
@@ -217,9 +220,10 @@ public:
 	std::vector<SpirvDeclaration> spirv_declarations;
 
 	// DxilPattern* subsections rewrite the DXC disassembly of a D3D12 game's
-	// DXIL shader. InsertDeclarations may add texture1d or texture2d tN.
+	// DXIL shader. InsertDeclarations may add shader resources in space 0.
 	ShaderRegexPatterns dxil_patterns;
 	std::vector<DxilDeclaration> dxil_declarations;
+	std::shared_ptr<const DxilAtlas> dxil_atlas;
 
 	ShaderRegexDeclarations declarations;
 	ShaderRegexModels shader_models;
@@ -244,7 +248,7 @@ public:
 	std::shared_ptr<RunLinkedCommandList> post_link;
 
 	bool spirv() const { return !spirv_patterns.empty(); }
-	bool dxil() const { return !dxil_patterns.empty(); }
+	bool dxil() const { return dxil_atlas || !dxil_patterns.empty(); }
 	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch);
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
 	bool dx12_matches(const Dx12ShaderInfo *shader) const;
