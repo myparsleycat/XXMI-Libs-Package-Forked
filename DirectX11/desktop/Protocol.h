@@ -29,6 +29,10 @@ enum class MessageType : uint16_t {
 	SetVars     = 0x0012,
 	VarsApplied = 0x0013,
 	Event       = 0x0020,
+	GetToggleLocks    = 0x0030,
+	ToggleLocks       = 0x0031,
+	SetToggleLock     = 0x0032,
+	ToggleLockApplied = 0x0033,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -51,6 +55,7 @@ enum RenderApi : uint8_t {
 const uint64_t CAPABILITY_VARS       = 1ull << 0;
 const uint64_t CAPABILITY_PICK_D3D11 = 1ull << 1;
 const uint64_t CAPABILITY_OVERLAY    = 1ull << 2;
+const uint64_t CAPABILITY_TOGGLE_LOCK = 1ull << 3;
 
 enum EventKind : uint16_t {
 	EVENT_RELOADED = 1,
@@ -163,6 +168,11 @@ struct Assign {
 };
 
 struct SetVars { std::vector<Assign> vars; };
+
+struct GetToggleLocks {};
+struct ToggleLocks { std::vector<std::string> directories; };
+struct SetToggleLock { std::string directory; bool locked; };
+using ToggleLockApplied = SetToggleLock;
 
 struct VarsApplied {
 	uint64_t frame = 0;
@@ -488,6 +498,19 @@ template <class S> void Serialize(S &s, Error &m)
 template <class S> void Serialize(S &s, GetVars &m)
 {
 	s.list("names", 2, 2, m.names, [&](std::string &name) { s.str(NULL, name); });
+}
+
+template <class S> void Serialize(S &, GetToggleLocks &) {}
+
+template <class S> void Serialize(S &s, ToggleLocks &m)
+{
+	s.list("directories", 2, 2, m.directories, [&](std::string &directory) { s.str(NULL, directory); });
+}
+
+template <class S> void Serialize(S &s, SetToggleLock &m)
+{
+	s.str("directory", m.directory);
+	s.boolean("locked", m.locked);
 }
 
 template <class S> void SerializeVars(S &s, std::vector<Var> &values)

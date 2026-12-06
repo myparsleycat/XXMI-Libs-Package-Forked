@@ -1700,6 +1700,8 @@ static void RegisterPresetKeyBindings()
 	IniSections::iterator lower, upper, i;
 	vector<wstring> keys;
 	vector<wstring> back;
+	const wstring &module_dir = migoto_directory();
+	const wstring dll_dir = module_dir.empty() ? wstring() : full_path_name(module_dir);
 
 	lower = ini_sections.lower_bound(wstring(L"Key"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Key"));
@@ -1722,15 +1724,31 @@ static void RegisterPresetKeyBindings()
 		release_delay = GetIniInt(id, L"release_delay", 0, NULL);
 
 		// Only keys declared by INIs from "recursive_includes" paths should be disabled by "input_disable_mode = mods".
-		bool is_mod = starts_with_any(i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path, recursive_includes);
+		const wstring &ini_path = i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path;
+		bool is_mod = starts_with_any(ini_path, recursive_includes);
 		InputDisableScope input_disable_scope = is_mod ? InputDisableScope::MODS : InputDisableScope::ALL;
+
+		shared_ptr<vector<wstring>> toggle_lock_directories;
+		if (!dll_dir.empty() && !ini_path.empty()) {
+			// The user config keeps its open path. Included INI paths are relative to the DLL.
+			wstring path = full_path_name(ini_path == G->user_config ? ini_path : dll_dir + ini_path);
+			if (path.size() > dll_dir.size() && CompareStringOrdinal(path.c_str(), (int)dll_dir.size(),
+					dll_dir.c_str(), (int)dll_dir.size(), TRUE) == CSTR_EQUAL) {
+				for (size_t slash = path.rfind(L'\\'); slash != wstring::npos && slash > dll_dir.size();
+						slash = path.rfind(L'\\', slash - 1)) {
+					if (!toggle_lock_directories)
+						toggle_lock_directories = make_shared<vector<wstring>>();
+					toggle_lock_directories->push_back(path.substr(dll_dir.size(), slash - dll_dir.size()));
+				}
+			}
+		}
 
 		if (type == KeyOverrideType::CYCLE) {
 			shared_ptr<KeyOverrideCycle> cycle_preset = make_shared<KeyOverrideCycle>();
 			shared_ptr<KeyOverrideCycleBack> cycle_back = make_shared<KeyOverrideCycleBack>(cycle_preset);
 			preset = cycle_preset;
 			for (wstring key : back)
-				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope);
+				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
 		} else {
 			preset = make_shared<KeyOverride>(type);
 		}
@@ -1738,7 +1756,7 @@ static void RegisterPresetKeyBindings()
 		preset->ParseIniSection(id);
 
 		for (wstring key : keys)
-			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope);
+			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
 	}
 }
 

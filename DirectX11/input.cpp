@@ -9,6 +9,7 @@
 #include "util.h"
 #include "vkeys.h"
 #include "IniHandler.h"
+#include "desktop/Channel.h"
 
 // Set a function pointer to the xinput get state call. By default, set it to
 // XInputGetState() in whichever xinput we are linked to (xinput9_1_0.dll). If
@@ -96,6 +97,11 @@ InputAction::~InputAction()
 	delete button;
 }
 
+bool InputAction::ToggleLocked() const
+{
+	return toggle_lock_directories && DesktopToggleLocked(*toggle_lock_directories);
+}
+
 bool InputAction::Dispatch(HackerDevice *device)
 {
 	bool state = button->CheckState();
@@ -103,12 +109,17 @@ bool InputAction::Dispatch(HackerDevice *device)
 	if (state == last_state)
 		return false;
 
-	if (state)
-		listener->DownEvent(device);
-	else
-		listener->UpEvent(device);
-
 	last_state = state;
+	if (state) {
+		press_blocked = ToggleLocked();
+		if (press_blocked)
+			return false;
+		listener->DownEvent(device);
+	} else {
+		if (press_blocked)
+			return false;
+		listener->UpEvent(device);
+	}
 
 	return true;
 }
@@ -221,22 +232,32 @@ bool DelayedInputAction::Dispatch(HackerDevice *device)
 	ULONGLONG now = GetTickCount64();
 	bool state = button->CheckState();
 
-	if (state != last_state)
-		state_change_time = now;
-	last_state = state;
-
-	if (state != effective_state) {
-		if (state && ((now - state_change_time) >= delay_down)) {
-			effective_state = state;
-			listener->DownEvent(device);
-			return true;
-		} else if (!state && ((now - state_change_time) >= delay_up)) {
-			effective_state = state;
-			listener->UpEvent(device);
-			return true;
-		}
+	if (state != last_state) {
+		last_state = state;
+		if (state)
+			press_blocked = ToggleLocked();
+		if (!press_blocked)
+			state_change_time = now;
 	}
 
+	bool pressed = state && !press_blocked;
+	if (pressed == effective_state)
+		return false;
+
+	if (pressed && now - state_change_time >= delay_down) {
+		if (delay_down && ToggleLocked()) {
+			press_blocked = true;
+			return false;
+		}
+		effective_state = true;
+		listener->DownEvent(device);
+		return true;
+	}
+	if (!pressed && now - state_change_time >= delay_up) {
+		effective_state = false;
+		listener->UpEvent(device);
+		return true;
+	}
 	return false;
 }
 
@@ -455,7 +476,8 @@ static std::vector<class InputAction *> actions;
 
 void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 		shared_ptr<InputListener> listener, int auto_repeat, int down_delay,
-		int up_delay, InputDisableScope input_disable_scope)
+		int up_delay, InputDisableScope input_disable_scope,
+		shared_ptr<const vector<wstring>> toggle_lock_directories)
 {
 	class InputAction *action;
 	class InputButton *button;
@@ -496,6 +518,7 @@ void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 	}
 
 	action->disable_scope = input_disable_scope;
+	action->toggle_lock_directories = std::move(toggle_lock_directories);
 
 	LogInfoW(L"  %s=%s\n", iniKey, keyName);
 	actions.push_back(action);

@@ -1165,6 +1165,7 @@ int main(int argc, char **argv)
 	bool analysis_keys = false, log_markers = false;
 	bool warp = false;
 	bool reload = false;
+	bool step_input = false;
 	bool user32_test = false;
 	const char *reload_cwd = nullptr;
 	bool check = false, nodll = false, profile = false, appear = false, profile_steady = false, newer = false, contracts = false;
@@ -1189,6 +1190,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "check")) check = true;
 		else if (!strcmp(a, "warp")) warp = true;
 		else if (!strcmp(a, "reload")) reload = true;
+		else if (!strcmp(a, "step-input")) step_input = check = true;
 		else if (!strcmp(a, "user32-hooks")) user32_test = true;
 		else if (!strncmp(a, "reload-cwd=", 11)) {
 			reload = true;
@@ -1372,6 +1374,23 @@ int main(int argc, char **argv)
 			// As after the first frames below
 			Sleep(700);
 		}
+	}
+
+	if (step_input) {
+		CHECK(swap->Present(0, 0), "initial Present");
+		puts("Ready for input");
+		unsigned key, milliseconds;
+		while (scanf("%u %u", &key, &milliseconds) == 2) {
+			if (key >= std::size(key_down))
+				return 1;
+			std::fill(std::begin(key_down), std::end(key_down), false);
+			key_down[key] = key != 0;
+			virtual_us += uint64_t(milliseconds) * 1000;
+			CHECK(swap->Present(0, 0), "input Present");
+			puts("Presented input");
+		}
+		CHECK(dev->GetDeviceRemovedReason(), "device health after input");
+		return 0;
 	}
 
 	if (reload) {
