@@ -36,19 +36,9 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresource(ID3D12Resourc
 	mOrig->ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
-{
-	mOrig->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
 {
 	mOrig->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet, const void *pSrcData, UINT DestOffsetIn32BitValues)
-{
-	mOrig->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet, const void *pSrcData, UINT DestOffsetIn32BitValues)
@@ -159,11 +149,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::WriteBufferImmediate(UINT Count,
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession)
 {
 	mOrig->SetProtectedResourceSession(pProtectedResourceSession);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::EndRenderPass()
-{
-	mOrig->EndRenderPass();
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::InitializeMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pInitializationParametersData, SIZE_T InitializationParametersDataSizeInBytes)

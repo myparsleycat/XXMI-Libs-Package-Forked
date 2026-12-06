@@ -50,6 +50,8 @@
 // use no descriptor tables, so only a mod's shaders can need a view heap.
 // bindings: adds a 768-byte vertex constant buffer with distinct values in
 // its 256-byte regions, and a pixel SRV at t0 for binding checks.
+// skinmotion: alternate the bone position and publish a value in the draw's CBV.
+// twopass: draw the square twice on the same list.
 
 #include <windows.h>
 #include "../common/window.h"
@@ -275,6 +277,7 @@ static void check_picture(ID3D12Resource *back_buffer, const char *dump)
 		{ "  ... with the game's vertices: data wrong", 0.7f, 0.3f },
 		{ "second game square", -0.5f, 0.65f },
 		{ "mod bar moved by rigid bone", 0.3f, 0.8f },
+		{ "mod bar moved by its compute shader at the second bone position", 0.7f, 0.85f },
 	};
 	for (auto &spot : spots) {
 		UINT px = (UINT)((spot.x * 0.5f + 0.5f) * WIDTH), py = (UINT)((1.0f - (spot.y * 0.5f + 0.5f)) * HEIGHT);
@@ -333,6 +336,7 @@ int main(int argc, char **argv)
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
+	bool skin_motion = false, two_pass = false;
 	const char *dump = NULL;
 	HMODULE dll = NULL;
 
@@ -361,6 +365,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "bindings")) bindings = place_vector = true;
 		else if (!strcmp(argv[a], "rigid")) rigid = true;
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
+		else if (!strcmp(argv[a], "skinmotion")) skin_motion = place_vector = true;
+		else if (!strcmp(argv[a], "twopass")) two_pass = true;
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
@@ -597,6 +603,8 @@ int main(int argc, char **argv)
 	void *place_data;
 	CHECK(place_buffer->Map(0, NULL, &place_data));
 	memset(place_data, 0, place_bytes);
+	if (skin_motion)
+		static_cast<float*>(place_data)[3] = 1.0f;
 	if (bindings) {
 		static_cast<float*>(place_data)[65] = 0.75f;
 		static_cast<float*>(place_data)[129] = 0.5f;
@@ -675,6 +683,11 @@ int main(int argc, char **argv)
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
 	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
 	ID3D12Resource *bone_buffer = upload(list, &staging, bones, sizeof(bones), read);
+	ID3D12Resource *moved_bone = NULL;
+	if (skin_motion) {
+		bones[7] = 0.85f;
+		moved_bone = upload(list, &staging, bones, sizeof(bones), read);
+	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
 	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	if (reupload_at)
@@ -741,8 +754,9 @@ int main(int argc, char **argv)
 		device->CreateUnorderedAccessView(skinned, NULL, &uav, { cpu.ptr + 1003 * view_size });
 	}
 
-	auto write_table = [&](UINT at, ID3D12Resource *source, ID3D12Resource *weight, UINT count, ID3D12Resource *output) {
-		ID3D12Resource *buffers[3] = { source, weight, bone_buffer };
+	auto write_table = [&](UINT at, ID3D12Resource *source, ID3D12Resource *weight, UINT count,
+			ID3D12Resource *output, ID3D12Resource *bone = nullptr) {
+		ID3D12Resource *buffers[3] = { source, weight, bone ? bone : bone_buffer };
 		UINT counts[3] = { count, count, 1 };
 		D3D12_UNORDERED_ACCESS_VIEW_DESC output_uav = uav;
 		for (UINT v = 0; v < 3; v++) {
@@ -756,6 +770,9 @@ int main(int argc, char **argv)
 		output_uav.Buffer.NumElements = count;
 		device->CreateUnorderedAccessView(output, NULL, &output_uav, { cpu.ptr + (at + 3) * view_size });
 	};
+	const UINT motion_table = 1016;
+	if (skin_motion)
+		write_table(motion_table, vertex_buffer, weight_buffer, GAME_VERTICES, skinned, moved_bone);
 	// replace_at: the mesh of 320 vertices, the heap the two placed buffers
 	// share their address in and the second mesh's buffer of its own
 	const UINT REPLACE_VERTICES = 320;
@@ -861,7 +878,10 @@ int main(int argc, char **argv)
 			list->SetComputeRootSignature(skin_signature);
 			list->SetPipelineState(skin_pso);
 			list->SetComputeRoot32BitConstant(0, GAME_VERTICES, 0);
-			list->SetComputeRootDescriptorTable(1, f < reuse_at ? table_reuse : table);
+			D3D12_GPU_DESCRIPTOR_HANDLE active = f < reuse_at ? table_reuse : table;
+			if (skin_motion && f % 2)
+				active.ptr += motion_table * view_size;
+			list->SetComputeRootDescriptorTable(1, active);
 			list->Dispatch((GAME_VERTICES + 63) / 64, 1, 1);
 			transition(list, skinned, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			if (replace_at) {
@@ -896,6 +916,8 @@ int main(int argc, char **argv)
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			list->IASetVertexBuffers(0, 1, &vb_square);
 			list->IASetIndexBuffer(f < reuse_at ? &ib_view_reuse : &ib_view);
+			if (two_pass)
+				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			if (replace_at) {
 				D3D12_VERTEX_BUFFER_VIEW vb_view3 = { replace_output->GetGPUVirtualAddress(), replace_count * (UINT)sizeof(Vertex), sizeof(Vertex) };

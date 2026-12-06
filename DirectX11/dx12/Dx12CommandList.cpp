@@ -170,6 +170,9 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWritesUnknown = false;
 	mResets++;
 	Dx12ResetCmdState(&mState, pInitialState);
+	mComputeConstants.clear();
+	mInRenderPass = false;
+	mShimReads.clear();
 	ForgetInfo();
 	mTransitions.clear();
 	mDHashWrites.clear();
@@ -193,6 +196,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearState(ID3D12PipelineState *pPipelineState)
 {
 	Dx12ResetCmdState(&mState, pPipelineState);
+	mComputeConstants.clear();
 	ForgetInfo();
 	mOrig->ClearState(pPipelineState);
 }
@@ -266,6 +270,17 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStruc
 
 static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSignature *signature);
 
+static void set_compute_constant(std::vector<Dx12RootConstant> &constants, const Dx12RootConstant &value)
+{
+	auto found = std::find_if(constants.begin(), constants.end(), [&](const Dx12RootConstant &entry) {
+		return entry.parameter == value.parameter && entry.offset == value.offset;
+	});
+	if (found == constants.end())
+		constants.push_back(value);
+	else
+		found->value = value.value;
+}
+
 static void merge_root_arguments(Dx12RootArguments *list, const Dx12RootArguments *bundle)
 {
 	UINT64 set = bundle->set;
@@ -326,6 +341,11 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);
 		bundle->mQueue = mQueue;
+		if (bundle->mState.compute.switched
+		    || (bundle->mState.compute.signature && bundle->mState.compute.signature != mState.compute.signature))
+			mComputeConstants.clear();
+		for (const auto &constant : bundle->mComputeConstants)
+			set_compute_constant(mComputeConstants, constant);
 		merge_bundle_state(&mState, &bundle->mState);
 		if (dx12_standins_live && (bundle->mBundleWritesUnknown || !bundle->mBundleWrites.empty()))
 			Dx12BundleExecuted(bundle);
@@ -435,6 +455,13 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 	}
 
 	mOrig->BeginRenderPass(NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
+	mInRenderPass = true;
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::EndRenderPass()
+{
+	mOrig->EndRenderPass();
+	mInRenderPass = false;
 }
 
 // -----------------------------------------------------------------------------
@@ -507,8 +534,25 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootUnorderedAccessVi
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootSignature(ID3D12RootSignature *pRootSignature)
 {
+	if (mState.compute.signature != pRootSignature)
+		mComputeConstants.clear();
 	set_root_signature(&mState.compute, pRootSignature);
 	mOrig->SetComputeRootSignature(pRootSignature);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
+{
+	set_compute_constant(mComputeConstants, { RootParameterIndex, DestOffsetIn32BitValues, SrcData });
+	mOrig->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
+		const void *pSrcData, UINT DestOffsetIn32BitValues)
+{
+	const UINT *values = static_cast<const UINT*>(pSrcData);
+	for (UINT i = 0; i < Num32BitValuesToSet; i++)
+		set_compute_constant(mComputeConstants, { RootParameterIndex, DestOffsetIn32BitValues + i, values[i] });
+	mOrig->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootDescriptorTable(UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)

@@ -16,6 +16,7 @@
 #          of its own at b13, which the game's root signature has nothing for: green if both came through
 # mode 14: mode 13 with a region of the game's constant buffer at b13; requires skin.exe bindings
 # mode 15: mode 13 with a null SRV saved and rebound at t0; requires skin.exe bindings
+# modes 24–26: the draw's skinned vertices through implicit copy, explicit copy, or an SRV reference
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 os.makedirs(out, exist_ok=True)
@@ -105,7 +106,7 @@ filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
-      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',
+      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',
       V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
       count, (V + 63) // 64))
 
@@ -159,6 +160,87 @@ hash = 0badf00e
 hash = %08x
 
 [TextureOverrideSkinIB]''' % (V, vlr) + rest)
+
+if mode in (24, 25, 26):
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read().replace('ib = ResourceSkinIB\n', '''ib = ResourceSkinIB
+ResourceGameVb0 = ref vb0
+run = CustomShaderPhysicsSim
+run = CustomShaderPhysicsApply
+vb0 = ResourcePhysicsVertices
+''')
+    capture = {
+        24: 'cs-t24 = vb0',
+        25: 'ResourceSkinCopy = copy vb0\ncs-t24 = ResourceSkinCopy',
+        26: 'cs-t24 = ref vb0',
+    }[mode]
+    open(path, 'w').write(ini + f'''
+[CustomShaderPhysicsSim]
+cs = physics_sim.hlsl
+vb0 = ResourceGameVb0
+{capture}
+cs-cb1 = vs-cb0
+cs-u7 = ResourcePhysicsState
+Dispatch = 1, 1, 1
+cs-u7 = null
+
+[CustomShaderPhysicsApply]
+cs = physics_apply.hlsl
+vb0 = ResourceGameVb0
+ResourcePhysicsVertices = vb0
+{capture}
+cs-t7 = ResourcePhysicsState
+cs-u5 = copy ResourcePhysicsVertices
+Dispatch = {(V + 63) // 64}, 1, 1
+vb0 = null
+ResourcePhysicsVertices = copy cs-u5
+cs-u5 = null
+cs-t7 = null
+
+[ResourcePhysicsVertices]
+type = Buffer
+stride = 40
+
+[ResourcePhysicsState]
+type = StructuredBuffer
+stride = 4
+array = 1
+
+[ResourceSkinCopy]
+type = StructuredBuffer
+stride = 40
+''')
+    vertex = 'struct Vertex { float3 position; float3 normal; float4 tangent; };\n'
+    open(os.path.join(out, 'physics_sim.hlsl'), 'w').write(vertex + '''
+StructuredBuffer<Vertex> Live : register(t24);
+RWStructuredBuffer<float> State : register(u7);
+cbuffer Game : register(b1) { float4 place; };
+[numthreads(1, 1, 1)]
+void main() {
+    uint count, stride;
+    Live.GetDimensions(count, stride);
+    State[0] = count == 900 && stride == 40 && place.w == 1.0 ? Live[899].position.y - 0.2 : -2.0;
+}
+''')
+    open(os.path.join(out, 'physics_apply.hlsl'), 'w').write(vertex + '''
+StructuredBuffer<Vertex> Live : register(t24);
+StructuredBuffer<float> State : register(t7);
+RWStructuredBuffer<Vertex> Output : register(u5);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= 900) return;
+    uint count, stride;
+    Live.GetDimensions(count, stride);
+    Vertex v = Output[id.x];
+    if (count == 900 && stride == 40 && abs(Live[899].position.y - State[0] - 0.2) < 0.01) {
+        v.position.x += 0.4;
+        v.position.y += State[0] - (Live[0].position.y + 0.2);
+    } else {
+        v.position = float3(2, 2, 0.5);
+    }
+    Output[id.x] = v;
+}
+''')
 
 if mode == 16:
     with open(os.path.join(out, 'skin.ini'), 'a') as f:

@@ -131,6 +131,7 @@ static std::vector<ShimResource*> touched;
 struct GameUses {
 	UINT pending;
 	UINT foreign;
+	bool written;
 };
 static std::unordered_map<IUnknown*, GameUses> game_uses;
 
@@ -152,18 +153,28 @@ static void end_game_uses(const std::vector<IUnknown*> *pins, UINT GameUses::*ki
 		end_game_use(object, kind);
 }
 
-static bool game_list_uses(IUnknown *object)
+static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr)
 {
 	auto found = game_uses.find(object);
 	if (found == game_uses.end())
 		return false;
-	if (found->second.pending)
+	if (found->second.pending && (!list || list->mExecuted
+	    || found->second.pending > std::count(list->mPins.begin(), list->mPins.end(), object)))
 		return true;
+	if (!found->second.foreign)
+		return false;
 	for (ForeignQueue *foreign : foreign_queues) {
-		if (!foreign->uses.empty() && reclaim_foreign_pins(foreign) && !game_uses.count(object))
-			return false;
+		if (!foreign->uses.empty())
+			reclaim_foreign_pins(foreign);
 	}
-	return true;
+	found = game_uses.find(object);
+	return found != game_uses.end() && found->second.foreign;
+}
+
+static bool pending_game_write(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr)
+{
+	auto found = game_uses.find(object);
+	return found != game_uses.end() && found->second.written && game_list_uses(object, list);
 }
 
 static CRITICAL_SECTION shim_lock;
@@ -787,7 +798,8 @@ static bool decays(const ShimResource *resource)
 	return is_buffer(resource) || (resource->promoted && read_only(resource->state));
 }
 
-static bool prepare_transition(ShimResource *resource, bool write, bool overwrite, bool *retry = nullptr)
+static bool prepare_transition(ShimResource *resource, bool write, bool overwrite, bool *retry = nullptr,
+		bool on_game_list = false)
 {
 	if (resource->present_queue && resource->present_queue != shim.queue)
 		return false;
@@ -806,6 +818,13 @@ static bool prepare_transition(ShimResource *resource, bool write, bool overwrit
 	    || (resource->write_pending && !ShimFlushWrite(resource))) {
 		if (retry)
 			*retry = ShimNotReady(resource);
+		return false;
+	}
+	// A shim command would execute before a game list that is still
+	// recording its writes, even when both lists use the same queue.
+	if (!on_game_list && !(write && overwrite) && pending_game_write(resource->resource)) {
+		if (retry)
+			*retry = true;
 		return false;
 	}
 
@@ -1619,6 +1638,8 @@ void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandLis
 		// with.
 		if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource)))) {
 			game_uses[object].pending++;
+			if (bundle->mShimReads.contains(resource))
+				list->mShimReads.insert(resource);
 			resource->Release();
 		}
 	}
@@ -1650,14 +1671,131 @@ void Dx12ShimFramePresented()
 	trim_spares();
 }
 
+static void pin_game_resource(Dx12GraphicsCommandList *list, ID3D12Resource *resource)
+{
+	if (Dx12ShimPin(list, resource))
+		game_uses[resource].pending++;
+}
+
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list)
 {
-	if (!resource->resource || resource->foreign || !Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COMMON))
+	if (resource->foreign || pending_game_write(resource->resource, list)
+	    || !prepare_transition(resource, false, false, nullptr, true))
+		return false;
+	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
+	pin_game_resource(list, resource->resource);
+	list->mShimReads.insert(resource->resource);
+	return true;
+}
+
+Dx12GameListResources::~Dx12GameListResources()
+{
+	for (const auto &access : accesses) {
+		if (read_only(access.state))
+			continue;
+		D3D12_RESOURCE_BARRIER barrier = {};
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barrier.Transition = { access.resource, access.subresource, access.state, D3D12_RESOURCE_STATE_COMMON };
+		list->mOrig->ResourceBarrier(1, &barrier);
+	}
+}
+
+bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite)
+{
+	const bool write = !read_only(state);
+	if (std::find(writes.begin(), writes.end(), resource) != writes.end()) {
+		if (!write)
+			list->mShimReads.insert(resource->resource);
+		return true;
+	}
+	if (!write)
+		return Dx12ShimUseOnGameList(resource, list);
+	if (resource->foreign || (!overwrite && (pending_game_write(resource->resource, list)
+	    || !ShimUploadShadow(resource, 0, UINT64_MAX)))
+	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
 
-	if (Dx12ShimPin(list, resource->resource))
-		game_uses[resource->resource].pending++;
+	ID3D12Resource *old = resource->resource;
+	if (std::any_of(accesses.begin(), accesses.end(), [&](const auto &access) { return access.resource == old; }))
+		return false;
+
+	// An earlier draw may have promoted the old backing to one or more read
+	// states. COPY_SOURCE can be promoted alongside those reads. Copying on
+	// this list also preserves writes already recorded here.
+	if (list->mShimReads.contains(old) || game_list_uses(old, list)) {
+		if (!ShimRenameResource(resource, false))
+			return false;
+		if (!overwrite) {
+			pin_game_resource(list, old);
+			list->mShimReads.insert(old);
+			list->mOrig->CopyResource(resource->resource, old);
+			D3D12_RESOURCE_BARRIER barrier = {};
+			barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			barrier.Transition = { resource->resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
+			list->mOrig->ResourceBarrier(1, &barrier);
+		}
+	}
+	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
+	pin_game_resource(list, resource->resource);
+	if (resource->resource != old && !overwrite)
+		game_uses[resource->resource].written = true;
+	writes.push_back(resource);
 	return true;
+}
+
+bool Dx12GameListResources::TransitionResource(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state)
+{
+	for (const auto &access : accesses) {
+		if (access.resource == resource && access.subresource == subresource)
+			return access.state == state || (read_only(access.state) && read_only(state));
+	}
+
+	if (!read_only(state)) {
+		D3D12_RESOURCE_BARRIER barrier = {};
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barrier.Transition = { resource, subresource, D3D12_RESOURCE_STATE_COMMON, state };
+		list->mOrig->ResourceBarrier(1, &barrier);
+	}
+	accesses.push_back({ resource, subresource, state });
+	return true;
+}
+
+bool Dx12GameListResources::Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite)
+{
+	return Prepare(resource, state, overwrite)
+		&& TransitionResource(resource->resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state);
+}
+
+bool Dx12GameListResources::TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state)
+{
+	ShimResource *resource = view->resource;
+	if (is_buffer(resource))
+		return Transition(resource, state);
+	const auto &range = view->range;
+	if (!range.planes || !range.slices || !range.mips || !Prepare(resource, state, false))
+		return false;
+	for (UINT plane = 0; plane < ShimPlaneCount(resource); plane++) {
+		if (!(range.planes & (1u << plane)))
+			continue;
+		for (UINT slice = range.slice; slice < range.slice + range.slices; slice++) {
+			UINT first = plane * texture_plane_size(resource) + slice * resource->desc.MipLevels + range.mip;
+			for (UINT mip = 0; mip < range.mips; mip++)
+				if (!TransitionResource(resource->resource, first + mip, state))
+					return false;
+		}
+	}
+	return true;
+}
+
+void Dx12GameListResources::CommitWrites()
+{
+	const UINT64 frame = (UINT64)G->frame_no.load() + 1;
+	for (ShimResource *resource : writes) {
+		game_uses[resource->resource].written = true;
+		resource->version++;
+		resource->post_skin_frame = frame;
+	}
 }
 
 // Copies the shadow of a cpu_only buffer to where the game's lists can read

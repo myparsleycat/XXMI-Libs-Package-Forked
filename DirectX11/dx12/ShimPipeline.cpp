@@ -10,6 +10,8 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "DrawPath.h"
+#include "ResourceTracker.h"
 #include "ShimDevice.h"
 #include "util.h"
 #include "../CommandList.h"
@@ -346,7 +348,7 @@ bool Dx12ShimNullUav(BYTE dimension, UINT16 buffer, D3D12_CPU_DESCRIPTOR_HANDLE 
 
 // The write_ functions are false if what is bound is not ready, see
 // ShimNotReady
-static bool write_cbv(const ShimStageState *stage, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+static bool write_cbv(const ShimStageState *stage, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE handle, Dx12GameListResources *game)
 {
 	D3D12_CONSTANT_BUFFER_VIEW_DESC desc = {};
 	ID3D11Buffer *buffer = stage->cbs[slot];
@@ -360,28 +362,65 @@ static bool write_cbv(const ShimStageState *stage, UINT slot, D3D12_CPU_DESCRIPT
 		size = offset < buffer_desc.byte_width ? min(size, buffer_desc.byte_width - offset) : 0;
 	}
 	if (size) {
+		// GPU buffers and game-list uploads are padded to CBV alignment.
+		desc.SizeInBytes = (UINT)((size + 255) & ~255ull);
 		ShimResource *resource = ShimResourceOf(buffer);
 		if (resource->cpu_only)
 			ShimReadShadow(resource, offset, size);
-		desc.BufferLocation = Dx12ShimBufferAddress(buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, offset, size);
+		if (game && resource->foreign) {
+			ID3D12Resource *upload;
+			Dx12ResourceInfo info;
+			UINT64 upload_offset;
+			if (!resource->foreign_va || !Dx12FindBuffer(resource->foreign_va, &upload, &upload_offset)
+			    || !Dx12GetResourceInfo(upload, &info) || info.heap_type != D3D12_HEAP_TYPE_UPLOAD
+			    || upload_offset > info.desc.Width || offset + desc.SizeInBytes > info.desc.Width - upload_offset)
+				return false;
+			Dx12ShimPin(game->list, upload);
+			desc.BufferLocation = resource->foreign_va + offset;
+		} else if (game) {
+			UINT bytes;
+			UINT64 va = 0;
+			if (resource->cpu_only) {
+				va = Dx12ShimGameBufferAddress(buffer, game->list, &bytes);
+				if (!va || offset + desc.SizeInBytes > bytes)
+					return false;
+			} else if (ShimUploadShadow(resource, offset, size)
+			           && game->Transition(resource, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) {
+				va = resource->resource->GetGPUVirtualAddress();
+			}
+			desc.BufferLocation = va ? va + offset : 0;
+		} else {
+			desc.BufferLocation = Dx12ShimBufferAddress(buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, offset, size);
+		}
 		if (!desc.BufferLocation && !resource->foreign)
 			return false;
-		// Buffers with a resource are padded for this when they are
-		// created, an upload by Dx12ShimBufferAddress
-		desc.SizeInBytes = (UINT)((size + 255) & ~255ull);
 	}
 
 	dx12_shim->device->CreateConstantBufferView(desc.BufferLocation ? &desc : NULL, handle);
 	return !buffer || !ShimNotReady(ShimResourceOf(buffer));
 }
 
-static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, UINT slot,
+		D3D12_CPU_DESCRIPTOR_HANDLE handle, Dx12GameListResources *game)
 {
 	// A D3D11 view cannot supply the acceleration structure's GPU address.
 	if (shader->srv_dimension[slot] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], 0, handle);
 
 	ShimView *view = ShimViewOf(srv);
+	if (game && view && view->resource->foreign && view->resource->skin_va) {
+		UINT64 bytes;
+		ID3D12Resource *source = Dx12ScopeSkinSource(view->resource->skin_va, &bytes);
+		if (!source)
+			return false;
+		auto desc = view->desc12.srv;
+		UINT stride = desc.Buffer.StructureByteStride ? desc.Buffer.StructureByteStride : dxgi_format_size(desc.Format);
+		if (!stride || desc.Buffer.FirstElement >= bytes / stride)
+			return false;
+		desc.Buffer.NumElements = (UINT)min((UINT64)desc.Buffer.NumElements, bytes / stride - desc.Buffer.FirstElement);
+		dx12_shim->device->CreateShaderResourceView(source, &desc, handle);
+		return true;
+	}
 
 	if (view && view->resource->upload_pending) {
 		const auto &desc = view->desc12.srv;
@@ -390,7 +429,10 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 				stride ? (UINT64)desc.Buffer.NumElements * stride : UINT64_MAX))
 			return false;
 	}
-	if (!view || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
+	const auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	if (game && view && !game->TransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+		return false;
+	if (!view || (!game && !Dx12ShimTransitionView(view, state))) {
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], shader->srv_buffer[slot], handle)
 			&& (!view || !ShimNotReady(view->resource));
 	}
@@ -424,13 +466,15 @@ static const ShimShader* uav_shader(const ShimShader *const *shaders, UINT slot)
 // they refer to on the way. A pending write or failed rename leaves the draw
 // or dispatch for later, since a null view would give different results.
 static bool bind_tables(const ShimState *state, const RootKey *key, const ShimShader *const *shaders,
-		UINT64 uav_used, bool compute)
+		UINT64 uav_used, bool compute, Dx12GameListResources *game = nullptr)
 {
-	ID3D12GraphicsCommandList *list = Dx12ShimList();
+	ID3D12GraphicsCommandList *list = game ? game->list->mOrig : Dx12ShimList();
 	ID3D11UnorderedAccessView *const *uavs = compute ? state->cs_uavs : state->om_uavs;
 	D3D12_GPU_DESCRIPTOR_HANDLE tables[DX12_STAGE_COUNT * 3 + 1];
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu, samplers[SHIM_SAMPLER_SLOTS];
-	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu = {}, sampler_cpu = {}, samplers[SHIM_SAMPLER_SLOTS];
+	D3D12_GPU_DESCRIPTOR_HANDLE gpu = {}, sampler_gpu = {};
+	ID3D12DescriptorHeap *game_heaps[2];
+	UINT game_heap_count = 0;
 	UINT views = 0, sampler_count = 0, count = 0, i;
 	const ShimView *uav_views[SHIM_UAV_SLOTS] = {};
 	bool resident = true;
@@ -442,11 +486,18 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 			views += kind == TABLE_SRV ? shaders[stage]->srv_count : registers;
 	});
 
-	cpu = Dx12ShimAllocViews(views, &gpu);
-	if (views && !cpu.ptr)
-		return false;
-	if (!Dx12ShimReserveSamplers(sampler_count))
-		return false;
+	if (game) {
+		if (views && !Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+				views, &cpu, &gpu, &game_heaps[game_heap_count++]))
+			return false;
+		if (sampler_count && !Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+				sampler_count, &sampler_cpu, &sampler_gpu, &game_heaps[game_heap_count++]))
+			return false;
+	} else {
+		cpu = Dx12ShimAllocViews(views, &gpu);
+		if ((views && !cpu.ptr) || !Dx12ShimReserveSamplers(sampler_count))
+			return false;
+	}
 
 	UINT64 uavs_remaining = uav_used;
 	while (uavs_remaining) {
@@ -456,9 +507,10 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 		if (!view)
 			continue;
 		bool retry = false;
-		if (Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, UINT_MAX, &retry))
+		if (game ? game->TransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+		         : Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, UINT_MAX, &retry))
 			uav_views[uav_slot] = view;
-		else if (retry)
+		else if (game || retry)
 			return false;
 	}
 
@@ -472,7 +524,12 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 				samplers[slot] = bound->samplers[slot]
 					? static_cast<ShimSamplerState*>(bound->samplers[slot])->mHandle : default_sampler;
 			}
-			tables[count] = Dx12ShimSamplerTable(samplers, registers);
+			if (game) {
+				dx12_shim->device->CopyDescriptors(1, &sampler_cpu, &registers, registers, samplers, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+				tables[count] = sampler_gpu;
+			} else {
+				tables[count] = Dx12ShimSamplerTable(samplers, registers);
+			}
 			resident = tables[count++].ptr && resident;
 			return;
 		}
@@ -481,7 +538,7 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 		if (kind == TABLE_SRV) {
 			SIZE_T first = cpu.ptr;
 			for_each_srv_slot(key->srv_masks[stage], [&](UINT reg) {
-				if (!write_srv(shader, bound->srvs[reg], reg, cpu))
+				if (!write_srv(shader, bound->srvs[reg], reg, cpu, game))
 					resident = false;
 				cpu.ptr += dx12_shim_view_increment;
 			});
@@ -493,7 +550,7 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 			// so its descriptor can stay whatever it is
 			switch (kind) {
 			case TABLE_CBV:
-				if ((shader->cbv_used & (1u << slot)) && !write_cbv(bound, slot, cpu))
+				if ((shader->cbv_used & (1u << slot)) && !write_cbv(bound, slot, cpu, game))
 					resident = false;
 				break;
 			case TABLE_UAV:
@@ -508,7 +565,10 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 	if (!resident)
 		return false;
 
-	Dx12ShimBindHeaps();
+	if (game && game_heap_count)
+		list->SetDescriptorHeaps(game_heap_count, game_heaps);
+	else if (!game)
+		Dx12ShimBindHeaps();
 	for (i = 0; i < count; i++) {
 		if (compute)
 			list->SetComputeRootDescriptorTable(i, tables[i]);
@@ -1074,7 +1134,7 @@ static void note_made(const ShimShader *shader, ID3D12RootSignature *signature, 
 	entry.made = true;
 }
 
-bool Dx12ShimPrepareDispatch(const ShimState *state)
+bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_PREPARE_DISPATCH);
 	D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
@@ -1115,10 +1175,14 @@ bool Dx12ShimPrepareDispatch(const ShimState *state)
 	if (!pipeline)
 		return false;
 
-	list = Dx12ShimList();
+	list = game ? game->list->mOrig : Dx12ShimList();
+	if (game)
+		Dx12ShimPin(game->list, signature);
 	list->SetComputeRootSignature(signature);
-	if (!bind_tables(state, &root, shaders, uav_used, true))
+	if (!bind_tables(state, &root, shaders, uav_used, true, game))
 		return false;
+	if (game)
+		Dx12ShimPin(game->list, pipeline);
 	list->SetPipelineState(pipeline);
 	return true;
 }
