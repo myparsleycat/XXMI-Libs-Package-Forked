@@ -3,7 +3,7 @@
 # that names, after checking it against the rules of
 # docs/runtime-dependencies.md. Fails if a file is missing.
 # .github/workflows/zip-release.yml attests these with the build provenance and
-# uploads them to the draft release it creates for a pushed tag.
+# uploads them to the draft release.
 param(
 	[string]$Dll = 'x64/Release/d3d11.dll',
 	[string]$Loader = 'x64/Release/3dmloader.dll'
