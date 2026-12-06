@@ -1038,9 +1038,10 @@ static DWORD WINAPI client(LPVOID)
 	HelloReply info;
 	bool ok = send(h, MessageType::Hello, 1, hello) && receive_as(h, MessageType::HelloReply, 1, &info);
 	expect("HelloReply", ok);
-	expect("HelloReply: version 1, this process, D3D11, VARS and OVERLAY", info.version == 1
+	const uint64_t required = CAPABILITY_VARS | CAPABILITY_OVERLAY | CAPABILITY_TOGGLE_LOCK;
+	expect("HelloReply: version 1, this process, D3D11, VARS, OVERLAY and TOGGLE_LOCK", info.version == 1
 		&& info.pid == GetCurrentProcessId() && info.render_api == RENDER_D3D11
-		&& info.capabilities == (CAPABILITY_VARS | CAPABILITY_OVERLAY));
+		&& (info.capabilities & required) == required);
 	expect("HelloReply: the importer folder is the run folder", !_stricmp(info.importer_folder.c_str(), run_folder.c_str()));
 	printf("  DLL version %s, exe %s\n", info.dll_version.c_str(), info.exe_path.c_str());
 	if (srgb_back_buffer) {
