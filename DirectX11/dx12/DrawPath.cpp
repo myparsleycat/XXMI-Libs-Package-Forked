@@ -1771,6 +1771,7 @@ static constexpr UINT SCOPE_PIXEL_SRVS = 32;
 struct Dx12DrawScope {
 	Dx12GraphicsCommandList *list;
 	bool compute;
+	enum class PostSkin { Inactive, Active, Failed } post_skin;
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
@@ -1967,9 +1968,12 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 		return NULL;
 
 	*stride = view->StrideInBytes;
-	// For a mod that keeps what it is given to bind it to another draw
-	ShimResourceOf(entry->resource)->skin_va = skin_output_at(view->BufferLocation) ? view->BufferLocation : 0;
-	return static_cast<ShimBuffer*>(entry->resource);
+	auto *buffer = static_cast<ShimBuffer*>(entry->resource);
+	UINT64 skinned_bytes = skin_output_bytes(view->BufferLocation);
+	buffer->r.skin_va = skinned_bytes ? view->BufferLocation : 0;
+	buffer->mDesc.ByteWidth = skinned_bytes ? (UINT)min(skinned_bytes, (UINT64)UINT_MAX) : view->SizeInBytes;
+	buffer->mDesc.StructureByteStride = skinned_bytes ? *stride : 0;
+	return buffer;
 }
 
 // The buffer a D3D11 renderer would have streamed the skinned vertices out to.
@@ -2604,6 +2608,43 @@ static void restore_list()
 	scope->variant = NULL;
 }
 
+bool Dx12ScopeBeginPostSkinDispatch()
+{
+	if (!Dx12ScopePostSkinReady())
+		return false;
+	if (scope->list->mState.graphics.signature && !Dx12ListRootSignature(scope->list, false)) {
+		Dx12ScopeUnsupported("to dispatch after skinning with an unknown graphics root signature");
+		Dx12ScopePostSkinFailed();
+		return false;
+	}
+	if (scope->list->mState.compute.signature && !Dx12ListRootSignature(scope->list, true)) {
+		Dx12ScopeUnsupported("to dispatch after skinning with an unknown compute root signature");
+		Dx12ScopePostSkinFailed();
+		return false;
+	}
+	restore_list();
+	return true;
+}
+
+void Dx12ScopeEndPostSkinDispatch()
+{
+	const auto &game = scope->list->mState;
+	auto *list = scope->list->mOrig;
+	list->SetComputeRootSignature(game.compute.signature);
+	restore_heaps();
+	const auto *signature = Dx12ListRootSignature(scope->list, true);
+	for (UINT i = 0; signature && i < signature->parameters.size() && i < DX12_MAX_ROOT_ARGUMENTS; i++) {
+		auto type = signature->parameters[i].type;
+		if (type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && (game.compute.set & (1ull << i)))
+			set_root_argument(list, true, type, i, game.compute.values[i]);
+	}
+	if (signature) {
+		for (const auto &constant : scope->list->mComputeConstants)
+			list->SetComputeRoot32BitConstant(constant.parameter, constant.value, constant.offset);
+	}
+	list->SetPipelineState(game.pipeline);
+}
+
 static const Dx12ShaderStage graphics_stages[] = { DX12_STAGE_VS, DX12_STAGE_PS, DX12_STAGE_GS, DX12_STAGE_HS, DX12_STAGE_DS };
 static const Dx12ShaderStage compute_stages[] = { DX12_STAGE_CS };
 
@@ -2762,6 +2803,35 @@ static bool side_alloc(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_D
 	*cpu = side_heap->GetCPUDescriptorHandleForHeapStart();
 	cpu->ptr += (SIZE_T)start * increment;
 	gpu->ptr = side_heap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)start * increment;
+	return true;
+}
+
+bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
+		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap)
+{
+	if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+		if (!side_alloc(count, cpu, gpu))
+			return false;
+		*heap = side_heap;
+		return true;
+	}
+
+	static ID3D12DescriptorHeap *sampler_heap;
+	static Dx12DescriptorArena arena(D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE);
+	if (!sampler_heap) {
+		D3D12_DESCRIPTOR_HEAP_DESC desc = { type, arena.mSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+		if (FAILED(dx12_shim->device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&sampler_heap))))
+			return false;
+	}
+	UINT start;
+	Dx12DescriptorSpan *span;
+	if (!arena.Alloc(count, &start, &span))
+		return false;
+	Dx12ShimPin(scope->list, span);
+	UINT increment = dx12_shim->device->GetDescriptorHandleIncrementSize(type);
+	cpu->ptr = sampler_heap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)start * increment;
+	gpu->ptr = sampler_heap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)start * increment;
+	*heap = sampler_heap;
 	return true;
 }
 
@@ -4027,6 +4097,47 @@ static UINT64 skin_output_bytes(UINT64 va)
 	return output ? (UINT64)output->vertices * output->stride : 0;
 }
 
+Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource)
+{
+	if (!scope || scope->compute)
+		return nullptr;
+	if (scope->post_skin == Dx12DrawScope::PostSkin::Inactive && resource && ((resource->foreign && resource->skin_va)
+	    || resource->post_skin_frame == (UINT64)G->frame_no.load() + 1))
+		scope->post_skin = Dx12DrawScope::PostSkin::Active;
+	return scope->post_skin != Dx12DrawScope::PostSkin::Inactive ? scope->list : nullptr;
+}
+
+bool Dx12ScopePostSkinReady()
+{
+	if (scope->post_skin == Dx12DrawScope::PostSkin::Failed)
+		return false;
+	if (scope->list->mInRenderPass) {
+		Dx12ScopeUnsupported("to run post-skinning copies or dispatches inside a render pass");
+		Dx12ScopePostSkinFailed();
+		return false;
+	}
+	return true;
+}
+
+void Dx12ScopePostSkinFailed()
+{
+	scope->post_skin = Dx12DrawScope::PostSkin::Failed;
+}
+
+ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes)
+{
+	SkinOutput *output = find_skin_output(va);
+	if (!output || !output->vertices || output->written_frame != G->frame_no) {
+		static bool reported;
+		log_once(&reported, "A mod tried to read skinned vertices before its mesh was skinned this frame.");
+		return nullptr;
+	}
+	Dx12ShimPin(scope->list, output->buffer);
+	output->frame = dx12_frame;
+	*bytes = (UINT64)output->vertices * output->stride;
+	return output->buffer;
+}
+
 // After outputs were taken out, so that the threads recording do not stop for
 // the addresses of those
 static void rebuild_skin_filter()
@@ -4292,7 +4403,8 @@ static void skin_draw(UINT vertices)
 	static bool no_buffer;
 	static std::unordered_set<std::string> reported;
 	const char *failed = NULL;
-	const D3D12_RESOURCE_STATES read_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	const D3D12_RESOURCE_STATES read_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+		| D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
 	const SkinDispatch *skin = scope->skin;
 	ID3D12GraphicsCommandList *list = scope->list->mOrig;
 	D3D12_RESOURCE_BARRIER barrier = {};
@@ -5669,7 +5781,7 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	// D3D11 reads every index as 0 without an index buffer, which draws
 	// nothing. The game's is still bound to its list here and would draw
 	// the game's mesh.
-	if (indexed && mod->ib_unbound)
+	if (scope->post_skin == Dx12DrawScope::PostSkin::Failed || (indexed && mod->ib_unbound))
 		return;
 
 	apply_overrides(true);
@@ -5712,6 +5824,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 {
 	opened->list = list;
 	opened->compute = compute;
+	opened->post_skin = Dx12DrawScope::PostSkin::Inactive;
 	opened->skin = NULL;
 	opened->mod_skinned = false;
 	opened->pipeline = pipeline;
@@ -6750,7 +6863,10 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	stats.skipped += skip_draw;
 	if (!skip_draw) {
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
-		apply_overrides(false);
+		if (scope->post_skin == Dx12DrawScope::PostSkin::Failed)
+			restore_list();
+		else
+			apply_overrides(false);
 		if (indexed)
 			list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
 		else

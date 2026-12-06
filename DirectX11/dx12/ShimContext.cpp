@@ -1,5 +1,7 @@
 #include "ShimContext.h"
 
+#include <bit>
+
 #include "DrawPath.h"
 #include "ResourceTracker.h"
 #include "ShimDevice.h"
@@ -868,13 +870,56 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 	return true;
 }
 
+static Dx12GraphicsCommandList* post_skin_dispatch_list(const ShimState *state, const ShimShader *shader)
+{
+	if (auto *list = Dx12ScopePostSkinList())
+		return list;
+	const auto &stage = state->stages[DX12_STAGE_CS];
+	for (UINT mask = shader->cbv_used; mask; mask &= mask - 1) {
+		if (auto *list = Dx12ScopePostSkinList(ShimResourceOf(stage.cbs[std::countr_zero(mask)])))
+			return list;
+	}
+	for (UINT word = 0; word < ARRAYSIZE(shader->srv_used); word++) {
+		for (UINT64 mask = shader->srv_used[word]; mask; mask &= mask - 1) {
+			UINT slot = word * 64 + std::countr_zero(mask);
+			const auto *view = ShimViewOf(stage.srvs[slot]);
+			if (!view)
+				continue;
+			if (auto *list = Dx12ScopePostSkinList(view->resource))
+				return list;
+		}
+	}
+	for (UINT64 mask = shader->uav_used & state->cs_uav_mask; mask; mask &= mask - 1) {
+		const auto *view = ShimViewOf(state->cs_uavs[std::countr_zero(mask)]);
+		if (auto *list = Dx12ScopePostSkinList(view->resource))
+			return list;
+	}
+	return nullptr;
+}
+
+static bool dispatch_mod(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z)
+{
+	if (game_list && !Dx12ScopeBeginPostSkinDispatch())
+		return false;
+	Dx12GameListResources game(game_list);
+	bool prepared = Dx12ShimPrepareDispatch(state, game_list ? &game : nullptr);
+	if (prepared) {
+		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_DISPATCH);
+		ID3D12GraphicsCommandList *list = game_list ? game_list->mOrig : Dx12ShimList();
+		list->Dispatch(x, y, z);
+		if (game_list)
+			game.CommitWrites();
+	}
+	if (game_list) {
+		Dx12ScopeEndPostSkinDispatch();
+		if (!prepared)
+			Dx12ScopePostSkinFailed();
+	}
+	return prepared;
+}
+
 void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
 {
-	// A compute shader of a mod runs on our list like any other, and so
-	// before the game's draw. What it writes that an earlier draw of the
-	// game uses goes to another resource (see Bridge.h), so that draw sees
-	// what it did when it was recorded. The game's own cannot be run
-	// again: its pipeline state would have to be on our list.
 	if (Dx12InDrawScope() && !mState->stages[DX12_STAGE_CS].shader) {
 		Dx12ScopeUnsupported("to dispatch without a compute shader of its own");
 		return;
@@ -900,7 +945,8 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 				uavs |= 1ull << slot;
 			}
 		}
-		prepared = Dx12ShimPrepareDispatch(mState);
+		auto *game_list = post_skin_dispatch_list(mState, shader);
+		prepared = dispatch_mod(mState, game_list, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 		for (slot = 0; slot < SHIM_CBV_SLOTS; slot++) {
 			if (cbs & (1u << slot))
 				stage->cbs[slot] = NULL;
@@ -911,20 +957,10 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 				mState->cs_uavs[slot] = NULL;
 			}
 		}
-		if (!prepared) {
-			Dx12ScopeDispatched(false);
-			return;
-		}
-	} else if (!Dx12ShimPrepareDispatch(mState)) {
-		return;
+		Dx12ScopeDispatched(prepared);
+	} else {
+		dispatch_mod(mState, nullptr, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 	}
-
-	{
-		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_DISPATCH);
-		Dx12ShimList()->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-	}
-	if (Dx12InDrawScope())
-		Dx12ScopeDispatched(true);
 }
 
 void STDMETHODCALLTYPE ShimContext::ClearRenderTargetView(ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4])
@@ -1248,12 +1284,6 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 	UINT64 game_offset, game_bytes;
 	bool src_in_shadow, whole;
 
-	// The vertices skinned for a mod are in no buffer a list of ours could
-	// copy from, and are not there before the game's list is executed. A
-	// mod copies them to draw them again, for which knowing whose they are
-	// will do.
-	dst->skin_va = src->foreign ? src->skin_va : 0;
-
 	ShimGetResourceDesc(dst11, &dst_desc);
 	ShimGetResourceDesc(src11, &src_desc);
 	if (src_offset >= src_desc.byte_width || dst_offset >= dst_desc.byte_width)
@@ -1261,20 +1291,90 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 	size = min(size, min(src_desc.byte_width - src_offset, dst_desc.byte_width - dst_offset));
 	whole = !dst_offset && size == dst_desc.byte_width;
 
-	if (!ShimUploadShadow(src, src_offset, size))
+	auto *game_list = Dx12ScopePostSkinList(src);
+	if (!game_list)
+		game_list = Dx12ScopePostSkinList(dst);
+	if (game_list && !Dx12ScopePostSkinReady())
 		return;
+	if (game_list && src->foreign && !src->skin_va) {
+		Dx12ScopeUnsupported("to copy an untracked game buffer after skinning");
+		Dx12ScopePostSkinFailed();
+		return;
+	}
+	if (!ShimUploadShadow(src, src_offset, size)) {
+		if (game_list)
+			Dx12ScopePostSkinFailed();
+		return;
+	}
 	src_in_shadow = src->cpu_only && !src->readback_pending && !src->readback_lost;
 	ShimReadShadow(src, src_offset, size);
 	if (src->cpu_only && !src_in_shadow) {
 		// Possible once the GPU is done, but nothing asks for it
 		Dx12ShimNotImplemented("Copying from a staging buffer the GPU has not filled yet", &from_staging_reported);
+		if (game_list)
+			Dx12ScopePostSkinFailed();
+		return;
+	}
+
+	if (game_list && dst_desc.usage == D3D11_USAGE_STAGING && !src_in_shadow) {
+		Dx12ScopeUnsupported("to read back a buffer after skinning");
+		Dx12ScopePostSkinFailed();
 		return;
 	}
 
 	// A constant or dynamic buffer has its contents uploaded from the CPU
 	// for every draw. One the GPU fills in is a resource from then on.
-	if (dst->cpu_only && !src_in_shadow && dst_desc.usage != D3D11_USAGE_STAGING && !ShimBufferToGpu(dst))
+	if (dst->cpu_only && !src_in_shadow && dst_desc.usage != D3D11_USAGE_STAGING && !ShimBufferToGpu(dst)) {
+		if (game_list)
+			Dx12ScopePostSkinFailed();
 		return;
+	}
+
+	if (game_list && !dst->cpu_only) {
+		if (src == dst)
+			return;
+		Dx12GameListResources resources(game_list);
+		ID3D12Resource *source;
+		UINT64 source_base = 0;
+		UINT64 available = src_desc.byte_width;
+		if (src_in_shadow) {
+			UINT bytes;
+			if (!Dx12ShimGameBufferView(static_cast<ID3D11Buffer*>(src11), game_list, 1, &source, &source_base, &bytes)) {
+				Dx12ScopePostSkinFailed();
+				return;
+			}
+			available = bytes;
+		} else if (src->foreign) {
+			source = Dx12ScopeSkinSource(src->skin_va, &available);
+			if (!source) {
+				Dx12ScopePostSkinFailed();
+				return;
+			}
+		} else {
+			if (!resources.Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
+				Dx12ScopePostSkinFailed();
+				return;
+			}
+			source = src->resource;
+		}
+		if (src_offset >= available) {
+			Dx12ScopePostSkinFailed();
+			return;
+		}
+		size = min(size, available - src_offset);
+		if (!resources.Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, !dst_offset && size == dst_desc.byte_width)) {
+			Dx12ScopePostSkinFailed();
+			return;
+		}
+		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
+		game_list->mOrig->CopyBufferRegion(dst->resource, dst_offset, source, source_base + src_offset, size);
+		resources.CommitWrites();
+		dst->skin_va = 0;
+		return;
+	}
+
+	// A copy made in a skinning scope can still stand in for a draw's vb0.
+	dst->skin_va = src->foreign ? src->skin_va : 0;
 
 	if (dst->cpu_only) {
 		if (src_in_shadow) {
