@@ -938,9 +938,18 @@ bool capture_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, uint32_t connect
 		send_input(input, connection);
 		return true;
 	}
+	case WM_IME_SETCONTEXT:
+	case WM_IME_STARTCOMPOSITION:
+	case WM_IME_COMPOSITION:
+	case WM_IME_ENDCOMPOSITION:
+	case WM_IME_NOTIFY:
+	case WM_IME_REQUEST:
+		*result = DefWindowProcW(hwnd, msg, wp, lp);
+		return true;
+	case WM_IME_CHAR:
 	case WM_CHAR:
 	case WM_SYSCHAR: {
-		if (game_repeat_scans[scan])
+		if (msg != WM_IME_CHAR && game_repeat_scans[scan])
 			return true;
 		WCHAR c = (WCHAR)wp;
 		if (IS_HIGH_SURROGATE(c)) {

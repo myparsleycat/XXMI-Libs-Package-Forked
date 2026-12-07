@@ -64,7 +64,7 @@ static bool srgb_back_buffer;
 static ID3D11GeometryShader *present_gs;
 static volatile LONG present_gs_lost;
 // Messages that reached the harness's own window procedure
-static volatile LONG game_mouse_moves, game_keys, game_key_ups, game_button_ups;
+static volatile LONG game_mouse_moves, game_keys, game_key_ups, game_button_ups, game_ime_chars;
 // The render loop presents with an occlusion predicate set that skips
 // rendering, as a game may leave it
 static volatile LONG present_predicated;
@@ -451,6 +451,10 @@ static void check_reload_order(HANDLE h)
 
 static LRESULT CALLBACK harness_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+	if (msg == WM_IME_CHAR) {
+		InterlockedIncrement(&game_ime_chars);
+		return 0;
+	}
 	if (msg == WM_MOUSEMOVE)
 		InterlockedIncrement(&game_mouse_moves);
 	else if (msg == WM_KEYDOWN || msg == WM_CHAR)
@@ -739,6 +743,13 @@ static void check_overlay(HANDLE *connection)
 	expect("captured keys and characters are forwarded", ok && in[2].kind == INPUT_KEY && in[2].vk == 'A'
 		&& in[2].scan == 0x1e && in[2].down && in[3].kind == INPUT_CHAR && in[3].rune == 0x1f600);
 	expect("captured input does not reach the game", game_mouse_moves == moves && game_keys == keys);
+
+	LONG ime_chars = game_ime_chars;
+	SendMessageW(harness_window, WM_IME_CHAR, 0xd55c, 1);
+	OverlayInput ime;
+	ok = ime_chars == game_ime_chars && receive_input(h, &ime);
+	expect("a committed IME character reaches the overlay as Unicode",
+		ok && ime.kind == INPUT_CHAR && ime.rune == 0xd55c);
 
 	PostMessageW(harness_window, WM_KEYDOWN, 'W', 0x40110001);
 	PostMessageW(harness_window, WM_KEYUP, 'W', 0xc0110001);

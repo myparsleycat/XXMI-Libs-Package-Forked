@@ -235,6 +235,9 @@ and keyboard with `RIDEV_NOLEGACY` are registered without it during the capture
 and restored when it ends, unless the game registered those devices again in
 between. With `capture` 0 input goes to the game again. The server answers
 OverlayCaptured.
+When Windows supplies IME text to the game window, the overlay forwards
+committed characters as OverlayInput. Windows handles the composition UI
+through the default window procedure.
 
 A capture that cannot start is answered with OverlayCaptured followed by
 OverlayInput kind 6. This happens when the swap chain's window cannot be
