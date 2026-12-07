@@ -56,7 +56,7 @@ static DWORD launch_tick, first_present_ms;
 // After the first Present, which starts the channel, presents wait until the
 // client lets them go on, so that the first configuration reload runs when
 // the client chooses
-static volatile LONG hold_present = 1, frames_presented;
+static volatile LONG hold_present = 1, present_held, frames_presented;
 static HWND harness_window;
 static bool srgb_back_buffer;
 // In srgb mode the render loop presents with a geometry shader bound that
@@ -1013,6 +1013,50 @@ static void check_overlay_srgb(HANDLE h)
 	dev->Release();
 }
 
+static bool check_overlay_backlog(HANDLE h)
+{
+	const uint32_t first = 2000, last = first + 40;
+	InterlockedExchange(&present_held, 0);
+	InterlockedExchange(&hold_present, 1);
+	bool ok = wait_count(&present_held, 0);
+
+	OverlaySetTexture texture;
+	texture.kind = OVERLAY_KMT; // Deliberately invalid. Only the last request should be processed.
+	OverlayCapture capturing;
+	capturing.capture = true;
+	for (uint32_t id = first; ok && id < last; id += 2) {
+		ok = send(h, MessageType::OverlaySetTexture, id, texture)
+			&& send(h, MessageType::OverlayCapture, id + 1, capturing);
+	}
+	GetVars get;
+	get.names = { TEST_VARIABLE };
+	texture.kind = OVERLAY_NONE;
+	capturing.capture = false;
+	Ping ping;
+	Pong pong;
+	ok = ok && send(h, MessageType::OverlaySetTexture, last, texture)
+		&& send(h, MessageType::OverlayCapture, last + 1, capturing)
+		&& send(h, MessageType::GetVars, last + 2, get)
+		&& send(h, MessageType::Ping, last + 3, ping);
+	for (uint32_t id = first; ok && id < last; id++)
+		ok = error_reply(h, id, "SUPERSEDED");
+	ok = ok && receive_as(h, MessageType::Pong, last + 3, &pong);
+	InterlockedExchange(&hold_present, 0);
+	expect("overlay requests replace pending state while Present is stopped", ok);
+	if (!ok)
+		return false;
+
+	OverlayTextureSet set;
+	OverlayCaptured captured;
+	VarsReply vars;
+	ok = receive_as(h, MessageType::OverlayTextureSet, last, &set)
+		&& receive_as(h, MessageType::OverlayCaptured, last + 1, &captured)
+		&& receive_as(h, MessageType::VarsReply, last + 2, &vars)
+		&& vars.values.size() == 1 && vars.values[0].exists;
+	expect("latest overlay state and GetVars succeed at the next Present", ok);
+	return ok;
+}
+
 static DWORD WINAPI client(LPVOID)
 {
 	HANDLE h = INVALID_HANDLE_VALUE;
@@ -1089,7 +1133,8 @@ static DWORD WINAPI client(LPVOID)
 	check_reconnect(&h);
 	check_reply_backpressure(h);
 	check_variable_limits(h);
-	check_overlay(&h);
+	if (check_overlay_backlog(h))
+		check_overlay(&h);
 
 	CloseHandle(h);
 	client_done = true;
@@ -1207,6 +1252,7 @@ int main(int argc, char **argv)
 			DispatchMessageW(&msg);
 		}
 		if (hold_present && frames_presented) {
+			InterlockedExchange(&present_held, 1);
 			Sleep(1);
 			continue;
 		}

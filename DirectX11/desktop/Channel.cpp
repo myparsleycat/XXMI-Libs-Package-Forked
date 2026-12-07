@@ -304,14 +304,26 @@ bool write_error(uint32_t request_id, const char *code, const std::string &detai
 	return write_message(MessageType::Error, request_id, e);
 }
 
-bool queue_inbound(Inbound &&in)
+bool queue_inbound(Inbound &&in, uint32_t *superseded)
 {
 	bool queued = false;
 	AcquireSRWLockExclusive(&queue_lock);
-	if (inbound.size() < MAX_INBOUND && reserved_replies < MAX_REPLIES && in.connection == queue_connection) {
-		inbound.push_back(std::move(in));
-		reserved_replies++;
-		queued = true;
+	if (in.connection == queue_connection) {
+		if (in.type == MessageType::OverlaySetTexture || in.type == MessageType::OverlayCapture) {
+			// Present may stop for longer than the client's request timeout.
+			auto pending = std::find_if(inbound.begin(), inbound.end(),
+				[&](const Inbound &entry) { return entry.type == in.type; });
+			if (pending != inbound.end()) {
+				*superseded = pending->request_id;
+				inbound.erase(pending);
+				reserved_replies--;
+			}
+		}
+		if (inbound.size() < MAX_INBOUND && reserved_replies < MAX_REPLIES) {
+			inbound.push_back(std::move(in));
+			reserved_replies++;
+			queued = true;
+		}
 	}
 	ReleaseSRWLockExclusive(&queue_lock);
 	return queued;
@@ -434,9 +446,10 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 		// Pong, Error, and types of later revisions
 		return true;
 	}
-	if (!queue_inbound(std::move(in)))
+	uint32_t superseded = 0;
+	if (!queue_inbound(std::move(in), &superseded))
 		return write_error(h.request_id, "BUSY", "");
-	return true;
+	return !superseded || write_error(superseded, "SUPERSEDED", "newer overlay state queued");
 }
 
 bool handle_input(uint32_t connection, std::vector<uint8_t> &input, bool *hello_done)

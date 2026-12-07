@@ -4,6 +4,9 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <atomic>
+#if defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 #include <string>
 #include <vector>
 #include <d3d11_1.h>
@@ -317,7 +320,13 @@ void request_texture()
 
 uint64_t section_seq()
 {
+#if defined(_M_IX86)
+	// MOVQ reads the aligned sequence in one load from the read-only mapping.
+	__m128i seq = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(texture.view));
+	return uint32_t(_mm_cvtsi128_si32(seq)) | (uint64_t(uint32_t(_mm_cvtsi128_si32(_mm_srli_si128(seq, 4)))) << 32);
+#else
 	return *(const volatile uint64_t*)texture.view;
+#endif
 }
 
 // A copy skipped under the game's predicate would count as done
