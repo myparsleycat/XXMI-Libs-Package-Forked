@@ -1,6 +1,8 @@
 #include "IniHandler.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <limits>
 #include <ranges>
 #include <iterator>
 #include <string>
@@ -1230,21 +1232,22 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 	return true;
 }
 
+float ParseWideFloat(const wchar_t* input, wchar_t** end)
+{
+	errno = 0;
+	float value = std::wcstof(input, end);
+	// ERANGE also reports underflow, for which wcstof returns a subnormal or signed zero.
+	if (errno == ERANGE && std::fabs(value) >= 1.0f)
+		return std::copysign(std::numeric_limits<float>::infinity(), value);
+	return value;
+}
+
 bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
 {
 	wchar_t* end = nullptr;
-	errno = 0;
-	out = std::wcstof(val.c_str(), &end); // TODO: C++17: use std::from_chars.
-	
+	out = ParseWideFloat(val.c_str(), &end);
 	if (*end == L'\0')
-	{
-		if (errno == ERANGE)
-		{
-			// Treat floating-point overflow as ±infinity.
-			out = std::signbit(out) ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
-		}
 		return true;
-	}
 
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
 }

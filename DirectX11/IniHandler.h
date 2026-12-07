@@ -88,6 +88,7 @@ T2 GetIniEnumClass(const wchar_t *section, const wchar_t *key, T2 def, bool *fou
 		struct EnumName_t<T1, T2> *enum_names);
 
 bool ParseBinaryLiterals(const wstring& input, size_t start, uint64_t& out, size_t& length);
+float ParseWideFloat(const wchar_t* input, wchar_t** end);
 
 inline wchar_t ascii_tolower(wchar_t c)
 {

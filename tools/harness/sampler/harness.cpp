@@ -296,6 +296,52 @@ static void check_buffer_history(ID3D11RenderTargetView *rtv)
 		&& new_copy && new_copy.Get() != retained_alias.Get() && alias_match.Get() == reference.Get());
 }
 
+static void check_command_list_values(ID3D11RenderTargetView *rtv)
+{
+	using Microsoft::WRL::ComPtr;
+	const float values[] = {42.0f, 0.0f, 0.0f, 0.0f};
+	D3D11_SUBRESOURCE_DATA data = {values};
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = sizeof(values);
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	ComPtr<ID3D11Buffer> source, vertex, marker;
+	CHECK(dev->CreateBuffer(&desc, &data, &source));
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+	srv_desc.Format = DXGI_FORMAT_R32_FLOAT;
+	srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	srv_desc.Buffer.NumElements = ARRAYSIZE(values);
+	ComPtr<ID3D11ShaderResourceView> view;
+	CHECK(dev->CreateShaderResourceView(source.Get(), &srv_desc, &view));
+	ctx->CSSetShaderResources(20, 1, view.GetAddressOf());
+
+	desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+	CHECK(dev->CreateBuffer(&desc, nullptr, &vertex));
+	const UINT stride = 8, offset = 0;
+	ctx->IASetVertexBuffers(0, 1, vertex.GetAddressOf(), &stride, &offset);
+	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	CHECK(dev->CreateBuffer(&desc, nullptr, &marker));
+	ID3D11Buffer *inputs[] = {marker.Get(), marker.Get(), marker.Get(), marker.Get(), marker.Get()};
+	ctx->CSSetConstantBuffers(0, ARRAYSIZE(inputs), inputs);
+	ID3D11Buffer *results[6] = {};
+	ctx->CSSetConstantBuffers(8, ARRAYSIZE(results), results);
+
+	const float clear[4] = {};
+	view->AddRef();
+	const ULONG refs_before = view->Release();
+	ctx->ClearRenderTargetView(rtv, clear);
+	view->AddRef();
+	expect("store releases its source SRV on readback and out-of-bounds paths", view->Release() == refs_before);
+	ctx->CSGetConstantBuffers(8, ARRAYSIZE(results), results);
+	expect("store reads the source value and zeroes an out-of-bounds read", results[0] == marker.Get());
+	expect("a custom resource reports the actual stride of its source buffer", results[1] == marker.Get());
+	expect("ring index -1 selects the last element of a three-element pool", results[2] == marker.Get());
+	expect("a fractional range that selects five elements is rejected in a four-element pool", !results[3]);
+	expect("INI float values preserve signed zero and subnormals on underflow", results[4] == marker.Get());
+	expect("expression floats preserve underflow and overflow results", results[5] == marker.Get());
+	for (auto *buffer : results)
+		if (buffer) buffer->Release();
+}
+
 static void check_mapped_hashes(IDXGISwapChain *swap)
 {
 	ID3D11Texture2D *back_buffer;
@@ -331,6 +377,7 @@ static void check_mapped_hashes(IDXGISwapChain *swap)
 	check_partial_copy(rtv, false);
 	check_partial_copy(rtv, true);
 	check_buffer_history(rtv);
+	check_command_list_values(rtv);
 	for (auto *buffer : buffers)
 		buffer->Release();
 	rtv->Release();

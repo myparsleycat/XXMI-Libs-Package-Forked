@@ -8,6 +8,7 @@
 #include "ResourceLoading.h"
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include <sstream>
@@ -2303,8 +2304,9 @@ void StoreCommand::run(CommandListState* state)
 	HackerContext* hacker_context = state->mHackerContext;
 	ID3D11DeviceContext* orig_context = state->mOrigContext1;
 
-	ID3D11View* src_view = nullptr;
-	ID3D11Resource* src_resource = src.GetResource(state, &src_view, nullptr, nullptr, nullptr, nullptr, nullptr);
+	Microsoft::WRL::ComPtr<ID3D11View> src_view;
+	Microsoft::WRL::ComPtr<ID3D11Resource> src_resource;
+	src_resource.Attach(src.GetResource(state, src_view.GetAddressOf(), nullptr, nullptr, nullptr, nullptr, nullptr));
 
 	if (!src_resource)
 	{
@@ -2313,7 +2315,7 @@ void StoreCommand::run(CommandListState* state)
 	}
 
 	D3D11_BUFFER_DESC src_desc = {};
-	static_cast<ID3D11Buffer*>(src_resource)->GetDesc(&src_desc);
+	static_cast<ID3D11Buffer*>(src_resource.Get())->GetDesc(&src_desc);
 
 	const UINT value_index = offset_expression->evaluate(state);
 	const UINT value_size = sizeof(float);
@@ -2325,10 +2327,9 @@ void StoreCommand::run(CommandListState* state)
 	float value;
 
 	// Prefer reading requested value from the CPU-side cache whenever it is available.
-	if (TryReadValueFromCache(src_resource, value_byte_offset, value))
+	if (TryReadValueFromCache(src_resource.Get(), value_byte_offset, value))
 	{
 		SetOutputValue(state, value);
-		src_resource->Release();
 		return;
 	}
 
@@ -2340,7 +2341,6 @@ void StoreCommand::run(CommandListState* state)
 	if (!CalculateCopyRegion(src_desc, value_size, value_byte_offset, &copy_offset, &copy_size, &value_offset))
 	{
 		SetOutputValue(state, 0.0f);
-		src_resource->Release();
 		return;
 	}
 
@@ -2348,12 +2348,11 @@ void StoreCommand::run(CommandListState* state)
 	if (copy_offset > src_desc.ByteWidth || copy_size > src_desc.ByteWidth - copy_offset)
 	{
 		SetOutputValue(state, 0.0f);
-		src_resource->Release();
 		return;
 	}
 
 	// Fall back to GPU readback when the value is not available in the cache.
-	if (ReadValueFromGPU(hacker_context, orig_context, src_resource, copy_offset, copy_size, value_offset, value))
+	if (ReadValueFromGPU(hacker_context, orig_context, src_resource.Get(), copy_offset, copy_size, value_offset, value))
 	{
 		SetOutputValue(state, value);
 	}
@@ -2361,8 +2360,6 @@ void StoreCommand::run(CommandListState* state)
 	{
 		SetOutputValue(state, 0.0f);
 	}
-
-	src_resource->Release();
 }
 
 // Calculate the source copy region needed to retrieve a value from the buffer.
@@ -5358,20 +5355,12 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 
 	wchar_t* end = nullptr;
 
-	errno = 0;
-	out = std::wcstof(input.c_str(), &end);
+	out = ParseWideFloat(input.c_str(), &end);
 
 	if (end == input.c_str())
 		return false;
 
 	length = static_cast<std::size_t>(end - input.c_str());
-
-	if (errno == ERANGE)
-	{
-		out = std::signbit(out)
-			? -std::numeric_limits<float>::infinity()
-			: std::numeric_limits<float>::infinity();
-	}
 
 	return true;
 }
@@ -9428,8 +9417,12 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 		//   ResourcePoolFoo[3] returns ResourceA pool_index (0)
 		if (id >= 0 && id < pool_size)
 			pool_index = (size_t)id;
-		else
-			pool_index = ((int)id % pool_size + pool_size) % pool_size;
+		else {
+			if (!std::isfinite(id))
+				return SIZE_MAX;
+			const double remainder = std::fmod(std::trunc(static_cast<double>(id)), static_cast<double>(pool_size));
+			pool_index = static_cast<size_t>(remainder < 0 ? remainder + pool_size : remainder);
+		}
 
 		if (expiration_timeout_frames != UINT32_MAX)
 			PostponeExpiration(index_table[pool_index], is_assignment);
@@ -12477,26 +12470,23 @@ unsigned ResourceCopyTarget::RangeLimit()
 
 bool ResourceCopyTarget::ResolveRange(CommandListState *state, int *first, unsigned *count)
 {
-	float start = range_start->evaluate(state);
-	float end = range_end->evaluate(state);
-	unsigned limit = RangeLimit();
-	bool valid;
-
-	if (type == ResourceCopyTargetType::POOL) {
-		// Pool indices wrap like PoolFoo[-1], so only the size is bounded:
-		valid = end >= start && end - start < (float)limit;
-	} else {
-		valid = start >= 0 && end >= start && end < (float)limit;
+	const double start = range_start->evaluate(state);
+	const double end = range_end->evaluate(state);
+	const unsigned limit = RangeLimit();
+	const bool pool = type == ResourceCopyTargetType::POOL;
+	if (start <= end && start >= (pool ? INT_MIN : 0) && end <= INT_MAX) {
+		const int first_index = static_cast<int>(start);
+		const int last_index = static_cast<int>(end);
+		const int64_t length = static_cast<int64_t>(last_index) - first_index + 1;
+		if (pool ? length <= limit : static_cast<unsigned>(last_index) < limit) {
+			*first = first_index;
+			*count = static_cast<unsigned>(length);
+			return true;
+		}
 	}
 
-	if (!valid) {
-		LogOverlayW(LOG_WARNING, L"Range [%f:%f] is invalid (limit %u)\n", start, end, limit);
-		return false;
-	}
-
-	*first = (int)start;
-	*count = (unsigned)((int)end - (int)start + 1);
-	return true;
+	LogOverlayW(LOG_WARNING, L"Range [%f:%f] is invalid (limit %u)\n", start, end, limit);
+	return false;
 }
 
 // Stream output and render targets are driven a whole array at a time:
@@ -13417,21 +13407,17 @@ namespace ResourcePropertyResult {
 float ResourceCopyTarget::GetResourceStride(CommandListState* state)
 {
 	switch (type) {
-		case ResourceCopyTargetType::CUSTOM_RESOURCE: 
+		case ResourceCopyTargetType::CUSTOM_RESOURCE:
 		{
-			if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-				CustomResource* custom_resource = GetCustomResource(state);
-				if (custom_resource) {
-					if (custom_resource->override_stride != -1)
-						return (float)custom_resource->override_stride;
-
-					if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
-						custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
-						return (float)dxgi_format_size(custom_resource->override_format);
-				} else {
-					return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-				}
-			}
+			CustomResource* custom_resource = GetCustomResource(state);
+			if (!custom_resource)
+				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+			if (custom_resource->override_stride != -1)
+				return (float)custom_resource->override_stride;
+			if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
+				custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
+				return (float)dxgi_format_size(custom_resource->override_format);
+			break;
 		}
 		case ResourceCopyTargetType::CONSTANT_BUFFER:
 		{
