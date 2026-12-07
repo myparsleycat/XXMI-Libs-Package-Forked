@@ -7,7 +7,7 @@ cd "$(dirname "$0")" || exit 1
 ok=1
 
 # mode|skin.exe arguments|the spots that have to be drawn, all others empty|the
-# colour the mod's spots have to be, if any:
+# colour the mod's spots have to be, if any|number of frames, if not 60:
 # square (the game's mesh), bar (the mod's, as in its file), low (the lower
 # rows of the mod's bar), moved (the mod's, moved by its compute shader), second
 # (the second game mesh)
@@ -37,7 +37,13 @@ cases="0||bar low
 20|rigid|rigid
 21|unusedblend||
 22||bar low
-23||bar low"
+23||bar low
+24|skinmotion|moved-second-bone||2
+24|skinmotion|moved-second-bone
+24|skinmotion|moved||59
+24|skinmotion twopass|moved-second-bone||2
+25|skinmotion|moved-second-bone
+26|skinmotion|moved-second-bone"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -56,7 +62,8 @@ cases="0||bar low
 spots() {
 	# skin.exe output -> the names of the spots drawn
 	sed -n 's/^ *\(.*[^ ]\) *DRAWN .*/\1/p' | sed 's/^game square$/square/; s/^mod bar where it is in its file$/bar/; s/^mod bar, its lower rows$/low/;
-		s/^mod bar where its compute shader moves it$/moved/; s/^second game square$/second/; s/^mod bar moved by rigid bone$/rigid/; s/^\.\.\. with the game.s vertices: \(.*\) wrong$/\1-wrong/' |
+		s/^mod bar where its compute shader moves it$/moved/; s/^second game square$/second/; s/^mod bar moved by rigid bone$/rigid/; s/^\.\.\. with the game.s vertices: \(.*\) wrong$/\1-wrong/;
+		s/^mod bar moved by its compute shader at the second bone position$/moved-second-bone/' |
 		tr '\n' ' ' | sed 's/ $//'
 }
 
@@ -68,22 +75,22 @@ colours() {
 }
 
 run_case() {
-	local mode=$1 args=$2 want=$3 colour=$4 out status got
-	out=$(bash try.sh $mode 60 "$args" 2>&1); status=$?
+	local mode=$1 args=$2 want=$3 colour=$4 frames=${5:-60} out status got
+	out=$(bash try.sh "$mode" "$frames" "$args" 2>&1); status=$?
 	got=$(echo "$out" | spots)
 	[ -n "$colour" ] && want="$want $colour" && got="$got $(echo "$out" | colours)"
 	# A list of ours that failed to close removes the device when executed
 	if [ $status = 0 ] && [ "$got" = "$want" ] && ! echo "$out" | grep -q "failed to close\|debug layer error\|debug layer corruption"; then
-		echo "mode $mode${args:+ ($args)}: OK ($got)"
+		echo "mode $mode${args:+ ($args)} [$frames frames]: OK ($got)"
 	else
-		echo "mode $mode${args:+ ($args)}: FAILED (exit $status), expected [$want], got [$got]"
+		echo "mode $mode${args:+ ($args)} [$frames frames]: FAILED (exit $status), expected [$want], got [$got]"
 		echo "$out" | grep "FAILED\|\*\*\*" | head -3 | sed 's/^/  /'
 		ok=0
 	fi
 }
 
-while IFS='|' read -r mode args want colour; do
-	run_case "$mode" "$args" "$want" "$colour"
+while IFS='|' read -r mode args want colour frames; do
+	run_case "$mode" "$args" "$want" "$colour" "$frames"
 done <<< "$cases"
 
 rm -rf run/Mods/skin

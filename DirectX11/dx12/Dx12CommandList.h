@@ -3,6 +3,7 @@
 #include "TextureDHash.h"
 #include "../DHashRect.h"
 
+#include <unordered_set>
 #include <vector>
 
 #include "BufferHash.h"
@@ -15,6 +16,10 @@ struct Dx12Transition {
 	ID3D12Resource *resource;
 	UINT subresource;
 	LONG state;
+};
+
+struct Dx12RootConstant {
+	UINT parameter, offset, value;
 };
 
 // Wraps every kind of list that is recorded through ID3D12GraphicsCommandList:
@@ -31,6 +36,7 @@ public:
 	int mVersion;
 	bool mBundle;
 	bool mCopyList;
+	bool mInRenderPass = false;
 	volatile LONG mRef;
 
 	// Since the last Reset. A list is recorded by one thread at a time.
@@ -48,6 +54,7 @@ public:
 	UINT mResets;
 
 	Dx12CmdState mState;
+	std::vector<Dx12RootConstant> mComputeConstants;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.
@@ -55,6 +62,8 @@ public:
 	// Some of those by what they hash to, so that what every draw of a mod
 	// uses is not pinned once for each of them. Emptied along with mPins.
 	IUnknown *mPinned[32];
+	// Pinned backing resources that may have been implicitly promoted for reads.
+	std::unordered_set<ID3D12Resource*> mShimReads;
 	// Whether the list has been executed since it was last reset
 	bool mExecuted;
 	// The value of the shim's fence that says what the mods had done for

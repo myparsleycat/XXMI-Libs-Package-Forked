@@ -42,9 +42,11 @@
 //     executed on another queue than ours has that queue wait for ours,
 //     and where it cannot the mods are kept from its lists
 //     (Dx12ShimQueueWaits).
-//   - Every submission leaves our resources in the common state, from where
-//     D3D12 lets a list read them without a barrier. The game's lists never
-//     get barriers of ours: they are executed in an order we do not know.
+//   - Every submission leaves our resources in COMMON, from where D3D12
+//     lets a list read them without a barrier. Post-skinning writes on the
+//     game's list use barriers on a backing resource the list has not read.
+//     When the backing is renamed, any preserved contents are copied on
+//     the game's list so the copy follows preceding writes on that list.
 //   - What a game list uses is pinned to it (Dx12ShimPin), and lives until
 //     every execution of that list is done: a fence of ours on the queue it
 //     was executed on says when. A bundle's pins pass to the list that
@@ -266,8 +268,32 @@ void Dx12ShimPinsAbandoned(std::vector<IUnknown*> *pins, bool executed);
 void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandList *bundle);
 
 // Makes a resource of ours usable by a game list that is being recorded.
-// False if it has no D3D12 resource.
+// A write still pending on another list must complete before it can be read.
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list);
+
+class Dx12GameListResources {
+	struct Access {
+		ID3D12Resource *resource;
+		UINT subresource;
+		D3D12_RESOURCE_STATES state;
+	};
+	std::vector<Access> accesses;
+	std::vector<ShimResource*> writes;
+
+	bool Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite);
+	bool TransitionResource(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state);
+
+public:
+	Dx12GraphicsCommandList *const list;
+	explicit Dx12GameListResources(Dx12GraphicsCommandList *list) : list(list) {}
+	Dx12GameListResources(const Dx12GameListResources &) = delete;
+	Dx12GameListResources &operator=(const Dx12GameListResources &) = delete;
+	~Dx12GameListResources();
+
+	bool Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite = false);
+	bool TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state);
+	void CommitWrites();
+};
 // As Dx12ShimBufferAddress, for a game list. size is how much can be read
 // from the address, which for a buffer without a resource is its size rounded
 // up to what a constant buffer view takes.

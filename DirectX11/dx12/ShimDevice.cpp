@@ -732,12 +732,13 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateTexture3D(const D3D11_TEXTURE3D_DESC
 // APIs, but the structs they select do not have the same members.
 
 template <class View>
-static HRESULT begin_view(ID3D11Resource *resource11, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, DXGI_FORMAT format, View **out)
+static HRESULT begin_view(ID3D11Resource *resource11, D3D12_DESCRIPTOR_HEAP_TYPE heap_type, DXGI_FORMAT format,
+		View **out, bool allow_unbacked = false)
 {
 	ShimResource *resource = ShimResourceOf(resource11);
 	View *view;
 
-	if (!resource || !resource->resource) {
+	if (!resource || (!resource->resource && !allow_unbacked)) {
 		Dx12LogDebug("No view can be made of %p: it has no D3D12 resource\n", resource11);
 		return E_INVALIDARG;
 	}
@@ -885,7 +886,9 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateShaderResourceView(ID3D11Resource *p
 			desc12.Texture2DArray.PlaneSlice = 1;
 	}
 
-	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, desc.Format, &view);
+	const auto *source = ShimResourceOf(pResource);
+	bool skinned = desc12.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && source->foreign && source->skin_va;
+	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, desc.Format, &view, skinned);
 	if (FAILED(hr))
 		return hr;
 	view->mDesc = desc;

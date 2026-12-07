@@ -72,7 +72,8 @@ bool Dx12ShimSupportsShaderBindings(const ShimShader *shader);
 // itself. They return false if it cannot be done, having said why in the log,
 // and the call has to be dropped.
 bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed);
-bool Dx12ShimPrepareDispatch(const ShimState *state);
+class Dx12GameListResources;
+bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game = nullptr);
 
 // Under the shim lock, once a frame: after a config load, has the compute
 // pipelines of its CustomShader sections made on another thread

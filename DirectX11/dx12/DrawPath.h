@@ -5,6 +5,8 @@
 
 #include "Dx12CommandList.h"
 
+struct ShimResource;
+
 // What HackerContext does around every Draw and Dispatch of a D3D11 game, for
 // the draws and dispatches a D3D12 game records: run the [ShaderOverride]
 // sections of the shaders in use, with everything those can do from there.
@@ -25,9 +27,10 @@
 //     ones they replace.
 //   - Afterwards the list is put back the way the game left it.
 //
-// A compute shader of a mod dispatched from there is no different from one
-// dispatched at present: it goes to our own list, which is executed before
-// the game's. It can read a constant buffer of the game that way, as those are
+// A compute shader of a mod normally goes to our own list, which is executed
+// before the game's. Copies and dispatches that consume the draw's skinned
+// vertices run on the game's list after skinning.
+// A mod can read a constant buffer of the game, as those are
 // filled in by the time the game binds them. What it writes that a draw of
 // the game recorded earlier uses is written to another resource, so that the
 // draw keeps what it had (ShimRenameResource). In place of a dispatch of the
@@ -170,6 +173,14 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
+Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource = nullptr);
+bool Dx12ScopePostSkinReady();
+void Dx12ScopePostSkinFailed();
+ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);
+bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
+		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);
+bool Dx12ScopeBeginPostSkinDispatch();
+void Dx12ScopeEndPostSkinDispatch();
 ID3D11Buffer* Dx12ScopeStreamOutput();
 ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format);
 ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot);
