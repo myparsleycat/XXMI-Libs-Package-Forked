@@ -20,6 +20,7 @@
 #include "ShaderRegex.h"
 #include "cursor.h"
 #include "dx12/Bridge.h"
+#include "dx12/DxilAtlas.h"
 #include "dx12/HashDump.h"
 #include "dx12/PipelineRegistry.h"
 #include "desktop/Channel.h"
@@ -1700,6 +1701,8 @@ static void RegisterPresetKeyBindings()
 	IniSections::iterator lower, upper, i;
 	vector<wstring> keys;
 	vector<wstring> back;
+	const wstring &module_dir = migoto_directory();
+	const wstring dll_dir = module_dir.empty() ? wstring() : full_path_name(module_dir);
 
 	lower = ini_sections.lower_bound(wstring(L"Key"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Key"));
@@ -1722,15 +1725,31 @@ static void RegisterPresetKeyBindings()
 		release_delay = GetIniInt(id, L"release_delay", 0, NULL);
 
 		// Only keys declared by INIs from "recursive_includes" paths should be disabled by "input_disable_mode = mods".
-		bool is_mod = starts_with_any(i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path, recursive_includes);
+		const wstring &ini_path = i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path;
+		bool is_mod = starts_with_any(ini_path, recursive_includes);
 		InputDisableScope input_disable_scope = is_mod ? InputDisableScope::MODS : InputDisableScope::ALL;
+
+		shared_ptr<vector<wstring>> toggle_lock_directories;
+		if (!dll_dir.empty() && !ini_path.empty()) {
+			// The user config keeps its open path. Included INI paths are relative to the DLL.
+			wstring path = full_path_name(ini_path == G->user_config ? ini_path : dll_dir + ini_path);
+			if (path.size() > dll_dir.size() && CompareStringOrdinal(path.c_str(), (int)dll_dir.size(),
+					dll_dir.c_str(), (int)dll_dir.size(), TRUE) == CSTR_EQUAL) {
+				for (size_t slash = path.rfind(L'\\'); slash != wstring::npos && slash > dll_dir.size();
+						slash = path.rfind(L'\\', slash - 1)) {
+					if (!toggle_lock_directories)
+						toggle_lock_directories = make_shared<vector<wstring>>();
+					toggle_lock_directories->push_back(path.substr(dll_dir.size(), slash - dll_dir.size()));
+				}
+			}
+		}
 
 		if (type == KeyOverrideType::CYCLE) {
 			shared_ptr<KeyOverrideCycle> cycle_preset = make_shared<KeyOverrideCycle>();
 			shared_ptr<KeyOverrideCycleBack> cycle_back = make_shared<KeyOverrideCycleBack>(cycle_preset);
 			preset = cycle_preset;
 			for (wstring key : back)
-				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope);
+				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
 		} else {
 			preset = make_shared<KeyOverride>(type);
 		}
@@ -1738,7 +1757,7 @@ static void RegisterPresetKeyBindings()
 		preset->ParseIniSection(id);
 
 		for (wstring key : keys)
-			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope);
+			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
 	}
 }
 
@@ -3122,7 +3141,7 @@ static bool parse_shader_regex_spirv_group(const std::wstring *section_id, Shade
 }
 
 // Keep InsertDeclarations as the original D3D11 lines for groups that also
-// have Pattern subsections, and collect Texture1D and Texture2D SRVs for DXIL.
+// have Pattern subsections, and collect DXIL resource declarations.
 static bool parse_shader_regex_dxil_group(const std::wstring *section_id, ShaderRegexGroup *regex_group)
 {
 	if (regex_group->spirv()) {
@@ -3139,19 +3158,21 @@ static bool parse_shader_regex_dxil_group(const std::wstring *section_id, Shader
 	regex_group->dxil_declarations.clear();
 	for (const std::string &line : regex_group->declarations) {
 		DxilDeclaration declaration;
-		bool texture = !_strnicmp(line.c_str(), "texture2d", 9) || !_strnicmp(line.c_str(), "dcl_resource_texture2d", 22)
-			|| !_strnicmp(line.c_str(), "texture1d", 9) || !_strnicmp(line.c_str(), "dcl_resource_texture1d", 22);
+		const bool dxil_srv = !_strnicmp(line.c_str(), "texture2d", 9)
+			|| !_strnicmp(line.c_str(), "texture1d", 9) || !_strnicmp(line.c_str(), "buffer<", 7);
+		const bool legacy_srv = !_strnicmp(line.c_str(), "dcl_resource_texture2d", 22)
+			|| !_strnicmp(line.c_str(), "dcl_resource_texture1d", 22);
 
 		bool raw_uav = !_strnicmp(line.c_str(), "dcl_uav_raw", 11);
 		bool sampler = !_strnicmp(line.c_str(), "dcl_sampler", 11);
-		if (!texture && !raw_uav && !sampler)
+		if (!dxil_srv && !legacy_srv && !raw_uav && !sampler)
 			continue;
 		if (!parse_dxil_declaration(line, &declaration)) {
 			IniWarningW(L"A DXIL declaration must name a supported register, not: %S\n - [%ls]\n",
 				line.c_str(), section_id->c_str());
 			return false;
 		}
-		if (!regex_group->patterns.empty() && (!_strnicmp(line.c_str(), "texture2d ", 10) || !_strnicmp(line.c_str(), "texture1d ", 10))) {
+		if (!regex_group->patterns.empty() && dxil_srv) {
 			IniWarningW(L"A group with legacy Pattern subsections must use D3D11 declaration syntax in InsertDeclarations\n - [%ls]\n",
 				section_id->c_str());
 			return false;
@@ -3286,6 +3307,17 @@ static void ParseShaderRegexSections()
 				shader_regex_d3d_groups = true;
 		} else {
 			shader_regex_d3d_groups = true;
+			auto pattern = ini_sections.find(regex_id + L".Pattern");
+			if (pattern != ini_sections.end() && current->second.shader_models.count("ps_5_0")) {
+				std::vector<std::string> lines;
+				for (const auto &line : pattern->second.kv_vec)
+					lines.emplace_back(line.raw_line.begin(), line.raw_line.end());
+				if (ParseDxilAtlas(lines, &current->second)) {
+					shader_regex_dxil_groups = true;
+					dx12_keep_shader_bytecode = true;
+					LogInfo("ShaderRegex: [%S] material atlas can be converted for DX12\n", regex_id.c_str());
+				}
+			}
 		}
 
 		if (!valid) {
@@ -3399,6 +3431,8 @@ const wchar_t *const TextureOverrideIniKeys[] = {
 	L"expand_region_copy",
 	L"deny_cpu_read",
 	L"match_priority",
+	L"dx12_skin_group",
+	L"dx12_skin_role",
 	TEXTURE_OVERRIDE_FUZZY_MATCHES,
 	TEXTURE_OVERRIDE_DRAW_CALL_MATCHES,
 	NULL
@@ -3893,6 +3927,76 @@ static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map)
 	}
 }
 
+static void infer_numbered_skin_groups()
+{
+	std::map<wstring, std::map<unsigned long, TextureOverride *>, WStringInsensitiveLess> files;
+
+	for (auto &entry : G->mTextureOverrideMap) {
+		for (auto &override : entry.second) {
+			if (override.dx12_skin_role != Dx12SkinRole::NONE)
+				continue;
+			const auto *section = override.ini_section.c_str();
+			const auto *number = section + get_section_namespace_endpos(section);
+			if (*number < L'0' || *number > L'9')
+				continue;
+			wchar_t *end;
+			const auto index = wcstoul(number, &end, 10);
+			if (*end || index > ULONG_MAX - 3)
+				continue;
+			const auto &ini = ini_sections.at(override.ini_section);
+			auto &sections = files[ini.ini_path.empty() ? ini.ini_namespace : ini.ini_path];
+			const auto [found, inserted] = sections.emplace(index, &override);
+			if (!inserted)
+				found->second = nullptr;
+		}
+	}
+
+	const auto has_binding = [](const wchar_t *section, const wchar_t *slot) {
+		const auto *value = GetIniWstring(section, slot);
+		return value && !_wcsnicmp(value->c_str(), L"ref Resource", 12);
+	};
+	for (const auto &file : files) {
+		const auto &sections = file.second;
+		for (auto output = sections.begin(); output != sections.end(); ++output) {
+			if (!output->second)
+				continue;
+			const auto *output_section = output->second->ini_section.c_str();
+			bool has_count, has_stride;
+			const int count = GetIniInt(output_section, L"override_vertex_count", 0, &has_count);
+			const int stride = GetIniInt(output_section, L"override_byte_stride", 0, &has_stride);
+			if (!has_count || !has_stride || count <= 0 || stride <= 0)
+				continue;
+
+			const auto position = sections.find(output->first + 1);
+			const auto blend = sections.find(output->first + 2);
+			const auto texcoord = sections.find(output->first + 3);
+			if (position == sections.end() || blend == sections.end() || texcoord == sections.end()
+			    || !position->second || !blend->second || !texcoord->second)
+				continue;
+
+			const auto *position_section = position->second->ini_section.c_str();
+			const auto *handling = GetIniWstring(position_section, L"handling");
+			const auto *draw = GetIniWstring(position_section, L"draw");
+			int vertices, first, parsed = 0;
+			if (!handling || _wcsicmp(handling->c_str(), L"skip") || !has_binding(position_section, L"vb2")
+			    || !draw || swscanf_s(draw->c_str(), L"%d , %d%n", &vertices, &first, &parsed) != 2
+			    || draw->size() != parsed || vertices != count || first != 0
+			    || ini_sections.at(blend->second->ini_section).kv_vec.size() != 1
+			    || !has_binding(texcoord->second->ini_section.c_str(), L"vb1"))
+				continue;
+
+			wstring group = output_section;
+			std::transform(group.begin(), group.end(), group.begin(), towlower);
+			output->second->dx12_skin_group = position->second->dx12_skin_group =
+				blend->second->dx12_skin_group = texcoord->second->dx12_skin_group = group;
+			output->second->dx12_skin_role = Dx12SkinRole::OUTPUT;
+			position->second->dx12_skin_role = Dx12SkinRole::POSITION;
+			blend->second->dx12_skin_role = Dx12SkinRole::BLEND;
+			texcoord->second->dx12_skin_role = Dx12SkinRole::TEXCOORD;
+		}
+	}
+}
+
 static void ParseTextureOverrideSections()
 {
 	IniSections::iterator lower, upper, i;
@@ -3901,6 +4005,14 @@ static void ParseTextureOverrideSections()
 	uint32_t hash;
 	bool found;
 	map<uint32_t, int> max_byte_width_map;
+	static EnumName_t<const wchar_t *, Dx12SkinRole> skin_roles[] = {
+		{ L"position", Dx12SkinRole::POSITION },
+		{ L"blend", Dx12SkinRole::BLEND },
+		{ L"output", Dx12SkinRole::OUTPUT },
+		{ L"index", Dx12SkinRole::INDEX },
+		{ L"texcoord", Dx12SkinRole::TEXCOORD },
+		{ NULL, Dx12SkinRole::NONE },
+	};
 
 	// Lock entire routine, this can be re-inited.  These shaderoverrides
 	// are unlikely to be changing much, but for consistency.
@@ -3937,6 +4049,20 @@ static void ParseTextureOverrideSections()
 		override = &G->mTextureOverrideMap[hash].back();
 		override->ini_section = id;
 
+		const wstring *skin_group = GetIniWstring(id, L"dx12_skin_group");
+		const auto skin_role = GetIniEnumClass(id, L"dx12_skin_role", Dx12SkinRole::NONE, NULL, skin_roles);
+		if (skin_group || skin_role != Dx12SkinRole::NONE) {
+			if (!skin_group || skin_group->empty() || skin_group->contains(L'\\') || skin_role == Dx12SkinRole::NONE) {
+				IniWarningW(L"DX12 skinning requires dx12_skin_group and a valid dx12_skin_role\n - [%ls]\n", id);
+			} else {
+				override->dx12_skin_role = skin_role;
+				get_section_namespace(id, &override->dx12_skin_group);
+				override->dx12_skin_group += L'\\' + *skin_group;
+				std::transform(override->dx12_skin_group.begin(), override->dx12_skin_group.end(),
+					override->dx12_skin_group.begin(), towlower);
+			}
+		}
+
 		// Important that we do *not* register the command lists yet:
 		parse_texture_override_common(id, override, false);
 
@@ -3950,7 +4076,9 @@ static void ParseTextureOverrideSections()
 		}
 	}
 
-	// Apply the largest per-hash buffer size overridesto all relevant TextureOverride sections.
+	infer_numbered_skin_groups();
+
+	// Apply the largest per-hash buffer size overrides to all relevant TextureOverride sections.
 	update_byte_width_overrides(max_byte_width_map);
 
 	for (auto &tolkv : G->mTextureOverrideMap) {

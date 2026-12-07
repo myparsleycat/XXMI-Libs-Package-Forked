@@ -43,10 +43,27 @@ Releases are numbered on their own from 2.0.0 and tagged `vMAJOR.MINOR.PATCH`. R
 * `d3d11.dll` and `3dmloader.dll`, the injector library, from the build
 * `d3dcompiler_47.dll`, `d3dx.ini`, `runtime-dependencies.json` and the listed libraries from `Dependencies`
 
-`.github/workflows/zip-release.yml` attests all of them with the build provenance and uploads them to a draft release when a `v2.0.0` or later tag is pushed.
+Run the **Release** workflow from `master` with the inputs left empty. The workflow checks that the latest published release is in `master` history, then uses `semantic-release` to calculate the version and notes from Conventional Commits. If the commits warrant a release, the workflow creates the tag at the selected commit and starts a run on that tag. The tag run builds and attests the assets and creates a draft with the generated notes. Publish the draft after reviewing it.
 
 ```powershell
-gh release create <tag> -R myparsleycat/XXMI-Libs-Package-Forked --latest @(./tools/release-assets.ps1)
+gh workflow run zip-release.yml --repo myparsleycat/XXMI-Libs-Package-Forked --ref master
 ```
+
+If a release tag is missing its draft or required assets, re-run the failed jobs of its tag run from the link in the original `master` run summary. If dispatch fails before the tag run starts, re-run only the failed jobs of the original `master` run so it reuses the planned version and notes.
+
+If `master` moves while a release is waiting to be planned or tagged, start a new **Release** run from `master`. A retry for a tag that was already created uses its original commit.
+
+Each annotated release tag records the ZIP assets selected from the latest published release when the tag was created. Uploads and draft checks use that tag's list. If a source asset is deleted before it reaches the draft, a retry reports the failed download for the recorded asset.
+
+The repository's **Release workflow dispatch only** Actions policy restricts `.github/workflows/zip-release.yml` to `workflow_dispatch`. This also blocks `push` runs when a new tag points to a commit that still has the old release trigger.
+
+### Resetting an unfinished release
+
+GitHub Actions allows reruns for [30 days after the initial run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). Use this procedure when that window has closed or an unfinished tag has no recorded ZIP list.
+
+1. In **Releases**, confirm the version has either a draft or no release, and in **Actions**, confirm there is no active run for that tag. If the release was published, keep its tag and use the next release for any changes.
+2. Check for higher release version tags. If any exist, compare the later drafts or published releases and their release notes with the changes intended for the unfinished version. Resolve any omissions through a later draft or a follow-up release before deciding whether to remove the older tag. Continue with the reset below only when there are no later release tags.
+3. Record the tag, its commit SHA and its annotation. Save any draft notes or assets you need. Delete the draft in **Releases** if it exists, then [delete only the unpublished tag](https://docs.github.com/en/get-started/using-git/pushing-commits-to-a-remote-repository#deleting-a-remote-branch-or-tag) from the fork. For example, if `origin` points to this fork and the unfinished tag is `v2.1.1`, run `git push origin --delete refs/tags/v2.1.1`.
+4. Start **Release** from `master`. The workflow recalculates the version and notes from the current history and records the ZIP assets for the new tag. Check the new draft before publishing it.
 
 A new library goes into `Dependencies` and into the manifest in the same commit as the code that loads it.

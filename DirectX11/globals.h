@@ -288,8 +288,14 @@ struct ShaderOverride {
 };
 typedef std::unordered_map<UINT64, struct ShaderOverride> ShaderOverrideMap;
 
+enum class Dx12SkinRole {
+	NONE, POSITION, BLEND, OUTPUT, INDEX, TEXCOORD
+};
+
 struct TextureOverride {
 	std::wstring ini_section;
+	std::wstring dx12_skin_group;
+	Dx12SkinRole dx12_skin_role = Dx12SkinRole::NONE;
 	int format;
 	int width;
 	int height;

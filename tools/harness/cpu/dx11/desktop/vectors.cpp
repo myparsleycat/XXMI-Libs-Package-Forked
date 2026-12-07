@@ -95,6 +95,10 @@ int main(int argc, char **argv)
 			CASE(SetVars, "SetVars");
 			CASE(VarsApplied, "VarsApplied");
 			CASE(Event, "Event");
+			CASE(GetToggleLocks, "GetToggleLocks");
+			CASE(ToggleLocks, "ToggleLocks");
+			CASE(SetToggleLock, "SetToggleLock");
+			CASE(ToggleLockApplied, "ToggleLockApplied");
 			CASE(PickArm, "PickArm");
 			CASE(PickArmed, "PickArmed");
 			CASE(PickResult, "PickResult");

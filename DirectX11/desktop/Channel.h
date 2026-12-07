@@ -36,6 +36,7 @@ void DesktopChannelReloaded();
 void DesktopChannelDetach(bool process_terminating);
 
 bool DesktopChannelConnected();
+bool DesktopToggleLocked(const std::vector<std::wstring> &directories);
 uint32_t DesktopChannelConnection();
 enum class DesktopSend { REPLY, EVENT, INPUT };
 // Queues a frame for the client. Only from code that DesktopChannelFrame(),

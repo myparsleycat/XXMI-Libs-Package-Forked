@@ -7,6 +7,7 @@
 #include <bit>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -3834,10 +3835,37 @@ static bool ends_with(const std::wstring &name, const wchar_t *end, std::wstring
 	return true;
 }
 
+using SkinGroup = std::pair<bool, std::wstring>;
+
+static Dx12SkinRole skin_override_role(const TextureOverride &texture_override, SkinGroup *group)
+{
+	if (texture_override.dx12_skin_role != Dx12SkinRole::NONE) {
+		*group = { true, texture_override.dx12_skin_group };
+		return texture_override.dx12_skin_role;
+	}
+	group->first = false;
+	const auto &name = texture_override.ini_section;
+	if (ends_with(name, L"Blend", &group->second))
+		return Dx12SkinRole::BLEND;
+	if (ends_with(name, L"VertexLimitRaise", &group->second))
+		return Dx12SkinRole::OUTPUT;
+	if (ends_with(name, L"IB", &group->second))
+		return Dx12SkinRole::INDEX;
+	if (ends_with(name, L"Texcoord", &group->second))
+		return Dx12SkinRole::TEXCOORD;
+	if (ends_with(name, L"Position", &group->second))
+		return Dx12SkinRole::POSITION;
+	return Dx12SkinRole::NONE;
+}
+
 static void collect_skin_aliases()
 {
-	std::unordered_map<std::wstring, uint32_t> weights, outputs, ibs, texcoords;
-	std::wstring stem;
+	struct SkinBuffers {
+		std::optional<uint32_t> blend, output;
+		uint32_t index = 0, texcoord = 0;
+	};
+	std::map<SkinGroup, SkinBuffers> buffers;
+	SkinGroup group;
 	size_t i;
 
 	if (skin_aliases_config == config_generation)
@@ -3857,41 +3885,31 @@ static void collect_skin_aliases()
 
 	for (const auto &entry : G->mTextureOverrideMap) {
 		for (const TextureOverride &texture_override : entry.second) {
-			if (ends_with(texture_override.ini_section, L"Blend", &stem))
-				weights[stem] = entry.first;
-			else if (ends_with(texture_override.ini_section, L"VertexLimitRaise", &stem))
-				outputs[stem] = entry.first;
-			else if (ends_with(texture_override.ini_section, L"IB", &stem))
-				ibs[stem] = entry.first;
-			else if (ends_with(texture_override.ini_section, L"Texcoord", &stem))
-				texcoords[stem] = entry.first;
+			switch (skin_override_role(texture_override, &group)) {
+			case Dx12SkinRole::BLEND: buffers[group].blend = entry.first; break;
+			case Dx12SkinRole::OUTPUT: buffers[group].output = entry.first; break;
+			case Dx12SkinRole::INDEX: buffers[group].index = entry.first; break;
+			case Dx12SkinRole::TEXCOORD: buffers[group].texcoord = entry.first; break;
+			default: break;
+			}
 		}
 	}
 	for (const auto &entry : G->mTextureOverrideMap) {
 		for (const TextureOverride &texture_override : entry.second) {
-			SkinCandidate candidate = { entry.first };
-
-			if (!ends_with(texture_override.ini_section, L"Position", &stem))
+			if (skin_override_role(texture_override, &group) != Dx12SkinRole::POSITION)
 				continue;
-			auto found = weights.find(stem);
-			if (found != weights.end()) {
-				skin_aliases[found->second] = entry.first;
-				auto output = outputs.find(stem);
-				skin_alias_outputs[found->second] = output == outputs.end() ? 0 : output->second;
+			auto found = buffers.find(group);
+			if (found == buffers.end())
+				continue;
+			const SkinBuffers &mesh = found->second;
+			if (mesh.blend) {
+				skin_aliases[*mesh.blend] = entry.first;
+				skin_alias_outputs[*mesh.blend] = mesh.output.value_or(0);
 			}
 			// A matching name can refer to another mesh. Also let a draw
 			// identify the position override through its index buffer or texcoords.
-			found = outputs.find(stem);
-			if (found == outputs.end())
-				continue;
-			auto ib = ibs.find(stem);
-			auto texcoord = texcoords.find(stem);
-			candidate.ib = ib != ibs.end() ? ib->second : 0;
-			candidate.texcoord = texcoord != texcoords.end() ? texcoord->second : 0;
-			// Nothing a draw could tell it by
-			if (!candidate.ib && !candidate.texcoord)
-				continue;
-			skin_candidates[found->second].push_back(candidate);
+			if (mesh.output && (mesh.index || mesh.texcoord))
+				skin_candidates[*mesh.output].push_back({ entry.first, mesh.index, mesh.texcoord });
 		}
 	}
 }
@@ -5663,7 +5681,7 @@ static void apply_overrides(bool mod_draw)
 }
 
 // What a draw of a mod came to, once for each kind of them
-static void note_mod_draw(bool indexed, UINT count, UINT start)
+static void note_mod_draw(bool indexed, UINT count, UINT start, bool apart = false)
 {
 	static std::unordered_set<UINT64> noted;
 	const ShimState *mod = dx12_shim->shim_context->mState;
@@ -5681,8 +5699,15 @@ static void note_mod_draw(bool indexed, UINT count, UINT start)
 	// of the mod, which is what differs where a mod picks them by format,
 	// and for shaders of the mod's
 	key = key * 31 + ps->srv_mask[0];
-	for (Dx12ShaderStage stage : graphics_stages)
-		key = key * 31 + (scope->custom_stages & 1u << stage ? scope->shaders[stage]->hash : 0);
+	key = key * 31 + apart;
+	for (Dx12ShaderStage stage : graphics_stages) {
+		if (apart) {
+			const ShimShader *shader = ShimShaderOf(mod->stages[stage].shader);
+			key = key * 31 + (shader ? shader->hash : 0);
+		} else {
+			key = key * 31 + (scope->custom_stages & 1u << stage ? scope->shaders[stage]->hash : 0);
+		}
+	}
 	for (word = 0; word < 8 && scope->signature; word++) {
 		Dx12DescriptorSlot view = {};
 
@@ -5693,6 +5718,14 @@ static void note_mod_draw(bool indexed, UINT count, UINT start)
 	}
 	if (noted.size() >= 3000 || !noted.insert(key).second)
 		return;
+
+	if (apart) {
+		const ShimShader *vs = ShimShaderOf(mod->stages[DX12_STAGE_VS].shader);
+		const ShimShader *pixel = ShimShaderOf(ps->shader);
+		Dx12DumpNote("Mod draw: %u from %u%s offscreen, vs %016llx ps %016llx\n",
+			count, start, indexed ? " indexed" : "", vs->hash, pixel ? pixel->hash : 0);
+		return;
+	}
 
 	_snprintf_s(text, _TRUNCATE, "Mod draw: %u from %u%s, vs %016llx%s ps %016llx%s, the game's index buffer %s%s. Vertex buffers:",
 		count, start, indexed ? " indexed" : "",
@@ -5755,6 +5788,27 @@ static void note_mod_draw(bool indexed, UINT count, UINT start)
 	Dx12DumpNote("%s\n", text);
 }
 
+static bool has_local_draw_targets(const ShimState &state)
+{
+	const ShimStageState &ps = state.stages[DX12_STAGE_PS];
+	const ShimView *depth = ShimViewOf(state.dsv);
+	if (depth && depth->resource->foreign)
+		return false;
+	if (!ps.shader && (!ps.shader_unbound || !depth))
+		return false;
+
+	bool any = depth != NULL;
+	for (auto *target : state.rtvs) {
+		const ShimView *view = ShimViewOf(target);
+		if (!view)
+			continue;
+		if (view->resource->foreign || !ps.shader)
+			return false;
+		any = true;
+	}
+	return any;
+}
+
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
 {
 	const ShimState *mod = dx12_shim->shim_context->mState;
@@ -5783,6 +5837,17 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	// the game's mesh.
 	if (scope->post_skin == Dx12DrawScope::PostSkin::Failed || (indexed && mod->ib_unbound))
 		return;
+
+	if (mod->stages[DX12_STAGE_VS].shader && has_local_draw_targets(*mod)) {
+		if (dx12_shim->shim_context->DrawApart(indexed, count, instances, start, base_vertex, start_instance)) {
+			stats.mod_draws++;
+			if (G->dx12_dump_hashes)
+				note_mod_draw(indexed, count, start, true);
+		} else {
+			Dx12ScopeUnsupported("to draw to the mod's own render targets with the current bindings");
+		}
+		return;
+	}
 
 	apply_overrides(true);
 	// A mod whose shaders could not be given to the game's pipeline is

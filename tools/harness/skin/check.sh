@@ -36,6 +36,8 @@ cases="0||bar low
 19|rigid|bar low
 20|rigid|rigid
 21|unusedblend||
+22||bar low
+23||bar low
 24|skinmotion|moved-second-bone||2
 24|skinmotion|moved-second-bone
 24|skinmotion|moved||59

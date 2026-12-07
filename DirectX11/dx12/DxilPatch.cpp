@@ -8,6 +8,7 @@
 #include <string>
 
 #include "Dxc.h"
+#include "DxilAtlas.h"
 #include "HashDump.h"
 #include "util.h"
 #include "../globals.h"
@@ -52,13 +53,23 @@ static std::vector<unsigned> metadata_i32(const std::string &line)
 	return values;
 }
 
-static bool add_texture(std::string *text, unsigned reg, unsigned dimension, unsigned *range_id, std::string *why)
+static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsigned *range_id, std::string *why)
 {
 	size_t root_start, root_end, first_srv, pos, end;
 	unsigned resources_id, srv_list_id = 0, highest_id = 0;
 	std::string root_line, resources_line, srv_line;
 	std::vector<unsigned> root_refs, srv_refs;
-	const unsigned kind = dimension == D3D_SRV_DIMENSION_TEXTURE1D ? 1 : 2;
+	const unsigned reg = declaration.reg;
+	const bool buffer = declaration.dimension == D3D_SRV_DIMENSION_BUFFER;
+	const unsigned component = declaration.uint_buffer ? 5 : 9;
+	const char *type_name;
+	unsigned kind;
+	switch (declaration.dimension) {
+	case D3D_SRV_DIMENSION_TEXTURE1D: kind = 1; type_name = "Texture1D"; break;
+	case D3D_SRV_DIMENSION_TEXTURE2DARRAY: kind = 7; type_name = "Texture2DArray"; break;
+	case D3D_SRV_DIMENSION_BUFFER: kind = 10; type_name = "Buffer"; break;
+	default: kind = 2; type_name = "Texture2D"; break;
+	}
 	bool has_srv_table = false;
 
 	root_start = text->find("!dx.resources = !{");
@@ -103,8 +114,8 @@ static bool add_texture(std::string *text, unsigned reg, unsigned dimension, uns
 		highest_id = (std::max)(highest_id, fields[0]);
 		if (fields[1] || reg < fields[2] || reg - fields[2] >= fields[3])
 			continue;
-		if (fields[4] != kind) {
-			*why = "t" + std::to_string(reg) + " is already declared with a different resource dimension";
+		if (fields[4] != kind || buffer) {
+			*why = "t" + std::to_string(reg) + " is already declared with an incompatible resource type";
 			return false;
 		}
 		*range_id = fields[0];
@@ -123,15 +134,24 @@ static bool add_texture(std::string *text, unsigned reg, unsigned dimension, uns
 	if (!has_srv_table)
 		srv_list_id = new_id++;
 
-	std::string type_name = kind == 1 ? "Texture1D" : "Texture2D";
-	std::string type = "%\"class." + type_name + "<vector<float, 4> >\"";
-	std::string mips_type = "%\"class." + type_name + "<vector<float, 4> >::mips_type\"";
+	const char *template_argument = "<vector<float, 4> >";
+	if (buffer)
+		template_argument = declaration.uint_buffer ? "<unsigned int>" : "<float>";
+	const std::string type_prefix = std::string("%\"class.") + type_name + template_argument;
+	const std::string type = type_prefix + '"';
+	const std::string mips_type = type_prefix + "::mips_type\"";
 	std::string definitions;
 	if (text->find("%dx.types.ResRet.f32 = type") == std::string::npos)
 		definitions += "%dx.types.ResRet.f32 = type { float, float, float, float, i32 }\n";
-	if (text->find(type + " = type") == std::string::npos)
-		definitions += type + " = type { <4 x float>, " + mips_type + " }\n";
-	if (text->find(mips_type + " = type") == std::string::npos)
+	if (declaration.uint_buffer && text->find("%dx.types.ResRet.i32 = type") == std::string::npos)
+		definitions += "%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }\n";
+	if (text->find(type + " = type") == std::string::npos) {
+		if (buffer)
+			definitions += type + (declaration.uint_buffer ? " = type { i32 }\n" : " = type { float }\n");
+		else
+			definitions += type + " = type { <4 x float>, " + mips_type + " }\n";
+	}
+	if (!buffer && text->find(mips_type + " = type") == std::string::npos)
 		definitions += mips_type + " = type { i32 }\n";
 	if (!definitions.empty()) {
 		pos = text->find("define ");
@@ -162,7 +182,7 @@ static bool add_texture(std::string *text, unsigned reg, unsigned dimension, uns
 	*text += "\n!" + std::to_string(resource_id) + " = !{i32 " + std::to_string(*range_id)
 		+ ", " + type + "* undef, !\"\", i32 0, i32 " + std::to_string(reg)
 		+ ", i32 1, i32 " + std::to_string(kind) + ", i32 0, !" + std::to_string(component_id) + "}\n"
-		+ "!" + std::to_string(component_id) + " = !{i32 0, i32 9}\n";
+		+ "!" + std::to_string(component_id) + " = !{i32 0, i32 " + std::to_string(component) + "}\n";
 	if (!has_srv_table)
 		*text += "!" + std::to_string(srv_list_id) + " = !{!" + std::to_string(resource_id) + "}\n";
 
@@ -318,19 +338,16 @@ malformed:
 	return false;
 }
 
-static bool add_handle(std::string *text, unsigned reg, unsigned range_id, bool uav, bool sampler, std::string *why)
+static size_t shader_entry(const std::string &text)
 {
-	std::string name = std::string("%zz_d3dmigoto_") + (sampler ? "s" : uav ? "u" : "t") + std::to_string(reg);
 	std::string entry;
-	size_t start, end, brace, line_end, at;
+	size_t start, end, brace, at;
 
-	if (text->find(name + " =") != std::string::npos)
-		return true;
-	start = text->find("!dx.entryPoints = !{");
-	if (start != std::string::npos && (end = text->find('\n', start)) != std::string::npos) {
-		std::vector<unsigned> refs = metadata_refs(text->substr(start, end - start));
+	start = text.find("!dx.entryPoints = !{");
+	if (start != std::string::npos && (end = text.find('\n', start)) != std::string::npos) {
+		std::vector<unsigned> refs = metadata_refs(text.substr(start, end - start));
 		if (!refs.empty()) {
-			std::string metadata = metadata_line(*text, refs[0]);
+			std::string metadata = metadata_line(text, refs[0]);
 			at = metadata.find('@');
 			if (at != std::string::npos) {
 				end = at + 1;
@@ -346,23 +363,30 @@ static bool add_handle(std::string *text, unsigned reg, unsigned range_id, bool 
 			}
 		}
 	}
-	if (entry.empty()) {
+	if (entry.empty())
+		return std::string::npos;
+	for (start = text.find("define "); start != std::string::npos; start = text.find("define ", brace + 1)) {
+		brace = text.find('{', start);
+		if (brace == std::string::npos)
+			break;
+		at = text.find(entry, start);
+		if (at < brace && at + entry.size() < text.size() && text[at + entry.size()] == '(')
+			return start;
+	}
+	return std::string::npos;
+}
+
+static bool add_handle(std::string *text, unsigned reg, unsigned range_id, bool uav, bool sampler, std::string *why)
+{
+	std::string name = std::string("%zz_d3dmigoto_") + (sampler ? "s" : uav ? "u" : "t") + std::to_string(reg);
+	if (text->find(name + " =") != std::string::npos)
+		return true;
+	const size_t start = shader_entry(*text);
+	if (start == std::string::npos) {
 		*why = "the DXIL entry point was not found";
 		return false;
 	}
-	for (start = text->find("define "); start != std::string::npos; start = text->find("define ", brace + 1)) {
-		brace = text->find('{', start);
-		at = text->find(entry, start);
-		if (brace == std::string::npos || at == std::string::npos || at >= brace
-		    || at + entry.size() >= text->size() || (*text)[at + entry.size()] != '(')
-			continue;
-		break;
-	}
-	if (start == std::string::npos || brace == std::string::npos) {
-		*why = "the DXIL entry point was not found";
-		return false;
-	}
-	line_end = text->find('\n', brace);
+	const size_t line_end = text->find('\n', text->find('{', start));
 	if (line_end == std::string::npos) {
 		*why = "the DXIL entry point body is malformed";
 		return false;
@@ -376,7 +400,7 @@ static bool add_declaration(std::string *text, const DxilDeclaration &declaratio
 {
 	unsigned range_id;
 	if (declaration.uav || declaration.sampler ? !add_aux_resource(text, declaration.reg, declaration.sampler, &range_id, why)
-	                    : !add_texture(text, declaration.reg, declaration.dimension, &range_id, why))
+	                    : !add_srv(text, declaration, &range_id, why))
 		return false;
 	return add_handle(text, declaration.reg, range_id, declaration.uav, declaration.sampler, why);
 }
@@ -549,10 +573,13 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 	text = original;
 
 	std::string declaration_failure, pattern_failure;
+	bool atlas_patched = false;
 	for (const ShaderRegexGroup *group : groups) {
 		std::string saved = text;
 		bool match = true;
 
+		if (group->dxil_atlas && (atlas_patched || !PatchDxilAtlas(&text, shader_entry(text), *group->dxil_atlas)))
+			continue;
 		for (const DxilDeclaration &declaration : group->dxil_declarations) {
 			std::string declaration_error;
 			if (!add_declaration(&text, declaration, &declaration_error)) {
@@ -578,6 +605,7 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 			text = saved;
 			continue;
 		}
+		atlas_patched |= bool(group->dxil_atlas);
 		for (const DxilDeclaration &declaration : group->dxil_declarations) {
 			if (declaration.sampler)
 				patched->samplers |= 1u << declaration.reg;
@@ -706,7 +734,8 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 			const ShaderRegexGroup *group = &item.second;
 			if (!group->dxil() || !group_matches_stage(group, shader))
 				continue;
-			if (group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty())
+			if (group->dxil_atlas ? !DxilAtlasMatches(*group->dxil_atlas, *shader)
+			    : group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty())
 				continue;
 			candidates.push_back(group);
 		}

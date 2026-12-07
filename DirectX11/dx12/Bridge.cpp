@@ -19,6 +19,7 @@
 #include "ShimDevice.h"
 #include "ShimPipeline.h"
 #include "HashDump.h"
+#include "PipelineRegistry.h"
 #include "PresentPass.h"
 #include "ResourceTracker.h"
 
@@ -1660,6 +1661,7 @@ void Dx12ShimPinsAbandoned(std::vector<IUnknown*> *pins, bool executed)
 
 void Dx12ShimFramePresented()
 {
+	Dx12ReleaseRetiredRootSignatures();
 	release_retired();
 	present_time = GetTickCount64();
 	if (!upload_big_idle.empty())

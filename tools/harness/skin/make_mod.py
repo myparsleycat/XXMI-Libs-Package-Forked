@@ -16,6 +16,8 @@
 #          of its own at b13, which the game's root signature has nothing for: green if both came through
 # mode 14: mode 13 with a region of the game's constant buffer at b13; requires skin.exe bindings
 # mode 15: mode 13 with a null SRV saved and rebound at t0; requires skin.exe bindings
+# mode 22: numbered overrides with explicit DX12 skinning roles
+# mode 23: consecutive numbered overrides with legacy resize and binding commands
 # modes 24–26: the draw's skinned vertices through implicit copy, explicit copy, or an SRV reference
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
@@ -134,7 +136,7 @@ type = Buffer
 stride = 40
 ''')
 
-if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18):
+if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23):
     def crc32c(b):
         c = 0xffffffff
         for x in b:
@@ -240,6 +242,36 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     Output[id.x] = v;
 }
+''')
+
+if mode == 22:
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read() + '\n[TextureOverrideSkinBlend]\nhash = 69bfccb7\n'
+    for suffix, number, role in (
+        ('VertexLimitRaise', '039', 'output'),
+        ('Position', '001', 'position'),
+        ('Blend', '105', 'blend'),
+        ('Texcoord', '208', 'texcoord'),
+        ('IB', '005', 'index'),
+    ):
+        ini = ini.replace(f'[TextureOverrideSkin{suffix}]',
+                          f'[TextureOverride{number}]\ndx12_skin_group = Body\ndx12_skin_role = {role}')
+    open(path, 'w').write('namespace = NumberedMesh\n\n' + ini)
+
+if mode == 23:
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read().replace('vb2 = ResourceSkinBlend', 'vb2 = ref ResourceSkinBlend')
+    ini = ini.replace('[TextureOverrideSkinPosition]', '[TextureOverride038]')
+    ini = ini.replace('[TextureOverrideSkinTexcoord]', '[TextureOverride040]\nvb1 = ref ResourceTexcoord')
+    ini = ini.replace('[TextureOverrideSkinVertexLimitRaise]', f'[TextureOverride037]\noverride_byte_stride = 40\noverride_vertex_count = {V}')
+    ini = ini.replace('[TextureOverrideSkinIB]', '[TextureOverride044]')
+    open(path, 'w').write(ini + '''
+[TextureOverride039]
+hash = 69bfccb7
+
+[ResourceTexcoord]
+type = Buffer
+stride = 20
 ''')
 
 if mode == 16:
