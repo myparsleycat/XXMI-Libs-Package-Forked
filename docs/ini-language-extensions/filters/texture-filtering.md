@@ -94,7 +94,15 @@ match_dhash = 56577a2d6a2759a8
 
 Each Filter is matched against the initial texture snapshot, rather than against a texture installed by an earlier Filter-based assignment. This gives all assignments a consistent baseline.
 
-If multiple Filter assignments target the same slot, a later assignment replaces the current match only when it finds a better match. A weaker match therefore does not overwrite a stronger one.
+If multiple Filter assignments target the same slot, a later assignment can replace the binding when its Hamming distance is equal to or smaller than the best distance already accepted for that slot.
+
+```ini
+ps-t[FilterDiffuse] = ref ResourceDiffuse
+ps-t[FilterDiffuse] = null
+ps-t[FilterDiffuse] = ref ResourceOtherDiffuse
+```
+
+`null` clears the matched slots. The next assignment can rebind those slots using the same filter and initial snapshot.
 
 ### Capturing the Initial Texture Snapshot
 

@@ -102,7 +102,7 @@ $PoolFoo[*] = null
 
 Resets every pool variable to `pool_variable_default_value`. Resources of the pool are left untouched, use `PoolFoo[*] = null` to reset those. See [Pool Resource Ranges](resources.md/#pool-resource-ranges).
 
-> `[$first:$last]` ranges are only supported for resources, opposite a [slot range](../resources/slot-indexing.md/#slot-ranges). Variables support the full range `[*]` only.
+> Use `[$first:$last]` for [resource ranges](resources.md/#pool-resource-ranges). Pool variables support the full range `[*]`.
 
 ## Static Pools
 

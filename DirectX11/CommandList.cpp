@@ -11364,7 +11364,7 @@ unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter
 }
 
 // Replace the initial SRVs whose distance equals the best distance found for the current filter,
-// provided that distance improves on the best distance previously accepted for each individual slot.
+// provided that distance is no worse than the best distance accepted for each slot.
 void SlotFilterOperation::ReplaceBestMatchingTextures(
 	CommandListState* state, ID3D11Resource* source_resource, ID3D11View* source_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance
 )
@@ -11380,8 +11380,7 @@ void SlotFilterOperation::ReplaceBestMatchingTextures(
 		const uint8_t distance = distances[slot];
 
 		// Replace only slots tied at this filter's global best distance.
-		// Also require the distance to improve on the best match already accepted for this slot during the current draw.
-		if (distance != best_distance || distance >= snapshot.hamming_distance[slot])
+		if (distance != best_distance || distance > snapshot.hamming_distance[slot])
 			continue;
 
 		// Configure the inherited destination to target this pixel-shader slot.
@@ -11390,14 +11389,14 @@ void SlotFilterOperation::ReplaceBestMatchingTextures(
 		// Use the base resource-copy operation to create and bind the compatible SRV reference in the destination slot.
 		CopyResourceToResource(state, source_resource, source_view, stride, offset, format, buf_size);
 
-		// Record the improved match so a less accurate filter cannot replace it later in the same draw.
+		// A less accurate filter cannot replace this match later in the draw.
 		snapshot.hamming_distance[slot] = distance;
 	}
 }
 
 // Find the best matching initial texture slots for this filter and replace
 // every slot tied at the best distance when the match is within the confidence
-// threshold and improves on that slot's previously accepted match.
+// threshold and at least as close as that slot's previously accepted match.
 void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 {
 	if (!state || !state->mHackerContext || !dst.slot_filter)
@@ -11437,30 +11436,16 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	if (best_distance > max_distance)
 		return;
 
-	ID3D11View* source_view = nullptr;
+	Microsoft::WRL::ComPtr<ID3D11View> source_view;
+	Microsoft::WRL::ComPtr<ID3D11Resource> source_resource;
 	UINT stride = 0, offset = 0, buf_size = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
-	// Resolve the replacement resource and view using the inherited source target.
-	ID3D11Resource* source_resource = src.GetResource(state, &source_view, &stride, &offset, &format, &buf_size, &dst);
-
-	if (!source_resource)
-	{
-		if (source_view)
-			source_view->Release();
+	source_resource.Attach(src.GetResource(state, source_view.GetAddressOf(), &stride, &offset, &format, &buf_size, &dst));
+	if (!source_resource && src.type != ResourceCopyTargetType::EMPTY)
 		return;
-	}
 
-	// Pass 2: replace all slots tied at the filter's global best distance.
-	// A slot is updated only when this filter improves on the best distance
-	// already accepted for that slot during the current draw.
-	ReplaceBestMatchingTextures(state, source_resource, source_view, stride, offset, format, buf_size, distances, best_distance);
-
-	// Release the temporary references returned while resolving the source.
-	if (source_view)
-		source_view->Release();
-
-	source_resource->Release();
+	ReplaceBestMatchingTextures(state, source_resource.Get(), source_view.Get(), stride, offset, format, buf_size, distances, best_distance);
 }
 
 void SlotFilterOperation::run(CommandListState* state)
@@ -11893,6 +11878,44 @@ static CommandListCommand* parse_slot_range_operation(
 	const wchar_t* section, ResourceCopyTarget& dst, ResourceCopyTarget& src, ResourceCopyOptions options, CommandList* command_list, const wstring* ini_namespace
 );
 
+class PoolRangeCopyOperation final : public CommandListCommand {
+public:
+	ResourceCopyTarget src;
+	ResourceCopyTarget dst;
+	ResourceCopyOptions options = ResourceCopyOptions::INVALID;
+
+	void run(CommandListState *state) override;
+	bool optimise(HackerDevice *device) override;
+};
+
+static CommandListCommand* parse_pool_range_operation(
+	const wchar_t *section, ResourceCopyTarget &dst, ResourceCopyTarget &src, ResourceCopyOptions options, const wstring *ini_namespace)
+{
+	if (dst.evaluation_mode != ResourceCopyTargetEvaluationMode::POOL_RANGE
+		|| src.evaluation_mode != ResourceCopyTargetEvaluationMode::POOL_RANGE) {
+		LogOverlayW(LOG_WARNING, L"A pool range must be paired with another pool range or a slot range\n - [%ls] @ [%ls]\n", section, ini_namespace->c_str());
+		return nullptr;
+	}
+
+	if (!(options & ResourceCopyOptions::COPY_TYPE_MASK))
+		options |= ResourceCopyOptions::COPY;
+
+	if (options & ResourceCopyOptions::REFERENCE) {
+		CustomResource *dst_template = dst.custom_resource_pool->resource_template;
+		if (!src.custom_resource_pool->PropagateFlags(dst_template->bind_flags, dst_template->misc_flags)) {
+			LogOverlayW(LOG_WARNING, L"Pool range source has incompatible bind flags\n - [%ls] @ [%ls]\n", section, ini_namespace->c_str());
+			return nullptr;
+		}
+		DeferBindFlagsPropagation(src.custom_resource_pool->resource_template, dst_template);
+	}
+
+	auto *operation = new PoolRangeCopyOperation();
+	operation->src = std::move(src);
+	operation->dst = std::move(dst);
+	operation->options = options;
+	return operation;
+}
+
 // vs-s0 ... cs-s15
 static IniParserResult parse_sampler_slot(const wchar_t *text, wchar_t *shader_type, unsigned *slot)
 {
@@ -12055,6 +12078,12 @@ bool ParseCommandListResourceCopyTargetDirective(
 		{
 			// ps-t[$a:$b] = ref PoolFoo[$c:$d]  /  PoolFoo[$c:$d] = ref ps-t[$a:$b]
 			operation = parse_slot_range_operation(section, dst, src, options, command_list, ini_namespace);
+			break;
+		}
+
+		if (dst.evaluation_mode == ResourceCopyTargetEvaluationMode::POOL_RANGE
+			|| src.evaluation_mode == ResourceCopyTargetEvaluationMode::POOL_RANGE) {
+			operation = parse_pool_range_operation(section, dst, src, options, ini_namespace);
 			break;
 		}
 
@@ -17879,4 +17908,81 @@ void SlotRangeCopyOperation::run(CommandListState *state)
 }
 
 #pragma endregion SlotRangeCopyOperation
+
+bool PoolRangeCopyOperation::optimise(HackerDevice *device)
+{
+	bool optimised = false;
+	for (ResourceCopyTarget *target : { &src, &dst }) {
+		optimised |= target->range_start->optimise(device);
+		optimised |= target->range_end->optimise(device);
+	}
+	return optimised;
+}
+
+void PoolRangeCopyOperation::run(CommandListState *state)
+{
+	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_COPY);
+	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
+
+	int src_first = 0, dst_first = 0;
+	unsigned count = 0, dst_count = 0;
+	if (!src.ResolveRange(state, &src_first, &count) || !dst.ResolveRange(state, &dst_first, &dst_count))
+		return;
+	if (count != dst_count) {
+		LogOverlayW(LOG_WARNING, L"Pool range sizes differ (%u vs %u)\n - [%ls]\n", dst_count, count, ini_line.c_str());
+		return;
+	}
+
+	CustomResourcePool *src_pool = src.custom_resource_pool->ResolvePool();
+	CustomResourcePool *dst_pool = dst.custom_resource_pool->ResolvePool();
+	const auto src_size = static_cast<unsigned>(src_pool->GetPoolSize());
+	const auto dst_size = static_cast<unsigned>(dst_pool->GetPoolSize());
+	const auto wrap_index = [](int index, unsigned size) {
+		const int64_t remainder = static_cast<int64_t>(index) % size;
+		return static_cast<unsigned>(remainder < 0 ? remainder + size : remainder);
+	};
+	const unsigned src_start = wrap_index(src_first, src_size);
+	const unsigned dst_start = wrap_index(dst_first, dst_size);
+
+	bool backwards = false;
+	if (src_pool == dst_pool) {
+		const unsigned distance = (dst_start + src_size - src_start) % src_size;
+		if (distance == 0)
+			return;
+		backwards = distance < count;
+		// If the ranges overlap on both sides of the ring, either direction would overwrite a source element.
+		if (backwards && src_size - distance < count) {
+			LogOverlayW(LOG_WARNING, L"Pool range wraps onto itself, skipping the copy\n - [%ls]\n", ini_line.c_str());
+			return;
+		}
+	}
+
+	ResourceCopyOperation element_copy;
+	element_copy.options = options;
+	element_copy.src.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+	element_copy.dst.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+	for (unsigned i = 0; i < count; ++i) {
+		const unsigned index = backwards ? count - 1 - i : i;
+		const unsigned src_index = (src_start + index) % src_size;
+		const unsigned dst_index = (dst_start + index) % dst_size;
+		element_copy.src.SetCustomResource(pool_element(src_pool, 0, src_index, false));
+		element_copy.dst.SetCustomResource(dst_pool->resource_template);
+
+		UINT stride = 0, offset = 0, size = 0;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		Microsoft::WRL::ComPtr<ID3D11View> view;
+		Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+		resource.Attach(element_copy.src.GetResource(state, view.GetAddressOf(), &stride, &offset, &format, &size,
+			(options & ResourceCopyOptions::REFERENCE) ? &element_copy.dst : nullptr));
+
+		// Resolving a destination for assignment can refresh its expiration and change its element type.
+		if (!resource && (options & ResourceCopyOptions::UNLESS_NULL))
+			continue;
+
+		COMMAND_LIST_LOG(state, "  %S[%u] = %s %S[%u]\n", dst_pool->name.c_str(), dst_index,
+			copy_type_name(options), src_pool->name.c_str(), src_index);
+		element_copy.dst.SetCustomResource(pool_element(dst_pool, 0, dst_index, true));
+		element_copy.CopyResourceToResource(state, resource.Get(), view.Get(), stride, offset, format, size);
+	}
+}
 

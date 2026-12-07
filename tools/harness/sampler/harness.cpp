@@ -304,7 +304,7 @@ static void check_command_list_values(ID3D11RenderTargetView *rtv)
 	D3D11_BUFFER_DESC desc = {};
 	desc.ByteWidth = sizeof(values);
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-	ComPtr<ID3D11Buffer> source, vertex, marker;
+	ComPtr<ID3D11Buffer> source, vertex, marker, range_first, range_second;
 	CHECK(dev->CreateBuffer(&desc, &data, &source));
 	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
 	srv_desc.Format = DXGI_FORMAT_R32_FLOAT;
@@ -320,7 +320,9 @@ static void check_command_list_values(ID3D11RenderTargetView *rtv)
 	ctx->IASetVertexBuffers(0, 1, vertex.GetAddressOf(), &stride, &offset);
 	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 	CHECK(dev->CreateBuffer(&desc, nullptr, &marker));
-	ID3D11Buffer *inputs[] = {marker.Get(), marker.Get(), marker.Get(), marker.Get(), marker.Get()};
+	CHECK(dev->CreateBuffer(&desc, nullptr, &range_first));
+	CHECK(dev->CreateBuffer(&desc, &data, &range_second));
+	ID3D11Buffer *inputs[] = {marker.Get(), range_first.Get(), range_second.Get()};
 	ctx->CSSetConstantBuffers(0, ARRAYSIZE(inputs), inputs);
 	ID3D11Buffer *results[6] = {};
 	ctx->CSSetConstantBuffers(8, ARRAYSIZE(results), results);
@@ -339,6 +341,16 @@ static void check_command_list_values(ID3D11RenderTargetView *rtv)
 	expect("INI float values preserve signed zero and subnormals on underflow", results[4] == marker.Get());
 	expect("expression floats preserve underflow and overflow results", results[5] == marker.Get());
 	for (auto *buffer : results)
+		if (buffer) buffer->Release();
+
+	ID3D11Buffer *range_results[5] = {};
+	ctx->CSGetConstantBuffers(3, ARRAYSIZE(range_results), range_results);
+	expect("pool range ref wraps negative bounds and preserves elements outside the range",
+		range_results[0] == range_first.Get() && range_results[1] == range_second.Get() && range_results[2] == marker.Get());
+	expect("overlapping pool ranges keep the original source order", range_results[3] == range_second.Get());
+	expect("pool range copy defaults to copying the buffer contents",
+		range_results[4] && range_results[4] != range_second.Get());
+	for (auto *buffer : range_results)
 		if (buffer) buffer->Release();
 }
 
@@ -709,6 +721,8 @@ int main(int argc, char **argv)
 			expect("ps-t2 is kept: FilterFar is over its confidence, FilterWrongFormat has another format",
 				close_to(cs[10][1], 1.0f) && close_to(cs[10][0], 68 / 255.0f));
 			expect("ps-t[FilterB] = ref ResourceMarker replaces ps-t3", close_to(cs[10][1], 1.0f));
+			expect("an equally close filter can replace the texture again", cs[9][2] == 9);
+			expect("the filter clears and then rebinds the same slot", cs[9][3] == -2 && cs[10][3] == 2);
 			expect("RestoreInitialTextures puts the original back in ps-t3",
 				close_to(cs[10][1], 1.0f) && close_to(cs[10][2], 80 / 255.0f));
 			expect("ps-s0..s2 restored after the custom shaders", bound(4, 0) == game && bound(4, 1) == game && bound(4, 2) == game);

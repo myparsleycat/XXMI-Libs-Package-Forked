@@ -68,7 +68,7 @@ Pool bounds follow [Ring indexing](../pools/indexing.md/#ring-indexing) rules, s
 
 This holds for every index type: on a `fifo` or `spatial` pool the bounds are still element indices, not keys, so the range addresses the physical elements directly and bypasses key lookup. Element keys are not touched by a range operation. A fetch counts as an update of the elements it writes for [expiration](../pools/declaration.md/#element-expiration) purposes, like any assignment.
 
-A pool range is only valid on the other side of a slot range. Each side states its own bounds, so that a range is visible in the line without reading the other side of the assignment, and the two ranges must have the same size.
+A pool range can be paired with a slot range or [another pool range](../pools/resources.md/#copies-between-pools). Both sides specify their bounds and select the same number of elements.
 
 ### Copy Options
 
