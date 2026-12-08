@@ -445,6 +445,40 @@ if 56 <= mode <= 58:
         ini = ini.replace('ib = ResourceSkinIB', 'this = ref ResourceSkinIB')
     open(path, 'w').write(ini)
 
+if mode == 59:
+    path = os.path.join(out, 'skin.ini')
+    with open(path) as stream:
+        ini = stream.read()
+    with open(path, 'w') as stream:
+        stream.write(ini.replace(f'ib = ResourceSkinIB\ndrawindexed = {count}, 0, 0', f'''ResourceCapturedVertices = copy vb0
+ResourceCapturedConstants = copy vs-cb0 unless_null
+
+[TextureOverrideSecondIB]
+hash = 7d729c84
+handling = skip
+ib = ResourceSkinIB
+vb0 = ResourceCapturedVertices
+ResourceSecondConstants = ref vs-cb0
+vs-cb0 = ResourceCapturedConstants
+run = CustomShaderCapturedDraw
+vs-cb0 = ref ResourceSecondConstants
+
+[CustomShaderCapturedDraw]
+vs = captured.hlsl
+drawindexed = {count}, 0, 0
+
+[ResourceCapturedVertices]
+
+[ResourceCapturedConstants]
+
+[ResourceSecondConstants]'''))
+    with open(os.path.join(out, 'captured.hlsl'), 'w') as stream:
+        stream.write('''cbuffer Place : register(b0) { float4 place; };
+float4 main(float3 position : POSITION) : SV_Position {
+    return float4(place.w == 1.0 ? position : float3(2.0, 2.0, 0.5), 1.0);
+}
+''')
+
 if mode in (24, 25, 26):
     path = os.path.join(out, 'skin.ini')
     ini = open(path).read().replace('ib = ResourceSkinIB\n', '''ib = ResourceSkinIB

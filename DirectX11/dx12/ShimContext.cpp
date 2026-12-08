@@ -1303,10 +1303,18 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 		game_list = Dx12ScopePostSkinList(dst);
 	if (game_list && !Dx12ScopePostSkinReady())
 		return;
+	ID3D12Resource *upload = nullptr;
+	UINT64 upload_offset, upload_bytes;
 	if (game_list && src->foreign && !src->skin_va) {
-		Dx12ScopeUnsupported("to copy an untracked game buffer after skinning");
-		Dx12ScopePostSkinFailed();
-		return;
+		Dx12ResourceInfo info;
+		if (!src->foreign_va || !Dx12FindBuffer(src->foreign_va, &upload, &upload_offset)
+		    || !Dx12GetResourceInfo(upload, &info) || info.heap_type != D3D12_HEAP_TYPE_UPLOAD
+		    || upload_offset >= info.desc.Width) {
+			Dx12ScopeUnsupported("to copy an untracked game buffer after skinning");
+			Dx12ScopePostSkinFailed();
+			return;
+		}
+		upload_bytes = info.desc.Width - upload_offset;
 	}
 	if (!ShimUploadShadow(src, src_offset, size)) {
 		if (game_list)
@@ -1351,6 +1359,11 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 				return;
 			}
 			available = bytes;
+		} else if (upload) {
+			source = upload;
+			source_base = upload_offset;
+			available = upload_bytes;
+			Dx12ShimPin(game_list, upload);
 		} else if (src->foreign) {
 			source = Dx12ScopeSkinSource(src->skin_va, &available);
 			if (!source) {

@@ -600,16 +600,17 @@ int main(int argc, char **argv)
 	ID3D12RootSignature *draw_signature = root_signature(&draw_signature_desc);
 	std::vector<char> vs = read_file(bindings ? "draw_vs_bindings.cso" : place_vector ? "draw_vs_place.cso" : "draw_vs.cso");
 	std::vector<char> ps = read_file(bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
-	UINT place_bytes = bindings ? 768 : 256;
+	UINT place_offset = skin_motion ? 256 : 0;
+	UINT place_bytes = place_offset + (bindings ? 768 : 256);
 	ID3D12Resource *place_buffer = create_buffer(place_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 	void *place_data;
 	CHECK(place_buffer->Map(0, NULL, &place_data));
 	memset(place_data, 0, place_bytes);
 	if (skin_motion)
-		static_cast<float*>(place_data)[3] = 1.0f;
+		static_cast<float*>(place_data)[place_offset / sizeof(float) + 3] = 1.0f;
 	if (bindings) {
-		static_cast<float*>(place_data)[65] = 0.75f;
-		static_cast<float*>(place_data)[129] = 0.5f;
+		static_cast<float*>(place_data)[place_offset / sizeof(float) + 65] = 0.75f;
+		static_cast<float*>(place_data)[place_offset / sizeof(float) + 129] = 0.5f;
 	}
 	place_buffer->Unmap(0, NULL);
 	std::vector<D3D12_INPUT_ELEMENT_DESC> layout = {
@@ -922,7 +923,7 @@ int main(int argc, char **argv)
 			list->RSSetScissorRects(1, &scissor);
 			list->SetGraphicsRootSignature(draw_signature);
 			if (place_vector)
-				list->SetGraphicsRootConstantBufferView(0, place_buffer->GetGPUVirtualAddress());
+				list->SetGraphicsRootConstantBufferView(0, place_buffer->GetGPUVirtualAddress() + place_offset);
 			if (bindings)
 				list->SetGraphicsRootDescriptorTable(1, gpu_heap->GetGPUDescriptorHandleForHeapStart());
 			list->SetPipelineState(draw_pso);
@@ -942,6 +943,8 @@ int main(int argc, char **argv)
 			}
 			if (uv && meshes2)
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
+			if (skin_motion && meshes2)
+				list->SetGraphicsRootConstantBufferView(0, place_buffer->GetGPUVirtualAddress());
 			for (UINT m = 0; m < meshes2; m++) {
 				D3D12_VERTEX_BUFFER_VIEW vb_view2 = { skinned2[m]->GetGPUVirtualAddress(), GAME_VERTICES * (UINT)sizeof(Vertex), sizeof(Vertex) };
 				D3D12_INDEX_BUFFER_VIEW ib_view2 = { index_buffer2->GetGPUVirtualAddress(), (UINT)(indices2.size() * sizeof(UINT)), DXGI_FORMAT_R32_UINT };
