@@ -118,13 +118,19 @@ void HackerContext::ForgetGameBindings(ResourceCopyTargetType type, wchar_t shad
 			known = &mGameVertexBuffersKnown;
 			break;
 		case ResourceCopyTargetType::SHADER_RESOURCE: {
-			static const wchar_t stages[] = L"vhdgpc";
-			const wchar_t *stage = shader_type ? wcschr(stages, shader_type) : NULL;
-			if (!stage) {
-				ForgetGameBindings();
-				return;
+			unsigned stage;
+			switch (shader_type) {
+				case L'v': stage = 0; break;
+				case L'h': stage = 1; break;
+				case L'd': stage = 2; break;
+				case L'g': stage = 3; break;
+				case L'p': stage = 4; break;
+				case L'c': stage = 5; break;
+				default:
+					ForgetGameBindings();
+					return;
 			}
-			known = &mGameSrvsKnown[stage - stages];
+			known = &mGameSrvsKnown[stage];
 			break;
 		}
 		default:
@@ -2994,7 +3000,8 @@ STDMETHODIMP_(void) HackerContext::SetShader(THIS_
 	// Always update the current shader handle no matter what so we can
 	// reliably check if a shader of a given type is bound and for certain
 	// types of old style filtering:
-	currentShaderHandle = pShader;
+	if (currentShaderHandle.Get() != pShader)
+		currentShaderHandle = pShader;
 	*deferredPending = false;
 
 	if (pShader) {

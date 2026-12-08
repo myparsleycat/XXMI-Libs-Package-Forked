@@ -166,8 +166,9 @@ namespace
             SafeRelease(mOrigSampler);
             SafeRelease(mOrigUAV);
 
-            for (auto*& instance : mInterfaces)
-                SafeRelease(instance);
+            // Only the first mNumInterfaces entries were written by CSGetShader:
+            for (UINT i = 0; i < mNumInterfaces; i++)
+                SafeRelease(mInterfaces[i]);
         }
 
         ScopedCSState(const ScopedCSState&) = delete;
@@ -188,7 +189,7 @@ namespace
 
         ID3D11ComputeShader* mComputeShader = nullptr;
 
-        ID3D11ClassInstance* mInterfaces[D3D11_SHADER_MAX_INTERFACES]{};
+        ID3D11ClassInstance* mInterfaces[D3D11_SHADER_MAX_INTERFACES];
 
         UINT mNumInterfaces = 0;
 

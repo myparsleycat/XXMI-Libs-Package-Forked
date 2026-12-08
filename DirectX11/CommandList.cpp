@@ -309,6 +309,12 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	profile_command_list_start(command_list, state, &profiling_state);
 
+	// Read per list, not per command: these are off for nearly every command
+	// list a game runs, and the call and the string it would name are then
+	// pure overhead on each command of the list:
+	const bool profile_commands = Profiling::mode == Profiling::Mode::TOP_COMMANDS;
+	const bool spike_commands = Profiling::Spike::threshold && dx12_shim;
+
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
 		bool presentation_owned = false;
 		if (state->pass != CommandListPass::NORMAL && !(*i)->frame_state) {
@@ -317,8 +323,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			presentation_owned = true;
 			presentation_owned_depth++;
 		}
-		profile_command_list_cmd_start(i->get(), &profiling_state);
-		Profiling::Spike::CommandScope spike_command(Profiling::Spike::threshold && dx12_shim, (*i)->ini_line.c_str());
+		if (profile_commands)
+			profile_command_list_cmd_start(i->get(), &profiling_state);
+		Profiling::Spike::CommandScope spike_command(
+			spike_commands, spike_commands ? (*i)->ini_line.c_str() : nullptr);
 		if ((*i)->leaves_bindings_alone) {
 			(*i)->run(state);
 		} else if ((*i)->binds_known_slots) {
@@ -345,7 +353,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			state->mHackerContext->ForgetCheckTextureOverrideResults();
 			state->mHackerContext->ForgetGameBindings();
 		}
-		profile_command_list_cmd_end(i->get(), state, &profiling_state);
+		if (profile_commands)
+			profile_command_list_cmd_end(i->get(), state, &profiling_state);
 		if (presentation_owned)
 			presentation_owned_depth--;
 	}
@@ -6966,7 +6975,7 @@ static uint8_t fast_op_of(CommandListOperator *op)
 	return FAST_OP_NONE;
 }
 
-static inline float apply_operator(const ExpressionStep &step, float lhs, float rhs)
+static __forceinline float apply_operator(const ExpressionStep &step, float lhs, float rhs)
 {
 	switch (step.fast_op) {
 #define FAST_OP_CASE(fast_op, type) case fast_op: return static_cast<type*>(step.op)->type::evaluate(lhs, rhs);
@@ -6974,6 +6983,21 @@ static inline float apply_operator(const ExpressionStep &step, float lhs, float 
 #undef FAST_OP_CASE
 	}
 	return step.op->evaluate(lhs, rhs);
+}
+
+// The value of a step that is a plain operand, as the loop of evaluate() reads
+// it into the stack. False for a call or an operator, which needs the loop:
+static inline bool expression_step_value(const ExpressionStep &step, float *value)
+{
+	if (step.kind == ExpressionStep::Kind::VALUE) {
+		*value = step.value;
+		return true;
+	}
+	if (step.kind == ExpressionStep::Kind::VARIABLE) {
+		*value = *step.variable;
+		return true;
+	}
+	return false;
 }
 
 // Deep enough for any expression written by hand; a deeper one is evaluated
@@ -7033,13 +7057,22 @@ void CommandListExpression::compile()
 
 float CommandListExpression::evaluate(CommandListState *state, HackerDevice *device)
 {
-	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
-	size_t top = 0;
-
 	// Without either, the operands complain the way they always have
 	if (steps.empty() || !(state || device))
 		return evaluate_operand_or_call(evaluatable.get(), state, device);
 
+	// Nearly every condition a mod writes compares two plain operands, most
+	// often a variable with a constant. That needs neither the stack nor the
+	// loop:
+	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
+	if (steps.size() == 3 && steps[2].kind == ExpressionStep::Kind::BINARY
+			&& expression_step_value(steps[0], &rhs) && expression_step_value(steps[1], &lhs))
+		return apply_operator(steps[2], lhs, rhs);
+	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY
+			&& expression_step_value(steps[0], &rhs))
+		return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), rhs);
+
+	size_t top = 0;
 	for (const ExpressionStep &step : steps) {
 		switch (step.kind) {
 		case ExpressionStep::Kind::VALUE:
@@ -17003,8 +17036,15 @@ static bool is_batchable_check(const CheckTextureOverrideCommand *command)
 		return false;
 
 	switch (target.type) {
-		case ResourceCopyTargetType::SHADER_RESOURCE:
-			return target.shader_type && wcschr(L"vhdgpc", target.shader_type);
+		case ResourceCopyTargetType::SHADER_RESOURCE: {
+			// Only the stages srv_stage() and sampler_stage() know:
+			switch (target.shader_type) {
+				case L'v': case L'h': case L'd':
+				case L'g': case L'p': case L'c':
+					return true;
+			}
+			return false;
+		}
 		case ResourceCopyTargetType::VERTEX_BUFFER:
 		case ResourceCopyTargetType::INDEX_BUFFER:
 			return true;

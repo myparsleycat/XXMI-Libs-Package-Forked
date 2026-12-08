@@ -2379,6 +2379,11 @@ static void collect_fuzzy_texture_overrides_for_resource(ID3D11Resource *resourc
 #define TEXTURE_OVERRIDE_MISS_CACHE_BITS 16
 static std::atomic<ID3D11Resource*> texture_override_miss_cache[1 << TEXTURE_OVERRIDE_MISS_CACHE_BITS];
 
+// Counts the times an entry was taken out of either miss cache below, so that
+// a view whose resource was known to match nothing knows whether that is still
+// the answer without reading the resource's cache entry again.
+static std::atomic<uint32_t> texture_override_miss_epoch{1};
+
 static inline std::atomic<ID3D11Resource*>* texture_override_miss_slot(ID3D11Resource *resource)
 {
 	// Fibonacci hashing, the low bits of a pointer are all alignment:
@@ -2409,6 +2414,9 @@ void ForgetTextureOverrideMiss(ID3D11Resource *resource)
 {
 	forget_miss(texture_override_miss_slot(resource), resource);
 	forget_miss(fuzzy_texture_override_miss_slot(resource), resource);
+	// Even when no entry was there to take out: its slot may have been
+	// given to another resource since, and this one may now match
+	texture_override_miss_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 // A view is of the same resource for as long as it exists, yet asking it which
@@ -2422,10 +2430,13 @@ void ForgetTextureOverrideMiss(ID3D11Resource *resource)
 // before the address can be given to another. Whoever looks a view up or
 // enters one must hold a reference to it. A resource outlives its views, so
 // the resource of an entry is never a stale address either, and whether it
-// still matches nothing is asked of texture_override_miss_cache every time.
+// still matches nothing is asked of texture_override_miss_cache whenever
+// something was forgotten since the entry was last checked.
 struct ViewResourceSlot {
 	// Odd while the slot is being written
 	std::atomic<uint32_t> sequence;
+	// The texture_override_miss_epoch the answer below was checked against
+	std::atomic<uint32_t> epoch;
 	std::atomic<ID3D11View*> view;
 	std::atomic<ID3D11Resource*> resource;
 };
@@ -2482,6 +2493,7 @@ public:
 				if (slot->view.load() == view) {
 					slot->view.store(nullptr);
 					slot->resource.store(nullptr);
+					slot->epoch.store(0);
 				}
 				slot->sequence.store(sequence + 2);
 			}
@@ -2519,8 +2531,23 @@ bool TextureOverrideViewKnownMiss(ID3D11View *view)
 	if (slot_view != view || slot->sequence.load() != sequence)
 		return false;
 
-	if (texture_override_miss_slot(resource)->load(std::memory_order_relaxed) != resource)
-		return false;
+	// Answered against the current counters already, and nothing can have
+	// been forgotten since they last changed:
+	uint32_t epoch = texture_override_miss_epoch.load(std::memory_order_relaxed);
+	bool known = slot->epoch.load(std::memory_order_relaxed) == epoch
+		&& slot->sequence.load() == sequence;
+	if (!known) {
+		if (texture_override_miss_slot(resource)->load(std::memory_order_relaxed) != resource)
+			return false;
+		// The epoch was checked against this view's resource, so store it
+		// only while the slot still holds this view. Claim the slot as the
+		// writers do: a writer that took it since checked its own resource
+		// against an older epoch, which must not be replaced here.
+		if (!slot->sequence.compare_exchange_strong(sequence, sequence + 1))
+			return false;
+		slot->epoch.store(epoch, std::memory_order_relaxed);
+		slot->sequence.store(sequence + 2);
+	}
 
 	// As find_texture_overrides_for_resource() counts the lookup it ends
 	// in its miss cache:
@@ -2531,6 +2558,10 @@ bool TextureOverrideViewKnownMiss(ID3D11View *view)
 
 void NoteTextureOverrideViewResource(ID3D11View *view, ID3D11Resource *resource)
 {
+	// Read before the answer it is stored with: a forget that comes after
+	// this leaves the entry to be checked again, see TextureOverrideViewKnownMiss
+	uint32_t epoch = texture_override_miss_epoch.load(std::memory_order_relaxed);
+
 	// Only worth an entry if the resource is known to match nothing, which
 	// is all TextureOverrideViewKnownMiss() can answer:
 	if (texture_override_miss_slot(resource)->load(std::memory_order_relaxed) != resource)
@@ -2566,6 +2597,7 @@ void NoteTextureOverrideViewResource(ID3D11View *view, ID3D11Resource *resource)
 		return;
 	slot->view.store(view);
 	slot->resource.store(resource);
+	slot->epoch.store(epoch, std::memory_order_relaxed);
 	slot->sequence.store(sequence + 2);
 }
 
@@ -2585,6 +2617,7 @@ void InvalidateTextureOverrideCandidates()
 		slot.store(nullptr);
 	for (auto &slot : fuzzy_texture_override_miss_cache)
 		slot.store(nullptr);
+	texture_override_miss_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 // match_lower_mip_textures: a copy keeps the data hash of what it was copied
