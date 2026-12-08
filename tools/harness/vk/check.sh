@@ -1,9 +1,13 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video]: the checks of the Vulkan side, in the
+# check.sh [tests] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   postdraw replaces a skipped draw from a post command list. The picture,
+#          including a following game draw (--tail), must match test_plain.
+#          If a post draw fails after a valid pre draw, the picture must match
+#          a run without the DLL.
 #   fg     the fg_*.ini with 1 and 5 generated presents, also on an overlay thread
 #          and with a frame drawn by 6 submissions, and both with an overlay
 #          of 3 draws, more than one submission of the frame has, also with
@@ -103,6 +107,30 @@ run_tests() {
 		fi
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_postdraw() {
+	local want got original
+	cp ../case/tests/test_plain.ini Mods/test.ini || { ok=0; return; }
+	want=$(picture --pool --tail)
+	original=$(picture --pool --tail --nodll)
+	cp ../case/tests/post_draw.ini Mods/test.ini || { ok=0; return; }
+	got=$(picture --pool --tail)
+	if [ "$want" = "$got" ] && [ "$got" != "$original" ] && echo "$got" | grep -q "^middle.*exit 0$"; then
+		echo "same  postdraw: $got"
+	else
+		echo "DIFF  postdraw: want [$want] got [$got] without the DLL [$original]"
+		ok=0
+	fi
+	cp ../case/tests/post_draw_fallback.ini Mods/test.ini || { ok=0; return; }
+	got=$(picture --pool --tail)
+	if [ "$got" = "$original" ] && echo "$got" | grep -q "^middle.*exit 0$"; then
+		echo "same  postdraw fallback: $got"
+	else
+		echo "DIFF  postdraw fallback: want original [$original] got [$got]"
+		ok=0
+	fi
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
@@ -341,9 +369,10 @@ run_submits() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
-for what in ${@:-tests fg upload lowmip filter bind2 resetsets submits}; do
+for what in ${@:-tests postdraw fg upload lowmip filter bind2 resetsets submits}; do
 	case $what in
 	tests) run_tests ;;
+	postdraw) run_postdraw ;;
 	fg) run_fg ;;
 	upload) run_upload ;;
 	lowmip) run_lowmip ;;

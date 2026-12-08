@@ -6492,9 +6492,9 @@ struct ModDraw {
 	VkPipelineLayout patch_layout;
 };
 
-// Those of the scope. A mod draws a mesh in parts, and what stands in for a
-// part that cannot be drawn is the game's mesh, all of it: so nothing is
-// recorded before the last of them is known to be possible.
+// When the original draw is skipped, pre and post commands can each supply
+// part of the replacement. Keep them together so a failed part leaves the
+// original mesh visible.
 static std::vector<ModDraw> mod_draws;
 
 // Where the GPU was when the game's device was lost (VkModsDeviceLost), with
@@ -7160,8 +7160,7 @@ static void mod_draw_failed(const char *why)
 	scope->mod_draws_failed++;
 	stats.mod_draws_failed++;
 	if (reported.insert(why).second)
-		VkDumpNote("*** Mods: a draw of a mod could not be made: %s. None of the mod's are made for that draw of "
-			"the game then, and the game's is.\n", why);
+		VkDumpNote("*** Mods: a draw of a mod could not be made: %s.\n", why);
 }
 
 static void bind_vbs(const ModDraw *draw)
@@ -7421,8 +7420,11 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 	return true;
 }
 
-static void record_mod_draws()
+static bool record_mod_draws()
 {
+	if (scope->mod_draws_failed || mod_draws.empty())
+		return false;
+
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_RECORD_DRAWS);
 	const CmdState *game = &scope->state;
 	Timed timed(TIMED_RECORDING);
@@ -7476,6 +7478,7 @@ static void record_mod_draws()
 			api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
 	}
 	restore_bindings();
+	return true;
 }
 
 // The shaders are the game's: a mod with one of its own for the draw needs a
@@ -9024,18 +9027,28 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders);
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
-	stats.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
-	if (!opened.mod_draws_failed)
-		record_mod_draws();
-	// A mesh the mod was to replace and could not is better seen as it was
-	// than not at all
-	if (!c.call_info.skip || opened.mod_draws_failed) {
+
+	const auto draw_game = [&] {
 		if (indexed)
 			draw_indexed(cmd, count, instances, first, vertex_offset, first_instance);
 		else
 			draw(cmd, count, instances, first, first_instance);
+	};
+	const bool game_drawn = !c.call_info.skip || opened.mod_draws_failed;
+	bool recorded_pre_draws = false;
+	if (game_drawn) {
+		recorded_pre_draws = record_mod_draws();
+		mod_draws.clear();
+		draw_game();
 	}
-	if (set_checkpoint && !opened.mod_draws_failed && !mod_draws.empty()) {
+
+	dx12_shim->hacker_context->Dx12AfterDraw(c);
+	const bool recorded_remaining_draws = record_mod_draws();
+	if (!game_drawn && opened.mod_draws_failed)
+		draw_game();
+	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
+
+	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {
 		Checkpoint *point = checkpoint(cmd, "past the draws of mods and the game's draw they were for");
 
 		point->game_count = count;
@@ -9043,7 +9056,6 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		point->game_base_vertex = vertex_offset;
 		set_checkpoint(cmd, point);
 	}
-	dx12_shim->hacker_context->Dx12AfterDraw(c);
 
 	scope = NULL;
 	Dx12CloseForeignScope();
