@@ -3,6 +3,7 @@
 #include "../dx12/ShimObjects.h"
 
 #include <algorithm>
+#include <bit>
 #include <vector>
 #include <mutex>
 #include <unordered_map>
@@ -577,29 +578,31 @@ void VkDHashForgetView(VkImageView view)
 	}
 }
 
-ShimShaderResourceView *VkDHashPublishedView(VkImageView native, ShimShaderResourceView *original)
+void VkDHashPublishViews(uint32_t slots, const VkImageView *native, ID3D11ShaderResourceView **srvs)
 {
-	if (!original)
-		return nullptr;
 	std::lock_guard guard(dhash_mutex);
-	auto it = views.find(native);
-	if (it == views.end())
-		return original;
-	auto &v = *it->second;
-	if (!v.published) {
-		v.published.Attach(new ShimShaderResourceView());
-		v.published->v.resource = original->v.resource;
-		v.published->v.resource11 = original->v.resource11;
-		v.published->v.resource11->AddRef();
-		v.published->v.heap_type = original->v.heap_type;
-		v.published->v.format = v.format;
-		v.published->mDesc = original->mDesc;
-		v.published->mDesc.Format = v.format;
-		v.published->mDesc.Texture2D.MostDetailedMip = v.range.baseMipLevel;
-		v.published->mDesc.Texture2D.MipLevels = v.range.levelCount;
-		v.published->dhash_view = it->second;
+	for (; slots; slots &= slots - 1) {
+		const auto slot = std::countr_zero(slots);
+		auto it = views.find(native[slot]);
+		if (it == views.end())
+			continue;
+		auto &v = *it->second;
+		if (!v.published) {
+			auto *original = static_cast<ShimShaderResourceView*>(srvs[slot]);
+			v.published.Attach(new ShimShaderResourceView());
+			v.published->v.resource = original->v.resource;
+			v.published->v.resource11 = original->v.resource11;
+			v.published->v.resource11->AddRef();
+			v.published->v.heap_type = original->v.heap_type;
+			v.published->v.format = v.format;
+			v.published->mDesc = original->mDesc;
+			v.published->mDesc.Format = v.format;
+			v.published->mDesc.Texture2D.MostDetailedMip = v.range.baseMipLevel;
+			v.published->mDesc.Texture2D.MipLevels = v.range.levelCount;
+			v.published->dhash_view = it->second;
+		}
+		srvs[slot] = v.published.Get();
 	}
-	return v.published.Get();
 }
 
 bool VkDHashQuery(const std::shared_ptr<VkDHashView> &view, VkCommandBuffer cmd, VkDescriptorSet set,

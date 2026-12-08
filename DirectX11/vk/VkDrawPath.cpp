@@ -4,6 +4,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <bit>
 #include <deque>
 #include <map>
 #include <memory>
@@ -6977,7 +6978,7 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 
 void VkScopePrefetchShaderResources(int stage, UINT slots)
 {
-	if (G->track_texture_subresources || !scope || stage != DX12_STAGE_PS)
+	if (!scope || stage != DX12_STAGE_PS)
 		return;
 	slots &= ~scope->srvs_asked[stage];
 	if (!slots || !(slots & (slots - 1)))
@@ -7004,7 +7005,8 @@ void VkScopePrefetchShaderResources(int stage, UINT slots)
 	UINT found_sets = 0;
 	VkImageView images[SCOPE_SRVS] = {};
 
-	const UINT known = textures & scope->original_formats_asked;
+	const bool track_views = G->track_texture_subresources;
+	const UINT known = track_views ? 0 : textures & scope->original_formats_asked;
 	if (textures != known) {
 		AcquireSRWLockShared(&descriptor_lock);
 		for (UINT pending = textures & ~known; _BitScanForward(&slot, pending); pending &= pending - 1) {
@@ -7018,11 +7020,17 @@ void VkScopePrefetchShaderResources(int stage, UINT slots)
 		ReleaseSRWLockShared(&descriptor_lock);
 	}
 
+	UINT published = 0;
 	for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
 		scope->srvs[stage][slot] = (known & (1u << slot))
 			? shown_texture(scope->original_images[slot]) : shown_texture(images[slot]);
-		stats.textures_shown += !!scope->srvs[stage][slot];
+		if (scope->srvs[stage][slot])
+			published |= 1u << slot;
 	}
+	if (track_views && published)
+		VkDHashPublishViews(published, images, scope->srvs[stage]);
+	else
+		stats.textures_shown += std::popcount(published);
 	scope->srvs_asked[stage] |= textures;
 }
 
@@ -7055,8 +7063,10 @@ ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot)
 		if (view->kind == SPIRV_TEXTURE || view->kind == SPIRV_TEXTURE_SAMPLER) {
 			if (G->track_texture_subresources) {
 				VkImageView native = game_texture_view(view);
-				auto *original = static_cast<ShimShaderResourceView*>(shown_texture(native));
-				scope->srvs[stage][slot] = VkDHashPublishedView(native, original);
+				auto &srv = scope->srvs[stage][slot];
+				srv = shown_texture(native);
+				if (srv)
+					VkDHashPublishViews(1, &native, &srv);
 				return scope->srvs[stage][slot];
 			}
 			scope->srvs[stage][slot] = (scope->original_formats_asked & (1u << slot))

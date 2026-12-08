@@ -5,7 +5,7 @@
 #include <memory>
 #include <dxgiformat.h>
 
-class ShimShaderResourceView;
+struct ID3D11ShaderResourceView;
 struct VkDHashView;
 void VkDHashDevice(VkDevice device, VkPhysicalDevice physical, const VkModsApi &api,
 	PFN_vkGetPhysicalDeviceQueueFamilyProperties families, PFN_vkGetPhysicalDeviceFormatProperties formats,
@@ -18,7 +18,7 @@ void VkDHashImage(VkDevice device, VkImage image, const VkImageCreateInfo &info)
 void VkDHashForgetImage(VkImage image);
 void VkDHashViewCreated(VkImageView view, const VkImageViewCreateInfo &info, DXGI_FORMAT format);
 void VkDHashForgetView(VkImageView view);
-ShimShaderResourceView *VkDHashPublishedView(VkImageView view, ShimShaderResourceView *original);
+void VkDHashPublishViews(uint32_t slots, const VkImageView *native, ID3D11ShaderResourceView **srvs);
 bool VkDHashBindingMatches(VkDescriptorSet set, UINT binding, VkImageView view, VkImageLayout *layout);
 bool VkDHashQuery(const std::shared_ptr<VkDHashView> &view, VkCommandBuffer cmd, VkDescriptorSet set,
 	UINT binding, UINT preferred, bool rehash, uint64_t &hash, bool &pending);
