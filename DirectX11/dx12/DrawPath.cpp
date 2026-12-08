@@ -6425,7 +6425,8 @@ static DrawMemo* draw_memo_bucket(const DrawMemoKey &key, UINT vb_count, UINT64 
 
 // Without the lock: whether the buffers asked were found boring before with
 // nothing they went by changed since
-static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, const Dx12ListBufferWrites *writes)
+static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, UINT vb_count,
+		const Dx12ListBufferWrites *writes)
 {
 	DrawMemo memo;
 	UINT64 total;
@@ -6436,7 +6437,11 @@ static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, 
 		if (slot->tag != tag)
 			continue;
 		seq = slot->seq;
-		if ((seq & 1) || memcmp(&slot->key, key, sizeof(*key)))
+		if (seq & 1)
+			continue;
+		// Only the views of the key that were filled in; one of another
+		// number of views differs in vb_slots
+		if (memcmp(&slot->key, key, offsetof(DrawMemoKey, vbs) + vb_count * sizeof(D3D12_VERTEX_BUFFER_VIEW)))
 			continue;
 		memcpy(&memo.config, &slot->config, offsetof(DrawMemo, key) - offsetof(DrawMemo, config));
 		if (slot->seq != seq || memo.tag != tag)
@@ -6465,7 +6470,7 @@ static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, 
 	return false;
 }
 
-static void remember_draw(DrawMemo *bucket, UINT64 tag, const DrawMemoKey *key, const DrawStamps *stamps)
+static void remember_draw(DrawMemo *bucket, UINT64 tag, const DrawMemoKey *key, UINT vb_count, const DrawStamps *stamps)
 {
 	DrawMemo *slot = NULL;
 	UINT way, i;
@@ -6489,7 +6494,14 @@ static void remember_draw(DrawMemo *bucket, UINT64 tag, const DrawMemoKey *key, 
 		slot->counters[i] = (INT32)((const BYTE*)stamps->counters[i] - (const BYTE*)draw_memos);
 		slot->times[i] = stamps->times[i];
 	}
-	slot->key = *key;
+	// A key of fewer views leaves the rest of the field zeroed: those are
+	// never compared, but keep the memos deterministic
+	slot->key.ib = key->ib;
+	slot->key.vb_slots = key->vb_slots;
+	slot->key.ib_asked = key->ib_asked;
+	memcpy(slot->key.vbs, key->vbs, vb_count * sizeof(key->vbs[0]));
+	if (vb_count < DRAW_MEMO_BUFFERS)
+		memset(slot->key.vbs + vb_count, 0, (DRAW_MEMO_BUFFERS - vb_count) * sizeof(slot->key.vbs[0]));
 	DrawBufferRanges &buffers = draw_memo_ranges[slot - draw_memos];
 	buffers.count = stamps->buffers.count;
 	buffers.complete = stamps->buffers.complete;
@@ -6545,7 +6557,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	const Dx12CmdState *game = &list->mState;
 	const Dx12RootSignatureInfo *signature;
 	Dx12DrawFilter worked_out;
-	DrawMemoKey memo_key = {};
+	DrawMemoKey memo_key;
 	DrawStamps stamps;
 	UINT memo_buffers = 0;
 	unsigned long slot;
@@ -6588,6 +6600,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		// What is not there is not looked up, see the Dx12Scope functions
 		memo_key.ib = game->index_buffer;
 		memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
+		memo_key.vb_slots = 0;
 		for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 			if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 				continue;
@@ -6603,7 +6616,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
 		if (!list->mBufferWrites.recorded.empty())
 			Profiling::Spike::reason(14, L"draws on a list that copied to buffers before them");
-		if (bucket && draw_memo_holds(bucket, tag, &memo_key, &list->mBufferWrites)) {
+		if (bucket && draw_memo_holds(bucket, tag, &memo_key, memo_buffers, &list->mBufferWrites)) {
 			Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
 		} else {
 			Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
@@ -6621,7 +6634,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 					PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
 				return SLOW_IB;
 			if (stamps.whole)
-				remember_draw(bucket, tag, &memo_key, &stamps);
+				remember_draw(bucket, tag, &memo_key, memo_buffers, &stamps);
 		}
 	}
 
@@ -6854,8 +6867,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		INT base_vertex, UINT start_instance)
 {
 	const Dx12PipelineInfo *pipeline = Dx12ListPipeline(list);
-	UINT64 hashes[DX12_STAGE_COUNT] = {};
-	UINT64 times[5] = {};
+	UINT64 hashes[DX12_STAGE_COUNT];
+	UINT64 times[5];
 	bool timed = G->dx12_dump_hashes;
 	SlowReason reason;
 	int stage;

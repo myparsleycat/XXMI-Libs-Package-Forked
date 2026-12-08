@@ -309,12 +309,12 @@ void ShimContext::SetShaderResources(Dx12ShaderStage stage, UINT start, UINT cou
 
 void ShimContext::GetShaderResources(Dx12ShaderStage stage, UINT start, UINT count, ID3D11ShaderResourceView **views)
 {
+	ShimStageState &state = mState->stages[stage];
 	ID3D11ShaderResourceView *view;
-	UINT i;
+	UINT i, slot;
 
 	if (stage == DX12_STAGE_PS && count > 1 && start < 32 && VkInDrawScope()) {
 		UINT slots = 0;
-		const ShimStageState &state = mState->stages[stage];
 		for (i = start; i < 32 && i - start < count; i++) {
 			if (!state.srvs[i] && !(state.srv_unbound[i / 32] & (1u << (i & 31))))
 				slots |= 1u << i;
@@ -324,11 +324,12 @@ void ShimContext::GetShaderResources(Dx12ShaderStage stage, UINT start, UINT cou
 	}
 
 	for (i = 0; i < count; i++) {
-		view = start + i < SHIM_SRV_SLOTS ? mState->stages[stage].srvs[start + i] : NULL;
+		slot = start + i;
+		view = slot < SHIM_SRV_SLOTS ? state.srvs[slot] : NULL;
 		// What a mod has not bound over is still the game's
-		if (!view && start + i < SHIM_SRV_SLOTS
-		    && !(mState->stages[stage].srv_unbound[(start + i) / 32] & (1u << ((start + i) & 31))) && Dx12InDrawScope())
-			view = Dx12ScopeShaderResource(stage, start + i);
+		if (!view && slot < SHIM_SRV_SLOTS
+		    && !(state.srv_unbound[slot / 32] & (1u << (slot & 31))) && Dx12InDrawScope())
+			view = Dx12ScopeShaderResource(stage, slot);
 		get(view, &views[i]);
 	}
 }
@@ -840,10 +841,11 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 	for (i = 0; i < ARRAYSIZE(stages); i++) {
 		ShimStageState *stage = &mState->stages[stages[i]];
 		const ShimShader *shader = ShimShaderOf(stage->shader);
+		UINT mask = shader ? shader->cbv_used : 0;
 
-		for (slot = 0; shader && slot < SHIM_CBV_SLOTS; slot++) {
-			if ((shader->cbv_used & (1u << slot)) && !stage->cbs[slot]
-			    && (stage->cbs[slot] = Dx12ScopeConstantBuffer(stages[i], slot)))
+		for (; mask; mask &= mask - 1) {
+			slot = std::countr_zero(mask);
+			if (!stage->cbs[slot] && (stage->cbs[slot] = Dx12ScopeConstantBuffer(stages[i], slot)))
 				cbs[i] |= 1u << slot;
 		}
 	}
@@ -855,10 +857,8 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 	if (viewport_lent)
 		mState->viewport_count = 0;
 	for (i = 0; i < ARRAYSIZE(stages); i++) {
-		for (slot = 0; slot < SHIM_CBV_SLOTS; slot++) {
-			if (cbs[i] & (1u << slot))
-				mState->stages[stages[i]].cbs[slot] = NULL;
-		}
+		for (UINT mask = cbs[i]; mask; mask &= mask - 1)
+			mState->stages[stages[i]].cbs[std::countr_zero(mask)] = NULL;
 	}
 	if (!prepared)
 		return false;
@@ -935,27 +935,26 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 		UINT cbs = 0, slot;
 		bool prepared;
 
-		for (slot = 0; slot < SHIM_CBV_SLOTS; slot++) {
-			if ((shader->cbv_used & (1u << slot)) && !stage->cbs[slot] && (stage->cbs[slot] = Dx12ScopeConstantBuffer(DX12_STAGE_CS, slot)))
+		for (UINT mask = shader->cbv_used; mask; mask &= mask - 1) {
+			slot = std::countr_zero(mask);
+			if (!stage->cbs[slot] && (stage->cbs[slot] = Dx12ScopeConstantBuffer(DX12_STAGE_CS, slot)))
 				cbs |= 1u << slot;
 		}
-		for (slot = 0; slot < SHIM_UAV_SLOTS; slot++) {
-			if ((shader->uav_used & (1ull << slot)) && !mState->cs_uavs[slot] && (mState->cs_uavs[slot] = Dx12ScopeWrittenBuffer(slot))) {
+		for (UINT64 mask = shader->uav_used; mask; mask &= mask - 1) {
+			slot = std::countr_zero(mask);
+			if (!mState->cs_uavs[slot] && (mState->cs_uavs[slot] = Dx12ScopeWrittenBuffer(slot))) {
 				mState->cs_uavs[slot]->AddRef();
 				uavs |= 1ull << slot;
 			}
 		}
 		auto *game_list = post_skin_dispatch_list(mState, shader);
 		prepared = dispatch_mod(mState, game_list, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-		for (slot = 0; slot < SHIM_CBV_SLOTS; slot++) {
-			if (cbs & (1u << slot))
-				stage->cbs[slot] = NULL;
-		}
-		for (slot = 0; slot < SHIM_UAV_SLOTS; slot++) {
-			if (uavs & (1ull << slot)) {
-				mState->cs_uavs[slot]->Release();
-				mState->cs_uavs[slot] = NULL;
-			}
+		for (UINT mask = cbs; mask; mask &= mask - 1)
+			stage->cbs[std::countr_zero(mask)] = NULL;
+		for (UINT64 mask = uavs; mask; mask &= mask - 1) {
+			slot = std::countr_zero(mask);
+			mState->cs_uavs[slot]->Release();
+			mState->cs_uavs[slot] = NULL;
 		}
 		Dx12ScopeDispatched(prepared);
 	} else {
