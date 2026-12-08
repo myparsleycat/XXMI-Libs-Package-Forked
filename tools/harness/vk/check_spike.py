@@ -114,7 +114,7 @@ endif
         summaries = re.findall(r"summary of [\d.]+s with mods (on|OFF):", text)
         require(summaries == ["on", "OFF", "on"],
                 f"Mod transitions did not split summary windows: {summaries}")
-        require("Nested per-frame measurements (inclusive; may overlap):" in text,
+        require("Nested per-frame measurements (inclusive; may overlap)" in text,
                 "Nested times were not identified as inclusive")
         for category in ("constant-buffer lookup", "shader-resource lookup", "publishing a game buffer",
                          "index-region hash lookup", "preparing shadow uploads", "recording mod draws",

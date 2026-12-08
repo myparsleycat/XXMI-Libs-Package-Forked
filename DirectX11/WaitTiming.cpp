@@ -140,7 +140,6 @@ decltype(&WaitForSingleObjectEx) orig_wait_for_single_object_ex;
 decltype(&WaitForMultipleObjects) orig_wait_for_multiple_objects;
 decltype(&WaitForMultipleObjectsEx) orig_wait_for_multiple_objects_ex;
 decltype(&SignalObjectAndWait) orig_signal_object_and_wait;
-decltype(&Sleep) orig_sleep;
 decltype(&SleepEx) orig_sleep_ex;
 decltype(&SleepConditionVariableSRW) orig_sleep_condition_variable_srw;
 decltype(&SleepConditionVariableCS) orig_sleep_condition_variable_cs;
@@ -176,12 +175,6 @@ DWORD WINAPI hooked_signal_object_and_wait(HANDLE signal, HANDLE wait, DWORD ms,
 	return orig_signal_object_and_wait(signal, wait, ms, alertable);
 }
 
-void WINAPI hooked_sleep(DWORD ms)
-{
-	TimedWait timed(classify(NULL, 0, ms), _ReturnAddress());
-	orig_sleep(ms);
-}
-
 DWORD WINAPI hooked_sleep_ex(DWORD ms, BOOL alertable)
 {
 	TimedWait timed(classify(NULL, 0, ms), _ReturnAddress());
@@ -212,7 +205,7 @@ FunctionHook wait_hooks[] = {
 	{ "WaitForMultipleObjects", (void**)&orig_wait_for_multiple_objects, (void*)hooked_wait_for_multiple_objects },
 	{ "WaitForMultipleObjectsEx", (void**)&orig_wait_for_multiple_objects_ex, (void*)hooked_wait_for_multiple_objects_ex },
 	{ "SignalObjectAndWait", (void**)&orig_signal_object_and_wait, (void*)hooked_signal_object_and_wait },
-	{ "Sleep", (void**)&orig_sleep, (void*)hooked_sleep },
+	// Sleep can share a page with VirtualProtect. Time its call to SleepEx instead.
 	{ "SleepEx", (void**)&orig_sleep_ex, (void*)hooked_sleep_ex },
 	{ "SleepConditionVariableSRW", (void**)&orig_sleep_condition_variable_srw, (void*)hooked_sleep_condition_variable_srw },
 	{ "SleepConditionVariableCS", (void**)&orig_sleep_condition_variable_cs, (void*)hooked_sleep_condition_variable_cs },
