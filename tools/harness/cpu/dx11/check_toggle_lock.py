@@ -17,6 +17,7 @@ ROOT = HERE.parents[3]
 F1, F2, F3, F4, F5 = range(0x70, 0x75)
 LEFT_CLICK = 0x01
 RELOAD = 0x79
+EVENT_TOGGLE_LOCK_BLOCKED = 3
 
 
 @contextmanager
@@ -127,6 +128,13 @@ $outfit = 1
                      directory) as (client, responses):
             wait_for(responses, "  connected in")
             key = 0
+            blocked_events = 0
+
+            def take_blocked_events():
+                nonlocal blocked_events
+                count = blocked_events
+                blocked_events = 0
+                return count
 
             def present(vk, ms=0):
                 nonlocal key
@@ -139,6 +147,7 @@ $outfit = 1
                 present(0)
 
             def request(command, expected):
+                nonlocal blocked_events
                 send(client, command)
                 deadline = monotonic() + 10
                 while monotonic() < deadline:
@@ -150,6 +159,8 @@ $outfit = 1
                     if line.startswith("{"):
                         reply = json.loads(line)
                         if reply["type"] == "Event":
+                            if reply["message"]["kind"] == EVENT_TOGGLE_LOCK_BLOCKED:
+                                blocked_events += 1
                             continue
                         assert reply["type"] == expected, reply
                         return reply["message"]
@@ -182,10 +193,20 @@ $outfit = 1
 
             tap(F1)
             expect("shared forward key only reaches the unlocked mod", outfit=0, peer=1)
+            assert take_blocked_events() == 1
             tap(F2)
             tap(LEFT_CLICK)
             tap(F5)
             expect("reverse, menu click and user config key are blocked", outfit=0, clicks=1, user_key=0)
+            assert take_blocked_events() == 3
+
+            request(r"set $\appearance\visible 0", "VarsApplied")
+            tap(F1)
+            tap(F2)
+            tap(LEFT_CLICK)
+            expect("blocked keys whose condition is false do not emit an event", outfit=0, clicks=1)
+            assert take_blocked_events() == 0
+            request(r"set $\appearance\visible 1", "VarsApplied")
 
             set_lock(False)
             tap(F1)
@@ -194,6 +215,7 @@ $outfit = 1
             tap(LEFT_CLICK)
             tap(F5)
             expect("reverse, menu click and user config key resume", outfit=3, clicks=2, user_key=1)
+            assert take_blocked_events() == 0
 
             present(F3)
             expect("hold starts unlocked", held=1)
@@ -201,14 +223,22 @@ $outfit = 1
             expect("lock does not end an active hold", held=1)
             present(0)
             expect("active hold releases under lock", held=0)
+            assert take_blocked_events() == 0
+            present(F3)
             present(F3)
             expect("new hold is blocked", held=0)
             present(0)
+            expect("holding or releasing a blocked key does not repeat the event", held=0)
+            assert take_blocked_events() == 1
 
+            tap(F4)
+            expect("brief tap of a delayed key under lock does not emit an event", delayed=0)
+            assert take_blocked_events() == 0
             present(F4)
             set_lock(False)
             present(F4, 150)
             expect("press made under lock is discarded", delayed=0)
+            assert take_blocked_events() == 1
             present(0)
             present(F4)
             set_lock(True)
@@ -216,10 +246,12 @@ $outfit = 1
             set_lock(False)
             present(F4, 150)
             expect("lock at the delay deadline cancels the queued press", delayed=0)
+            assert take_blocked_events() == 1
             present(0)
             present(F4)
             present(F4, 150)
             expect("a fresh delayed press works unlocked", delayed=1)
+            assert take_blocked_events() == 0
 
             set_lock(True)
             var = r"$\appearance\outfit"
@@ -227,6 +259,7 @@ $outfit = 1
             assert reply["values"] == [{"name": var, "exists": True, "value": 7}], reply
             tap(F1)
             expect("the applied Desktop value survives a locked key press", outfit=7)
+            assert take_blocked_events() == 1
 
         with process([HERE / "bin/client.exe", str(game.pid), "--log", directory / "client.log"],
                      directory) as (client, responses):

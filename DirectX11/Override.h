@@ -120,6 +120,7 @@ public:
 	void Activate(HackerDevice *device, bool override_has_deactivate_condition);
 	void Deactivate(HackerDevice *device);
 	void Toggle(HackerDevice *device);
+	bool ConditionMet(HackerDevice *device);
 	bool MatchesCurrent(HackerDevice *device);
 };
 
@@ -153,6 +154,7 @@ public:
 
 	void DownEvent(HackerDevice *device);
 	void UpEvent(HackerDevice *device);
+	bool CanHandleDownEvent(HackerDevice *device) override;
 #pragma warning(suppress : 4250) // Suppress ParseIniSection inheritance via dominance warning
 };
 
@@ -173,7 +175,12 @@ public:
 	void ParseIniSection(LPCWSTR section) override;
 	void DownEvent(HackerDevice *device);
 	void BackEvent(HackerDevice *device);
+	bool CanHandleDownEvent(HackerDevice *device) override;
+	bool CanHandleBackEvent(HackerDevice *device);
 	void UpdateCurrent(HackerDevice *device);
+private:
+	int FindCurrent(HackerDevice *device);
+	int NextIndex(HackerDevice *device, bool back);
 };
 
 class KeyOverrideCycleBack : public InputListener
@@ -185,6 +192,7 @@ public:
 	{}
 
 	void DownEvent(HackerDevice *device);
+	bool CanHandleDownEvent(HackerDevice *device) override;
 };
 
 class PresetOverride : public Override

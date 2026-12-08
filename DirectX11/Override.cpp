@@ -371,19 +371,10 @@ bool Override::MatchesCurrent(HackerDevice *device)
 
 void KeyOverrideCycle::UpdateCurrent(HackerDevice *device)
 {
-	// If everything in the current preset matches reality or the current
-	// transition target we are good:
-	if (current >= 0 && (size_t)current < presets.size() && presets[current].MatchesCurrent(device))
-		return;
-
-	// The current preset doesn't match reality - we've got out of sync.
-	// Search for any other presets that do match:
-	for (unsigned i = 0; i < presets.size(); i++) {
-		if (i != current && presets[i].MatchesCurrent(device)) {
-			LogInfo("Resynced key cycle: %i -> %i\n", current, i);
-			current = i;
-			return;
-		}
+	int matched = FindCurrent(device);
+	if (matched != current) {
+		LogInfo("Resynced key cycle: %i -> %i\n", current, matched);
+		current = matched;
 	}
 }
 
@@ -427,9 +418,67 @@ void KeyOverrideCycle::BackEvent(HackerDevice *device)
 	presets[current].Activate(device, false);
 }
 
+int KeyOverrideCycle::FindCurrent(HackerDevice *device)
+{
+	if (!smart)
+		return current;
+
+	if (current >= 0 && (size_t)current < presets.size() && presets[current].MatchesCurrent(device))
+		return current;
+
+	for (unsigned i = 0; i < presets.size(); i++) {
+		if ((int)i != current && presets[i].MatchesCurrent(device))
+			return (int)i;
+	}
+
+	return current;
+}
+
+int KeyOverrideCycle::NextIndex(HackerDevice *device, bool back)
+{
+	if (presets.empty())
+		return -1;
+
+	int idx = FindCurrent(device);
+	if (back) {
+		if (idx == -1)
+			return (int)presets.size() - 1;
+		if (wrap)
+			return (int)(idx ? idx : presets.size()) - 1;
+		if (idx > 0)
+			return idx - 1;
+		return -1;
+	}
+
+	if (idx == -1)
+		return 0;
+	if (wrap)
+		return (idx + 1) % (int)presets.size();
+	if ((unsigned)idx < presets.size() - 1)
+		return idx + 1;
+	return -1;
+}
+
+bool KeyOverrideCycle::CanHandleDownEvent(HackerDevice *device)
+{
+	int next = NextIndex(device, false);
+	return next >= 0 && presets[next].ConditionMet(device);
+}
+
+bool KeyOverrideCycle::CanHandleBackEvent(HackerDevice *device)
+{
+	int next = NextIndex(device, true);
+	return next >= 0 && presets[next].ConditionMet(device);
+}
+
 void KeyOverrideCycleBack::DownEvent(HackerDevice *device)
 {
 	return cycle->BackEvent(device);
+}
+
+bool KeyOverrideCycleBack::CanHandleDownEvent(HackerDevice *device)
+{
+	return cycle->CanHandleBackEvent(device);
 }
 
 // In order to change the iniParams, we need to map them back to system memory so that the CPU
@@ -451,6 +500,11 @@ static void UpdateIniParams(HackerDevice* wrapper)
 }
 
 std::vector<CommandList*> pending_post_command_lists;
+
+bool Override::ConditionMet(HackerDevice *device)
+{
+	return !is_conditional || condition.evaluate(NULL, device) != 0;
+}
 
 void Override::Activate(HackerDevice *device, bool override_has_deactivate_condition)
 {
@@ -529,6 +583,11 @@ void KeyOverride::UpEvent(HackerDevice *device)
 {
 	if (type == KeyOverrideType::HOLD)
 		return Deactivate(device);
+}
+
+bool KeyOverride::CanHandleDownEvent(HackerDevice *device)
+{
+	return ConditionMet(device);
 }
 
 void PresetOverride::Trigger(CommandListCommand *triggered_from)

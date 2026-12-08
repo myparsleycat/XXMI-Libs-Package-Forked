@@ -800,6 +800,26 @@ void DesktopChannelReloaded()
 	flush_pending();
 }
 
+void DesktopChannelToggleLockBlocked()
+{
+	std::lock_guard<std::mutex> lock(frame_lock);
+	if (!desktop_channel_enabled || !started)
+		return;
+	uint32_t connection = DesktopChannelConnection();
+	if (!connection)
+		return;
+	AcquireSRWLockShared(&queue_lock);
+	bool capturing = input_connection == connection;
+	ReleaseSRWLockShared(&queue_lock);
+	if (capturing)
+		return;
+	Event e;
+	e.kind = EVENT_TOGGLE_LOCK_BLOCKED;
+	e.frame = G->frame_no;
+	DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, e, connection);
+	flush_pending();
+}
+
 void DesktopChannelDetach(bool process_terminating)
 {
 	// Only when the process ends are the other threads gone, so that this

@@ -32,6 +32,8 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 void DesktopChannelSwapChainReleased(HackerSwapChain *swap_chain);
 // After the configuration was reloaded
 void DesktopChannelReloaded();
+// When a toggle lock blocked an eligible in-game key binding press
+void DesktopChannelToggleLockBlocked();
 // From DllMain; sends SHUTDOWN when the process is terminating
 void DesktopChannelDetach(bool process_terminating);
 

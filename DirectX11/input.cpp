@@ -62,6 +62,11 @@ void InputListener::UpEvent(HackerDevice *device)
 {
 }
 
+bool InputListener::CanHandleDownEvent(HackerDevice *device)
+{
+	return true;
+}
+
 // -----------------------------------------------------------------------------
 
 InputCallbacks::InputCallbacks(InputCallback down_cb, InputCallback up_cb,
@@ -97,9 +102,17 @@ InputAction::~InputAction()
 	delete button;
 }
 
+static bool toggle_lock_blocked_in_pass;
+
 bool InputAction::ToggleLocked() const
 {
 	return toggle_lock_directories && DesktopToggleLocked(*toggle_lock_directories);
+}
+
+void InputAction::NoteToggleLockBlocked(HackerDevice *device) const
+{
+	if (listener && listener->CanHandleDownEvent(device))
+		toggle_lock_blocked_in_pass = true;
 }
 
 bool InputAction::Dispatch(HackerDevice *device)
@@ -112,8 +125,10 @@ bool InputAction::Dispatch(HackerDevice *device)
 	last_state = state;
 	if (state) {
 		press_blocked = ToggleLocked();
-		if (press_blocked)
+		if (press_blocked) {
+			NoteToggleLockBlocked(device);
 			return false;
+		}
 		listener->DownEvent(device);
 	} else {
 		if (press_blocked)
@@ -224,6 +239,8 @@ DelayedInputAction::DelayedInputAction(InputButton *button, shared_ptr<InputList
 	delay_up(delay_up),
 	effective_state(false),
 	state_change_time(0),
+	blocked_notified(false),
+	blocked_press_time(0),
 	InputAction(button, listener)
 {}
 
@@ -234,10 +251,20 @@ bool DelayedInputAction::Dispatch(HackerDevice *device)
 
 	if (state != last_state) {
 		last_state = state;
-		if (state)
+		if (state) {
 			press_blocked = ToggleLocked();
+			blocked_notified = false;
+			if (press_blocked)
+				blocked_press_time = now;
+		}
 		if (!press_blocked)
 			state_change_time = now;
+	}
+
+	if (state && press_blocked && !blocked_notified
+			&& (delay_down <= 0 || now - blocked_press_time >= (ULONGLONG)delay_down)) {
+		blocked_notified = true;
+		NoteToggleLockBlocked(device);
 	}
 
 	bool pressed = state && !press_blocked;
@@ -247,6 +274,8 @@ bool DelayedInputAction::Dispatch(HackerDevice *device)
 	if (pressed && now - state_change_time >= delay_down) {
 		if (delay_down && ToggleLocked()) {
 			press_blocked = true;
+			blocked_notified = true;
+			NoteToggleLockBlocked(device);
 			return false;
 		}
 		effective_state = true;
@@ -644,6 +673,7 @@ bool DispatchInputEvents(HackerDevice *device)
 
 	last_time = now;
 
+	toggle_lock_blocked_in_pass = false;
 	for (i = actions.begin(); i != actions.end(); i++) {
 		action = *i;
 
@@ -654,6 +684,9 @@ bool DispatchInputEvents(HackerDevice *device)
 
 		input_processed |= action->Dispatch(device);
 	}
+
+	if (toggle_lock_blocked_in_pass)
+		DesktopChannelToggleLockBlocked();
 
 	return input_processed;
 }

@@ -58,8 +58,9 @@ const uint64_t CAPABILITY_OVERLAY    = 1ull << 2;
 const uint64_t CAPABILITY_TOGGLE_LOCK = 1ull << 3;
 
 enum EventKind : uint16_t {
-	EVENT_RELOADED = 1,
-	EVENT_SHUTDOWN = 2,
+	EVENT_RELOADED            = 1,
+	EVENT_SHUTDOWN            = 2,
+	EVENT_TOGGLE_LOCK_BLOCKED = 3,
 };
 
 const uint8_t TRIGGER_DESKTOP = 1;

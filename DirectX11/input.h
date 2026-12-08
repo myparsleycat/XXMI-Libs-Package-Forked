@@ -24,6 +24,7 @@ class InputListener {
 public:
 	virtual void DownEvent(HackerDevice *device) = 0;
 	virtual void UpEvent(HackerDevice *device);
+	virtual bool CanHandleDownEvent(HackerDevice *device);
 };
 
 
@@ -116,6 +117,7 @@ class InputAction {
 protected:
 	bool press_blocked = false;
 	bool ToggleLocked() const;
+	void NoteToggleLockBlocked(HackerDevice *device) const;
 
 public:
 	bool last_state;
@@ -152,6 +154,8 @@ private:
 	int delay_down, delay_up;
 	bool effective_state;
 	ULONGLONG state_change_time;
+	bool blocked_notified;
+	ULONGLONG blocked_press_time;
 public:
 	DelayedInputAction(InputButton *button, shared_ptr<InputListener> listener, int delayDown, int delayUp);
 	bool Dispatch(HackerDevice *device) override;
