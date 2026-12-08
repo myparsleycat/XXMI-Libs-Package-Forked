@@ -106,6 +106,8 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	unsigned long bit;
 	UINT i;
 
+	mState->skin_ib = {};
+	mState->skin_uv = {};
 	for (ShimStageState &stage : mState->stages) {
 		assign(stage.shader, (ID3D11DeviceChild*)NULL);
 		stage.shader_unbound = false;
@@ -137,8 +139,10 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	assign(mState->depth_stencil, (ID3D11DepthStencilState*)NULL);
 	assign(mState->rasterizer, (ID3D11RasterizerState*)NULL);
 	assign(mState->input_layout, (ID3D11InputLayout*)NULL);
-	for (i = 0; mState->vbs_set && i < ARRAYSIZE(mState->vbs); i++)
+	for (i = 0; mState->vbs_set && i < ARRAYSIZE(mState->vbs); i++) {
+		Dx12NoteSkinVertexWrite(i, !mState->vbs[i]);
 		assign(mState->vbs[i], (ID3D11Buffer*)NULL);
+	}
 	assign(mState->ib, (ID3D11Buffer*)NULL);
 
 	// The stages are as ResetState would leave them by now, and they are
@@ -488,6 +492,9 @@ void STDMETHODCALLTYPE ShimContext::IASetVertexBuffers(UINT StartSlot, UINT NumB
 
 	mState->vbs_set = true;
 	for (i = 0; i < NumBuffers && StartSlot + i < ARRAYSIZE(mState->vbs); i++) {
+		Dx12NoteSkinVertexWrite(StartSlot + i, !mState->vbs[StartSlot + i]);
+		if (StartSlot + i == 1)
+			mState->skin_uv = {};
 		assign(mState->vbs[StartSlot + i], ppVertexBuffers ? ppVertexBuffers[i] : NULL);
 		mState->vb_strides[StartSlot + i] = pStrides ? pStrides[i] : 0;
 		mState->vb_offsets[StartSlot + i] = pOffsets ? pOffsets[i] : 0;
@@ -544,6 +551,7 @@ void STDMETHODCALLTYPE ShimContext::IAGetVertexBuffers(UINT StartSlot, UINT NumB
 
 void STDMETHODCALLTYPE ShimContext::IASetIndexBuffer(ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset)
 {
+	mState->skin_ib = {};
 	assign(mState->ib, pIndexBuffer);
 	mState->ib_format = Format;
 	mState->ib_offset = Offset;

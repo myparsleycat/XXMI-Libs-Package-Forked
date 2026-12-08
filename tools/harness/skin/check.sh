@@ -43,7 +43,40 @@ cases="0||bar low
 24|skinmotion|moved||59
 24|skinmotion twopass|moved-second-bone||2
 25|skinmotion|moved-second-bone
-26|skinmotion|moved-second-bone"
+26|skinmotion|moved-second-bone
+27||bar low
+28|second|bar low second
+29|second|bar low second
+30|second|bar low second
+31|second|bar low second
+32|second|bar low second
+33|second|bar low second
+34|second|bar low second
+35|second|bar low second
+36|second uv|bar low second
+37|second uv|square second
+38|second sameib|bar low second
+39|second|bar low second
+40|second|bar low second
+41|second|bar low second
+42|second|bar low second
+43|second|bar low second
+44|second|bar low second
+45|second|bar low second
+46|second|bar low second
+47|second uv|bar low second
+48|second|moved second
+49|second|bar low second
+50|second|bar low second
+51|second|bar low second
+52|second uv|bar low second
+53|second|bar low second
+54|second|bar low second
+55|second|moved second||22
+55|second|moved second
+56|second|bar low second||110
+57|second|bar low second
+58|second|bar low second"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:

@@ -183,6 +183,36 @@ bool Dx12ScopeBeginPostSkinDispatch();
 void Dx12ScopeEndPostSkinDispatch();
 ID3D11Buffer* Dx12ScopeStreamOutput();
 ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format);
+struct TextureOverride;
+class ResourceCopyOperation;
+void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding);
+const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
+bool Dx12InSkinDispatch();
+bool Dx12SkinCheckNeedsNativeWeights(UINT slot);
+void Dx12NoteSkinVertexWrite(UINT slot, bool was_unbound);
+
+class Dx12InferredSkinOverride {
+	bool was_inferred = false;
+	bool matched = false;
+public:
+	Dx12InferredSkinOverride(UINT slot, const TextureOverride *override);
+	~Dx12InferredSkinOverride();
+	bool Skip() const;
+};
+
+class Dx12NativeSkinWeightCheck {
+	struct Binding {
+		ID3D11Buffer *buffer = nullptr;
+		UINT stride, offset;
+	};
+	Binding saved[2];
+public:
+	explicit Dx12NativeSkinWeightCheck(UINT slot);
+	~Dx12NativeSkinWeightCheck();
+	Dx12NativeSkinWeightCheck(const Dx12NativeSkinWeightCheck &) = delete;
+	Dx12NativeSkinWeightCheck &operator=(const Dx12NativeSkinWeightCheck &) = delete;
+	bool Active() const { return saved[1].buffer != nullptr; }
+};
 ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot);
 ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT slot);
 ID3D11Resource* Dx12ScopePixelResource(UINT slot);

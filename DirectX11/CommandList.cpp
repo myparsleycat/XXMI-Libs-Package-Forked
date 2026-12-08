@@ -1640,6 +1640,18 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	}
 
 	TextureOverrideMatches matches;
+	ResourceCopyTarget resolved;
+	auto *checked = &target;
+	const bool skin_vertex = target.type == ResourceCopyTargetType::VERTEX_BUFFER
+		&& dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch();
+	if (skin_vertex && target.slot_expression && target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
+		resolved.type = target.type;
+		resolved.slot = target.ResolveSlot(state);
+		if (resolved.slot == UINT_MAX)
+			return;
+		checked = &resolved;
+	}
+	Dx12NativeSkinWeightCheck native_weights(skin_vertex && !checked->slot_expression ? checked->slot : UINT_MAX);
 
 	// This command usually sits in both the pre and post command lists of
 	// whatever runs it, which makes every draw call look up the same
@@ -1649,7 +1661,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	// call all being the same) cannot differ later in the same draw call
 	// unless something touched the binding in between, so only look it up
 	// the first time:
-	bool memoise = is_static_pipeline_slot(target);
+	bool memoise = is_static_pipeline_slot(target) && !native_weights.Active();
 
 	if (!memoise || !RecallMatches(state, &matches)) {
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
@@ -1672,7 +1684,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 				view->Release();
 			}
 		} else {
-			target.FindTextureOverrides(state, NULL, &matches);
+			checked->FindTextureOverrides(state, NULL, &matches);
 		}
 
 		// Before running the matches, see RecallMatches():
@@ -1681,7 +1693,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	}
 
 	if (!matches.empty())
-		RunMatches(state, matches);
+		RunMatches(state, matches, checked);
 }
 
 void CheckTextureOverrideCommand::RunRange(CommandListState *state)
@@ -1717,6 +1729,9 @@ void CheckTextureOverrideCommand::RunRange(CommandListState *state)
 			COMMAND_LIST_LOG(state, "  checktextureoverride = %s\n", slot_log_name(range_target, range_target.slot).c_str());
 		}
 
+		const bool shim_vertex = range_target.type == ResourceCopyTargetType::VERTEX_BUFFER
+			&& dx12_shim && state->mOrigContext1 == dx12_shim->shim_context;
+		Dx12NativeSkinWeightCheck native_weights(shim_vertex ? range_target.slot : UINT_MAX);
 		range_target.FindTextureOverrides(state, NULL, &matches);
 
 		if (!matches.empty())
@@ -1728,10 +1743,13 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 {
 	ResourceCopyTarget *saved_this = NULL;
 	bool saved_post;
-	unsigned i;
+
+	auto *checked_target = checked ? checked : &target;
+	const UINT skin_slot = checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER && !checked_target->slot_expression && dx12_shim
+		&& state->mOrigContext1 == dx12_shim->shim_context ? checked_target->slot : UINT_MAX;
 
 	saved_this = state->this_target;
-	state->this_target = checked ? checked : &target;
+	state->this_target = checked_target;
 	if (desktop_channel_enabled) {
 		uint32_t ids[16];
 		size_t id_count = 0;
@@ -1753,23 +1771,27 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 			DesktopChannelRecordConflict(DesktopProtocol::OVERRIDE_TEXTURE, hash, ids, id_count);
 		}
 	}
+	const auto *saved_override = state->texture_override;
+	const auto run = [&] {
+		for (auto *match : matches) {
+			Dx12InferredSkinOverride inferred(skin_slot, match);
+			if (inferred.Skip())
+				continue;
+			state->texture_override = match;
+			_RunCommandList(state->post ? &match->post_command_list : &match->command_list, state);
+		}
+	};
 	if (run_pre_and_post_together) {
 		saved_post = state->post;
 		state->post = false;
-		for (i = 0; i < matches.size(); i++)
-			_RunCommandList(&matches[i]->command_list, state);
+		run();
 		state->post = true;
-		for (i = 0; i < matches.size(); i++)
-			_RunCommandList(&matches[i]->post_command_list, state);
+		run();
 		state->post = saved_post;
 	} else {
-		for (i = 0; i < matches.size(); i++) {
-			if (state->post)
-				_RunCommandList(&matches[i]->post_command_list, state);
-			else
-				_RunCommandList(&matches[i]->command_list, state);
-		}
+		run();
 	}
+	state->texture_override = saved_override;
 	state->this_target = saved_this;
 }
 
@@ -2195,6 +2217,8 @@ void DrawCommand::run(CommandListState *state)
 
 	Profiling::injected_draw_calls++;
 
+	const bool dx12_override = state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context;
+	const auto *saved_override = dx12_override ? Dx12SetSkinDrawOverride(state->texture_override) : nullptr;
 	switch (type) {
 		case DrawCommandType::DRAW:
 			eval_args(2, eargs, state);
@@ -2322,6 +2346,9 @@ void DrawCommand::run(CommandListState *state)
 				COMMAND_LIST_LOG(state, "  Unable to determine index count\n");
 			break;
 	}
+
+	if (dx12_override)
+		Dx12SetSkinDrawOverride(saved_override);
 
 	if (GpuWatch::enabled) {
 		UINT64 hashes[5];
@@ -12955,7 +12982,8 @@ void ResourceCopyTarget::SetResource(
 		UINT offset,
 		DXGI_FORMAT format,
 		UINT buf_size,
-		const UINT *source_stride)
+		const UINT *source_stride,
+		const ResourceCopyOperation *binding)
 {
 	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
 	ID3D11Buffer *buf = NULL;
@@ -13049,11 +13077,15 @@ void ResourceCopyTarget::SetResource(
 	case ResourceCopyTargetType::VERTEX_BUFFER:
 		buf = (ID3D11Buffer*)res;
 		mOrigContext1->IASetVertexBuffers(slot, 1, &buf, &stride, &offset);
+		if (slot == 1 && binding && res && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
+			Dx12NoteSkinBinding(false, state->texture_override, binding);
 		break;
 
 	case ResourceCopyTargetType::INDEX_BUFFER:
 		buf = (ID3D11Buffer*)res;
 		mOrigContext1->IASetIndexBuffer(buf, format, offset);
+		if (binding && res && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
+			Dx12NoteSkinBinding(true, state->texture_override, binding);
 		break;
 
 	case ResourceCopyTargetType::STREAM_OUTPUT:
@@ -13189,7 +13221,7 @@ void ResourceCopyTarget::SetResource(
 	}
 	case ResourceCopyTargetType::THIS_RESOURCE:
 		if (state->this_target)
-			return state->this_target->SetResource(state, res, view, stride, offset, format, buf_size);
+			return state->this_target->SetResource(state, res, view, stride, offset, format, buf_size, nullptr, binding);
 
 		if (state->resource) {
 			state->view_resource_pending = false;
@@ -15961,7 +15993,7 @@ void ResourceCopyOperation::SetOrDeferResource(CommandListState *state,
 		DeferredBinding *deferred)
 {
 	if (!deferred) {
-		dst.SetResource(state, res, view, stride, offset, format, buf_size);
+		dst.SetResource(state, res, view, stride, offset, format, buf_size, nullptr, this);
 		return;
 	}
 
@@ -16964,6 +16996,12 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		const Check &check = checks[i];
 		CheckTextureOverrideCommand *command = check.command.get();
 		const Fetch &fetch = fetches[check.fetch];
+		if (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot)) {
+			bindings.Release(bindings.fetched);
+			command->run(state);
+			matched = true;
+			continue;
+		}
 		const unsigned b = check.binding;
 		ID3D11Resource *resource = NULL;
 		UINT stride = 0, offset = 0;

@@ -7,11 +7,12 @@
 #include <bit>
 #include <deque>
 #include <map>
-#include <optional>
+#include <string_view>
 #include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "Bridge.h"
@@ -189,6 +190,7 @@ struct Published {
 	// the resource has, which alias_skin_vertices may have replaced.
 	UINT version;
 	uint32_t hash;
+	uint32_t unaliased_hash;
 	UINT version_frame;
 
 	// Referenced. A buffer of ours that the compute shaders of mods write
@@ -1521,6 +1523,7 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 		Dx12DumpNote("Vertex buffer %p+%llu matches the TextureOverride sections of hash %08x\n", resource, offset, hash);
 	}
 	entry->hash = hash;
+	entry->unaliased_hash = hash;
 	entry->version_frame = dx12_frame;
 	if (G->dx12_dump_hashes && before.resource)
 		note_republish(resource, offset, kind, stride, &before, entry, &lookup, indices);
@@ -1766,16 +1769,30 @@ struct SkinDispatch {
 
 // Where a D3D11 renderer has the bone weights bound for the draw that skins
 const UINT SKIN_BLEND_SLOT = 2;
+static const UINT skin_input_slots[] = { 0, SKIN_BLEND_SLOT };
 
 static constexpr UINT SCOPE_PIXEL_SRVS = 32;
 
 struct Dx12DrawScope {
 	Dx12GraphicsCommandList *list;
 	bool compute;
+	bool confirm_skin;
+	bool skin_vb0_replaced;
+	bool skin_uv_applied;
+	bool skin_draw_submitted;
+	std::vector<SkinBindingSource> skin_draw_bindings;
 	enum class PostSkin { Inactive, Active, Failed } post_skin;
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
+	const TextureOverride *skin_draw_override;
+	bool direct_skin_draw;
+	uint32_t learned_skin_hash;
+	bool running_inferred_skin_override;
+	bool checking_native_skin_weights;
+	UINT inferred_skin_slots;
+	UINT native_skin_writes;
+	std::map<float *, float> inferred_skin_variables;
 	// What a mod last skinned its vertices for it with, to the buffer of
 	// ours: its vertex buffers in slots 0 and SKIN_BLEND_SLOT
 	bool mod_skinned;
@@ -1838,6 +1855,116 @@ struct Dx12DrawScope {
 };
 
 static Dx12DrawScope *scope;
+thread_local bool dx12_skin_variable_tracking;
+
+void Dx12NoteSkinVariableWrite(float *value)
+{
+	if (scope->running_inferred_skin_override && !scope->checking_native_skin_weights)
+		scope->inferred_skin_variables.try_emplace(value, *value);
+	else
+		scope->inferred_skin_variables.erase(value);
+}
+
+void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding)
+{
+	if (scope && scope->confirm_skin) {
+		auto &state = *dx12_shim->shim_context->mState;
+		(index ? state.skin_ib : state.skin_uv) = { override, binding };
+	}
+}
+
+const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override)
+{
+	return scope && scope->skin ? std::exchange(scope->skin_draw_override, override) : nullptr;
+}
+
+bool Dx12InSkinDispatch()
+{
+	return scope && scope->skin;
+}
+
+Dx12InferredSkinOverride::Dx12InferredSkinOverride(UINT slot, const TextureOverride *override)
+{
+	matched = slot == 0 && scope && scope->learned_skin_hash && override->desktop_hash == scope->learned_skin_hash;
+	if (matched)
+		was_inferred = std::exchange(scope->running_inferred_skin_override, true);
+}
+
+Dx12InferredSkinOverride::~Dx12InferredSkinOverride()
+{
+	if (matched)
+		scope->running_inferred_skin_override = was_inferred;
+}
+
+bool Dx12InferredSkinOverride::Skip() const
+{
+	return matched && (scope->checking_native_skin_weights || scope->direct_skin_draw);
+}
+
+void Dx12NoteSkinVertexWrite(UINT slot, bool was_unbound)
+{
+	if (slot != 0 && slot != SKIN_BLEND_SLOT)
+		return;
+	if (!scope || !scope->learned_skin_hash)
+		return;
+
+	const UINT bit = 1u << slot;
+	if (scope->checking_native_skin_weights)
+		scope->native_skin_writes |= bit;
+	else if (scope->running_inferred_skin_override && (was_unbound || (scope->inferred_skin_slots & bit)))
+		scope->inferred_skin_slots |= bit;
+	else
+		scope->inferred_skin_slots &= ~bit;
+}
+
+bool Dx12SkinCheckNeedsNativeWeights(UINT slot)
+{
+	return slot == SKIN_BLEND_SLOT && scope && (scope->inferred_skin_slots & (1u << SKIN_BLEND_SLOT))
+		&& dx12_shim->shim_context->mState->vbs[SKIN_BLEND_SLOT] && !scope->checking_native_skin_weights;
+}
+
+Dx12NativeSkinWeightCheck::Dx12NativeSkinWeightCheck(UINT slot)
+{
+	if (!Dx12SkinCheckNeedsNativeWeights(slot))
+		return;
+
+	// A synthetic vb0 match can write the weights before their real check.
+	// Expose the game's inputs at that check without moving either command list.
+	auto &state = *dx12_shim->shim_context->mState;
+	for (unsigned i = 0; i < ARRAYSIZE(saved); ++i) {
+		const UINT input = skin_input_slots[i];
+		if (scope->inferred_skin_slots & (1u << input)) {
+			saved[i] = { std::exchange(state.vbs[input], nullptr),
+				std::exchange(state.vb_strides[input], 0), std::exchange(state.vb_offsets[input], 0) };
+		}
+	}
+	scope->checking_native_skin_weights = true;
+	scope->native_skin_writes = 0;
+}
+
+Dx12NativeSkinWeightCheck::~Dx12NativeSkinWeightCheck()
+{
+	if (!Active())
+		return;
+
+	scope->checking_native_skin_weights = false;
+	auto &state = *dx12_shim->shim_context->mState;
+	for (unsigned i = 0; i < ARRAYSIZE(saved); ++i) {
+		const UINT input = skin_input_slots[i];
+		const UINT bit = 1u << input;
+		if (!(scope->inferred_skin_slots & bit))
+			continue;
+		if (scope->direct_skin_draw || (scope->native_skin_writes & bit)) {
+			scope->inferred_skin_slots &= ~bit;
+			if (saved[i].buffer)
+				saved[i].buffer->Release();
+		} else {
+			state.vbs[input] = saved[i].buffer;
+			state.vb_strides[input] = saved[i].stride;
+			state.vb_offsets[input] = saved[i].offset;
+		}
+	}
+}
 
 static const Dx12ListBufferWrites* scope_writes()
 {
@@ -2544,6 +2671,8 @@ static void restore_overrides()
 		list->IASetVertexBuffers(first, end - first, &game->vertex_buffers[first]);
 	}
 	scope->vbs_changed = 0;
+	scope->skin_vb0_replaced = false;
+	scope->skin_uv_applied = false;
 	if (scope->ib_changed)
 		list->IASetIndexBuffer(game->index_buffer.BufferLocation ? &game->index_buffer : NULL);
 	scope->ib_changed = false;
@@ -3732,38 +3861,22 @@ static ID3D11Buffer *skin_blend_for_draw(UINT *stride)
 	*stride = output->weights_stride;
 	return static_cast<ShimBuffer*>(entry->resource);
 }
-// The vertices a D3D12 renderer skins need not be those of its D3D11
-// counterpart to the bit: Unity has their normals and tangents made
-// orthonormal for the compute shader, which nothing can be undone from, so the
-// hash a mod has of them matches nothing. The weights are the same, and a mod
-// that goes by the vertices has a section for the weights as well, named alike:
-// ...Position and ...Blend. So the vertices are given the hash of the former
-// where the weights have that of the latter.
-//
-// Older mods have no section for the weights, only ...Position and
-// ...VertexLimitRaise. The latter has the hash of the buffer the D3D11
-// renderer streamed the skinned vertices out to, which it creates without
-// contents, so the hash is that of its description alone: as many bytes as the
-// mesh has vertices, bound as a vertex buffer, a shader resource and a stream
-// output. That only narrows a dispatch down to the meshes of as many vertices,
-// so the weights of one that skins that many are noted with where it skins to.
-// A draw of what was skinned there with the index buffer or texture
-// coordinates of the mod's ...IB or ...Texcoord section says the mesh is the
-// mod's: its weights go by the ...Position section from then on.
-static std::unordered_map<uint32_t, uint32_t> skin_aliases;
-static std::unordered_map<uint32_t, uint32_t> skin_alias_outputs;
+// Unity's compute skinning can change normals and tangents before the
+// vertices are hashed. An explicit group can identify the mesh by its
+// weights instead. The DX11 stream-output description hash only identifies
+// the mesh's size, so automatic matching also needs the draw's IB or UV hash.
+struct SkinAlias {
+	uint32_t position, output;
+};
+static std::unordered_multimap<uint32_t, SkinAlias> skin_aliases;
 static UINT skin_aliases_config;
 
-struct SkinCandidate {
-	uint32_t position;
-	// 0 for none
-	uint32_t ib, texcoord;
-};
 // By the hash of the buffer skinned to
-static std::unordered_map<uint32_t, std::vector<SkinCandidate>> skin_candidates;
+static std::unordered_map<uint32_t, std::vector<Dx12SkinCandidate>> skin_candidates;
 
 struct SkinNoted {
 	uint32_t output_hash, weights_hash;
+	UINT vertices, stride;
 	UINT64 source_va, weights_va;
 	UINT frame;
 };
@@ -3774,11 +3887,9 @@ static std::unordered_map<UINT64, SkinNoted> skin_noted;
 // the mesh is known to be theirs.
 static volatile LONG64 skin_noted_filter[64];
 static volatile LONG skin_noted_live;
-// How long a noted mesh has to be drawn as a mod's, and those that were not:
-// the draws of a mesh of the same size that is no mod's are not to be looked
-// at for good
-const UINT SKIN_CONFIRM_FRAMES = 60;
-static std::set<std::pair<UINT64, uint32_t>> skin_rejected;
+// Stop tracking outputs that haven't been dispatched recently. An active
+// mesh can acquire matching bindings when its INI toggles change.
+const UINT SKIN_NOTED_IDLE_FRAMES = 60;
 
 // The weights of the meshes that draws said are the mods', and the hash of the
 // vertices they go with
@@ -3824,48 +3935,14 @@ static void rebuild_noted_filter()
 	InterlockedExchange(&skin_noted_live, !skin_noted.empty());
 }
 
-static bool ends_with(const std::wstring &name, const wchar_t *end, std::wstring *stem)
-{
-	size_t length = wcslen(end);
-
-	if (name.size() < length || _wcsicmp(name.c_str() + name.size() - length, end))
-		return false;
-	*stem = name.substr(0, name.size() - length);
-	std::transform(stem->begin(), stem->end(), stem->begin(), towlower);
-	return true;
-}
-
-using SkinGroup = std::pair<bool, std::wstring>;
-
-static Dx12SkinRole skin_override_role(const TextureOverride &texture_override, SkinGroup *group)
-{
-	if (texture_override.dx12_skin_role != Dx12SkinRole::NONE) {
-		*group = { true, texture_override.dx12_skin_group };
-		return texture_override.dx12_skin_role;
-	}
-	group->first = false;
-	const auto &name = texture_override.ini_section;
-	if (ends_with(name, L"Blend", &group->second))
-		return Dx12SkinRole::BLEND;
-	if (ends_with(name, L"VertexLimitRaise", &group->second))
-		return Dx12SkinRole::OUTPUT;
-	if (ends_with(name, L"IB", &group->second))
-		return Dx12SkinRole::INDEX;
-	if (ends_with(name, L"Texcoord", &group->second))
-		return Dx12SkinRole::TEXCOORD;
-	if (ends_with(name, L"Position", &group->second))
-		return Dx12SkinRole::POSITION;
-	return Dx12SkinRole::NONE;
-}
-
 static void collect_skin_aliases()
 {
 	struct SkinBuffers {
-		std::optional<uint32_t> blend, output;
-		uint32_t index = 0, texcoord = 0;
+		uint32_t position = 0, blend = 0, output = 0, index = 0, texcoord = 0;
+		const TextureOverride *position_section = nullptr;
+		bool conflicting = false;
 	};
-	std::map<SkinGroup, SkinBuffers> buffers;
-	SkinGroup group;
+	std::map<std::wstring_view, SkinBuffers> buffers;
 	size_t i;
 
 	if (skin_aliases_config == config_generation)
@@ -3873,43 +3950,50 @@ static void collect_skin_aliases()
 	skin_aliases_config = config_generation;
 
 	skin_aliases.clear();
-	skin_alias_outputs.clear();
 	skin_candidates.clear();
 	skin_noted.clear();
 	rebuild_noted_filter();
-	skin_rejected.clear();
 	skin_learned.clear();
 	for (i = 0; i < ARRAYSIZE(skin_learned_filter); i++)
 		InterlockedExchange64(&skin_learned_filter[i], 0);
 	InterlockedExchange(&skin_learned_live, 0);
 
-	for (const auto &entry : G->mTextureOverrideMap) {
-		for (const TextureOverride &texture_override : entry.second) {
-			switch (skin_override_role(texture_override, &group)) {
-			case Dx12SkinRole::BLEND: buffers[group].blend = entry.first; break;
-			case Dx12SkinRole::OUTPUT: buffers[group].output = entry.first; break;
-			case Dx12SkinRole::INDEX: buffers[group].index = entry.first; break;
-			case Dx12SkinRole::TEXCOORD: buffers[group].texcoord = entry.first; break;
-			default: break;
+	for (const auto &[hash, overrides] : G->mTextureOverrideMap) {
+		for (const auto &override : overrides) {
+			uint32_t SkinBuffers::*role;
+			switch (override.dx12_skin_role) {
+			case Dx12SkinRole::POSITION: role = &SkinBuffers::position; break;
+			case Dx12SkinRole::BLEND: role = &SkinBuffers::blend; break;
+			case Dx12SkinRole::OUTPUT: role = &SkinBuffers::output; break;
+			case Dx12SkinRole::INDEX: role = &SkinBuffers::index; break;
+			case Dx12SkinRole::TEXCOORD: role = &SkinBuffers::texcoord; break;
+			default: continue;
 			}
+			auto &mesh = buffers[override.dx12_skin_group];
+			if (role == &SkinBuffers::position)
+				mesh.position_section = &override;
+			if (mesh.*role && mesh.*role != hash)
+				mesh.conflicting = true;
+			mesh.*role = hash;
 		}
 	}
-	for (const auto &entry : G->mTextureOverrideMap) {
-		for (const TextureOverride &texture_override : entry.second) {
-			if (skin_override_role(texture_override, &group) != Dx12SkinRole::POSITION)
+	for (const auto &[group, mesh] : buffers) {
+		if (mesh.conflicting || !mesh.position)
+			continue;
+		if (mesh.blend)
+			skin_aliases.emplace(mesh.blend, SkinAlias{ mesh.position, mesh.output });
+		if (mesh.output && (mesh.index || mesh.texcoord))
+			skin_candidates[mesh.output].push_back({ mesh.position, mesh.index, mesh.texcoord, mesh.position_section });
+	}
+	for (const auto &[output, inferred] : G->dx12_inferred_skin_candidates) {
+		auto &matches = skin_candidates[output];
+		for (const auto &candidate : inferred) {
+			if (std::ranges::find(matches, candidate) != matches.end())
 				continue;
-			auto found = buffers.find(group);
-			if (found == buffers.end())
-				continue;
-			const SkinBuffers &mesh = found->second;
-			if (mesh.blend) {
-				skin_aliases[*mesh.blend] = entry.first;
-				skin_alias_outputs[*mesh.blend] = mesh.output.value_or(0);
-			}
-			// A matching name can refer to another mesh. Also let a draw
-			// identify the position override through its index buffer or texcoords.
-			if (mesh.output && (mesh.index || mesh.texcoord))
-				skin_candidates[*mesh.output].push_back({ entry.first, mesh.index, mesh.texcoord });
+			matches.push_back(candidate);
+			if (G->dx12_dump_hashes)
+				Dx12DumpNote("Skinning: inferred position %08x for output %08x from commands with IB %08x or UV %08x\n",
+					candidate.position, output, candidate.ib, candidate.texcoord);
 		}
 	}
 }
@@ -3936,27 +4020,28 @@ static uint32_t published_hash(ID3D11Resource *resource)
 	return hash;
 }
 
-static void note_skin_candidate(const SkinDispatch *skin, uint32_t weights_hash)
+static void note_skin_candidate(const SkinDispatch *skin, uint32_t output_hash, uint32_t weights_hash)
 {
-	uint32_t output_hash = skin_output_hash(skin);
-
 	auto noted = skin_noted.find(skin->output_va);
 	if (noted != skin_noted.end()) {
-		// The same mesh again: its time to be drawn runs from the first
 		if (noted->second.output_hash == output_hash && noted->second.weights_hash == weights_hash
-		    && noted->second.source_va == skin->source_va)
+		    && noted->second.source_va == skin->source_va && noted->second.weights_va == skin->weights_va)
 			return;
 		// Another mesh is skinned there now, which the draws to come are
 		// of
 		skin_noted.erase(noted);
 		rebuild_noted_filter();
 	}
-	if (!skin_candidates.count(output_hash) || skin_rejected.count({ skin->output_va, weights_hash }))
+	const auto candidates = skin_candidates.find(output_hash);
+	if (candidates == skin_candidates.end()
+	    || std::ranges::all_of(candidates->second, [weights_hash](const auto &candidate) {
+			return candidate.position == weights_hash;
+		}))
 		return;
 	// Not to grow without end on a game that skins to ever new places
 	if (skin_noted.size() >= 4096)
 		return;
-	skin_noted[skin->output_va] = { output_hash, weights_hash, skin->source_va, skin->weights_va, G->frame_no };
+	skin_noted[skin->output_va] = { output_hash, weights_hash, skin->count, skin->stride, skin->source_va, skin->weights_va, G->frame_no };
 	va_filter_add(skin_noted_filter, &skin_noted_live, skin->output_va);
 }
 
@@ -3970,10 +4055,20 @@ static void forget_noted_other(const SkinDispatch *skin)
 	if (noted == skin_noted.end())
 		return;
 	if (noted->second.source_va == skin->source_va && noted->second.weights_va == skin->weights_va
-	    && noted->second.output_hash == skin_output_hash(skin))
+	    && noted->second.output_hash == skin_output_hash(skin)) {
+		noted->second.frame = G->frame_no;
 		return;
+	}
 	skin_noted.erase(noted);
 	rebuild_noted_filter();
+}
+
+static void set_skin_vertex_hash(Published *vertices, uint32_t hash)
+{
+	if (vertices->hash == hash)
+		return;
+	set_resource_hash(vertices->resource, D3D11_RESOURCE_DIMENSION_BUFFER, hash, vertices->data_hash, NULL);
+	vertices->hash = hash;
 }
 
 static void alias_skin_vertices(Published *vertices, const SkinDispatch *skin)
@@ -3982,38 +4077,62 @@ static void alias_skin_vertices(Published *vertices, const SkinDispatch *skin)
 	uint32_t hash, weights_hash, position = 0;
 	bool learned = false;
 
+	if (scope->direct_skin_draw || scope->checking_native_skin_weights) {
+		set_skin_vertex_hash(vertices, vertices->unaliased_hash);
+		return;
+	}
 	collect_skin_aliases();
 	if (skin_aliases.empty() && skin_candidates.empty())
 		return;
 
-	hash = published_hash(vertices->resource);
+	hash = vertices->unaliased_hash;
 	if (G->mTextureOverrideMap.count(hash))
 		return;
 	weights = publish_buffer(skin->weights_va, (UINT64)skin->count * skin->weight_stride, PUBLISHED_SKIN_BUFFER, skin->weight_stride, NULL);
-	if (!weights)
+	if (!weights) {
+		set_skin_vertex_hash(vertices, hash);
 		return;
+	}
 	weights_hash = published_hash(weights->resource);
-	auto found = skin_aliases.find(weights_hash);
-	if (found == skin_aliases.end() || (skin_alias_outputs[weights_hash] &&
-	    skin_alias_outputs[weights_hash] != skin_output_hash(skin))) {
+	const uint32_t output_hash = skin_output_hash(skin);
+	const auto [first, end] = skin_aliases.equal_range(weights_hash);
+	for (auto alias = first; alias != end; ++alias) {
+		if (alias->second.position == weights_hash || (alias->second.output && alias->second.output != output_hash))
+			continue;
+		if (position && position != alias->second.position) {
+			position = 0;
+			break;
+		}
+		position = alias->second.position;
+	}
+	if (!position) {
 		// What has no hash of its contents goes by 0, which every other
 		// such mesh would be taken for
-		if (!weights->has_data_hash)
+		if (!weights->has_data_hash) {
+			set_skin_vertex_hash(vertices, hash);
 			return;
-		auto learned_alias = skin_learned.find({ weights_hash, skin_output_hash(skin), skin->source_va, skin->weights_va });
+		}
+		auto learned_alias = skin_learned.find({ weights_hash, output_hash, skin->source_va, skin->weights_va });
 		if (learned_alias == skin_learned.end()) {
-			note_skin_candidate(skin, weights_hash);
+			set_skin_vertex_hash(vertices, hash);
+			note_skin_candidate(skin, output_hash, weights_hash);
 			return;
 		}
 		position = learned_alias->second;
 		learned = true;
-	} else {
-		position = found->second;
+		const auto direct = G->mTextureOverrideMap.find(weights_hash);
+		if (direct != G->mTextureOverrideMap.end() && std::ranges::any_of(direct->second, [](const auto &entry) {
+			return !entry.command_list.commands.empty() || !entry.post_command_list.commands.empty();
+		})) {
+			scope->learned_skin_hash = position;
+			dx12_skin_variable_tracking = true;
+		}
 	}
 
-	set_resource_hash(vertices->resource, D3D11_RESOURCE_DIMENSION_BUFFER, position, vertices->data_hash, NULL);
-	vertices->hash = position;
-	stats.skin_aliased++;
+	if (vertices->hash != position) {
+		set_skin_vertex_hash(vertices, position);
+		++stats.skin_aliased;
+	}
 	if (G->dx12_dump_hashes) {
 		static std::unordered_set<UINT64> noted;
 
@@ -4025,14 +4144,65 @@ static void alias_skin_vertices(Published *vertices, const SkinDispatch *skin)
 	}
 }
 
+static void note_direct_skin_override(const SkinDispatch *skin)
+{
+	const auto *override = scope->skin_draw_override;
+	if (!override || !override->desktop_hash || scope->direct_skin_draw)
+		return;
+
+	collect_skin_aliases();
+	if (skin_candidates.empty() && skin_learned.empty())
+		return;
+
+	UINT stride;
+	auto *weights = Dx12ScopeVertexBuffer(SKIN_BLEND_SLOT, &stride);
+	if (!weights || published_hash(weights) != *override->desktop_hash)
+		return;
+
+	scope->direct_skin_draw = true;
+	dx12_skin_variable_tracking = false;
+	// The exact match owns the rendered mesh. Drop variable writes made by
+	// the inferred match unless a later command assigned the same variable.
+	for (const auto &[value, original] : scope->inferred_skin_variables) {
+		LogVariableWrite(value);
+		*value = original;
+	}
+	scope->inferred_skin_variables.clear();
+	if (skin_noted.erase(skin->output_va))
+		rebuild_noted_filter();
+	if (skin_learned.erase({ *override->desktop_hash, skin_output_hash(skin), skin->source_va, skin->weights_va })) {
+		auto *vertices = publish_buffer(skin->source_va, (UINT64)skin->count * skin->stride,
+			PUBLISHED_SKIN_BUFFER, skin->stride, NULL);
+		if (vertices)
+			set_skin_vertex_hash(vertices, vertices->unaliased_hash);
+	}
+}
+
 // With the scope of a draw the engine looked at open: whether it draws what a
 // dispatch noted by note_skin_candidate skinned, with the index buffer or
 // texture coordinates of a mod for meshes of that many vertices
-static void confirm_skin_candidate(bool indexed)
+static void confirm_skin_candidate(bool indexed, DrawCallInfo *draw)
 {
+	struct MatchStrength {
+		int shared_directories = 0;
+		uint64_t spare_vertices = UINT64_MAX;
+
+		bool operator<(const MatchStrength &other) const {
+			if (shared_directories != other.shared_directories)
+				return shared_directories < other.shared_directories;
+			return spare_vertices > other.spare_vertices;
+		}
+		bool operator==(const MatchStrength &) const = default;
+	};
 	const Dx12CmdState *game = &scope->list->mState;
 	uint32_t ib = 0, texcoord = 0, position = 0;
 	bool ib_asked = false, texcoord_asked = false;
+	std::map<uint32_t, MatchStrength> index_positions, texcoord_positions;
+	std::set<uint32_t> positions_on_weights;
+	TextureOverrideMatches index_matches, texcoord_matches;
+	const auto &filter = scope->pipeline->filter;
+	const bool checks_known = filter.only_checks && filter.generation == (LONG)config_generation
+		&& filter.override_generation == G->shader_override_generation;
 	DXGI_FORMAT format;
 	UINT stride;
 
@@ -4044,25 +4214,85 @@ static void confirm_skin_candidate(bool indexed)
 	if (candidates == skin_candidates.end())
 		return;
 
-	for (const SkinCandidate &candidate : candidates->second) {
+	for (const auto &candidate : candidates->second) {
+		// A weight override already runs on vb2; aliasing vb0 to it could run it twice.
+		if (candidate.position == noted->second.weights_hash)
+			continue;
+		if (candidate.native_weights && candidate.vertices > noted->second.vertices)
+			continue;
+		uint64_t spare_output_vertices = UINT64_MAX;
+		if (candidate.output_capacity_bytes) {
+			const UINT capacity = candidate.output_capacity_bytes / noted->second.stride;
+			if (candidate.vertices > capacity)
+				continue;
+			spare_output_vertices = capacity - candidate.vertices;
+		}
 		if (candidate.ib && indexed && !ib_asked) {
 			ID3D11Buffer *buffer = Dx12ScopeIndexBuffer(&format);
 
 			ib = buffer ? published_hash(buffer) : 0;
+			if (ib)
+				find_texture_override_for_hash(ib, &index_matches, draw);
 			ib_asked = true;
 		}
 		if (candidate.texcoord && !texcoord_asked) {
 			ID3D11Buffer *buffer = Dx12ScopeVertexBuffer(1, &stride);
 
 			texcoord = buffer ? published_hash(buffer) : 0;
+			if (texcoord)
+				find_texture_override_for_hash(texcoord, &texcoord_matches, draw);
 			texcoord_asked = true;
 		}
-		if ((!candidate.ib || !ib || candidate.ib != ib) && (!candidate.texcoord || !texcoord || candidate.texcoord != texcoord))
+		const auto applies = [&](TextureOverrideMatches &matches, bool unchecked_slot, Dx12SkinRole explicit_role) {
+			if (!candidate.binding)
+				return std::ranges::any_of(matches, [&](const auto *entry) {
+					return entry->dx12_skin_role == explicit_role && entry->dx12_skin_group == candidate.override->dx12_skin_group;
+				});
+			if (std::ranges::find(matches, candidate.override) == matches.end())
+				return false;
+			if (std::ranges::find(scope->skin_draw_bindings, SkinBindingSource{ candidate.override, candidate.binding })
+			    != scope->skin_draw_bindings.end())
+				return true;
+			// Some passes never check this slot. Only a direct, unconditional
+			// binding in an override that matches the draw can identify it there.
+			return scope->skin_draw_submitted && checks_known && unchecked_slot && candidate.unconditional;
+		};
+		const bool index_applies = ib && candidate.ib == ib && applies(index_matches, !filter.ib, Dx12SkinRole::INDEX);
+		const bool texcoord_applies = texcoord && candidate.texcoord == texcoord
+			&& applies(texcoord_matches, !(filter.vbs & 2), Dx12SkinRole::TEXCOORD);
+		if (candidate.original_position == noted->second.weights_hash && (index_applies || texcoord_applies)) {
+			positions_on_weights.insert(candidate.position);
 			continue;
-		// Mods for different meshes that this draw would do for alike
-		if (position && position != candidate.position)
-			return;
-		position = candidate.position;
+		}
+		const MatchStrength strength = { candidate.shared_directory, (std::min)(candidate.spare_uv_vertices, spare_output_vertices) };
+		if (index_applies) {
+			auto &match = index_positions[candidate.position];
+			match = (std::max)(match, strength);
+		}
+		if (texcoord_applies) {
+			auto &match = texcoord_positions[candidate.position];
+			match = (std::max)(match, strength);
+		}
+	}
+	const auto &positions = index_positions.empty() ? texcoord_positions : index_positions;
+	MatchStrength best = { -1 };
+	for (const auto &[candidate, strength] : positions) {
+		if (positions_on_weights.contains(candidate))
+			continue;
+		auto score = strength;
+		if (!index_positions.empty() && !texcoord_positions.empty()) {
+			const auto uv = texcoord_positions.find(candidate);
+			if (uv == texcoord_positions.end())
+				continue;
+			score.shared_directories += uv->second.shared_directories;
+			score.spare_vertices = (std::min)(score.spare_vertices, uv->second.spare_vertices);
+		}
+		if (best < score) {
+			best = score;
+			position = candidate;
+		} else if (score == best) {
+			position = 0;
+		}
 	}
 	// Another draw of it may be the one, as of a pass that the mods have
 	// left alone
@@ -4087,9 +4317,7 @@ static void expire_skin_candidates()
 	bool expired = false;
 
 	for (auto i = skin_noted.begin(); i != skin_noted.end();) {
-		if (G->frame_no - i->second.frame > SKIN_CONFIRM_FRAMES) {
-			if (skin_rejected.size() < 4096)
-				skin_rejected.insert({ i->first, i->second.weights_hash });
+		if (G->frame_no - i->second.frame > SKIN_NOTED_IDLE_FRAMES) {
 			i = skin_noted.erase(i);
 			expired = true;
 		} else {
@@ -4318,7 +4546,6 @@ static bool skin_bind_mod_buffer(UINT reg, UINT slot, UINT stride, UINT vertices
 	return skin_bind_buffer(reg, false, resource, (offset + start) / stride, min(vertices, (size - start) / stride), stride);
 }
 
-static const UINT skin_input_slots[2] = { 0, SKIN_BLEND_SLOT };
 
 static void note_skin_inputs()
 {
@@ -4515,6 +4742,7 @@ static void skin_draw(UINT vertices)
 	stats.mod_draws++;
 	stats.skin_replaced++;
 	note_skin_inputs();
+	note_direct_skin_override(skin);
 
 	if (G->dx12_dump_hashes) {
 		static std::unordered_set<UINT64> noted;
@@ -5562,9 +5790,10 @@ static void apply_overrides(bool mod_draw)
 	for (slot = 0; slot < ARRAYSIZE(mod->vbs) && slot < ARRAYSIZE(game->vertex_buffers); slot++) {
 		if (!mod->vbs[slot])
 			continue;
-		if (ShimResourceOf(mod->vbs[slot])->skin_va) {
+		const auto *resource = ShimResourceOf(mod->vbs[slot]);
+		if (resource->skin_va) {
 			// What the mod kept of another draw, see Dx12ScopeVertexBuffer
-			SkinOutput *output = skin_outputs.empty() ? NULL : find_skin_output(ShimResourceOf(mod->vbs[slot])->skin_va);
+			SkinOutput *output = skin_outputs.empty() ? NULL : find_skin_output(resource->skin_va);
 
 			if (!output || !output->vertices)
 				continue;
@@ -5573,12 +5802,14 @@ static void apply_overrides(bool mod_draw)
 			vb.StrideInBytes = output->stride;
 			list->IASetVertexBuffers(slot, 1, &vb);
 			scope->vbs_changed |= 1u << slot;
+			if (slot == 0)
+				scope->skin_vb0_replaced = resource->skin_va != game->vertex_buffers[0].BufferLocation;
 			Dx12ShimPin(scope->list, output->buffer);
 			output->frame = dx12_frame;
 			stats.skin_swapped++;
 			continue;
 		}
-		if (ShimResourceOf(mod->vbs[slot])->foreign)
+		if (resource->foreign)
 			continue;
 		ID3D11Buffer *bound = mod->vbs[slot], *unpacked = NULL;
 
@@ -5599,6 +5830,11 @@ static void apply_overrides(bool mod_draw)
 			note_stride_mismatch(slot, vb.StrideInBytes);
 		list->IASetVertexBuffers(slot, 1, &vb);
 		scope->vbs_changed |= 1u << slot;
+		if (slot == 0)
+			scope->skin_vb0_replaced = vb.BufferLocation != game->vertex_buffers[0].BufferLocation
+				|| vb.StrideInBytes != game->vertex_buffers[0].StrideInBytes;
+		else if (slot == 1)
+			scope->skin_uv_applied = true;
 	}
 
 	// Where the game has a buffer bound that a mod had skinned to another
@@ -5678,6 +5914,18 @@ static void apply_overrides(bool mod_draw)
 		list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)mod->topology);
 		scope->topology_changed = true;
 	}
+}
+
+static void note_skin_draw_bindings(bool indexed)
+{
+	if (scope->skin_vb0_replaced)
+		return;
+	scope->skin_draw_submitted = true;
+	const auto &state = *dx12_shim->shim_context->mState;
+	if (indexed && scope->ib_changed && state.skin_ib.command)
+		scope->skin_draw_bindings.push_back(state.skin_ib);
+	if (scope->skin_uv_applied && state.skin_uv.command)
+		scope->skin_draw_bindings.push_back(state.skin_uv);
 }
 
 // What a draw of a mod came to, once for each kind of them
@@ -5863,7 +6111,11 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 		list->DrawInstanced(count, instances, start, start_instance);
 	} else if (scope->ib_changed || scope->list->mState.index_buffer.BufferLocation) {
 		list->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+	} else {
+		return;
 	}
+	if (scope->confirm_skin && count && instances)
+		note_skin_draw_bindings(indexed);
 }
 
 // What the engine finds bound when it starts on a draw of the game: nothing
@@ -5889,8 +6141,20 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 {
 	opened->list = list;
 	opened->compute = compute;
+	opened->confirm_skin = !compute && (pipeline->vb_slots & 1) && skin_noted.contains(list->mState.vertex_buffers[0].BufferLocation);
+	opened->skin_vb0_replaced = false;
+	opened->skin_uv_applied = false;
+	opened->skin_draw_submitted = false;
+	opened->skin_draw_bindings.clear();
 	opened->post_skin = Dx12DrawScope::PostSkin::Inactive;
 	opened->skin = NULL;
+	opened->skin_draw_override = nullptr;
+	opened->direct_skin_draw = false;
+	opened->learned_skin_hash = 0;
+	opened->running_inferred_skin_override = false;
+	opened->checking_native_skin_weights = false;
+	opened->inferred_skin_slots = 0;
+	opened->native_skin_writes = 0;
 	opened->mod_skinned = false;
 	opened->pipeline = pipeline;
 	opened->signature = Dx12ListRootSignature(list, compute);
@@ -5947,6 +6211,8 @@ void Dx12CloseForeignScope()
 static void close_scope()
 {
 	restore_list();
+	dx12_skin_variable_tracking = false;
+	scope->inferred_skin_variables.clear();
 	scope = NULL;
 	Dx12CloseForeignScope();
 }
@@ -6949,14 +7215,16 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 			list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
 		else
 			list->mOrig->DrawInstanced(count, instances, start, start_instance);
+		if (scope->confirm_skin && count && instances)
+			note_skin_draw_bindings(indexed);
 	}
 	if (timed)
 		times[3] = ticks();
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
+	if (scope->confirm_skin)
+		confirm_skin_candidate(indexed, &c.call_info);
 
 	prime_filter(pipeline);
-	if (!skin_noted.empty())
-		confirm_skin_candidate(indexed);
 	close_scope();
 	if (timed) {
 		times[4] = ticks();

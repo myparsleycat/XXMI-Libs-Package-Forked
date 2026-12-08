@@ -32,6 +32,7 @@ class HackerDevice;
 class HackerContext;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
+class ResourceCopyOperation;
 class FileContents;
 class ResourceFilterTarget;
 struct VkBufferBinding;
@@ -99,6 +100,7 @@ public:
 	// invocation - a constant buffer we are analysing, a render target
 	// being cleared, etc.
 	ResourceCopyTarget *this_target;
+	const TextureOverride *texture_override = nullptr;
 	ID3D11Resource **resource;
 	ID3D11View *view;
 	bool view_resource_pending = false;
@@ -231,8 +233,12 @@ extern VariableWriteLog *variable_write_log;
 // presentation pass runs (CommandListPass), which it keeps rather than undo
 extern std::vector<float*> *variable_keep_log;
 extern unsigned presentation_owned_depth;
+extern thread_local bool dx12_skin_variable_tracking;
+void Dx12NoteSkinVariableWrite(float *value);
 static inline void LogVariableWrite(float *fval)
 {
+	if (dx12_skin_variable_tracking)
+		Dx12NoteSkinVariableWrite(fval);
 	if (variable_write_log) {
 		variable_write_log->emplace_back(fval, *fval);
 		if (variable_keep_log && presentation_owned_depth)
@@ -1461,7 +1467,8 @@ public:
 			UINT offset,
 			DXGI_FORMAT format,
 			UINT buf_size,
-			const UINT *source_stride = nullptr);
+			const UINT *source_stride = nullptr,
+			const ResourceCopyOperation *binding = nullptr);
 
 	void FindTextureOverrides(
 			CommandListState *state,

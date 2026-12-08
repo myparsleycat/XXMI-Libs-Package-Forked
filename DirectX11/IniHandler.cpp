@@ -8,9 +8,11 @@
 #include <string>
 #include <strsafe.h>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <pcre2.h>
 #include <codecvt>
 
@@ -3964,72 +3966,376 @@ static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map)
 	}
 }
 
-static void infer_numbered_skin_groups()
-{
-	std::map<wstring, std::map<unsigned long, TextureOverride *>, WStringInsensitiveLess> files;
+struct SkinPositionLayout {
+	int count;
+	bool native_weights;
+	auto operator<=>(const SkinPositionLayout &) const = default;
+};
 
-	for (auto &entry : G->mTextureOverrideMap) {
-		for (auto &override : entry.second) {
-			if (override.dx12_skin_role != Dx12SkinRole::NONE)
-				continue;
-			const auto *section = override.ini_section.c_str();
-			const auto *number = section + get_section_namespace_endpos(section);
-			if (*number < L'0' || *number > L'9')
-				continue;
-			wchar_t *end;
-			const auto index = wcstoul(number, &end, 10);
-			if (*end || index > ULONG_MAX - 3)
-				continue;
-			const auto &ini = ini_sections.at(override.ini_section);
-			auto &sections = files[ini.ini_path.empty() ? ini.ini_namespace : ini.ini_path];
-			const auto [found, inserted] = sections.emplace(index, &override);
-			if (!inserted)
-				found->second = nullptr;
+struct SkinPosition {
+	const CustomResource *vertices;
+	SkinPositionLayout layout;
+};
+
+struct SkinBinding {
+	const ResourceCopyOperation *command;
+	const CustomResource *resource;
+	bool index;
+	bool unconditional;
+	int index_count;
+};
+
+struct SkinOverrideCommands {
+	std::vector<SkinPosition> positions;
+	std::map<std::pair<const ResourceCopyOperation *, bool>, SkinBinding> bindings;
+	unsigned ib_writes = 0, uv_writes = 0;
+	bool vb0_written = false;
+};
+
+enum class SkinWeights { NATIVE, REPLACEMENT, UNKNOWN };
+
+struct SkinInputState {
+	const CustomResource *vertices = nullptr;
+	SkinWeights weights = SkinWeights::NATIVE;
+	std::map<const CustomResource *, const CustomResource *> references;
+	auto operator<=>(const SkinInputState &) const = default;
+};
+
+using SkinInputs = std::set<SkinInputState>;
+using SkinCommandStack = std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1>;
+
+static bool static_draw_count(DrawCommand *draw, int *count, unsigned start_arg = 1)
+{
+	float value, start;
+	if (!draw->args[0].static_evaluate(&value) || value <= 0 || value >= (float)INT_MAX || value != floorf(value)
+	    || !draw->args[start_arg].static_evaluate(&start) || start != 0)
+		return false;
+	*count = (int)value;
+	return true;
+}
+
+static bool static_skin_draw_count(DrawCommand *draw, int *count)
+{
+	if (draw->type == DrawCommandType::DRAW)
+		return static_draw_count(draw, count);
+	float instances, first_instance;
+	return draw->type == DrawCommandType::DRAW_INSTANCED
+		&& draw->args[1].static_evaluate(&instances) && instances == 1
+		&& draw->args[3].static_evaluate(&first_instance) && first_instance == 0
+		&& static_draw_count(draw, count, 2);
+}
+
+static bool is_skin_file_buffer(const CustomResource *resource)
+{
+	return resource && !resource->filename.empty() && resource->override_type == CustomResourceType::BUFFER;
+}
+
+static const CustomResource *skin_file_source(const SkinInputState &input, const CustomResource *resource)
+{
+	const auto ref = input.references.find(resource);
+	if (ref != input.references.end())
+		return ref->second;
+	return is_skin_file_buffer(resource) ? resource : nullptr;
+}
+
+static SkinInputs merge_skin_branches(SkinInputs yes, SkinInputs no)
+{
+	constexpr size_t reference_state_limit = 64;
+	yes.merge(no);
+	if (yes.size() <= reference_state_limit)
+		return yes;
+
+	// Independent reference assignments can multiply paths without changing
+	// the bound skin inputs. Keep only file sources that those paths agree on.
+	std::map<std::pair<const CustomResource *, SkinWeights>, SkinInputState> merged;
+	for (const auto &input : yes) {
+		auto [entry, inserted] = merged.try_emplace(std::pair{ input.vertices, input.weights }, input);
+		if (inserted)
+			continue;
+		auto &known = entry->second.references;
+		for (auto &[resource, source] : known) {
+			if (source != skin_file_source(input, resource))
+				source = nullptr;
+		}
+		for (const auto &[resource, source] : input.references) {
+			if (source != (is_skin_file_buffer(resource) ? resource : nullptr))
+				known.try_emplace(resource, nullptr);
 		}
 	}
 
-	const auto has_binding = [](const wchar_t *section, const wchar_t *slot) {
-		const auto *value = GetIniWstring(section, slot);
-		return value && !_wcsnicmp(value->c_str(), L"ref Resource", 12);
+	SkinInputs inputs;
+	for (auto &[layout, input] : merged) {
+		std::erase_if(input.references, [](const auto &ref) {
+			return !ref.second && !is_skin_file_buffer(ref.first);
+		});
+		inputs.insert(std::move(input));
+	}
+	return inputs;
+}
+
+static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
+		SkinOverrideCommands *found, SkinCommandStack &stack, unsigned depth = 0)
+{
+	if (depth > MAX_COMMAND_LIST_RECURSION || std::find(stack.begin(), stack.begin() + depth, &list) != stack.begin() + depth)
+		return {};
+	stack[depth] = &list;
+	bool unconditional = depth == 0 && !list.post;
+	for (size_t i = 0; i < list.commands.size() && !inputs.empty(); ++i) {
+		auto *command = list.commands[i].get();
+		if (const auto *copy = dynamic_cast<const ResourceCopyOperation *>(command)) {
+			const auto &dst = copy->dst;
+			const bool this_slot = dst.type == ResourceCopyTargetType::THIS_RESOURCE;
+			const bool index = this_slot || dst.type == ResourceCopyTargetType::INDEX_BUFFER;
+			const bool vertex = dst.type == ResourceCopyTargetType::VERTEX_BUFFER;
+			const bool dynamic_slot = this_slot || (vertex && (dst.slot_expression || dst.IsRange()));
+			const bool uv = dynamic_slot || (vertex && dst.slot == 1);
+			const bool skin_input = dynamic_slot || (vertex && (dst.slot == 0 || dst.slot == 2));
+			found->ib_writes += index;
+			found->uv_writes += uv;
+			found->vb0_written |= dynamic_slot || (vertex && dst.slot == 0);
+			const auto *source = copy->src.StaticCustomResource();
+			const auto *destination = dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE ? dst.StaticCustomResource() : nullptr;
+			if (index || uv) {
+				int index_count = 0;
+				if (index && i + 1 < list.commands.size()) {
+					auto *draw = dynamic_cast<DrawCommand *>(list.commands[i + 1].get());
+					float base;
+					if (draw && draw->type == DrawCommandType::DRAW_INDEXED
+					    && draw->args[2].static_evaluate(&base) && base == 0)
+						static_draw_count(draw, &index_count);
+				}
+				for (const auto &input : inputs) {
+					const auto *resource = skin_file_source(input, source);
+					const bool direct_binding = unconditional && !dynamic_slot && resource == source;
+					for (const bool is_index : { false, true }) {
+						if (is_index ? !index : !uv)
+							continue;
+						auto [binding, added] = found->bindings.try_emplace(std::pair{copy, is_index},
+							SkinBinding{ copy, resource, is_index, direct_binding, is_index ? index_count : 0 });
+						if (!added) {
+							if (binding->second.resource != resource)
+								binding->second.resource = nullptr;
+							binding->second.unconditional &= direct_binding;
+						}
+					}
+				}
+			}
+			if (skin_input || destination) {
+				SkinInputs next;
+				for (auto input : inputs) {
+					const auto *resource = skin_file_source(input, source);
+					if (destination) {
+						const bool reference = (copy->options & ResourceCopyOptions::REFERENCE)
+							&& copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE;
+						if ((reference && resource) || is_skin_file_buffer(destination))
+							input.references[destination] = reference ? resource : nullptr;
+						else
+							input.references.erase(destination);
+					} else if (dynamic_slot) {
+						input.vertices = nullptr;
+						input.weights = SkinWeights::UNKNOWN;
+					} else if (dst.slot == 0) {
+						input.vertices = resource;
+					} else {
+						input.weights = resource ? SkinWeights::REPLACEMENT : SkinWeights::UNKNOWN;
+					}
+					next.insert(std::move(input));
+				}
+				inputs = std::move(next);
+			}
+		} else if (auto *branch = dynamic_cast<IfCommand *>(command)) {
+			const auto &yes_list = list.post ? branch->true_commands_post : branch->true_commands_pre;
+			const auto &no_list = list.post ? branch->false_commands_post : branch->false_commands_pre;
+			float condition;
+			if (branch->expression.static_evaluate(&condition)) {
+				inputs = scan_skin_commands(condition ? *yes_list : *no_list, std::move(inputs), found, stack, depth + 1);
+			} else {
+				auto yes = scan_skin_commands(*yes_list, inputs, found, stack, depth + 1);
+				auto no = scan_skin_commands(*no_list, std::move(inputs), found, stack, depth + 1);
+				inputs = merge_skin_branches(std::move(yes), std::move(no));
+			}
+			unconditional = false;
+		} else if (auto *draw = dynamic_cast<DrawCommand *>(command)) {
+			int count;
+			if (static_skin_draw_count(draw, &count))
+				for (const auto &input : inputs)
+					if (input.vertices && input.weights != SkinWeights::UNKNOWN)
+						found->positions.push_back({ input.vertices, { count, input.weights == SkinWeights::NATIVE } });
+		} else if (const auto *run = dynamic_cast<const RunExplicitCommandList *>(command)) {
+			const auto &section = *run->command_list_section;
+			if (!list.post || run->run_pre_and_post_together)
+				inputs = scan_skin_commands(section.command_list, std::move(inputs), found, stack, depth + 1);
+			if (list.post || run->run_pre_and_post_together)
+				inputs = scan_skin_commands(section.post_command_list, std::move(inputs), found, stack, depth + 1);
+			unconditional = false;
+		} else if (dynamic_cast<const AbortCommand *>(command)) {
+			return {};
+		} else if (!dynamic_cast<const SkipCommand *>(command)) {
+			unconditional = false;
+			if (dynamic_cast<const RunCustomShaderCommand *>(command)
+			    || dynamic_cast<const CheckTextureOverrideCommand *>(command)) {
+				++found->ib_writes;
+				++found->uv_writes;
+				found->vb0_written = true;
+				inputs = { { nullptr, SkinWeights::UNKNOWN } };
+			}
+		}
+	}
+	return inputs;
+}
+
+static bool same_skin_position(const TextureOverride &a, const TextureOverride &b)
+{
+	if (!a.post_command_list.commands.empty() || !b.post_command_list.commands.empty()
+	    || a.has_draw_context_match || b.has_draw_context_match
+	    || std::tie(a.override_byte_width, a.override_num_elements, a.expand_region_copy, a.deny_cpu_read, a.filter_index, a.iterations)
+	       != std::tie(b.override_byte_width, b.override_num_elements, b.expand_region_copy, b.deny_cpu_read, b.filter_index, b.iterations))
+		return false;
+	// Only collapse aliases whose commands have the same observable effects.
+	return std::ranges::equal(a.command_list.commands, b.command_list.commands, [](const auto &left, const auto &right) {
+		if (dynamic_cast<const SkipCommand *>(left.get()))
+			return dynamic_cast<const SkipCommand *>(right.get()) != nullptr;
+		if (const auto *copy = dynamic_cast<const ResourceCopyOperation *>(left.get())) {
+			const auto *other = dynamic_cast<const ResourceCopyOperation *>(right.get());
+			return other && copy->options == other->options && copy->src.StaticCustomResource()
+				&& copy->src.StaticCustomResource() == other->src.StaticCustomResource()
+				&& copy->src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && other->src.type == copy->src.type
+				&& copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE && other->src.evaluation_mode == copy->src.evaluation_mode
+				&& copy->dst.type == ResourceCopyTargetType::VERTEX_BUFFER && other->dst.type == copy->dst.type
+				&& !copy->dst.slot_expression && !other->dst.slot_expression && !copy->dst.IsRange() && !other->dst.IsRange()
+				&& copy->dst.slot == other->dst.slot;
+		}
+		auto *draw = dynamic_cast<DrawCommand *>(left.get());
+		auto *other = dynamic_cast<DrawCommand *>(right.get());
+		int count, other_count;
+		return draw && other && other->type == draw->type
+			&& static_skin_draw_count(draw, &count) && static_skin_draw_count(other, &other_count) && count == other_count;
+	});
+}
+
+struct SkinBindingSize {
+	uint64_t minimum_vertices = 0;
+	uint64_t uv_vertices = 0;
+};
+
+static SkinBindingSize skin_binding_size(const SkinBinding &binding)
+{
+	const auto &copy = *binding.command;
+	const auto &resource = *binding.resource;
+	if (resource.written_by_command_list || resource.override_byte_width > 0
+	    || copy.src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+		return {};
+	if (!binding.index) {
+		FileContents file;
+		if (resource.override_stride > 0 && file.open(resource.filename.c_str()) && file.identity.size % resource.override_stride == 0)
+			return { 0, file.identity.size / resource.override_stride };
+		return {};
+	}
+
+	const unsigned stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
+		resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	if (!stride || !binding.index_count)
+		return {};
+	FileContents file;
+	if (!file.open(resource.filename.c_str()) || file.identity.size != (uint64_t)binding.index_count * stride || !file.read())
+		return {};
+	uint32_t last_vertex = 0;
+	for (size_t offset = 0; offset < file.size; offset += stride) {
+		uint32_t vertex = 0;
+		memcpy(&vertex, file.data + offset, stride);
+		last_vertex = (std::max)(last_vertex, vertex);
+	}
+	// A strip-cut value is indistinguishable here from an out-of-range index.
+	if (last_vertex == (stride == 2 ? UINT16_MAX : UINT32_MAX))
+		return {};
+	return { (uint64_t)last_vertex + 1 };
+}
+
+static void infer_skin_candidates()
+{
+	struct SkinNamespace {
+		std::map<uint32_t, uint32_t> outputs;
+		std::map<uint32_t, std::map<SkinPositionLayout, std::set<wstring, WStringInsensitiveLess>>> positions;
+		std::vector<std::pair<const TextureOverride *, SkinBinding>> bindings;
 	};
-	for (const auto &file : files) {
-		const auto &sections = file.second;
-		for (auto output = sections.begin(); output != sections.end(); ++output) {
-			if (!output->second)
-				continue;
-			const auto *output_section = output->second->ini_section.c_str();
-			bool has_count, has_stride;
-			const int count = GetIniInt(output_section, L"override_vertex_count", 0, &has_count);
-			const int stride = GetIniInt(output_section, L"override_byte_stride", 0, &has_stride);
-			if (!has_count || !has_stride || count <= 0 || stride <= 0)
-				continue;
+	const auto asset_directory = [](const CustomResource *resource) {
+		return std::filesystem::path(resource->filename).lexically_normal().parent_path().wstring();
+	};
+	std::map<wstring, SkinNamespace, WStringInsensitiveLess> namespaces;
+	auto &candidates = G->dx12_inferred_skin_candidates;
+	candidates.clear();
+	if (!G->extended_rendering)
+		return;
 
-			const auto position = sections.find(output->first + 1);
-			const auto blend = sections.find(output->first + 2);
-			const auto texcoord = sections.find(output->first + 3);
-			if (position == sections.end() || blend == sections.end() || texcoord == sections.end()
-			    || !position->second || !blend->second || !texcoord->second)
+	SkinCommandStack stack;
+	for (const auto &[hash, overrides] : G->mTextureOverrideMap) {
+		for (const auto &override : overrides) {
+			if (override.dx12_skin_role != Dx12SkinRole::NONE)
 				continue;
-
-			const auto *position_section = position->second->ini_section.c_str();
-			const auto *handling = GetIniWstring(position_section, L"handling");
-			const auto *draw = GetIniWstring(position_section, L"draw");
-			int vertices, first, parsed = 0;
-			if (!handling || _wcsicmp(handling->c_str(), L"skip") || !has_binding(position_section, L"vb2")
-			    || !draw || swscanf_s(draw->c_str(), L"%d , %d%n", &vertices, &first, &parsed) != 2
-			    || draw->size() != parsed || vertices != count || first != 0
-			    || ini_sections.at(blend->second->ini_section).kv_vec.size() != 1
-			    || !has_binding(texcoord->second->ini_section.c_str(), L"vb1"))
+			const bool resize = override.override_byte_width > 0 && override.override_num_elements >= 0;
+			const bool without_commands = override.command_list.commands.empty() && override.post_command_list.commands.empty();
+			SkinOverrideCommands commands;
+			if (!without_commands) {
+				auto inputs = scan_skin_commands(override.command_list, SkinInputs{ {} }, &commands, stack);
+				if (inputs.empty())
+					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
+				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, stack);
+			}
+			if (!resize && !without_commands && commands.positions.empty() && commands.bindings.empty())
 				continue;
+			auto &assets = namespaces[ini_sections.at(override.ini_section).ini_namespace];
+			if (resize)
+				assets.outputs[hash] = override.override_byte_width;
+			else if (without_commands)
+				assets.outputs.try_emplace(hash, 0);
+			for (const auto &position : commands.positions)
+				assets.positions[hash][position.layout].insert(asset_directory(position.vertices));
+			for (auto &[command, binding] : commands.bindings) {
+				if (!binding.resource)
+					continue;
+				binding.unconditional &= !commands.vb0_written && (binding.index ? commands.ib_writes : commands.uv_writes) == 1;
+				assets.bindings.emplace_back(&override, binding);
+			}
+		}
+	}
 
-			wstring group = output_section;
-			std::transform(group.begin(), group.end(), group.begin(), towlower);
-			output->second->dx12_skin_group = position->second->dx12_skin_group =
-				blend->second->dx12_skin_group = texcoord->second->dx12_skin_group = group;
-			output->second->dx12_skin_role = Dx12SkinRole::OUTPUT;
-			position->second->dx12_skin_role = Dx12SkinRole::POSITION;
-			blend->second->dx12_skin_role = Dx12SkinRole::BLEND;
-			texcoord->second->dx12_skin_role = Dx12SkinRole::TEXCOORD;
+	for (const auto &[name, assets] : namespaces) {
+		if (assets.positions.empty())
+			continue;
+		for (const auto &[override, binding] : assets.bindings) {
+			const auto size = assets.positions.size() > 1 ? skin_binding_size(binding) : SkinBindingSize{};
+			const auto directory = asset_directory(binding.resource);
+			std::map<uint32_t, uint32_t> compatible;
+			for (const auto &[hash, counts] : assets.positions) {
+				if ((uint64_t)counts.rbegin()->first.count < size.minimum_vertices)
+					continue;
+				const auto &sections = G->mTextureOverrideMap.at(hash);
+				const auto equivalent = std::ranges::find_if(compatible, [&](const auto &entry) {
+					const auto &other = G->mTextureOverrideMap.at(entry.second);
+					return sections.size() == 1 && other.size() == 1 && same_skin_position(sections.front(), other.front());
+				});
+				compatible.emplace(hash, equivalent == compatible.end() ? hash : equivalent->second);
+			}
+
+			const bool index = binding.index;
+			const uint32_t evidence_hash = *override->desktop_hash;
+			for (const auto &[position, alias] : compatible) {
+				Dx12SkinCandidate candidate = { alias, index ? evidence_hash : 0, index ? 0 : evidence_hash,
+					override, binding.command, binding.unconditional, position == alias ? 0 : position };
+				for (const auto &[layout, directories] : assets.positions.at(position)) {
+					if ((uint64_t)layout.count < size.minimum_vertices)
+						continue;
+					candidate.vertices = layout.count;
+					candidate.native_weights = layout.native_weights;
+					candidate.shared_directory = directories.contains(directory);
+					// A UV buffer can cover a subset of the positions, or have spare entries.
+					candidate.spare_uv_vertices = (uint64_t)layout.count <= size.uv_vertices ? size.uv_vertices - layout.count : UINT64_MAX;
+					for (const auto &[hash, byte_width] : assets.outputs) {
+						candidate.output_capacity_bytes = byte_width;
+						candidates[hash].push_back(candidate);
+					}
+				}
+			}
 		}
 	}
 }
@@ -4115,8 +4421,6 @@ static void ParseTextureOverrideSections()
 		}
 	}
 
-	infer_numbered_skin_groups();
-
 	// Apply the largest per-hash buffer size overrides to all relevant TextureOverride sections.
 	update_byte_width_overrides(max_byte_width_map);
 
@@ -4147,6 +4451,8 @@ static void ParseTextureOverrideSections()
 			registered_command_lists.push_back(&to.post_command_list);
 		}
 	}
+
+	infer_skin_candidates();
 
 	// Note whether any TextureOverride uses one of the options that the hot
 	// resource and copy paths would otherwise have to look up on every call.

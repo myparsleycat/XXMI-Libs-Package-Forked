@@ -30,13 +30,6 @@ dx12_skin_role = blend
 
 Use `position` for the position override and `blend` for the game's bone weights. The optional `output` role identifies the skinned output. When `output` and either `index` or `texcoord` are present, the runtime can also identify the mesh by its index buffer or texture coordinates on a subsequent draw. Use one hash for each role in a group.
 
-Sections without these settings can use the existing shared prefixes with the `Position`, `Blend`, `VertexLimitRaise`, `IB`, and `Texcoord` suffixes.
+Sections without these settings can be inferred from their commands. A non-indexed draw at vertex zero that binds a file-backed buffer to `vb0` identifies a position candidate. A single-instance draw is also supported. The draw can use a replacement `vb2` buffer or reuse the original weights when they cover the draw's vertices. An output override in the same INI namespace can declare its byte capacity with `override_vertex_count` and `override_byte_stride`. The capacity must cover the draw at the game's output stride, and the hash must match the original skinned output description. Separate INIs can declare the same namespace.
 
-The runtime also recognizes four consecutive numbered sections in one file when they follow this layout:
-
-1. The skinned output hash with `override_vertex_count` and `override_byte_stride`.
-2. The position override with `handling = skip`, a `vb2` resource binding, and a draw with the same vertex count.
-3. The bone-weight hash with no commands.
-4. The texture-coordinate hash with a `vb1` resource binding.
-
-The first section can use any number. A complete group supplies the same skinning metadata as the explicit settings.
+Overrides without commands can also identify the original skinned buffer by its Direct3D 11 stream-output description hash. Metadata such as `match_priority` can be present. The original index or UV buffer hash must match an applicable override. The DLL checks for a draw that uses both the scoped mesh's vertices and the replacement binding, including draws submitted by post commands. An active mesh remains eligible while its toggles change. The replacement can be bound through a resource reference or through `this` when the checked slot is the index or UV buffer. A UV slot expression is checked against the slot it resolves to. When the shader's command lists are known to omit checks for that slot, a single unconditional binding can also identify the mesh. A full index draw can rule out candidates with too few positions. Shared replacement directories and the amount of spare UV or output capacity can help resolve multiple matches. Use the explicit group and role settings for meshes that remain ambiguous.

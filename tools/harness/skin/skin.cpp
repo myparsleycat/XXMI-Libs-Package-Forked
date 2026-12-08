@@ -336,7 +336,7 @@ int main(int argc, char **argv)
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
-	bool skin_motion = false, two_pass = false;
+	bool skin_motion = false, two_pass = false, uv = false, shared_ib = false;
 	const char *dump = NULL;
 	HMODULE dll = NULL;
 
@@ -367,6 +367,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
 		else if (!strcmp(argv[a], "skinmotion")) skin_motion = place_vector = true;
 		else if (!strcmp(argv[a], "twopass")) two_pass = true;
+		else if (!strcmp(argv[a], "uv")) uv = true;
+		else if (!strcmp(argv[a], "sameib")) shared_ib = true;
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
@@ -613,6 +615,8 @@ int main(int argc, char **argv)
 	std::vector<D3D12_INPUT_ELEMENT_DESC> layout = {
 		{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
+	if (uv)
+		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 	if (unused_blend)
 		layout.push_back({ "BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC draw_pso_desc = {};
@@ -690,6 +694,15 @@ int main(int argc, char **argv)
 	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
 	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
+	D3D12_VERTEX_BUFFER_VIEW uv_views[2] = {};
+	if (uv) {
+		float values[GAME_VERTICES] = {};
+		for (auto &view : uv_views) {
+			ID3D12Resource *buffer = upload(list, &staging, values, sizeof(values), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			view = { buffer->GetGPUVirtualAddress(), sizeof(values), sizeof(values[0]) };
+			values[0] = 1.0f;
+		}
+	}
 	if (reupload_at)
 		index_gpu = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_COPY_SOURCE);
 	ID3D12Resource *skinned = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
@@ -915,6 +928,8 @@ int main(int argc, char **argv)
 			list->SetPipelineState(draw_pso);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			list->IASetVertexBuffers(0, 1, &vb_square);
+			if (uv)
+				list->IASetVertexBuffers(1, 1, &uv_views[0]);
 			list->IASetIndexBuffer(f < reuse_at ? &ib_view_reuse : &ib_view);
 			if (two_pass)
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
@@ -925,12 +940,14 @@ int main(int argc, char **argv)
 				list->IASetIndexBuffer(phase == 1 ? &ib_view : &ib_view_reuse);
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			}
+			if (uv && meshes2)
+				list->IASetVertexBuffers(1, 1, &uv_views[1]);
 			for (UINT m = 0; m < meshes2; m++) {
 				D3D12_VERTEX_BUFFER_VIEW vb_view2 = { skinned2[m]->GetGPUVirtualAddress(), GAME_VERTICES * (UINT)sizeof(Vertex), sizeof(Vertex) };
 				D3D12_INDEX_BUFFER_VIEW ib_view2 = { index_buffer2->GetGPUVirtualAddress(), (UINT)(indices2.size() * sizeof(UINT)), DXGI_FORMAT_R32_UINT };
 				list->IASetVertexBuffers(0, 1, &vb_view2);
-				list->IASetIndexBuffer(&ib_view2);
-				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
+				list->IASetIndexBuffer(shared_ib ? &ib_view : &ib_view2);
+				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, shared_ib ? 1 : 0);
 			}
 			transition(list, back_buffers[back], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		};

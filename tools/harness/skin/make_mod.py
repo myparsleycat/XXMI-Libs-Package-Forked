@@ -19,6 +19,23 @@
 # mode 22: numbered overrides with explicit DX12 skinning roles
 # mode 23: consecutive numbered overrides with legacy resize and binding commands
 # modes 24–26: the draw's skinned vertices through implicit copy, explicit copy, or an SRV reference
+# modes 27–29: infer skinning from conditional bindings.
+# Mode 28 renames the position, UV, resize and index sections.
+# Mode 29 uses those names with a hash-only output override.
+# Modes 30 and 31 mention the second mesh's IB in a disabled branch or a different draw.
+# Mode 32 shares a buffer directory and mode 33 mixes resize and hash-only outputs.
+# Modes 34 and 35 put the bindings in a CommandList and before a branch join.
+# Modes 36 and 37 use a renamed UV override as the only evidence, active or inactive.
+# Mode 38 shares the original IB, with the override enabled only on the first mesh.
+# Mode 39 restores a temporary IB without drawing. Mode 42 draws before restoring.
+# Mode 40 keeps the IB in a separate directory. Mode 41 adds metadata to the output.
+# Mode 43 draws decoration with its own geometry during the second mesh's draw.
+# Mode 44 submits the replacement in post commands. Mode 45 reserves extra output capacity.
+# Mode 46 splits the overrides across INIs in one namespace. Mode 47 pads the UV buffer.
+# Modes 48, 54 and 55 exercise an active, inactive and newly enabled original-weight override.
+# Modes 49 and 50 use an instanced skin draw and the original weights, respectively.
+# Modes 51 and 52 bind the IB through a resource reference and resolve the UV slot at runtime.
+# Mode 53 declares the same output capacity with a different element count and stride.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 os.makedirs(out, exist_ok=True)
@@ -136,7 +153,7 @@ type = Buffer
 stride = 40
 ''')
 
-if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23):
+if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23) or 27 <= mode <= 58:
     def crc32c(b):
         c = 0xffffffff
         for x in b:
@@ -144,24 +161,289 @@ if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23):
             for _ in range(8):
                 c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
         return c ^ 0xffffffff
-    GAME_VERTICES = 20 * 15
+    GAME_GX, GAME_GY = 20, 15
+    GAME_VERTICES = GAME_GX * GAME_GY
     vlr = crc32c(struct.pack('<6I', GAME_VERTICES * 40, 0, 0x19, 0, 0, 0))
     ini = open(os.path.join(out, 'skin.ini')).read()
-    head, rest = ini.split('[TextureOverrideSkinIB]', 1)
-    open(os.path.join(out, 'skin.ini'), 'w').write('''[TextureOverrideSkinPosition]
+    _, rest = ini.split('[TextureOverrideSkinIB]', 1)
+    open(os.path.join(out, 'skin.ini'), 'w').write(f'''[TextureOverrideSkinPosition]
 hash = 0badf00d
 handling = skip
 vb0 = ResourceSkinPosition
 vb2 = ResourceSkinBlend
-draw = %d, 0
+draw = {V}, 0
 
 [TextureOverrideSkinTexcoord]
 hash = 0badf00e
 
 [TextureOverrideSkinVertexLimitRaise]
-hash = %08x
+hash = {vlr:08x}
 
-[TextureOverrideSkinIB]''' % (V, vlr) + rest)
+[TextureOverrideSkinIB]''' + rest)
+
+if mode in (27, 28, 29):
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read().replace(
+        f'handling = skip\nvb0 = ResourceSkinPosition\nvb2 = ResourceSkinBlend\ndraw = {V}, 0',
+        f'if DRAW_TYPE == 1\n\thandling = skip\n\tvb0 = ResourceSkinPosition\n\tvb2 = ResourceSkinBlend\n\tdraw = {V}, 0\nendif',
+    )
+    if mode != 29:
+        ini = ini.replace('[TextureOverrideSkinVertexLimitRaise]',
+                          f'[TextureOverrideSkinVertexLimitRaise]\noverride_byte_stride = 40\noverride_vertex_count = {V}')
+    if mode == 27:
+        ini = ini.replace('[TextureOverrideSkinPosition]', '[TextureOverrideSkinPositionVB]')
+        ini = ini.replace('[TextureOverrideSkinTexcoord]', '[TextureOverrideSkinTexcoordVB]')
+    else:
+        ini = ini.replace('[TextureOverrideSkinPosition]', '[TextureOverrideSkinPosVB]')
+        ini = ini.replace('[TextureOverrideSkinTexcoord]', '[TextureOverrideSkinCoordinates]')
+        ini = ini.replace('[TextureOverrideSkinVertexLimitRaise]', '[TextureOverrideSkinCapacity]')
+        ini = ini.replace('[TextureOverrideSkinIB]', '[TextureOverrideSkinTriangles]')
+    open(path, 'w').write(ini)
+
+if 30 <= mode <= 35 or mode == 47:
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read()
+    if mode == 30:
+        ini += '''
+[Constants]
+global $secondary_enabled = 0
+
+[TextureOverrideOtherTriangles]
+hash = 7d729c84
+if $secondary_enabled
+	ib = ResourceSkinIB
+endif
+'''
+    if mode == 31:
+        ini += '''
+[TextureOverrideOtherTriangles]
+hash = 7d729c84
+match_first_index = 9
+ib = ResourceSkinIB
+'''
+    if mode in (32, 47):
+        ini += '''
+[TextureOverrideOtherPosition]
+hash = 0badf0ff
+handling = skip
+vb0 = ResourceOtherPosition
+vb2 = ResourceSkinBlend
+draw = 200, 0
+
+[ResourceOtherPosition]
+type = Buffer
+stride = 40
+filename = other-pos.buf
+'''
+        open(os.path.join(out, 'other-pos.buf'), 'wb').write(pos[:200 * 40])
+    if mode == 33:
+        ini += '''
+[TextureOverrideOtherCapacity]
+hash = 0badf0ff
+override_vertex_count = 777
+override_byte_stride = 40
+'''
+    if mode == 34:
+        ini = ini.replace(f'vb2 = ResourceSkinBlend\ndraw = {V}, 0', f'run = CommandListSkinWeights\ndraw = {V}, 0')
+        ini += '\n[CommandListSkinWeights]\nvb2 = ResourceSkinBlend\n'
+    if mode == 35:
+        ini = ini.replace('vb0 = ResourceSkinPosition\nvb2', '''if DRAW_TYPE == 1
+	vb0 = ResourceSkinPosition
+else
+	vb0 = ResourceOtherPosition
+endif
+vb2''', 1)
+        ini += '\n[ResourceOtherPosition]\ntype = Buffer\nstride = 40\nfilename = pos.buf\n'
+    open(path, 'w').write(ini)
+
+if mode in (36, 37, 47, 52):
+    path = os.path.join(out, 'skin.ini')
+    uv_hash = crc32c(bytes(GAME_VERTICES * 4) + struct.pack('<6I', GAME_VERTICES * 4, 0, 1, 0, 0, 0))
+    ini = open(path).read().replace(f'''[TextureOverrideSkinIB]
+hash = 52a140fd
+handling = skip
+ib = ResourceSkinIB
+drawindexed = {count}, 0, 0
+
+''', '')
+    uv_slot = 'vb[$uv_slot]' if mode == 52 else 'vb1'
+    ini = ini.replace('[TextureOverrideSkinPosition]', '[TextureOverrideSkinPosVB]')
+    ini = ini.replace('[TextureOverrideSkinTexcoord]\nhash = 0badf00e', f'''[TextureOverrideSkinCoordinates]
+hash = {uv_hash:08x}
+if DRAW_TYPE == {2 if mode == 37 else 4}
+	{uv_slot} = ResourceSkinUV
+	handling = skip
+	ib = ResourceSkinIB
+	drawindexed = {count}, 0, 0
+endif''')
+    if mode == 52:
+        ini = '[Constants]\nglobal $uv_slot = 1\n\n' + ini
+    ini += '\n[ResourceSkinUV]\ntype = Buffer\nstride = 4\nfilename = uv.buf\n'
+    open(os.path.join(out, 'uv.buf'), 'wb').write(bytes((V + (mode == 47)) * 4))
+    open(path, 'w').write(ini)
+
+if 43 <= mode <= 46:
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read()
+    if mode == 43:
+        overlay = os.path.join(out, 'overlay')
+        os.makedirs(overlay, exist_ok=True)
+        overlay_positions = bytearray(pos)
+        for offset in range(4, len(overlay_positions), 40):
+            y, = struct.unpack_from('<f', overlay_positions, offset)
+            struct.pack_into('<f', overlay_positions, offset, y + 0.5)
+        open(os.path.join(overlay, 'pos.buf'), 'wb').write(overlay_positions)
+        open(os.path.join(overlay, 'ib.buf'), 'wb').write(ib)
+        ini += f'''
+[TextureOverrideDecoration]
+hash = 7d729c84
+ResourceOriginalIB = ref ib
+ResourceOriginalVB = ref vb0
+vb0 = ResourceDecorationPosition
+ib = ResourceDecorationIB
+drawindexed = {count}, 0, 0
+vb0 = ref ResourceOriginalVB
+ib = ref ResourceOriginalIB
+
+[ResourceOriginalIB]
+
+[ResourceOriginalVB]
+
+[ResourceDecorationPosition]
+type = Buffer
+stride = 40
+filename = overlay/pos.buf
+
+[ResourceDecorationIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = overlay/ib.buf
+'''
+    if mode == 44:
+        ini = ini.replace(f'ib = ResourceSkinIB\ndrawindexed = {count}, 0, 0',
+                          f'post ib = ResourceSkinIB\npost drawindexed = {count}, 0, 0')
+    if mode == 45:
+        ini = ini.replace(f'hash = {vlr:08x}', f'hash = {vlr:08x}\noverride_vertex_count = {V + 100}\noverride_byte_stride = 40')
+    if mode == 46:
+        namespace = 'namespace = SkinPack\n\n'
+        output = f'[TextureOverrideSkinVertexLimitRaise]\nhash = {vlr:08x}\n\n'
+        open(os.path.join(out, 'capacity.ini'), 'w').write(namespace + output)
+        ini = namespace + ini.replace(output, '')
+    open(path, 'w').write(ini)
+
+if 38 <= mode <= 42:
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read()
+    draw = f'handling = skip\nib = ResourceSkinIB\ndrawindexed = {count}, 0, 0'
+    if mode == 38:
+        ini = ini.replace(draw, f'if FIRST_INSTANCE == 0\n{draw}\nendif')
+    if mode == 39:
+        ini += '''
+[TextureOverrideOtherTriangles]
+hash = 7d729c84
+ResourceOriginalIB = ref ib
+ib = ResourceSkinIB
+ib = ref ResourceOriginalIB
+
+[ResourceOriginalIB]
+'''
+    if mode == 40:
+        os.makedirs(os.path.join(out, 'indices'), exist_ok=True)
+        os.replace(os.path.join(out, 'ib.buf'), os.path.join(out, 'indices', 'ib.buf'))
+        ini = ini.replace('filename = ib.buf', 'filename = indices/ib.buf')
+    if mode == 41:
+        ini = ini.replace(f'hash = {vlr:08x}', f'hash = {vlr:08x}\nmatch_priority = 1')
+    if mode == 42:
+        ini = ini.replace(draw, f'ResourceOriginalIB = ref ib\n{draw}\nib = ref ResourceOriginalIB')
+        ini += '\n[ResourceOriginalIB]\n'
+    open(path, 'w').write(ini)
+
+if mode in (48, 49, 50, 51, 53, 54, 55, 57):
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read()
+    if mode in (48, 54, 55, 57):
+        ini = ini.replace(f'hash = 0badf00d\nhandling', 'hash = 0badf00d\nif DRAW_TYPE == 1\n$unrelated_mesh_active = 1\nhandling')
+        ini = ini.replace(f'draw = {V}, 0\n\n[TextureOverrideSkinTexcoord]', f'draw = {V}, 0\nendif\n\n[TextureOverrideSkinTexcoord]')
+        if mode in (48, 55):
+            ini = ini.replace(f'ib = ResourceSkinIB\ndrawindexed = {count}, 0, 0',
+                              f'if $unrelated_mesh_active == 0 || !$direct_enabled\nib = ResourceSkinIB\ndrawindexed = {count}, 0, 0\nendif')
+        ini = f'[Constants]\nglobal $unrelated_mesh_active = 0\nglobal $direct_enabled = {int(mode == 48)}\n\n' + ini
+        if mode == 55:
+            ini = ini.replace('[Constants]\n', '[Constants]\nglobal $frames_drawn = 0\n', 1)
+            ini += '''
+[Present]
+$frames_drawn = $frames_drawn + 1
+$unrelated_mesh_active = 0
+if $frames_drawn >= 20
+	$direct_enabled = 1
+endif
+'''
+        exact_positions = bytearray(pos)
+        for offset in range(0, len(exact_positions), 40):
+            x, = struct.unpack_from('<f', exact_positions, offset)
+            struct.pack_into('<f', exact_positions, offset, x + 0.4)
+        open(os.path.join(out, 'exact.buf'), 'wb').write(exact_positions)
+        ini += f'''
+[TextureOverrideDirectSkin]
+hash = 69bfccb7
+if DRAW_TYPE == 1 && $direct_enabled
+	handling = skip
+	vb0 = ResourceExactPosition
+	vb2 = ResourceSkinBlend
+	draw = {V}, 0
+endif
+
+[ResourceExactPosition]
+type = Buffer
+stride = 40
+filename = exact.buf
+'''
+    if mode == 49:
+        ini = ini.replace(f'draw = {V}, 0', f'drawinstanced = {V}, 1, 0, 0')
+    if mode == 50:
+        native_positions = bytearray()
+        native_indices = []
+        for y in range(GAME_GY):
+            for x in range(GAME_GX):
+                native_positions += struct.pack('<10f', 0.1 + 0.4 * x / (GAME_GX - 1), -0.2 + 0.4 * y / (GAME_GY - 1), 0.5,
+                                                0, 0, 1, 1, 0, 0, 1)
+        for y in range(GAME_GY - 1):
+            for x in range(GAME_GX - 1):
+                a = y * GAME_GX + x
+                native_indices.extend([a, a + 1, a + GAME_GX, a + 1, a + GAME_GX + 1, a + GAME_GX])
+        open(os.path.join(out, 'pos.buf'), 'wb').write(native_positions)
+        open(os.path.join(out, 'ib.buf'), 'wb').write(struct.pack(f'<{len(native_indices)}I', *native_indices))
+        ini = ini.replace(f'vb2 = ResourceSkinBlend\ndraw = {V}, 0', f'draw = {GAME_VERTICES}, 0')
+        ini = ini.replace(f'drawindexed = {count}, 0, 0', f'drawindexed = {len(native_indices)}, 0, 0')
+    if mode == 51:
+        ini = ini.replace('ib = ResourceSkinIB', 'ResourceDrawIB = ref ResourceSkinIB\nib = ref ResourceDrawIB')
+        ini += '\n[ResourceDrawIB]\n'
+    if mode == 53:
+        ini = ini.replace(f'hash = {vlr:08x}', f'hash = {vlr:08x}\noverride_vertex_count = {V // 2}\noverride_byte_stride = 80\nuav_byte_stride = 40')
+    open(path, 'w').write(ini)
+
+if 56 <= mode <= 58:
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read()
+    if mode == 56:
+        ini = '[Constants]\nglobal $frames_drawn = 0\n\n' + ini
+        draw = f'handling = skip\nib = ResourceSkinIB\ndrawindexed = {count}, 0, 0'
+        ini = ini.replace(draw, f'if $frames_drawn >= 75\n{draw}\nendif')
+        ini += '\n[Present]\n$frames_drawn = $frames_drawn + 1\n'
+    if mode == 57:
+        importer = os.path.join(os.path.dirname(__file__), '../dx12/case/Mods/harness.ini')
+        constants, commands = open(importer).read().split('[ShaderRegexEnableTextureOverrides]', 1)
+        ini = ini.replace('[Constants]', constants + 'global $during_skin_check = 0', 1)
+        ini = ini.replace('if DRAW_TYPE == 1\n$unrelated_mesh_active', 'if DRAW_TYPE == 1 && $during_skin_check\n$unrelated_mesh_active', 1)
+        check = 'elif $type == 1 || $type == 3\n\t\t\tCheckTextureOverride = vb0'
+        commands = commands.replace(check, '''elif $type == 1 || $type == 3
+			$during_skin_check = 1
+			CheckTextureOverride = vb0
+			$during_skin_check = 0''')
+        ini += '\n[ShaderRegexEnableTextureOverrides]' + commands
+    if mode == 58:
+        ini = ini.replace('ib = ResourceSkinIB', 'this = ref ResourceSkinIB')
+    open(path, 'w').write(ini)
 
 if mode in (24, 25, 26):
     path = os.path.join(out, 'skin.ini')

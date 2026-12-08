@@ -296,6 +296,20 @@ enum class Dx12SkinRole {
 	NONE, POSITION, BLEND, OUTPUT, INDEX, TEXCOORD
 };
 
+struct Dx12SkinCandidate {
+	uint32_t position, ib, texcoord;
+	const TextureOverride *override;
+	const ResourceCopyOperation *binding = nullptr;
+	bool unconditional = false;
+	uint32_t original_position = 0;
+	bool shared_directory = false;
+	bool native_weights = false;
+	uint32_t vertices = 0;
+	uint32_t output_capacity_bytes = 0;
+	uint64_t spare_uv_vertices = UINT64_MAX;
+	bool operator==(const Dx12SkinCandidate &) const = default;
+};
+
 struct TextureOverride {
 	std::wstring ini_section;
 	std::wstring dx12_skin_group;
@@ -690,6 +704,7 @@ struct Globals
 
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
+	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidate>> dx12_inferred_skin_candidates;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 
 	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;
