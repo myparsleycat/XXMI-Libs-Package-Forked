@@ -138,6 +138,12 @@ static DWORD WINAPI reader(LPVOID)
 		case MessageType::VarsApplied: ok = show<VarsApplied>("VarsApplied", h, payload); break;
 		case MessageType::ToggleLocks: ok = show<ToggleLocks>("ToggleLocks", h, payload); break;
 		case MessageType::ToggleLockApplied: ok = show<ToggleLockApplied>("ToggleLockApplied", h, payload); break;
+		case MessageType::ActiveModsReply: ok = show<ActiveModsReply>("ActiveModsReply", h, payload); break;
+		case MessageType::KeyBindingsReply: ok = show<KeyBindingsReply>("KeyBindingsReply", h, payload); break;
+		case MessageType::WatchVarsReply: ok = show<WatchVarsReply>("WatchVarsReply", h, payload); break;
+		case MessageType::VarChanged: ok = show<VarChanged>("VarChanged", h, payload); break;
+		case MessageType::ReloadQueued: ok = show<ReloadQueued>("ReloadQueued", h, payload); break;
+		case MessageType::DiagnosticsReply: ok = show<DiagnosticsReply>("DiagnosticsReply", h, payload); break;
 		case MessageType::Event: ok = show<Event>("Event", h, payload); break;
 		default:
 			print("type 0x%04x, %u bytes\n", h.type, h.payload_size);
@@ -286,10 +292,42 @@ static DWORD WINAPI commands(LPVOID)
 				ok = send(MessageType::SetToggleLock, set);
 			else
 				print("usage: set-lock <0|1> \"<directory>\"\n");
+		} else if (cmd == "active-mods") {
+			GetActiveMods req{};
+			in >> req.window_frames;
+			ok = send(MessageType::GetActiveMods, req);
+		} else if (cmd == "keys") {
+			GetKeyBindings req{};
+			int active_only = 0;
+			if (in >> active_only) {
+				req.active_only = active_only != 0;
+				in >> req.window_frames;
+			}
+			ok = send(MessageType::GetKeyBindings, req);
+		} else if (cmd == "watch") {
+			WatchVars req{};
+			int mode = 0;
+			if (in >> mode) {
+				req.mode = (uint8_t)mode;
+				std::string n;
+				while (in >> n)
+					req.names.push_back(n);
+				ok = send(MessageType::WatchVars, req);
+			} else {
+				print("usage: watch <0|1|2> [names...]\n");
+			}
+		} else if (cmd == "reload") {
+			ReloadConfig req{};
+			int flags = 0;
+			if (in >> flags)
+				req.flags = (uint8_t)flags;
+			ok = send(MessageType::ReloadConfig, req);
+		} else if (cmd == "diagnostics") {
+			ok = send(MessageType::GetDiagnostics, GetDiagnostics{});
 		} else if (cmd == "quit") {
 			ExitProcess(0);
 		} else {
-			print("commands: get, set, get-locks, set-lock, ping, quit\n");
+			print("commands: get, set, get-locks, set-lock, active-mods, keys, watch, reload, diagnostics, ping, quit\n");
 		}
 		if (!ok)
 			print("send failed (%lu)\n", GetLastError());

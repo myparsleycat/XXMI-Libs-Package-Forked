@@ -2,6 +2,7 @@
 
 #include <DirectXMath.h>
 #include <d3d11_1.h>
+#include <memory>
 #include <vector>
 
 #include "util.h"
@@ -74,6 +75,15 @@ public:
 	virtual void ParseIniSection(LPCWSTR section) = 0;
 };
 
+struct DesktopKeySource
+{
+	std::string ini_path;
+	std::string section;
+	OverrideVars cycle_maxima;
+};
+
+class KeyOverrideBase;
+
 class Override : public virtual OverrideBase
 {
 private:
@@ -117,15 +127,29 @@ public:
 
 	void ParseIniSection(LPCWSTR section) override;
 
-	void Activate(HackerDevice *device, bool override_has_deactivate_condition);
-	void Deactivate(HackerDevice *device);
-	void Toggle(HackerDevice *device);
+	void Activate(HackerDevice *device, bool override_has_deactivate_condition, const KeyOverrideBase *key = nullptr);
+	void Deactivate(HackerDevice *device, const KeyOverrideBase *key = nullptr);
+	void Toggle(HackerDevice *device, const KeyOverrideBase *key);
 	bool ConditionMet(HackerDevice *device);
 	bool MatchesCurrent(HackerDevice *device);
 };
 
+struct DesktopKeyVarInfo
+{
+	std::wstring name;
+	float current_value = 0;
+	std::vector<float> cycle_values;
+};
+
 class KeyOverrideBase : public virtual OverrideBase, public InputListener
 {
+public:
+	std::shared_ptr<const DesktopKeySource> desktop_source;
+
+	virtual void DescribeForDesktop(HackerDevice *device, bool *active, bool *condition_met,
+			int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars) = 0;
+	virtual void CollectVars(std::vector<CommandListVariable*> &out) = 0;
+	virtual void CollectCycleMaxima(OverrideVars &out) const {}
 };
 
 class KeyOverride : public KeyOverrideBase, public Override
@@ -155,6 +179,9 @@ public:
 	void DownEvent(HackerDevice *device);
 	void UpEvent(HackerDevice *device);
 	bool CanHandleDownEvent(HackerDevice *device) override;
+	void DescribeForDesktop(HackerDevice *device, bool *active, bool *condition_met,
+			int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars) override;
+	void CollectVars(std::vector<CommandListVariable*> &out) override;
 #pragma warning(suppress : 4250) // Suppress ParseIniSection inheritance via dominance warning
 };
 
@@ -178,7 +205,11 @@ public:
 	bool CanHandleDownEvent(HackerDevice *device) override;
 	bool CanHandleBackEvent(HackerDevice *device);
 	void UpdateCurrent(HackerDevice *device);
+	void DescribeForDesktop(HackerDevice *device, bool *active, bool *condition_met,
+			int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars) override;
+	void CollectVars(std::vector<CommandListVariable*> &out) override;
 private:
+	void CollectCycleMaxima(OverrideVars &out) const override;
 	int FindCurrent(HackerDevice *device);
 	int NextIndex(HackerDevice *device, bool back);
 };
@@ -239,15 +270,20 @@ struct OverrideTransitionParam
 	{}
 };
 
+struct OverrideVariableTransition : OverrideTransitionParam
+{
+	std::shared_ptr<const DesktopKeySource> key;
+};
+
 class OverrideTransition
 {
 public:
 	std::map<OverrideParam, OverrideTransitionParam> params;
-	std::map<CommandListVariable*, OverrideTransitionParam> vars;
+	std::map<CommandListVariable*, OverrideVariableTransition> vars;
 
 	void ScheduleTransition(HackerDevice *wrapper,
 			OverrideParams *targets, OverrideVars *vars,
-			int time, TransitionType transition_type);
+			int time, TransitionType transition_type, const KeyOverrideBase *key);
 	void UpdatePresets(HackerDevice *wrapper);
 	void UpdateTransitions(HackerDevice *wrapper);
 	void Stop();

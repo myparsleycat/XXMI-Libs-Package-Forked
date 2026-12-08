@@ -324,22 +324,28 @@ bool get_section_namespace(const wchar_t *section, wstring *ret)
 	return _get_section_namespace(&ini_sections, section, ret);
 }
 
+static const wstring &ini_section_path(const IniSection &entry)
+{
+	return entry.ini_path.empty() ? entry.ini_namespace : entry.ini_path;
+}
+
 static bool _get_section_path(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
 {
-	IniSection *entry;
-
-	try {
-		entry = &custom_ini_sections->at(wstring(section));
-	} catch (std::out_of_range) {
+	auto entry = custom_ini_sections->find(wstring(section));
+	if (entry == custom_ini_sections->end())
 		return false;
-	}
 
-	if (entry->ini_path.empty())
-		*ret = entry->ini_namespace;
-	else
-		*ret = entry->ini_path;
-
+	*ret = ini_section_path(entry->second);
 	return (!ret->empty());
+}
+
+wstring GetIniSectionSource(const wstring &section)
+{
+	auto entry = ini_sections.find(section);
+	if (entry == ini_sections.end())
+		return L"";
+	const wstring &path = ini_section_path(entry->second);
+	return path.empty() ? INI_FILENAME : path;
 }
 
 static size_t get_section_namespace_endpos(const wchar_t *section)
@@ -425,7 +431,7 @@ static bool get_section_path_keyed_name_lower(const wchar_t *section, wstring *r
 static void ParseIniSectionLine(wstring *wline, wstring *section,
 		int *warn_duplicates, bool *warn_lines_without_equals,
 		IniSection **section_entry, const wstring *ini_namespace,
-		const wstring *ini_path)
+		const wstring *ini_path, bool capture_diagnostics)
 {
 	bool allow_duplicate_sections = false;
 	size_t first, last;
@@ -475,6 +481,8 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// continue warning about duplicate sections and match the old
 	// behaviour.
 	// the behaviour of GetPrivateProfileString.
+	if (capture_diagnostics)
+		DesktopChannelSetParseSection(section->c_str());
 	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
@@ -623,10 +631,21 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 	section_entry->kv_vec.emplace_back(key, val, *wline, *ini_namespace, ini_path);
 }
 
-static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
+static uint32_t loaded_ini_files_count = 0;
+
+struct DesktopParseContextGuard {
+	~DesktopParseContextGuard() { DesktopChannelSetParseFile(nullptr); }
+};
+
+static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, const wchar_t *source_path = nullptr)
 {
+	DesktopParseContextGuard parse_context_guard;
+	bool capture_diagnostics = DesktopChannelCapturingDiagnostics();
+	if (capture_diagnostics)
+		DesktopChannelSetParseFile(source_path);
 	string aline;
 	wstring wline, section, ini_path;
+	uint32_t line_no = 0;
 
 	size_t first, last;
 	size_t line_start = 0;
@@ -648,6 +667,9 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 	ini_path = ini_namespace;
 
 	while (std::getline(*stream, wline)) {
+		line_no++;
+		if (capture_diagnostics)
+			DesktopChannelSetParseLine(line_no);
 		// Strip preceding and trailing whitespace:
 		first = wline.find_first_not_of(L" \t");
 		last = wline.find_last_not_of(L" \t");
@@ -682,7 +704,7 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 			ParseIniSectionLine(&wline, &section, &warn_duplicates,
 					    &warn_lines_without_equals,
 					    &section_entry, &ini_namespace,
-					    &ini_path);
+					    &ini_path, capture_diagnostics);
 			continue;
 		}
 
@@ -725,19 +747,25 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 // it, make sure you delay calling it until after the log file has been opened!
 static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namespace)
 {
+	const wchar_t *source_path = ini_namespace ? ini_namespace->c_str() : INI_FILENAME;
 	wifstream f(long_path_for_open(ini).c_str(), ios::in, _SH_DENYNO);
 	if (!f) {
+		DesktopParseContextGuard parse_context_guard;
+		if (DesktopChannelCapturingDiagnostics())
+			DesktopChannelSetParseFile(source_path);
 		LogOverlay(LOG_WARNING, "  Error opening %S\n", ini);
 		return;
 	}
 	f.imbue(std::locale(f.getloc(), new std::codecvt_utf8<wchar_t, 0x10ffff, std::consume_header>));
-	ParseIniStream(&f, ini_namespace);
+	loaded_ini_files_count++;
+	ParseIniStream(&f, ini_namespace, source_path);
 }
 
 static void ParseIniFile(const wchar_t *ini)
 {
 	ini_sections.clear();
 	overridden_ini_paths.clear();
+	loaded_ini_files_count = 0;
 
 	return ParseNamespacedIniFile(ini, NULL);
 }
@@ -1678,7 +1706,7 @@ static void ParsePersistentSettings()
 {
 	if (unsaved_user_config) {
 		std::wistringstream stream(from_utf8(*unsaved_user_config));
-		ParseIniStream(&stream, &G->user_config);
+		ParseIniStream(&stream, &G->user_config, G->user_config.c_str());
 		return;
 	}
 
@@ -1758,6 +1786,7 @@ static void RegisterPresetKeyBindings()
 		}
 
 		preset->ParseIniSection(id);
+		DesktopChannelRegisterKeyBinding(i->first, ini_path, type, keys, back, toggle_lock_directories, preset);
 
 		for (wstring key : keys)
 			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
@@ -2810,6 +2839,10 @@ static void ParseShaderOverrideSections()
 
 		duplicate = !!G->mShaderOverrideMap.count(hash);
 		override = &G->mShaderOverrideMap[hash];
+		override->desktop_hash = hash;
+		uint32_t ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
+		if (ini_id && std::find(override->desktop_ini_ids.begin(), override->desktop_ini_ids.end(), ini_id) == override->desktop_ini_ids.end())
+			override->desktop_ini_ids.push_back(ini_id);
 		G->shader_override_generation++;
 		if (!duplicate)
 			override->first_ini_section = id;
@@ -3853,6 +3886,7 @@ static void parse_texture_override_fuzzy_match(const wchar_t *section)
 	}
 
 	parse_texture_override_common(section, fuzzy->texture_override, true);
+	fuzzy->texture_override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(section));
 
 	if (!G->mFuzzyTextureOverrides.insert(std::shared_ptr<FuzzyMatchResourceDesc>(fuzzy)).second) {
 		IniWarning("BUG: Unexpected error inserting fuzzy texture override\n");
@@ -3865,7 +3899,7 @@ static void warn_if_duplicate_texture_hash(TextureOverride *override, uint32_t h
 	TextureOverrideMap::iterator i;
 	TextureOverrideList::iterator j;
 
-	if (override->has_draw_context_match || override->has_match_priority)
+	if (override->allows_duplicate_hash())
 		return;
 
 	i = lookup_textureoverride(hash);
@@ -3880,7 +3914,7 @@ static void warn_if_duplicate_texture_hash(TextureOverride *override, uint32_t h
 		// 1. Fuzzy resource description matching (no hash - will have bailed above)
 		// 2. Draw context matching
 		// 3. Whenever a match_priority has been specified
-		if (j->has_draw_context_match || j->has_match_priority)
+		if (j->allows_duplicate_hash())
 			continue;
 
 		IniWarningW(L"Possible Mod Conflict: Duplicate TextureOverride hash=%08lx\n"
@@ -4051,6 +4085,8 @@ static void ParseTextureOverrideSections()
 		G->mTextureOverrideMap[hash].emplace_back(); // C++ gotcha: invalidates pointers into the vector
 		override = &G->mTextureOverrideMap[hash].back();
 		override->ini_section = id;
+		override->desktop_hash = hash;
+		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
 
 		const wstring *skin_group = GetIniWstring(id, L"dx12_skin_group");
 		const auto skin_role = GetIniEnumClass(id, L"dx12_skin_role", Dx12SkinRole::NONE, NULL, skin_roles);
@@ -5112,6 +5148,7 @@ void BuildTextureOverrideDrawMaps()
 
 void LoadConfigFile()
 {
+	CriticalSectionGuard(&G->mCriticalSection);
 	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
 
@@ -5197,6 +5234,7 @@ void LoadConfigFile()
 
 	gLogDebug = gLogVerbosity == LogVerbosity::DEBUG;
 
+	DesktopChannelBeginConfigLoad();
 	ParseIniFile(iniFile);
 	InsertBuiltInIniSections();
 
@@ -5628,6 +5666,7 @@ void LoadConfigFile()
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
+	DesktopChannelEndConfigLoad(loaded_ini_files_count);
 	emit_ini_warning_tone();
 }
 

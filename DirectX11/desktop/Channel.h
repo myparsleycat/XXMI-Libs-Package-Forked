@@ -8,6 +8,7 @@
 // Present, in DesktopChannelFrame().
 
 #include <stdint.h>
+#include <memory>
 #include <string>
 #include <vector>
 #include "Protocol.h"
@@ -15,6 +16,10 @@
 class HackerDevice;
 class HackerContext;
 class HackerSwapChain;
+class KeyOverrideBase;
+struct DesktopKeySource;
+class CommandListVariable;
+enum class KeyOverrideType;
 
 // [Desktop] channel, as read by the first configuration load. Every hook of
 // the channel checks this first.
@@ -36,6 +41,23 @@ void DesktopChannelReloaded();
 void DesktopChannelToggleLockBlocked();
 // From DllMain; sends SHUTDOWN when the process is terminating
 void DesktopChannelDetach(bool process_terminating);
+
+// Config load lifecycle, diagnostics, active mods/conflicts, and key bindings
+void DesktopChannelBeginConfigLoad();
+void DesktopChannelEndConfigLoad(uint32_t loaded_inis);
+void DesktopChannelSetParseFile(const wchar_t *ini_path);
+void DesktopChannelSetParseLine(uint32_t line);
+void DesktopChannelSetParseSection(const wchar_t *section);
+bool DesktopChannelCapturingDiagnostics();
+void DesktopChannelNoteDiagnostic(int log_level, const wchar_t *message);
+uint32_t DesktopChannelRegisterIniPath(const std::wstring &ini_path);
+void DesktopChannelRecordIniHit(uint32_t ini_id);
+void DesktopChannelRecordConflict(uint8_t kind, uint64_t hash, const uint32_t *ini_ids, size_t count);
+void DesktopChannelRegisterKeyBinding(const std::wstring &section, const std::wstring &ini_path,
+	KeyOverrideType type, const std::vector<std::wstring> &keys, const std::vector<std::wstring> &back_keys,
+	const std::shared_ptr<std::vector<std::wstring>> &toggle_lock_directories,
+	const std::shared_ptr<KeyOverrideBase> &listener);
+void DesktopChannelNoteKeyTransition(CommandListVariable *var, const std::shared_ptr<const DesktopKeySource> &key);
 
 bool DesktopChannelConnected();
 bool DesktopToggleLocked(const std::vector<std::wstring> &directories);

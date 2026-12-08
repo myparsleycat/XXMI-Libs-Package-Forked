@@ -3,6 +3,8 @@
 
 #include "Overlay.h"
 
+#include "desktop/Channel.h"
+
 #include <DirectXColors.h>
 //#include <StrSafe.h>
 
@@ -1008,8 +1010,9 @@ void ClearNotices()
 void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 {
 	bool show_overlay_message = (level == LOG_INFO) || G->gShowWarnings;
+	bool capture_diag = DesktopChannelCapturingDiagnostics();
 
-	if (!show_overlay_message && gLogVerbosity < LogVerbosity::WARNING)
+	if (!show_overlay_message && !capture_diag && gLogVerbosity < LogVerbosity::WARNING)
 		return;
 
 	va_list ap;
@@ -1018,7 +1021,7 @@ void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 
 	vLogWarningW(fmt, ap);
 
-	if (!show_overlay_message) {
+	if (!show_overlay_message && !capture_diag) {
 		va_end(ap);
 		return;
 	}
@@ -1030,12 +1033,17 @@ void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 	wchar_t msg[maxstring];
 	_vsnwprintf_s(msg, maxstring, _TRUNCATE, fmt, ap);
 
-	EnterCriticalSectionPretty(&notices.lock);
+	if (capture_diag)
+		DesktopChannelNoteDiagnostic(level, msg);
 
-	notices.notices[level].emplace_back(msg);
-	has_notice = true;
+	if (show_overlay_message) {
+		EnterCriticalSectionPretty(&notices.lock);
 
-	LeaveCriticalSection(&notices.lock);
+		notices.notices[level].emplace_back(msg);
+		has_notice = true;
+
+		LeaveCriticalSection(&notices.lock);
+	}
 
 	va_end(ap);
 }
@@ -1048,8 +1056,9 @@ void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 void LogOverlay(LogLevel level, const char *fmt, ...)
 {
 	bool show_overlay_message = (level == LOG_INFO) || G->gShowWarnings;
+	bool capture_diag = DesktopChannelCapturingDiagnostics();
 
-	if (!show_overlay_message && gLogVerbosity < LogVerbosity::WARNING)
+	if (!show_overlay_message && !capture_diag && gLogVerbosity < LogVerbosity::WARNING)
 		return;
 
 	va_list ap;
@@ -1058,12 +1067,12 @@ void LogOverlay(LogLevel level, const char *fmt, ...)
 
 	vLogWarning(fmt, ap);
 
-	if (!show_overlay_message) {
+	if (!show_overlay_message && !capture_diag) {
 		va_end(ap);
 		return;
 	}
 
-	if (!log_levels[level].hide_in_release || G->hunting) {
+	if (capture_diag || !log_levels[level].hide_in_release || G->hunting) {
 		char amsg[maxstring];
 		wchar_t wmsg[maxstring];
 
@@ -1074,12 +1083,17 @@ void LogOverlay(LogLevel level, const char *fmt, ...)
 		_vsnprintf_s(amsg, maxstring, _TRUNCATE, fmt, ap);
 		mbstowcs(wmsg, amsg, maxstring);
 
-		EnterCriticalSectionPretty(&notices.lock);
+		if (capture_diag)
+			DesktopChannelNoteDiagnostic(level, wmsg);
 
-		notices.notices[level].emplace_back(wmsg);
-		has_notice = true;
+		if (show_overlay_message && (!log_levels[level].hide_in_release || G->hunting)) {
+			EnterCriticalSectionPretty(&notices.lock);
 
-		LeaveCriticalSection(&notices.lock);
+			notices.notices[level].emplace_back(wmsg);
+			has_notice = true;
+
+			LeaveCriticalSection(&notices.lock);
+		}
 	}
 
 	va_end(ap);

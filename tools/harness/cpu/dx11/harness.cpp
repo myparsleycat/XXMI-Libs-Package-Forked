@@ -1377,6 +1377,9 @@ int main(int argc, char **argv)
 	}
 
 	if (step_input) {
+		ID3D11Buffer *probe = forged_buffer(0xad0b1e11, 32, D3D11_BIND_CONSTANT_BUFFER);
+		ctx->VSSetConstantBuffers(0, 1, &probe);
+		probe->Release();
 		CHECK(swap->Present(0, 0), "initial Present");
 		puts("Ready for input");
 		unsigned key, milliseconds;

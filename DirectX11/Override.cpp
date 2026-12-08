@@ -1,5 +1,7 @@
 #include "Override.h"
 
+#include "desktop/Channel.h"
+
 #include "Globals.h"
 #include "D3D11Wrapper.h"
 #include "IniHandler.h"
@@ -356,7 +358,7 @@ bool Override::MatchesCurrent(HackerDevice *device)
 	}
 
 	for (j = begin(mOverrideVars); j != end(mOverrideVars); j++) {
-		std::map<CommandListVariable*, OverrideTransitionParam>::iterator transition = CurrentTransition.vars.find(j->first);
+		auto transition = CurrentTransition.vars.find(j->first);
 		if (transition != CurrentTransition.vars.end() && transition->second.time != -1)
 			val = transition->second.target;
 		else
@@ -395,7 +397,7 @@ void KeyOverrideCycle::DownEvent(HackerDevice *device)
 	else
 		return;
 
-	presets[current].Activate(device, false);
+	presets[current].Activate(device, false, this);
 }
 
 void KeyOverrideCycle::BackEvent(HackerDevice *device)
@@ -415,7 +417,7 @@ void KeyOverrideCycle::BackEvent(HackerDevice *device)
 	else
 		return;
 
-	presets[current].Activate(device, false);
+	presets[current].Activate(device, false, this);
 }
 
 int KeyOverrideCycle::FindCurrent(HackerDevice *device)
@@ -506,7 +508,7 @@ bool Override::ConditionMet(HackerDevice *device)
 	return !is_conditional || condition.evaluate(NULL, device) != 0;
 }
 
-void Override::Activate(HackerDevice *device, bool override_has_deactivate_condition)
+void Override::Activate(HackerDevice *device, bool override_has_deactivate_condition, const KeyOverrideBase *key)
 {
 	if (is_conditional && condition.evaluate(NULL, device) == 0) {
 		LogInfo("Skipping override activation: condition not met\n");
@@ -524,7 +526,7 @@ void Override::Activate(HackerDevice *device, bool override_has_deactivate_condi
 			&mOverrideParams,
 			&mOverrideVars,
 			transition,
-			transition_type);
+			transition_type, key);
 
 	RunCommandList(device, device->GetHackerContext(), &activate_command_list, NULL, false);
 	if (!override_has_deactivate_condition) {
@@ -535,7 +537,7 @@ void Override::Activate(HackerDevice *device, bool override_has_deactivate_condi
 	}
 }
 
-void Override::Deactivate(HackerDevice *device)
+void Override::Deactivate(HackerDevice *device, const KeyOverrideBase *key)
 {
 	if (!active) {
 		LogInfo("Skipping override deactivation: not active\n");
@@ -551,12 +553,12 @@ void Override::Deactivate(HackerDevice *device)
 			&mSavedParams,
 			&mSavedVars,
 			release_transition,
-			release_transition_type);
+			release_transition_type, key);
 
 	RunCommandList(device, device->GetHackerContext(), &deactivate_command_list, NULL, true);
 }
 
-void Override::Toggle(HackerDevice *device)
+void Override::Toggle(HackerDevice *device, const KeyOverrideBase *key)
 {
 	if (is_conditional && condition.evaluate(NULL, device) == 0) {
 		LogInfo("Skipping toggle override: condition not met\n");
@@ -564,30 +566,104 @@ void Override::Toggle(HackerDevice *device)
 	}
 
 	if (active)
-		return Deactivate(device);
-	return Activate(device, true);
+		return Deactivate(device, key);
+	return Activate(device, true, key);
 }
 
 void KeyOverride::DownEvent(HackerDevice *device)
 {
 	if (type == KeyOverrideType::TOGGLE)
-		return Toggle(device);
+		return Toggle(device, this);
 
-	if (type == KeyOverrideType::HOLD && !active)
-		return Activate(device, true);
-
-	return Activate(device, false);
+	Activate(device, type == KeyOverrideType::HOLD && !active, this);
 }
 
 void KeyOverride::UpEvent(HackerDevice *device)
 {
 	if (type == KeyOverrideType::HOLD)
-		return Deactivate(device);
+		Deactivate(device, this);
 }
 
 bool KeyOverride::CanHandleDownEvent(HackerDevice *device)
 {
 	return ConditionMet(device);
+}
+
+void KeyOverride::DescribeForDesktop(HackerDevice *device, bool *out_active, bool *condition_met,
+		int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars)
+{
+	*out_active = active;
+	*condition_met = device ? ConditionMet(device) : false;
+	*current_index = active ? 0 : -1;
+	vars->clear();
+	for (const auto &entry : mOverrideVars) {
+		if (!entry.first)
+			continue;
+		DesktopKeyVarInfo info;
+		info.name = entry.first->name;
+		info.current_value = entry.first->fval;
+		info.cycle_values.push_back(entry.second);
+		vars->push_back(std::move(info));
+	}
+}
+
+void KeyOverride::CollectVars(std::vector<CommandListVariable*> &out)
+{
+	for (const auto &entry : mOverrideVars) {
+		if (entry.first)
+			out.push_back(entry.first);
+	}
+}
+
+void KeyOverrideCycle::DescribeForDesktop(HackerDevice *device, bool *out_active, bool *condition_met,
+		int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars)
+{
+	int idx = device ? FindCurrent(device) : current;
+	*current_index = idx;
+	*out_active = idx >= 0;
+	*condition_met = device ? (CanHandleDownEvent(device) || CanHandleBackEvent(device)) : false;
+	vars->clear();
+	std::map<CommandListVariable*, size_t> index_by_var;
+	for (size_t step = 0; step < presets.size(); step++) {
+		for (const auto &entry : presets[step].mOverrideVars) {
+			if (!entry.first)
+				continue;
+			auto it = index_by_var.find(entry.first);
+			if (it == index_by_var.end()) {
+				size_t pos = vars->size();
+				index_by_var.emplace(entry.first, pos);
+				DesktopKeyVarInfo info;
+				info.name = entry.first->name;
+				info.current_value = entry.first->fval;
+				info.cycle_values.resize(presets.size(), entry.first->fval);
+				vars->push_back(std::move(info));
+				it = index_by_var.find(entry.first);
+			}
+			(*vars)[it->second].cycle_values[step] = entry.second;
+		}
+	}
+}
+
+void KeyOverrideCycle::CollectVars(std::vector<CommandListVariable*> &out)
+{
+	for (const auto &preset : presets) {
+		for (const auto &entry : preset.mOverrideVars) {
+			if (entry.first)
+				out.push_back(entry.first);
+		}
+	}
+}
+
+void KeyOverrideCycle::CollectCycleMaxima(OverrideVars &out) const
+{
+	for (const auto &preset : presets) {
+		for (const auto &[var, value] : preset.mOverrideVars) {
+			if (!std::isfinite(value))
+				continue;
+			auto it = out.try_emplace(var, value).first;
+			it->second = (std::max)(it->second, value);
+		}
+	}
 }
 
 void PresetOverride::Trigger(CommandListCommand *triggered_from)
@@ -648,7 +724,7 @@ static void _ScheduleTransition(struct OverrideTransitionParam *transition,
 void OverrideTransition::ScheduleTransition(HackerDevice *wrapper,
 		OverrideParams *targets,
 		OverrideVars *var_targets,
-		int time, TransitionType transition_type)
+		int time, TransitionType transition_type, const KeyOverrideBase *key)
 {
 	ULONGLONG now = GetTickCount64();
 	float current;
@@ -669,8 +745,10 @@ void OverrideTransition::ScheduleTransition(HackerDevice *wrapper,
 				i->second, now, time, transition_type);
 	}
 	for (j = var_targets->begin(); j != var_targets->end(); j++) {
-		_ScheduleTransition(&vars[j->first], j->first->name.c_str(), j->first->fval,
+		auto &var = vars[j->first];
+		_ScheduleTransition(&var, j->first->name.c_str(), j->first->fval,
 				j->second, now, time, transition_type);
+		var.key = key ? key->desktop_source : nullptr;
 	}
 	LogInfo("\n");
 }
@@ -716,7 +794,7 @@ static float _UpdateTransition(struct OverrideTransitionParam *transition, ULONG
 void OverrideTransition::UpdateTransitions(HackerDevice *wrapper)
 {
 	std::map<OverrideParam, OverrideTransitionParam>::iterator i;
-	std::map<CommandListVariable*, OverrideTransitionParam>::iterator j;
+	std::map<CommandListVariable*, OverrideVariableTransition>::iterator j;
 	ULONGLONG now = GetTickCount64();
 	float val;
 
@@ -746,10 +824,12 @@ void OverrideTransition::UpdateTransitions(HackerDevice *wrapper)
 					G->user_config_dirty = true;
 			}
 			LogDebugNoNL("%S=%#.2g, ", j->first->name.c_str(), val);
-			if (j->second.time == -1)
+			if (j->second.time == -1) {
+				DesktopChannelNoteKeyTransition(j->first, j->second.key);
 				j = vars.erase(j);
-			else
+			} else {
 				j++;
+			}
 		}
 		LogDebug("\n");
 	}
@@ -827,7 +907,7 @@ void OverrideGlobalSave::Save(HackerDevice *wrapper, Override *preset)
 	}
 
 	for (j = preset->mOverrideVars.begin(); j != preset->mOverrideVars.end(); j++) {
-		std::map<CommandListVariable*, OverrideTransitionParam>::iterator transition = CurrentTransition.vars.find(j->first);
+		auto transition = CurrentTransition.vars.find(j->first);
 		if (transition != CurrentTransition.vars.end() && transition->second.time != -1)
 			val = transition->second.target;
 		else

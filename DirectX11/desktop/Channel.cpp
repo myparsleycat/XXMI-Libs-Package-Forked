@@ -4,11 +4,13 @@
 #include <sddl.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 
 #include "DesktopOverlay.h"
 
@@ -17,7 +19,9 @@
 #include "../HackerDXGI.h"
 #include "../IniHandler.h"
 #include "../log.h"
+#include "../lock.h"
 #include "../Overlay.h"
+#include "../Override.h"
 #include "version.h"
 
 #pragma comment(lib, "advapi32.lib")
@@ -43,6 +47,10 @@ struct Inbound {
 	GetVars get_vars;
 	SetVars set_vars;
 	SetToggleLock set_toggle_lock;
+	GetActiveMods get_active_mods;
+	GetKeyBindings get_key_bindings;
+	WatchVars watch_vars;
+	DesktopProtocol::ReloadConfig reload_config;
 	OverlaySetTexture set_texture;
 	OverlayCapture capture;
 };
@@ -110,6 +118,81 @@ struct LockedDirectories {
 };
 
 std::atomic<std::shared_ptr<const LockedDirectories>> locked_directories;
+
+const size_t MAX_DIAGNOSTICS = 256;
+const size_t MAX_CONFLICTS = 256;
+const uint32_t DEFAULT_ACTIVE_WINDOW = 60;
+const uint32_t MAX_ACTIVE_WINDOW = 600;
+
+struct ActiveTrackingTable {
+	std::vector<std::string> ini_paths;
+	std::unique_ptr<std::atomic<uint64_t>[]> last_frame;
+	std::unique_ptr<std::atomic<uint32_t>[]> hit_count;
+	size_t count = 0;
+};
+
+struct ConflictKey {
+	uint8_t kind = 0;
+	uint64_t hash = 0;
+	bool operator<(const ConflictKey &other) const
+	{
+		return kind != other.kind ? kind < other.kind : hash < other.hash;
+	}
+};
+
+struct ConflictEntry {
+	uint64_t last_frame = 0;
+	std::vector<uint32_t> ini_ids;
+};
+
+struct KeyBindingEntry {
+	std::string section;
+	std::string ini_path;
+	uint32_t ini_id = 0;
+	uint8_t kind = 0;
+	std::vector<std::string> keys;
+	std::vector<std::string> back_keys;
+	std::shared_ptr<std::vector<std::wstring>> lock_dirs;
+	std::shared_ptr<KeyOverrideBase> listener;
+};
+
+struct ParseContext {
+	std::wstring ini_path;
+	std::wstring section;
+	uint32_t line = 0;
+};
+
+thread_local ParseContext tls_parse_context;
+
+SRWLOCK state_lock = SRWLOCK_INIT;
+thread_local bool capturing_diagnostics = false;
+ULONGLONG config_load_start_ms = 0;
+uint64_t diagnostics_reload_frame = 0;
+uint32_t diagnostics_load_duration_ms = 0;
+uint32_t diagnostics_loaded_inis = 0;
+std::vector<Diagnostic> diagnostics_list;
+
+std::vector<std::string> building_ini_paths;
+std::unordered_map<std::wstring, uint32_t> building_ini_ids;
+std::atomic<std::shared_ptr<ActiveTrackingTable>> active_table;
+std::vector<KeyBindingEntry> key_binding_entries;
+
+SRWLOCK conflict_lock = SRWLOCK_INIT;
+std::map<ConflictKey, ConflictEntry> active_conflicts;
+
+// The config lock keeps these pointers valid until the next config generation.
+std::unordered_map<CommandListVariable*, std::shared_ptr<const DesktopKeySource>> completed_key_transitions;
+
+struct WatchedVarEntry {
+	CommandListVariable *var = NULL;
+	std::string name;
+	float last_value = 0;
+};
+uint8_t watch_mode = WATCH_OFF;
+std::vector<std::string> watch_explicit_names;
+std::vector<WatchedVarEntry> watched_vars;
+uint64_t config_generation = 0;
+uint64_t watch_built_generation = 0;
 
 std::wstring module_folder(HMODULE module)
 {
@@ -196,6 +279,10 @@ void set_vars(const Inbound &in)
 				var->fval = a.value;
 				if (var->flags & VariableFlags::PERSIST)
 					G->user_config_dirty = true;
+				for (WatchedVarEntry &w : watched_vars) {
+					if (w.var == var)
+						w.last_value = var->fval;
+				}
 			}
 			v.exists = true;
 			v.value = var->fval;
@@ -203,6 +290,258 @@ void set_vars(const Inbound &in)
 		applied.values.push_back(v);
 	}
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::VarsApplied, in.request_id, applied, in.connection);
+}
+
+uint32_t clamp_window(uint32_t window_frames)
+{
+	if (window_frames == 0)
+		return DEFAULT_ACTIVE_WINDOW;
+	return min(window_frames, MAX_ACTIVE_WINDOW);
+}
+
+void rebuild_watched_vars()
+{
+	watched_vars.clear();
+	watch_built_generation = config_generation;
+	if (watch_mode == WATCH_OFF)
+		return;
+	std::unordered_map<CommandListVariable*, bool> seen;
+	auto add_var = [&](CommandListVariable *var, const std::string &name) {
+		if (!var || !seen.emplace(var, true).second)
+			return;
+		watched_vars.push_back({ var, name, var->fval });
+	};
+	if (watch_mode == WATCH_KEY_BOUND) {
+		std::vector<std::shared_ptr<KeyOverrideBase>> listeners;
+		AcquireSRWLockShared(&state_lock);
+		listeners.reserve(key_binding_entries.size());
+		for (const auto &entry : key_binding_entries) {
+			if (entry.listener)
+				listeners.push_back(entry.listener);
+		}
+		ReleaseSRWLockShared(&state_lock);
+		std::vector<CommandListVariable*> vars;
+		for (const auto &listener : listeners) {
+			vars.clear();
+			listener->CollectVars(vars);
+			for (CommandListVariable *var : vars) {
+				if (var)
+					add_var(var, DesktopUtf8(var->name.c_str(), var->name.size()));
+			}
+		}
+	} else if (watch_mode == WATCH_EXPLICIT) {
+		for (const std::string &name : watch_explicit_names) {
+			if (CommandListVariable *var = find_variable(name))
+				add_var(var, name);
+		}
+	}
+}
+
+void check_watched_vars(uint32_t connection)
+{
+	if (!connection || watch_mode == WATCH_OFF)
+		return;
+	if (config_generation != watch_built_generation) {
+		rebuild_watched_vars();
+		return;
+	}
+	if (watched_vars.empty())
+		return;
+	VarChanged key_msg;
+	key_msg.frame = G->frame_no;
+	key_msg.source = VAR_CHANGE_KEY;
+	VarChanged script_msg;
+	script_msg.frame = G->frame_no;
+	script_msg.source = VAR_CHANGE_SCRIPT;
+	for (WatchedVarEntry &entry : watched_vars) {
+		if (!entry.var)
+			continue;
+		float current = entry.var->fval;
+		if (current == entry.last_value || (std::isnan(current) && std::isnan(entry.last_value)))
+			continue;
+		auto tr = CurrentTransition.vars.find(entry.var);
+		if (tr != CurrentTransition.vars.end() && tr->second.time > 0)
+			continue;
+		VarChange change;
+		change.name = entry.name;
+		change.old_value = entry.last_value;
+		change.new_value = current;
+		entry.last_value = current;
+
+		auto key = completed_key_transitions.find(entry.var);
+		if (key != completed_key_transitions.end()) {
+			change.ini_path = key->second->ini_path;
+			change.key_section = key->second->section;
+			const auto &cycle_maxima = key->second->cycle_maxima;
+			if (auto maximum = cycle_maxima.find(entry.var); maximum != cycle_maxima.end()) {
+				change.has_cycle_max = true;
+				change.cycle_max = maximum->second;
+			}
+			key_msg.changes.push_back(std::move(change));
+		} else {
+			script_msg.changes.push_back(std::move(change));
+		}
+	}
+	if (!key_msg.changes.empty())
+		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::VarChanged, 0, key_msg, connection);
+	if (!script_msg.changes.empty())
+		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::VarChanged, 0, script_msg, connection);
+}
+
+void get_active_mods(const Inbound &in)
+{
+	ActiveModsReply reply;
+	reply.frame = G->frame_no;
+	uint32_t window = clamp_window(in.get_active_mods.window_frames);
+	uint64_t min_frame = reply.frame > window ? reply.frame - window : 0;
+
+	auto table = active_table.load();
+	if (table) {
+		for (size_t i = 0; i < table->count; i++) {
+			uint64_t last = table->last_frame[i].load(std::memory_order_relaxed);
+			if (last == 0 || last < min_frame)
+				continue;
+			ActiveMod item;
+			item.ini_path = table->ini_paths[i];
+			item.last_frame = last;
+			item.hit_count = table->hit_count[i].load(std::memory_order_relaxed);
+			reply.mods.push_back(std::move(item));
+		}
+		std::sort(reply.mods.begin(), reply.mods.end(), [](const ActiveMod &a, const ActiveMod &b) {
+			if (a.last_frame != b.last_frame)
+				return a.last_frame > b.last_frame;
+			return a.ini_path < b.ini_path;
+		});
+
+		AcquireSRWLockShared(&conflict_lock);
+		for (const auto &kv : active_conflicts) {
+			if (kv.second.last_frame == 0 || kv.second.last_frame < min_frame)
+				continue;
+			ActiveConflict c;
+			c.kind = kv.first.kind;
+			c.hash = kv.first.hash;
+			c.last_frame = kv.second.last_frame;
+			for (uint32_t id : kv.second.ini_ids) {
+				if (id > 0 && id <= table->count)
+					c.ini_paths.push_back(table->ini_paths[id - 1]);
+			}
+			if (c.ini_paths.size() >= 2)
+				reply.conflicts.push_back(std::move(c));
+		}
+		ReleaseSRWLockShared(&conflict_lock);
+	}
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::ActiveModsReply, in.request_id, reply, in.connection);
+}
+
+void get_key_bindings(HackerDevice *device, const Inbound &in)
+{
+	KeyBindingsReply reply;
+	reply.frame = G->frame_no;
+	bool active_only = in.get_key_bindings.active_only;
+	uint32_t window = clamp_window(in.get_key_bindings.window_frames);
+	uint64_t min_frame = reply.frame > window ? reply.frame - window : 0;
+
+	auto table = active_table.load();
+	std::vector<KeyBindingEntry> snapshot;
+	AcquireSRWLockShared(&state_lock);
+	snapshot = key_binding_entries;
+	ReleaseSRWLockShared(&state_lock);
+
+	size_t approx_bytes = HEADER_SIZE + 10;
+	for (const KeyBindingEntry &entry : snapshot) {
+		if (!entry.listener)
+			continue;
+		bool ini_active = false;
+		if (table && entry.ini_id > 0 && entry.ini_id <= table->count) {
+			uint64_t last = table->last_frame[entry.ini_id - 1].load(std::memory_order_relaxed);
+			ini_active = last != 0 && last >= min_frame;
+		}
+		bool is_active = false;
+		bool cond_met = false;
+		int32_t cur_idx = -1;
+		std::vector<DesktopKeyVarInfo> var_infos;
+		entry.listener->DescribeForDesktop(device, &is_active, &cond_met, &cur_idx, &var_infos);
+		if (active_only && !ini_active && !cond_met)
+			continue;
+
+		KeyBinding out;
+		out.section = entry.section;
+		out.ini_path = entry.ini_path;
+		out.kind = entry.kind;
+		out.active = is_active;
+		out.condition_met = cond_met;
+		out.toggle_locked = entry.lock_dirs && DesktopToggleLocked(*entry.lock_dirs);
+		out.keys = entry.keys;
+		out.back_keys = entry.back_keys;
+		if (out.keys.size() > 255)
+			out.keys.resize(255);
+		if (out.back_keys.size() > 255)
+			out.back_keys.resize(255);
+		out.current_index = cur_idx;
+		for (size_t i = 0; i < var_infos.size() && i < 255; i++) {
+			KeyBindingVar kv;
+			kv.name = DesktopUtf8(var_infos[i].name.c_str(), var_infos[i].name.size());
+			kv.current_value = var_infos[i].current_value;
+			kv.cycle_values = std::move(var_infos[i].cycle_values);
+			if (kv.cycle_values.size() > 1024)
+				kv.cycle_values.resize(1024);
+			out.vars.push_back(std::move(kv));
+		}
+
+		size_t item_bytes = 32 + out.section.size() + out.ini_path.size();
+		for (const auto &k : out.keys) item_bytes += 2 + k.size();
+		for (const auto &k : out.back_keys) item_bytes += 2 + k.size();
+		for (const auto &v : out.vars) item_bytes += 8 + v.name.size() + v.cycle_values.size() * 4;
+		if (approx_bytes + item_bytes > MAX_FRAME_SIZE - 4096 || reply.bindings.size() >= UINT16_MAX)
+			break;
+		approx_bytes += item_bytes;
+		reply.bindings.push_back(std::move(out));
+	}
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::KeyBindingsReply, in.request_id, reply, in.connection);
+}
+
+void handle_watch_vars(const Inbound &in)
+{
+	if (in.watch_vars.mode > WATCH_EXPLICIT) {
+		DesktopChannelQueueError(in.request_id, "MALFORMED", "invalid watch mode", in.connection);
+		return;
+	}
+	watch_mode = in.watch_vars.mode;
+	watch_explicit_names = in.watch_vars.names;
+	completed_key_transitions.clear();
+	rebuild_watched_vars();
+	WatchVarsReply reply;
+	reply.mode = watch_mode;
+	reply.watched_count = (uint32_t)watched_vars.size();
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::WatchVarsReply, in.request_id, reply, in.connection);
+}
+
+void handle_reload_config(const Inbound &in)
+{
+	G->gWipeUserConfig = !!(in.reload_config.flags & RELOAD_FLAG_WIPE_USER_CONFIG);
+	G->gReloadConfigPending = true;
+	ReloadQueued reply;
+	reply.frame = G->frame_no;
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::ReloadQueued, in.request_id, reply, in.connection);
+}
+
+void get_diagnostics(const Inbound &in)
+{
+	DiagnosticsReply reply;
+	AcquireSRWLockShared(&state_lock);
+	reply.reload_frame = diagnostics_reload_frame;
+	reply.load_duration_ms = diagnostics_load_duration_ms;
+	reply.loaded_inis = diagnostics_loaded_inis;
+	size_t approx_bytes = HEADER_SIZE + 18;
+	for (const Diagnostic &d : diagnostics_list) {
+		size_t item_bytes = 11 + d.ini_path.size() + d.section.size() + d.message.size();
+		if (approx_bytes + item_bytes > MAX_FRAME_SIZE - 4096)
+			break;
+		approx_bytes += item_bytes;
+		reply.diagnostics.push_back(d);
+	}
+	ReleaseSRWLockShared(&state_lock);
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::DiagnosticsReply, in.request_id, reply, in.connection);
 }
 
 void get_toggle_locks(const Inbound &in)
@@ -413,6 +752,38 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 			return false;
 		}
 		break;
+	case MessageType::GetActiveMods:
+		if (!decode(h, payload, &in.get_active_mods)) {
+			write_error(h.request_id, "MALFORMED", "GetActiveMods");
+			return false;
+		}
+		break;
+	case MessageType::GetKeyBindings:
+		if (!decode(h, payload, &in.get_key_bindings)) {
+			write_error(h.request_id, "MALFORMED", "GetKeyBindings");
+			return false;
+		}
+		break;
+	case MessageType::WatchVars:
+		if (!decode(h, payload, &in.watch_vars) || in.watch_vars.mode > WATCH_EXPLICIT) {
+			write_error(h.request_id, "MALFORMED", "WatchVars");
+			return false;
+		}
+		break;
+	case MessageType::ReloadConfig:
+		if (!decode(h, payload, &in.reload_config)) {
+			write_error(h.request_id, "MALFORMED", "ReloadConfig");
+			return false;
+		}
+		break;
+	case MessageType::GetDiagnostics: {
+		GetDiagnostics request;
+		if (!decode(h, payload, &request)) {
+			write_error(h.request_id, "MALFORMED", "GetDiagnostics");
+			return false;
+		}
+		break;
+	}
 	case MessageType::PickArm:
 		return write_error(h.request_id, "UNSUPPORTED", "picking is not available");
 	case MessageType::OverlaySetTexture:
@@ -651,7 +1022,8 @@ void start(uint8_t render_api)
 	hello_info.exe_path = DesktopUtf8(exe.c_str());
 	hello_info.importer_folder = DesktopUtf8(module_folder(migoto_handle).c_str());
 	hello_info.render_api = render_api;
-	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
+	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
+		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
 	wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 	read_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -707,6 +1079,7 @@ void ParseDesktopSection()
 void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, uint8_t render_api,
 	HackerSwapChain *swap_chain)
 {
+	CriticalSectionGuard(&G->mCriticalSection);
 	std::lock_guard<std::mutex> lock(frame_lock);
 	std::deque<Inbound> work;
 
@@ -735,6 +1108,14 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 	// already held its connection. The overlay and the requests use this one
 	// value, or the overlay would clear what a newer connection just set.
 	uint32_t connection = connection_id.load();
+	static uint32_t last_frame_connection = 0;
+	if (connection != last_frame_connection) {
+		watch_mode = WATCH_OFF;
+		watch_explicit_names.clear();
+		watched_vars.clear();
+		completed_key_transitions.clear();
+		last_frame_connection = connection;
+	}
 
 	bool overlay = render_api == RENDER_D3D11 && device && hacker_context;
 	if (overlay)
@@ -756,6 +1137,21 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 		case MessageType::SetToggleLock:
 			set_toggle_lock(in);
 			break;
+		case MessageType::GetActiveMods:
+			get_active_mods(in);
+			break;
+		case MessageType::GetKeyBindings:
+			get_key_bindings(device, in);
+			break;
+		case MessageType::WatchVars:
+			handle_watch_vars(in);
+			break;
+		case MessageType::ReloadConfig:
+			handle_reload_config(in);
+			break;
+		case MessageType::GetDiagnostics:
+			get_diagnostics(in);
+			break;
 		case MessageType::OverlaySetTexture:
 			if (overlay)
 				DesktopOverlaySetTexture(in.set_texture, in.request_id, in.connection);
@@ -770,6 +1166,9 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 			break;
 		}
 	}
+
+	check_watched_vars(connection);
+	completed_key_transitions.clear();
 
 	// Before 3DMigoto's own overlay, which the caller draws next
 	if (overlay)
@@ -790,14 +1189,306 @@ void DesktopChannelSwapChainReleased(HackerSwapChain *swap_chain)
 
 void DesktopChannelReloaded()
 {
+	if (!desktop_channel_enabled)
+		return;
+	CriticalSectionGuard(&G->mCriticalSection);
 	std::lock_guard<std::mutex> lock(frame_lock);
-	if (!desktop_channel_enabled || !started)
+	AcquireSRWLockExclusive(&state_lock);
+	diagnostics_reload_frame = G->frame_no;
+	ReleaseSRWLockExclusive(&state_lock);
+	if (watch_mode != WATCH_OFF)
+		rebuild_watched_vars();
+	if (!started)
 		return;
 	Event e;
 	e.kind = EVENT_RELOADED;
 	e.frame = G->frame_no;
 	DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, e, DesktopChannelConnection());
 	flush_pending();
+}
+
+void DesktopChannelBeginConfigLoad()
+{
+	AcquireSRWLockExclusive(&state_lock);
+	config_load_start_ms = GetTickCount64();
+	diagnostics_list.clear();
+	diagnostics_loaded_inis = 0;
+	building_ini_paths.clear();
+	building_ini_ids.clear();
+	key_binding_entries.clear();
+	active_table.store(nullptr);
+	capturing_diagnostics = true;
+	ReleaseSRWLockExclusive(&state_lock);
+
+	AcquireSRWLockExclusive(&conflict_lock);
+	active_conflicts.clear();
+	ReleaseSRWLockExclusive(&conflict_lock);
+
+	completed_key_transitions.clear();
+}
+
+void DesktopChannelEndConfigLoad(uint32_t loaded_inis)
+{
+	capturing_diagnostics = false;
+	ULONGLONG elapsed = GetTickCount64() - config_load_start_ms;
+	AcquireSRWLockExclusive(&state_lock);
+	diagnostics_reload_frame = G->frame_no;
+	diagnostics_load_duration_ms = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+	diagnostics_loaded_inis = loaded_inis;
+	auto table = std::make_shared<ActiveTrackingTable>();
+	table->count = building_ini_paths.size();
+	table->ini_paths = std::move(building_ini_paths);
+	building_ini_paths.clear();
+	building_ini_ids.clear();
+	if (table->count > 0) {
+		table->last_frame = std::make_unique<std::atomic<uint64_t>[]>(table->count);
+		table->hit_count = std::make_unique<std::atomic<uint32_t>[]>(table->count);
+		for (size_t i = 0; i < table->count; i++) {
+			table->last_frame[i].store(0, std::memory_order_relaxed);
+			table->hit_count[i].store(0, std::memory_order_relaxed);
+		}
+	}
+	active_table.store(std::move(table));
+	++config_generation;
+	ReleaseSRWLockExclusive(&state_lock);
+}
+
+void DesktopChannelSetParseFile(const wchar_t *ini_path)
+{
+	tls_parse_context.ini_path = ini_path ? ini_path : L"";
+	tls_parse_context.section.clear();
+	tls_parse_context.line = 0;
+}
+
+void DesktopChannelSetParseLine(uint32_t line)
+{
+	tls_parse_context.line = line;
+}
+
+void DesktopChannelSetParseSection(const wchar_t *section)
+{
+	tls_parse_context.section = section;
+}
+
+bool DesktopChannelCapturingDiagnostics()
+{
+	return capturing_diagnostics;
+}
+
+static uint8_t map_diagnostic_level(int log_level)
+{
+	switch (log_level) {
+	case LOG_DIRE: return DIAG_ERROR;
+	case LOG_WARNING:
+	case LOG_WARNING_MONOSPACE: return DIAG_WARNING;
+	case LOG_NOTICE: return DIAG_NOTICE;
+	default: return DIAG_INFO;
+	}
+}
+
+void DesktopChannelNoteDiagnostic(int log_level, const wchar_t *message)
+{
+	if (!capturing_diagnostics || !message || !*message)
+		return;
+	uint8_t level = map_diagnostic_level(log_level);
+	if (level < DIAG_WARNING)
+		return;
+	std::string utf8 = DesktopUtf8(message);
+	while (!utf8.empty() && (utf8.back() == '\n' || utf8.back() == '\r' || utf8.back() == ' '))
+		utf8.pop_back();
+	if (utf8.empty())
+		return;
+
+	Diagnostic diag;
+	diag.level = level;
+	diag.ini_path = DesktopUtf8(tls_parse_context.ini_path.c_str(), tls_parse_context.ini_path.size());
+	diag.line = tls_parse_context.line;
+	diag.section = DesktopUtf8(tls_parse_context.section.c_str(), tls_parse_context.section.size());
+	if (diag.section.empty()) {
+		std::wstring_view text(message);
+		size_t open = text.find(L" - [");
+		if (open != std::wstring_view::npos) {
+			open += 4;
+			size_t close = text.find(L']', open);
+			if (close != std::wstring_view::npos && close > open) {
+				std::wstring section(text.substr(open, close - open));
+				diag.section = DesktopUtf8(section.c_str(), section.size());
+				if (diag.ini_path.empty()) {
+					std::wstring path = GetIniSectionSource(section);
+					diag.ini_path = DesktopUtf8(path.c_str(), path.size());
+				}
+			}
+		}
+	}
+	diag.message = std::move(utf8);
+
+	AcquireSRWLockExclusive(&state_lock);
+	if (diagnostics_list.size() < MAX_DIAGNOSTICS)
+		diagnostics_list.push_back(std::move(diag));
+	ReleaseSRWLockExclusive(&state_lock);
+}
+
+static std::wstring normalize_rel_ini_path(const std::wstring &ini_path)
+{
+	if (ini_path.empty())
+		return L"";
+	std::wstring normalized = ini_path;
+	std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+	while (!normalized.empty() && normalized.front() == L'\\')
+		normalized.erase(normalized.begin());
+	std::wstring dll_dir = module_folder(migoto_handle);
+	if (!dll_dir.empty()) {
+		if (dll_dir.back() != L'\\')
+			dll_dir.push_back(L'\\');
+		if (normalized.size() > dll_dir.size() && CompareStringOrdinal(normalized.c_str(), (int)dll_dir.size(),
+				dll_dir.c_str(), (int)dll_dir.size(), TRUE) == CSTR_EQUAL) {
+			normalized.erase(0, dll_dir.size());
+		}
+	}
+	return normalized;
+}
+
+uint32_t DesktopChannelRegisterIniPath(const std::wstring &ini_path)
+{
+	std::wstring normalized = normalize_rel_ini_path(ini_path);
+	if (normalized.empty())
+		return 0;
+	std::wstring lower = normalized;
+	for (wchar_t &c : lower)
+		c = ascii_tolower(c);
+
+	AcquireSRWLockExclusive(&state_lock);
+	auto it = building_ini_ids.find(lower);
+	if (it != building_ini_ids.end()) {
+		uint32_t id = it->second;
+		ReleaseSRWLockExclusive(&state_lock);
+		return id;
+	}
+	building_ini_paths.push_back(DesktopUtf8(normalized.c_str(), normalized.size()));
+	uint32_t id = (uint32_t)building_ini_paths.size();
+	building_ini_ids.emplace(std::move(lower), id);
+	ReleaseSRWLockExclusive(&state_lock);
+	return id;
+}
+
+void DesktopChannelRecordIniHit(uint32_t ini_id)
+{
+	if (!desktop_channel_enabled || !ini_id)
+		return;
+	auto table = active_table.load();
+	if (!table || ini_id > table->count)
+		return;
+	size_t idx = ini_id - 1;
+	uint64_t frame = G->frame_no.load(std::memory_order_relaxed);
+	if (!frame)
+		frame = 1;
+	table->last_frame[idx].store(frame, std::memory_order_relaxed);
+	table->hit_count[idx].fetch_add(1, std::memory_order_relaxed);
+}
+
+void DesktopChannelRecordConflict(uint8_t kind, uint64_t hash, const uint32_t *ini_ids, size_t count)
+{
+	if (!desktop_channel_enabled || count < 2)
+		return;
+	uint32_t unique[16];
+	size_t unique_count = 0;
+	for (size_t i = 0; i < count && unique_count < ARRAYSIZE(unique); i++) {
+		uint32_t id = ini_ids[i];
+		if (!id)
+			continue;
+		bool dup = false;
+		for (size_t j = 0; j < unique_count; j++) {
+			if (unique[j] == id) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			unique[unique_count++] = id;
+	}
+	if (unique_count < 2)
+		return;
+
+	uint64_t frame = G->frame_no.load(std::memory_order_relaxed);
+	if (!frame)
+		frame = 1;
+	ConflictKey key{ kind, hash };
+	AcquireSRWLockExclusive(&conflict_lock);
+	auto it = active_conflicts.find(key);
+	if (it == active_conflicts.end()) {
+		if (active_conflicts.size() == MAX_CONFLICTS) {
+			auto oldest = std::min_element(active_conflicts.begin(), active_conflicts.end(), [](const auto &a, const auto &b) {
+				return a.second.last_frame < b.second.last_frame;
+			});
+			if (oldest->second.last_frame >= frame) {
+				ReleaseSRWLockExclusive(&conflict_lock);
+				return;
+			}
+			active_conflicts.erase(oldest);
+		}
+		ConflictEntry entry;
+		entry.last_frame = frame;
+		entry.ini_ids.assign(unique, unique + unique_count);
+		active_conflicts.emplace(key, std::move(entry));
+	} else if (it->second.last_frame != frame) {
+		it->second.last_frame = frame;
+		it->second.ini_ids.assign(unique, unique + unique_count);
+	}
+	ReleaseSRWLockExclusive(&conflict_lock);
+}
+
+static uint8_t map_key_kind(KeyOverrideType type)
+{
+	switch (type) {
+	case KeyOverrideType::HOLD: return KEY_HOLD;
+	case KeyOverrideType::TOGGLE: return KEY_TOGGLE;
+	case KeyOverrideType::CYCLE: return KEY_CYCLE;
+	default: return KEY_ACTIVATE;
+	}
+}
+
+void DesktopChannelRegisterKeyBinding(const std::wstring &section, const std::wstring &ini_path,
+	KeyOverrideType type, const std::vector<std::wstring> &keys, const std::vector<std::wstring> &back_keys,
+	const std::shared_ptr<std::vector<std::wstring>> &toggle_lock_directories,
+	const std::shared_ptr<KeyOverrideBase> &listener)
+{
+	if (!listener)
+		return;
+	std::wstring normalized = normalize_rel_ini_path(ini_path);
+	uint32_t ini_id = DesktopChannelRegisterIniPath(normalized);
+	std::string utf8_section = DesktopUtf8(section.c_str(), section.size());
+	std::string utf8_path = DesktopUtf8(normalized.c_str(), normalized.size());
+	if (desktop_channel_enabled) {
+		DesktopKeySource source{ utf8_path, utf8_section, {} };
+		listener->CollectCycleMaxima(source.cycle_maxima);
+		listener->desktop_source = std::make_shared<const DesktopKeySource>(std::move(source));
+	}
+
+	KeyBindingEntry entry;
+	entry.section = std::move(utf8_section);
+	entry.ini_path = std::move(utf8_path);
+	entry.ini_id = ini_id;
+	entry.kind = map_key_kind(type);
+	for (const auto &k : keys)
+		entry.keys.push_back(DesktopUtf8(k.c_str(), k.size()));
+	for (const auto &k : back_keys)
+		entry.back_keys.push_back(DesktopUtf8(k.c_str(), k.size()));
+	entry.lock_dirs = toggle_lock_directories;
+	entry.listener = listener;
+
+	AcquireSRWLockExclusive(&state_lock);
+	key_binding_entries.push_back(std::move(entry));
+	ReleaseSRWLockExclusive(&state_lock);
+}
+
+void DesktopChannelNoteKeyTransition(CommandListVariable *var, const std::shared_ptr<const DesktopKeySource> &key)
+{
+	if (!desktop_channel_enabled || watch_mode == WATCH_OFF)
+		return;
+	if (key)
+		completed_key_transitions[var] = key;
+	else
+		completed_key_transitions.erase(var);
 }
 
 void DesktopChannelToggleLockBlocked()

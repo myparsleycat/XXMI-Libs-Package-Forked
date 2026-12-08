@@ -3,6 +3,7 @@
 #include "lock.h"
 
 #include "CommandList.h"
+#include "desktop/Channel.h"
 
 #include <DDSTextureLoader.h>
 #include "ResourceLoading.h"
@@ -1731,6 +1732,27 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 
 	saved_this = state->this_target;
 	state->this_target = checked ? checked : &target;
+	if (desktop_channel_enabled) {
+		uint32_t ids[16];
+		size_t id_count = 0;
+		uint32_t hash = 0;
+		for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
+			const auto *match = *it;
+			uint32_t ini_id = match->desktop_ini_id;
+			if (!ini_id)
+				continue;
+			DesktopChannelRecordIniHit(ini_id);
+			if (match->desktop_hash && !match->allows_duplicate_hash() && id_count < ARRAYSIZE(ids)
+					&& std::find(ids, ids + id_count, ini_id) == ids + id_count) {
+				ids[id_count++] = ini_id;
+				hash = *match->desktop_hash;
+			}
+		}
+		if (id_count >= 2) {
+			std::reverse(ids, ids + id_count);
+			DesktopChannelRecordConflict(DesktopProtocol::OVERRIDE_TEXTURE, hash, ids, id_count);
+		}
+	}
 	if (run_pre_and_post_together) {
 		saved_post = state->post;
 		state->post = false;

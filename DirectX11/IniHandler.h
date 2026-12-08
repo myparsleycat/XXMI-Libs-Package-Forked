@@ -5,6 +5,7 @@ void ToggleInput(HackerDevice *device, void *private_data);
 void LoadConfigFile();
 bool ReloadConfig(HackerDevice *device);
 void LoadSkippedIncludes();
+std::wstring GetIniSectionSource(const std::wstring &section);
 // Whether [ShaderOverride] sections with a hash_dx12 were read without
 // knowing whether the game is D3D12, and so went by their D3D11 hash
 bool IniDx12HashesProvisional();

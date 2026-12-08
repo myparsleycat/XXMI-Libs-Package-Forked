@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
+#include <optional>
 
 #include "util_min.h"
 #include "DirectXMath.h"
@@ -277,6 +278,9 @@ struct ShaderOverride {
 	CommandList command_list;
 	CommandList post_command_list;
 
+	uint64_t desktop_hash = 0;
+	std::vector<uint32_t> desktop_ini_ids;
+
 	ShaderOverride() :
 		depth_filter(DepthBufferFilter::NONE),
 		allow_duplicate_hashes(1),
@@ -321,6 +325,11 @@ struct TextureOverride {
 
 	CommandList command_list;
 	CommandList post_command_list;
+
+	std::optional<uint32_t> desktop_hash;
+	uint32_t desktop_ini_id = 0;
+
+	bool allows_duplicate_hash() const { return has_draw_context_match || has_match_priority; }
 
 	TextureOverride() :
 		format(-1),

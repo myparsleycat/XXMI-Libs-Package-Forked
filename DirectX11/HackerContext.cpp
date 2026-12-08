@@ -24,6 +24,7 @@
 #include "profiling.h"
 #include "GpuWatch.h"
 #include "BindingProxy.h"
+#include "desktop/Channel.h"
 
 #include <algorithm>
 #include <immintrin.h>
@@ -532,6 +533,14 @@ void HackerContext::ProcessShaderOverride(ShaderOverride *shaderOverride, bool i
 	bool use_orig = false;
 
 	LogDebug("  override found for shader\n");
+	if (desktop_channel_enabled && !shaderOverride->desktop_ini_ids.empty()) {
+		for (uint32_t ini_id : shaderOverride->desktop_ini_ids)
+			DesktopChannelRecordIniHit(ini_id);
+		if (shaderOverride->desktop_ini_ids.size() >= 2 && !shaderOverride->allow_duplicate_hashes) {
+			DesktopChannelRecordConflict(DesktopProtocol::OVERRIDE_SHADER, shaderOverride->desktop_hash,
+				shaderOverride->desktop_ini_ids.data(), shaderOverride->desktop_ini_ids.size());
+		}
+	}
 
 	// We really want to start deprecating all the old filters and switch
 	// to using the command list for much greater flexibility. This if()
@@ -2291,6 +2300,14 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 
 		shader_override = LookupShaderOverride(mCurrentComputeShader);
 		if (shader_override) {
+			if (desktop_channel_enabled && !shader_override->desktop_ini_ids.empty()) {
+				for (uint32_t ini_id : shader_override->desktop_ini_ids)
+					DesktopChannelRecordIniHit(ini_id);
+				if (shader_override->desktop_ini_ids.size() >= 2 && !shader_override->allow_duplicate_hashes) {
+					DesktopChannelRecordConflict(DesktopProtocol::OVERRIDE_SHADER, shader_override->desktop_hash,
+						shader_override->desktop_ini_ids.data(), shader_override->desktop_ini_ids.size());
+				}
+			}
 			context->post_commands = &shader_override->post_command_list;
 			// XXX: Not using ProcessShaderOverride() as a
 			// lot of it's logic doesn't really apply to

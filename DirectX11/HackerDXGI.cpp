@@ -301,27 +301,22 @@ void HackerSwapChain::RunFrameActions()
 	// present. If we ever needed to run the command list before this
 	// point, we should consider making an explicit "pre" command list for
 	// that purpose rather than breaking the existing behaviour.
-	bool newEvent = DispatchInputEvents(mHackerDevice);
+	bool newEvent;
+	{
+		CriticalSectionGuard(&G->mCriticalSection);
+		newEvent = DispatchInputEvents(mHackerDevice);
 
-	CurrentTransition.UpdatePresets(mHackerDevice);
-	CurrentTransition.UpdateTransitions(mHackerDevice);
+		CurrentTransition.UpdatePresets(mHackerDevice);
+		CurrentTransition.UpdateTransitions(mHackerDevice);
 
-	// The config file is not safe to reload from within the input handler
-	// since it needs to change the key bindings, so it sets this flag
-	// instead and we handle it now.
-	if (G->gReloadConfigPending)
-		ReloadConfig(mHackerDevice);
+		// The input handler only queues the reload because it replaces the key bindings.
+		if (G->gReloadConfigPending)
+			ReloadConfig(mHackerDevice);
 
-	// Regular LoadConfigFile() on startup fails to properly load all resources in some edge cases 
-	// So, as bandaid solution, it has some sense to force ReloadConfig() after DLL is fully initialized
-	// This way resources will be loaded properly before modded object appear on screen and cause crash
-	if (G->gConfigInitialized) {
-		// Autosave persistent variables every gSettingsAutoSaveInterval seconds
-		if (elapsed - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
-			SavePersistentSettingsInBackground();
-	}
-	else {
-		if (elapsed > G->gConfigInitializationDelay) {
+		if (G->gConfigInitialized) {
+			if (elapsed - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
+				SavePersistentSettingsInBackground();
+		} else if (elapsed > G->gConfigInitializationDelay) {
 			G->gConfigInitialized = true;
 			ReloadConfig(mHackerDevice);
 		}

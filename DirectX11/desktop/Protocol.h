@@ -33,6 +33,17 @@ enum class MessageType : uint16_t {
 	ToggleLocks       = 0x0031,
 	SetToggleLock     = 0x0032,
 	ToggleLockApplied = 0x0033,
+	GetActiveMods     = 0x0040,
+	ActiveModsReply   = 0x0041,
+	GetKeyBindings    = 0x0050,
+	KeyBindingsReply  = 0x0051,
+	WatchVars         = 0x0052,
+	WatchVarsReply    = 0x0053,
+	VarChanged        = 0x0054,
+	ReloadConfig      = 0x0060,
+	ReloadQueued      = 0x0061,
+	GetDiagnostics    = 0x0062,
+	DiagnosticsReply  = 0x0063,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -52,10 +63,40 @@ enum RenderApi : uint8_t {
 	RENDER_VULKAN = 3,
 };
 
-const uint64_t CAPABILITY_VARS       = 1ull << 0;
-const uint64_t CAPABILITY_PICK_D3D11 = 1ull << 1;
-const uint64_t CAPABILITY_OVERLAY    = 1ull << 2;
-const uint64_t CAPABILITY_TOGGLE_LOCK = 1ull << 3;
+const uint64_t CAPABILITY_VARS         = 1ull << 0;
+const uint64_t CAPABILITY_PICK_D3D11   = 1ull << 1;
+const uint64_t CAPABILITY_OVERLAY      = 1ull << 2;
+const uint64_t CAPABILITY_TOGGLE_LOCK  = 1ull << 3;
+const uint64_t CAPABILITY_ACTIVE_MODS  = 1ull << 4;
+const uint64_t CAPABILITY_KEY_BINDINGS = 1ull << 5;
+const uint64_t CAPABILITY_RELOAD       = 1ull << 6;
+
+enum KeyBindingKind : uint8_t {
+	KEY_ACTIVATE = 1,
+	KEY_HOLD     = 2,
+	KEY_TOGGLE   = 3,
+	KEY_CYCLE    = 4,
+};
+
+enum WatchVarsMode : uint8_t {
+	WATCH_OFF       = 0,
+	WATCH_KEY_BOUND = 1,
+	WATCH_EXPLICIT  = 2,
+};
+
+enum VarChangeSource : uint8_t {
+	VAR_CHANGE_KEY    = 1,
+	VAR_CHANGE_SCRIPT = 2,
+};
+
+const uint8_t RELOAD_FLAG_WIPE_USER_CONFIG = 1 << 0;
+
+enum DiagnosticLevel : uint8_t {
+	DIAG_INFO    = 1,
+	DIAG_NOTICE  = 2,
+	DIAG_WARNING = 3,
+	DIAG_ERROR   = 4,
+};
 
 enum EventKind : uint16_t {
 	EVENT_RELOADED            = 1,
@@ -174,6 +215,101 @@ struct GetToggleLocks {};
 struct ToggleLocks { std::vector<std::string> directories; };
 struct SetToggleLock { std::string directory; bool locked; };
 using ToggleLockApplied = SetToggleLock;
+
+struct GetActiveMods { uint32_t window_frames = 0; };
+
+struct ActiveMod {
+	std::string ini_path;
+	uint64_t last_frame = 0;
+	uint32_t hit_count = 0;
+};
+
+struct ActiveConflict {
+	uint8_t kind = 0;
+	uint64_t hash = 0;
+	uint64_t last_frame = 0;
+	std::vector<std::string> ini_paths;
+};
+
+struct ActiveModsReply {
+	uint64_t frame = 0;
+	std::vector<ActiveMod> mods;
+	std::vector<ActiveConflict> conflicts;
+};
+
+struct GetKeyBindings {
+	bool active_only = false;
+	uint32_t window_frames = 0;
+};
+
+struct KeyBindingVar {
+	std::string name;
+	float current_value = 0;
+	std::vector<float> cycle_values;
+};
+
+struct KeyBinding {
+	std::string section;
+	std::string ini_path;
+	uint8_t kind = 0;
+	bool active = false;
+	bool condition_met = false;
+	bool toggle_locked = false;
+	std::vector<std::string> keys;
+	std::vector<std::string> back_keys;
+	int32_t current_index = -1;
+	std::vector<KeyBindingVar> vars;
+};
+
+struct KeyBindingsReply {
+	uint64_t frame = 0;
+	std::vector<KeyBinding> bindings;
+};
+
+struct WatchVars {
+	uint8_t mode = 0;
+	std::vector<std::string> names;
+};
+
+struct WatchVarsReply {
+	uint8_t mode = 0;
+	uint32_t watched_count = 0;
+};
+
+struct VarChange {
+	std::string name;
+	float old_value = 0;
+	float new_value = 0;
+	std::string ini_path;
+	std::string key_section;
+	bool has_cycle_max = false;
+	float cycle_max = 0;
+};
+
+struct VarChanged {
+	uint64_t frame = 0;
+	uint8_t source = 0;
+	std::vector<VarChange> changes;
+};
+
+struct ReloadConfig { uint8_t flags = 0; };
+struct ReloadQueued { uint64_t frame = 0; };
+struct GetDiagnostics {};
+
+struct Diagnostic {
+	uint8_t level = 0;
+	std::string ini_path;
+	uint32_t line = 0;
+	std::string section;
+	std::string message;
+};
+
+struct DiagnosticsReply {
+	uint64_t reload_frame = 0;
+	uint32_t load_duration_ms = 0;
+	uint32_t loaded_inis = 0;
+	std::vector<Diagnostic> diagnostics;
+};
 
 struct VarsApplied {
 	uint64_t frame = 0;
@@ -512,6 +648,110 @@ template <class S> void Serialize(S &s, SetToggleLock &m)
 {
 	s.str("directory", m.directory);
 	s.boolean("locked", m.locked);
+}
+
+template <class S> void Serialize(S &s, GetActiveMods &m)
+{
+	s.u32("windowFrames", m.window_frames);
+}
+
+template <class S> void Serialize(S &s, ActiveModsReply &m)
+{
+	s.u64("frame", m.frame);
+	s.list("mods", 2, 14, m.mods, [&](ActiveMod &item) {
+		s.object(NULL, [&] {
+			s.str("iniPath", item.ini_path);
+			s.u64("lastFrame", item.last_frame);
+			s.u32("hitCount", item.hit_count);
+		});
+	});
+	s.list("conflicts", 2, 19, m.conflicts, [&](ActiveConflict &c) {
+		s.object(NULL, [&] {
+			s.u8("kind", c.kind);
+			s.u64("hash", c.hash);
+			s.u64("lastFrame", c.last_frame);
+			s.list("iniPaths", 2, 2, c.ini_paths, [&](std::string &path) { s.str(NULL, path); });
+		});
+	});
+}
+
+template <class S> void Serialize(S &s, GetKeyBindings &m)
+{
+	s.boolean("activeOnly", m.active_only);
+	s.u32("windowFrames", m.window_frames);
+}
+
+template <class S> void Serialize(S &s, KeyBindingsReply &m)
+{
+	s.u64("frame", m.frame);
+	s.list("bindings", 2, 15, m.bindings, [&](KeyBinding &b) {
+		s.object(NULL, [&] {
+			s.str("section", b.section);
+			s.str("iniPath", b.ini_path);
+			s.u8("kind", b.kind);
+			s.boolean("active", b.active);
+			s.boolean("conditionMet", b.condition_met);
+			s.boolean("toggleLocked", b.toggle_locked);
+			s.list("keys", 1, 2, b.keys, [&](std::string &key) { s.str(NULL, key); });
+			s.list("backKeys", 1, 2, b.back_keys, [&](std::string &key) { s.str(NULL, key); });
+			s.i32("currentIndex", b.current_index);
+			s.list("vars", 1, 8, b.vars, [&](KeyBindingVar &v) {
+				s.object(NULL, [&] {
+					s.str("name", v.name);
+					s.f32("currentValue", v.current_value);
+					s.list("cycleValues", 2, 4, v.cycle_values, [&](float &val) { s.f32(NULL, val); });
+				});
+			});
+		});
+	});
+}
+
+template <class S> void Serialize(S &s, WatchVars &m)
+{
+	s.u8("mode", m.mode);
+	s.list("names", 2, 2, m.names, [&](std::string &name) { s.str(NULL, name); });
+}
+
+template <class S> void Serialize(S &s, WatchVarsReply &m)
+{
+	s.u8("mode", m.mode);
+	s.u32("watchedCount", m.watched_count);
+}
+
+template <class S> void Serialize(S &s, VarChanged &m)
+{
+	s.u64("frame", m.frame);
+	s.u8("source", m.source);
+	s.list("changes", 2, 15, m.changes, [&](VarChange &c) {
+		s.object(NULL, [&] {
+			s.str("name", c.name);
+			s.f32("oldValue", c.old_value);
+			s.f32("newValue", c.new_value);
+			s.str("iniPath", c.ini_path);
+			s.str("keySection", c.key_section);
+			s.optional("cycleMax", c.has_cycle_max, [&] { s.f32("cycleMax", c.cycle_max); });
+		});
+	});
+}
+
+template <class S> void Serialize(S &s, ReloadConfig &m) { s.u8("flags", m.flags); }
+template <class S> void Serialize(S &s, ReloadQueued &m) { s.u64("frame", m.frame); }
+template <class S> void Serialize(S &, GetDiagnostics &) {}
+
+template <class S> void Serialize(S &s, DiagnosticsReply &m)
+{
+	s.u64("reloadFrame", m.reload_frame);
+	s.u32("loadDurationMs", m.load_duration_ms);
+	s.u32("loadedInis", m.loaded_inis);
+	s.list("diagnostics", 2, 11, m.diagnostics, [&](Diagnostic &d) {
+		s.object(NULL, [&] {
+			s.u8("level", d.level);
+			s.str("iniPath", d.ini_path);
+			s.u32("line", d.line);
+			s.str("section", d.section);
+			s.str("message", d.message);
+		});
+	});
 }
 
 template <class S> void SerializeVars(S &s, std::vector<Var> &values)

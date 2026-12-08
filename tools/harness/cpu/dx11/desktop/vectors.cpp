@@ -99,6 +99,17 @@ int main(int argc, char **argv)
 			CASE(ToggleLocks, "ToggleLocks");
 			CASE(SetToggleLock, "SetToggleLock");
 			CASE(ToggleLockApplied, "ToggleLockApplied");
+			CASE(GetActiveMods, "GetActiveMods");
+			CASE(ActiveModsReply, "ActiveModsReply");
+			CASE(GetKeyBindings, "GetKeyBindings");
+			CASE(KeyBindingsReply, "KeyBindingsReply");
+			CASE(WatchVars, "WatchVars");
+			CASE(WatchVarsReply, "WatchVarsReply");
+			CASE(VarChanged, "VarChanged");
+			CASE(ReloadConfig, "ReloadConfig");
+			CASE(ReloadQueued, "ReloadQueued");
+			CASE(GetDiagnostics, "GetDiagnostics");
+			CASE(DiagnosticsReply, "DiagnosticsReply");
 			CASE(PickArm, "PickArm");
 			CASE(PickArmed, "PickArmed");
 			CASE(PickResult, "PickResult");
