@@ -1,23 +1,12 @@
 name: Release
-
-
-on:
-  workflow_dispatch:
-    inputs:
-      source_run_id:
-        description: Master workflow run ID (set by the workflow)
-        type: string
-      notes_artifact_id:
-        description: Release notes artifact ID (set by the workflow)
-        type: string
+on: workflow_dispatch
 
 concurrency:
-  group: release-${{ github.ref_type }}
+  group: release
   cancel-in-progress: false
 
 jobs:
   plan:
-    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,22 +51,19 @@ jobs:
         path: ${{ runner.temp }}/release-notes.md
         if-no-files-found: error
 
-  dispatch:
+  tag:
     needs: plan
     if: needs.plan.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
-      actions: write
-      checks: read
       contents: write
 
     steps:
-    - name: Create release tag and start its workflow run
+    - name: Create release tag
       shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}
         RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-        NOTES_ARTIFACT_ID: ${{ needs.plan.outputs.notes-artifact-id }}
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
         $tagRef = "refs/tags/$env:RELEASE_TAG"
@@ -109,44 +95,16 @@ jobs:
           gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=$tagRef" -f "sha=$tagObject" --silent
         }
 
-        # Nahida Desktop verifies the tag in the workflow's signing identity.
-        $dispatch = @{
-          ref = $env:RELEASE_TAG
-          inputs = @{ source_run_id = $env:GITHUB_RUN_ID; notes_artifact_id = $env:NOTES_ARTIFACT_ID }
-          return_run_details = $true
-        } | ConvertTo-Json -Depth 3 | gh api --method POST "repos/$env:GITHUB_REPOSITORY/actions/workflows/zip-release.yml/dispatches" --input - | ConvertFrom-Json
-        "Tag workflow run: $($dispatch.html_url)" >> $env:GITHUB_STEP_SUMMARY
-        gh run watch $dispatch.workflow_run_id -R $env:GITHUB_REPOSITORY --exit-status --interval 15
-
   # Build with a read-only token. Separate jobs attest the output and create the draft.
   build:
-    if: github.ref_type == 'tag'
+    needs: [plan, tag]
     runs-on: windows-2025-vs2026
     permissions:
-      actions: read
       contents: read
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
-    - name: Validate dispatch from the master run
-      shell: pwsh
-      env:
-        GH_TOKEN: ${{ github.token }}
-        SOURCE_RUN_ID: ${{ inputs.source_run_id }}
-        NOTES_ARTIFACT_ID: ${{ inputs.notes_artifact_id }}
-      run: |
-        $PSNativeCommandUseErrorActionPreference = $true
-        if ($env:GITHUB_ACTOR -cne 'github-actions[bot]' -or $env:SOURCE_RUN_ID -cnotmatch '^[1-9][0-9]*\z' -or
-            $env:NOTES_ARTIFACT_ID -cnotmatch '^[1-9][0-9]*\z') {
-          throw 'Start Release from master to build the selected release tag.'
-        }
-        $sourceRun = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN_ID" | ConvertFrom-Json
-        if ($sourceRun.path -cne '.github/workflows/zip-release.yml' -or $sourceRun.event -cne 'workflow_dispatch' -or
-            $sourceRun.head_branch -cne 'master' -or $sourceRun.head_sha -cne $env:GITHUB_SHA) {
-          throw 'The source run must be a manual Release run for the same commit on master.'
-        }
-
     - name: Checkout code
       uses: actions/checkout@v7
       with:
@@ -182,12 +140,12 @@ jobs:
       id: upload
       uses: actions/upload-artifact@v7
       with:
-        name: d3d11-${{ github.ref_name }}-${{ github.run_attempt }}
+        name: d3d11-${{ needs.plan.outputs.tag }}-${{ github.run_attempt }}
         path: release/
         if-no-files-found: error
 
   attest:
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -200,19 +158,46 @@ jobs:
         artifact-ids: ${{ needs.build.outputs.artifact-id }}
         path: release
 
+    - name: Stage release tag for provenance
+      shell: pwsh
+      env:
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      run: Set-Content -LiteralPath release/xxmi-release-tag -Value $env:RELEASE_TAG -NoNewline -Encoding ascii
+
     # Launchers check the d3dx.ini, 3dmloader.dll, d3dcompiler_47.dll, the
     # dependency manifest and the libraries it lists against this provenance too,
     # so they are attested with the DLL under the names the release gives them.
     - name: Generate build provenance
+      id: provenance
       uses: actions/attest@v4
       with:
         subject-path: release/*
 
+    - name: Verify release provenance for Nahida Desktop
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $identity = "https://github.com/$env:GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/master"
+        $verified = gh attestation verify release/d3d11.dll --repo $env:GITHUB_REPOSITORY `
+          --bundle $env:PROVENANCE_BUNDLE --cert-identity $identity --source-ref refs/heads/master `
+          --source-digest $env:GITHUB_SHA --predicate-type https://slsa.dev/provenance/v1 `
+          --deny-self-hosted-runners --format json | ConvertFrom-Json
+        $tagBytes = [Text.Encoding]::UTF8.GetBytes($env:RELEASE_TAG)
+        $tagDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($tagBytes)).ToLowerInvariant()
+        $subjects = $verified.verificationResult.statement.subject
+        if (-not ($subjects | Where-Object { $_.name -ceq 'xxmi-release-tag' -and $_.digest.sha256 -ceq $tagDigest })) {
+          throw "The build provenance does not attest the release tag $env:RELEASE_TAG as xxmi-release-tag."
+        }
+
   release:
-    needs: [build, attest]
+    needs: [plan, build, attest]
     runs-on: ubuntu-latest
     permissions:
-      actions: read
       contents: write
 
     steps:
@@ -222,19 +207,17 @@ jobs:
         artifact-ids: ${{ needs.build.outputs.artifact-id }}
         path: release
 
-    - name: Download release notes from the master run
+    - name: Download release notes
       uses: actions/download-artifact@v8
       with:
-        artifact-ids: ${{ inputs.notes_artifact_id }}
-        run-id: ${{ inputs.source_run_id }}
-        github-token: ${{ github.token }}
+        artifact-ids: ${{ needs.plan.outputs.notes-artifact-id }}
         path: release-notes
 
     - name: Create or update draft release
       shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}
-        RELEASE_TAG: ${{ github.ref_name }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
       run: |
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
