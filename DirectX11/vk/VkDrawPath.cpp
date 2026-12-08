@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -3463,7 +3464,6 @@ struct RetiredTexture {
 // The contents of an image, where they are in a buffer of the game's device
 // by the time the transfers are done
 struct Upload {
-	VkImage image;
 	VkBuffer buffer;
 	bool filled;
 	UINT mips, layers;
@@ -3479,7 +3479,7 @@ struct UploadCommands {
 static std::vector<ImageBlock*> image_blocks;
 static std::unordered_map<ShimResource*, ModTexture> mod_textures;
 static std::vector<RetiredTexture> retired_textures;
-static std::vector<Upload> uploads;
+static std::unordered_map<VkImage, Upload> uploads;
 static std::vector<UploadCommands> upload_commands;
 static std::unordered_map<VkQueue, uint32_t> queue_families;
 static std::unordered_map<uint32_t, VkCommandPool> upload_pools;
@@ -3658,13 +3658,12 @@ static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkF
 // finish_transfers has the game's queue wait for it, or waits for it itself
 // when it cannot. With the readback of fill_image, a texture a mod writes every
 // frame has the thread that submits wait for the D3D12 device every frame.
-static bool fill_image_shared(const Upload &base, ShimResource *resource, const D3D12_RESOURCE_DESC *desc,
+static bool fill_image_shared(Upload &upload, ShimResource *resource, const D3D12_RESOURCE_DESC *desc,
 	const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> &layouts, const std::vector<UINT64> &row_sizes,
 	const std::vector<UINT> &rows, UINT64 total)
 {
 	const UINT64 align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 	D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
-	Upload upload = base;
 	SharedBuffer *shared;
 	VkDeviceSize at;
 	UINT64 start;
@@ -3719,11 +3718,20 @@ static bool fill_image_shared(const Upload &base, ShimResource *resource, const 
 	shared_copies.push_back({ shared->buffer, start,
 		start + ShimAlign(total, 4) <= shared->size ? ShimAlign(total, 4) : VK_WHOLE_SIZE, Dx12ShimPendingFence() });
 	upload.buffer = shared->buffer;
-	uploads.push_back(std::move(upload));
 	copies_pending = true;
 	transfers_pending = true;
 	stats.textures_shared++;
 	return true;
+}
+
+static void queue_upload(ModTexture *texture, Upload &&upload)
+{
+	// Every upload replaces all mips and layers before any game draw can read
+	// them. Only the last source and the layout before the first upload matter.
+	Upload &pending = uploads[texture->image];
+	upload.filled = pending.buffer ? pending.filled : texture->filled;
+	pending = std::move(upload);
+	texture->filled = true;
 }
 
 // Has a list of the shim copy what the resource holds to where it can be read,
@@ -3746,12 +3754,10 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 	if (!total || total == UINT64_MAX)
 		return false;
 
-	upload.image = texture->image;
-	upload.filled = texture->filled;
 	upload.mips = desc->MipLevels;
 	upload.layers = desc->DepthOrArraySize;
 	if (fill_image_shared(upload, resource, desc, layouts, row_sizes, rows, total)) {
-		texture->filled = true;
+		queue_upload(texture, std::move(upload));
 		texture->version = resource->version;
 		for (i = 0; i < count; i++)
 			stats.textures_bytes += row_sizes[i] * rows[i];
@@ -3808,10 +3814,9 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 		bytes += row_sizes[i] * rows[i];
 	}
 
-	uploads.push_back(std::move(upload));
+	queue_upload(texture, std::move(upload));
 	transfers_pending = true;
 
-	texture->filled = true;
 	texture->version = resource->version;
 	stats.textures_bytes += bytes;
 	return true;
@@ -3923,31 +3928,39 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
 			1, &barrier, 0, NULL, 0, NULL);
 	}
-	for (const Upload &upload : uploads) {
-		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	if (!uploads.empty()) {
+		std::vector<VkImageMemoryBarrier> barriers;
+		barriers.reserve(uploads.size());
+		for (const auto &[image, upload] : uploads) {
+			VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 
-		barrier.srcAccessMask = upload.filled ? VK_ACCESS_SHADER_READ_BIT : 0;
-		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		barrier.oldLayout = upload.filled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-		barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.image = upload.image;
-		barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		barrier.subresourceRange.levelCount = upload.mips;
-		barrier.subresourceRange.layerCount = upload.layers;
+			barrier.srcAccessMask = upload.filled ? VK_ACCESS_SHADER_READ_BIT : 0;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.oldLayout = upload.filled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.image = image;
+			barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			barrier.subresourceRange.levelCount = upload.mips;
+			barrier.subresourceRange.layerCount = upload.layers;
+			barriers.push_back(barrier);
+		}
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-			0, NULL, 0, NULL, 1, &barrier);
+			0, NULL, 0, NULL, (uint32_t)barriers.size(), barriers.data());
 
-		api.CmdCopyBufferToImage(cmd, upload.buffer, upload.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			(uint32_t)upload.regions.size(), upload.regions.data());
+		for (const auto &[image, upload] : uploads)
+			api.CmdCopyBufferToImage(cmd, upload.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				(uint32_t)upload.regions.size(), upload.regions.data());
 
-		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		for (auto &barrier : barriers) {
+			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		}
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-			0, NULL, 0, NULL, 1, &barrier);
+			0, NULL, 0, NULL, (uint32_t)barriers.size(), barriers.data());
 	}
 	uploads.clear();
 	if (api.EndCommandBuffer(cmd) != VK_SUCCESS)
@@ -7481,24 +7494,13 @@ struct Replaced {
 };
 
 // For the report: what the game has at a view of a pixel shader
-static void describe_game_view(const SpirvBinding *slot, char *text, size_t size)
+static void describe_game_view(const SpirvBinding *slot, VkImageView bound, char *text, size_t size)
 {
-	const CmdState *game = &scope->state;
-	VkImageView bound = VK_NULL_HANDLE;
-
 	if (slot->kind != SPIRV_TEXTURE) {
 		_snprintf_s(text, size, _TRUNCATE, "buffer");
 		return;
 	}
 	_snprintf_s(text, size, _TRUNCATE, "s%ub%u dim %u ?", slot->set, slot->binding, slot->dim);
-	if (slot->set >= MAX_SETS || !game->sets[slot->set])
-		return;
-	AcquireSRWLockShared(&descriptor_lock);
-	DescriptorSet *set = find_set(game->sets[slot->set]);
-	if (set && slot->binding < set->layout->bindings.size() && set->layout->bindings[slot->binding].image
-	    && set->layout->bindings[slot->binding].count)
-		bound = set->images[set->layout->bindings[slot->binding].first_image].view;
-	ReleaseSRWLockShared(&descriptor_lock);
 	if (!bound)
 		return;
 	AcquireSRWLockShared(&image_lock);
@@ -7522,6 +7524,9 @@ static void describe_game_view(const SpirvBinding *slot, char *text, size_t size
 static void note_game_views(const ShaderLayout *shader)
 {
 	static std::unordered_set<UINT64> listed;
+	static std::pair<UINT64, std::vector<VkImageView>> bindings;
+	static std::set<decltype(bindings)> seen;
+	static LONG seen_epoch;
 	const CmdState *game = &scope->state;
 	char there[96], all[900] = "";
 	UINT64 key = game->pipeline->shaders[DX12_STAGE_PS];
@@ -7529,10 +7534,34 @@ static void note_game_views(const ShaderLayout *shader)
 
 	if (listed.size() >= 1000)
 		return;
+	bindings.first = key;
+	auto &views = bindings.second;
+	views.resize(shader->views.size());
+	const DescriptorSet *sets[MAX_SETS] = {};
+	AcquireSRWLockShared(&descriptor_lock);
+	for (UINT set = 0; set < MAX_SETS; set++)
+		if (game->sets[set])
+			sets[set] = find_set(game->sets[set]);
+	for (v = 0; v < views.size(); v++) {
+		const auto &slot = shader->views[v];
+		views[v] = slot.kind == SPIRV_TEXTURE && slot.set < MAX_SETS
+			? bound_image(sets[slot.set], slot.binding) : VK_NULL_HANDLE;
+	}
+	ReleaseSRWLockShared(&descriptor_lock);
+
+	// A view can acquire a hash or be reused for another image without its handle changing.
+	const LONG epoch = image_epoch;
+	if (seen_epoch != epoch || seen.size() >= 1000) {
+		seen.clear();
+		seen_epoch = epoch;
+	}
+	if (!(epoch & 1) && !seen.insert(bindings).second)
+		return;
+
 	for (v = 0; v < shader->views.size(); v++) {
 		if (shader->views[v].kind != SPIRV_TEXTURE)
 			continue;
-		describe_game_view(&shader->views[v], there, sizeof(there));
+		describe_game_view(&shader->views[v], views[v], there, sizeof(there));
 		if (!strchr(there, '/'))
 			continue;
 		_snprintf_s(all + strlen(all), sizeof(all) - strlen(all), _TRUNCATE, " t%u:%s", v, there);
@@ -7562,7 +7591,8 @@ static void note_mod_texture(UINT i, const ShaderLayout *shader, const ShimView 
 
 	if (listed.size() < 80 && listed.insert(hash).second) {
 		for (v = 0; v < shader->views.size(); v++) {
-			describe_game_view(&shader->views[v], there, sizeof(there));
+			const auto &slot = shader->views[v];
+			describe_game_view(&slot, slot.kind == SPIRV_TEXTURE ? game_texture_view(&slot) : VK_NULL_HANDLE, there, sizeof(there));
 			_snprintf_s(all + strlen(all), sizeof(all) - strlen(all), _TRUNCATE, " t%u:%s", v, there);
 		}
 		VkDumpNote("Mods: views of %016llx (vs %016llx):%s\n", hash, game->pipeline->shaders[DX12_STAGE_VS], all);
