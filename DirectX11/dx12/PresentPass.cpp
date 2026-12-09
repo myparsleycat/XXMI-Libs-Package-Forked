@@ -842,6 +842,10 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 		if (new_frame)
 			Dx12FrameDumpFramePresented();
 		phase_buffer = UINT_MAX;
+	} else if (!dx12_shim && !G->gConfigInitialized
+	    && (GetSystemTicks() - G->ticks_at_launch) / 1'000'000.0f > G->gConfigInitializationDelay) {
+		// Load the overrides for hash comparison even without a rendering shim.
+		LoadSkippedIncludes();
 	}
 	const uint64_t serial = active ? pending_present : 0;
 	Dx12ShimUnlock();

@@ -305,9 +305,19 @@ struct Dx12SkinCandidate {
 	bool shared_directory = false;
 	bool native_weights = false;
 	uint32_t vertices = 0;
-	uint32_t output_capacity_bytes = 0;
 	uint64_t spare_uv_vertices = UINT64_MAX;
 	bool operator==(const Dx12SkinCandidate &) const = default;
+};
+
+struct Dx12SkinCandidateGroupRef {
+	size_t group;
+	uint32_t capacity_bytes;
+};
+
+struct Dx12InferredSkinCandidates {
+	std::vector<std::vector<Dx12SkinCandidate>> groups;
+	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidateGroupRef>> outputs;
+	uint64_t generation = 0;
 };
 
 struct TextureOverride {
@@ -704,7 +714,7 @@ struct Globals
 
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
-	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidate>> dx12_inferred_skin_candidates;
+	Dx12InferredSkinCandidates dx12_inferred_skin_candidates;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 
 	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;

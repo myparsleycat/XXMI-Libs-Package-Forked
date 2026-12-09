@@ -5,10 +5,6 @@
 
 #include "util.h"
 
-#include "../globals.h"
-#include "../IniHandler.h"
-
-#include "Bridge.h"
 #include "HashDump.h"
 #include "UploadHashReadback.h"
 
@@ -120,12 +116,6 @@ void Dx12FramePresented()
 	dx12_frame++;
 	Dx12FinishUploadHashes();
 	Dx12DumpFramePresented();
-
-	// Without the shim there is no engine to load the mods, but what the
-	// game uses can still be compared with them
-	if (!dx12_shim && !G->gConfigInitialized
-	    && (GetSystemTicks() - G->ticks_at_launch) / 1'000'000.0f > G->gConfigInitializationDelay)
-		LoadSkippedIncludes();
 
 	if (!last_report)
 		last_report = now;

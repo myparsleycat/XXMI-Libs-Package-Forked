@@ -128,6 +128,18 @@ while IFS='|' read -r mode args want colour frames; do
 	run_case "$mode" "$args" "$want" "$colour" "$frames"
 done <<< "$cases"
 
+run_case 60 'second' 'bar low second' '' 20
+run_case 60 'second second_shader_at=5' 'bar low' '' 20
+report=run/dx12_report.txt
+if [ "$(grep -ac '^Skinning: .* inferred candidates,' "$report")" = 1 ] &&
+	grep -axq 'Skinning: 129 inferred candidates, 514 output links, 66306 candidate-output combinations' "$report" &&
+	! grep -aq '^Skinning: inferred position ' "$report"; then
+	echo 'skinning candidate collection: OK'
+else
+	echo 'skinning candidate collection: FAILED (expected one summary and no per-candidate lines)'
+	ok=0
+fi
+
 rm -rf run/Mods/skin
 for life in queuelife queuegone "queuegone rtss" devicelife; do
 	out=$(cd run && ./skin.exe frames=30 $life 2>&1); status=$?

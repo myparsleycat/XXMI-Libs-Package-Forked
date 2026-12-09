@@ -7,6 +7,7 @@
 #include <bit>
 #include <deque>
 #include <map>
+#include <span>
 #include <string_view>
 #include <set>
 #include <tuple>
@@ -3869,10 +3870,27 @@ struct SkinAlias {
 	uint32_t position, output;
 };
 static std::unordered_multimap<uint32_t, SkinAlias> skin_aliases;
-static UINT skin_aliases_config;
+static uint64_t skin_aliases_config;
+static UINT skin_runtime_config;
 
 // By the hash of the buffer skinned to
-static std::unordered_map<uint32_t, std::vector<Dx12SkinCandidate>> skin_candidates;
+static std::unordered_map<uint32_t, std::vector<Dx12SkinCandidate>> explicit_skin_candidates;
+
+struct SkinOutputCandidates {
+	std::span<const Dx12SkinCandidate> explicit_candidates;
+	std::span<const Dx12SkinCandidateGroupRef> inferred_groups;
+};
+
+static SkinOutputCandidates find_skin_candidates(uint32_t output_hash)
+{
+	SkinOutputCandidates candidates;
+	if (const auto found = explicit_skin_candidates.find(output_hash); found != explicit_skin_candidates.end())
+		candidates.explicit_candidates = found->second;
+	const auto &outputs = G->dx12_inferred_skin_candidates.outputs;
+	if (const auto found = outputs.find(output_hash); found != outputs.end())
+		candidates.inferred_groups = found->second;
+	return candidates;
+}
 
 struct SkinNoted {
 	uint32_t output_hash, weights_hash;
@@ -3943,20 +3961,9 @@ static void collect_skin_aliases()
 		bool conflicting = false;
 	};
 	std::map<std::wstring_view, SkinBuffers> buffers;
-	size_t i;
-
-	if (skin_aliases_config == config_generation)
-		return;
-	skin_aliases_config = config_generation;
 
 	skin_aliases.clear();
-	skin_candidates.clear();
-	skin_noted.clear();
-	rebuild_noted_filter();
-	skin_learned.clear();
-	for (i = 0; i < ARRAYSIZE(skin_learned_filter); i++)
-		InterlockedExchange64(&skin_learned_filter[i], 0);
-	InterlockedExchange(&skin_learned_live, 0);
+	explicit_skin_candidates.clear();
 
 	for (const auto &[hash, overrides] : G->mTextureOverrideMap) {
 		for (const auto &override : overrides) {
@@ -3983,18 +3990,43 @@ static void collect_skin_aliases()
 		if (mesh.blend)
 			skin_aliases.emplace(mesh.blend, SkinAlias{ mesh.position, mesh.output });
 		if (mesh.output && (mesh.index || mesh.texcoord))
-			skin_candidates[mesh.output].push_back({ mesh.position, mesh.index, mesh.texcoord, mesh.position_section });
+			explicit_skin_candidates[mesh.output].push_back({ mesh.position, mesh.index, mesh.texcoord, mesh.position_section });
 	}
-	for (const auto &[output, inferred] : G->dx12_inferred_skin_candidates) {
-		auto &matches = skin_candidates[output];
-		for (const auto &candidate : inferred) {
-			if (std::ranges::find(matches, candidate) != matches.end())
-				continue;
-			matches.push_back(candidate);
-			if (G->dx12_dump_hashes)
-				Dx12DumpNote("Skinning: inferred position %08x for output %08x from commands with IB %08x or UV %08x\n",
-					candidate.position, output, candidate.ib, candidate.texcoord);
+
+	const auto &inferred = G->dx12_inferred_skin_candidates;
+	if (G->dx12_dump_hashes && !inferred.groups.empty()) {
+		size_t candidates = 0, output_links = 0, combinations = 0;
+		for (const auto &group : inferred.groups)
+			candidates += group.size();
+		for (const auto &[output, groups] : inferred.outputs) {
+			output_links += groups.size();
+			for (const auto &group : groups)
+				combinations += inferred.groups[group.group].size();
 		}
+		Dx12DumpNote("Skinning: %zu inferred candidates, %zu output links, %zu candidate-output combinations\n",
+			candidates, output_links, combinations);
+	}
+}
+
+static void refresh_skin_state()
+{
+	const auto generation = G->dx12_inferred_skin_candidates.generation;
+	const UINT runtime_generation = config_generation;
+	const bool aliases_changed = skin_aliases_config != generation;
+	if (!aliases_changed && skin_runtime_config == runtime_generation)
+		return;
+
+	skin_runtime_config = runtime_generation;
+	skin_noted.clear();
+	rebuild_noted_filter();
+	skin_learned.clear();
+	for (size_t i = 0; i < ARRAYSIZE(skin_learned_filter); i++)
+		InterlockedExchange64(&skin_learned_filter[i], 0);
+	InterlockedExchange(&skin_learned_live, 0);
+
+	if (aliases_changed) {
+		collect_skin_aliases();
+		skin_aliases_config = generation;
 	}
 }
 
@@ -4032,11 +4064,13 @@ static void note_skin_candidate(const SkinDispatch *skin, uint32_t output_hash, 
 		skin_noted.erase(noted);
 		rebuild_noted_filter();
 	}
-	const auto candidates = skin_candidates.find(output_hash);
-	if (candidates == skin_candidates.end()
-	    || std::ranges::all_of(candidates->second, [weights_hash](const auto &candidate) {
-			return candidate.position == weights_hash;
-		}))
+	const auto candidates = find_skin_candidates(output_hash);
+	const auto other_position = [weights_hash](const auto &candidate) { return candidate.position != weights_hash; };
+	const auto &groups = G->dx12_inferred_skin_candidates.groups;
+	if (!std::ranges::any_of(candidates.explicit_candidates, other_position)
+	    && !std::ranges::any_of(candidates.inferred_groups, [&](const auto &group) {
+		return std::ranges::any_of(groups[group.group], other_position);
+	}))
 		return;
 	// Not to grow without end on a game that skins to ever new places
 	if (skin_noted.size() >= 4096)
@@ -4081,8 +4115,8 @@ static void alias_skin_vertices(Published *vertices, const SkinDispatch *skin)
 		set_skin_vertex_hash(vertices, vertices->unaliased_hash);
 		return;
 	}
-	collect_skin_aliases();
-	if (skin_aliases.empty() && skin_candidates.empty())
+	refresh_skin_state();
+	if (skin_aliases.empty() && explicit_skin_candidates.empty() && G->dx12_inferred_skin_candidates.outputs.empty())
 		return;
 
 	hash = vertices->unaliased_hash;
@@ -4150,8 +4184,8 @@ static void note_direct_skin_override(const SkinDispatch *skin)
 	if (!override || !override->desktop_hash || scope->direct_skin_draw)
 		return;
 
-	collect_skin_aliases();
-	if (skin_candidates.empty() && skin_learned.empty())
+	refresh_skin_state();
+	if (explicit_skin_candidates.empty() && G->dx12_inferred_skin_candidates.outputs.empty() && skin_learned.empty())
 		return;
 
 	UINT stride;
@@ -4206,25 +4240,22 @@ static void confirm_skin_candidate(bool indexed, DrawCallInfo *draw)
 	DXGI_FORMAT format;
 	UINT stride;
 
-	collect_skin_aliases();
+	refresh_skin_state();
 	auto noted = skin_noted.find(game->vertex_buffers[0].BufferLocation);
 	if (noted == skin_noted.end())
 		return;
-	auto candidates = skin_candidates.find(noted->second.output_hash);
-	if (candidates == skin_candidates.end())
-		return;
-
-	for (const auto &candidate : candidates->second) {
+	const auto candidates = find_skin_candidates(noted->second.output_hash);
+	const auto consider = [&](const Dx12SkinCandidate &candidate, uint32_t output_capacity_bytes) {
 		// A weight override already runs on vb2; aliasing vb0 to it could run it twice.
 		if (candidate.position == noted->second.weights_hash)
-			continue;
+			return;
 		if (candidate.native_weights && candidate.vertices > noted->second.vertices)
-			continue;
+			return;
 		uint64_t spare_output_vertices = UINT64_MAX;
-		if (candidate.output_capacity_bytes) {
-			const UINT capacity = candidate.output_capacity_bytes / noted->second.stride;
+		if (output_capacity_bytes) {
+			const UINT capacity = output_capacity_bytes / noted->second.stride;
 			if (candidate.vertices > capacity)
-				continue;
+				return;
 			spare_output_vertices = capacity - candidate.vertices;
 		}
 		if (candidate.ib && indexed && !ib_asked) {
@@ -4262,7 +4293,7 @@ static void confirm_skin_candidate(bool indexed, DrawCallInfo *draw)
 			&& applies(texcoord_matches, !(filter.vbs & 2), Dx12SkinRole::TEXCOORD);
 		if (candidate.original_position == noted->second.weights_hash && (index_applies || texcoord_applies)) {
 			positions_on_weights.insert(candidate.position);
-			continue;
+			return;
 		}
 		const MatchStrength strength = { candidate.shared_directory, (std::min)(candidate.spare_uv_vertices, spare_output_vertices) };
 		if (index_applies) {
@@ -4273,7 +4304,13 @@ static void confirm_skin_candidate(bool indexed, DrawCallInfo *draw)
 			auto &match = texcoord_positions[candidate.position];
 			match = (std::max)(match, strength);
 		}
-	}
+	};
+	for (const auto &candidate : candidates.explicit_candidates)
+		consider(candidate, 0);
+	const auto &groups = G->dx12_inferred_skin_candidates.groups;
+	for (const auto &group : candidates.inferred_groups)
+		for (const auto &candidate : groups[group.group])
+			consider(candidate, group.capacity_bytes);
 	const auto &positions = index_positions.empty() ? texcoord_positions : index_positions;
 	MatchStrength best = { -1 };
 	for (const auto &[candidate, strength] : positions) {

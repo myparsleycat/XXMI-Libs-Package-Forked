@@ -302,6 +302,8 @@ void HackerSwapChain::RunFrameActions()
 	// point, we should consider making an explicit "pre" command list for
 	// that purpose rather than breaking the existing behaviour.
 	bool newEvent;
+	// ReloadConfig replaces overrides also used under the D3D12 shim lock.
+	Dx12ShimLock();
 	{
 		CriticalSectionGuard(&G->mCriticalSection);
 		newEvent = DispatchInputEvents(mHackerDevice);
@@ -321,6 +323,8 @@ void HackerSwapChain::RunFrameActions()
 			ReloadConfig(mHackerDevice);
 		}
 	}
+
+	Dx12ShimUnlock();
 
 	Profiling::Spike::sample_mod_state();
 

@@ -43,6 +43,7 @@
 // it is removed, after giving dx12_dred time to write its report.
 // stall_at=N: after frame N, with the window in front, presents nothing for
 // 4 s, for dx12_stall_dump_seconds.
+// second_shader_at=N: from frame N, draw the second mesh with the shader that reads b0.
 // rs11: root signatures of version 1.1, as Unreal makes them, in place of 1.0.
 // place: the draws' vertex shader adds a vector it reads from a root constant
 // buffer (b0) to the positions, which is all zeros.
@@ -335,6 +336,7 @@ int main(int argc, char **argv)
 	UINT frame_count = 120, i, f;
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
+	UINT second_shader_at = 0;
 	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	bool skin_motion = false, two_pass = false, uv = false, shared_ib = false;
 	const char *dump = NULL;
@@ -359,6 +361,7 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "reupload_at=", 12)) reupload_at = atoi(argv[a] + 12);
 		else if (!strncmp(argv[a], "fault_at=", 9)) fault_at = atoi(argv[a] + 9);
 		else if (!strncmp(argv[a], "stall_at=", 9)) stall_at = atoi(argv[a] + 9);
+		else if (!strncmp(argv[a], "second_shader_at=", 17)) second_shader_at = atoi(argv[a] + 17);
 		else if (!strcmp(argv[a], "rs11")) signature_1_1 = true;
 		else if (!strcmp(argv[a], "place")) place_vector = true;
 		else if (!strcmp(argv[a], "noheap")) no_heap = true;
@@ -842,11 +845,24 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frequency, before, after;
 	double recording = 0;
 	UINT timed_frames = 0;
+	ID3D12RootSignature *second_draw_signature = nullptr;
+	ID3D12PipelineState *second_draw_pso = nullptr;
 	QueryPerformanceFrequency(&frequency);
 
 	for (f = 0; f < frame_count; f++) {
 		UINT back = swap_chain->GetCurrentBackBufferIndex();
 
+		if (second_shader_at && f == second_shader_at) {
+			const auto late_vs = read_file("draw_vs_place.cso");
+			auto signature_desc = draw_signature_desc;
+			if (!signature_desc.NumParameters)
+				signature_desc.NumParameters = 1;
+			second_draw_signature = root_signature(&signature_desc);
+			auto late_desc = draw_pso_desc;
+			late_desc.pRootSignature = second_draw_signature;
+			late_desc.VS = { late_vs.data(), late_vs.size() };
+			CHECK(device->CreateGraphicsPipelineState(&late_desc, IID_PPV_ARGS(&second_draw_pso)));
+		}
 		while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
 			TranslateMessage(&message);
 			DispatchMessageW(&message);
@@ -945,6 +961,13 @@ int main(int argc, char **argv)
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
 			if (skin_motion && meshes2)
 				list->SetGraphicsRootConstantBufferView(0, place_buffer->GetGPUVirtualAddress());
+			if (second_draw_pso && meshes2) {
+				list->SetPipelineState(second_draw_pso);
+				list->SetGraphicsRootSignature(second_draw_signature);
+				list->SetGraphicsRootConstantBufferView(0, place_buffer->GetGPUVirtualAddress());
+				if (bindings)
+					list->SetGraphicsRootDescriptorTable(1, gpu_heap->GetGPUDescriptorHandleForHeapStart());
+			}
 			for (UINT m = 0; m < meshes2; m++) {
 				D3D12_VERTEX_BUFFER_VIEW vb_view2 = { skinned2[m]->GetGPUVirtualAddress(), GAME_VERTICES * (UINT)sizeof(Vertex), sizeof(Vertex) };
 				D3D12_INDEX_BUFFER_VIEW ib_view2 = { index_buffer2->GetGPUVirtualAddress(), (UINT)(indices2.size() * sizeof(UINT)), DXGI_FORMAT_R32_UINT };
@@ -995,6 +1018,10 @@ int main(int argc, char **argv)
 		}
 	}
 	wait_for(signal());
+	if (second_draw_pso) {
+		second_draw_pso->Release();
+		second_draw_signature->Release();
+	}
 	if (timed_frames)
 		printf("recording and executing %.4f ms a frame (%u skinned meshes)\n", recording * 1000 / timed_frames, 1 + (UINT)skinned2.size());
 

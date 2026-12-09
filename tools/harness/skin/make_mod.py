@@ -36,8 +36,12 @@
 # Modes 49 and 50 use an instanced skin draw and the original weights, respectively.
 # Modes 51 and 52 bind the IB through a resource reference and resolve the UV slot at runtime.
 # Mode 53 declares the same output capacity with a different element count and stride.
+# Mode 60 adds unmatched IB and output hashes to mode 27.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
+candidate_fanout = mode == 60
+if candidate_fanout:
+    mode = 27
 os.makedirs(out, exist_ok=True)
 GX, GY = 30, 30
 pos, blend, ib = bytearray(), bytearray(), bytearray()
@@ -198,6 +202,15 @@ if mode in (27, 28, 29):
         ini = ini.replace('[TextureOverrideSkinTexcoord]', '[TextureOverrideSkinCoordinates]')
         ini = ini.replace('[TextureOverrideSkinVertexLimitRaise]', '[TextureOverrideSkinCapacity]')
         ini = ini.replace('[TextureOverrideSkinIB]', '[TextureOverrideSkinTriangles]')
+    if candidate_fanout:
+        ini += ''.join(f'\n[TextureOverrideProbeIB{i}]\nhash = {0xed100000 + i:08x}\nib = ResourceSkinIB\n' for i in range(128))
+        ini += ''.join(f'\n[TextureOverrideProbeOutput{i}]\nhash = {0xed200000 + i:08x}\n' for i in range(512))
+        ini += '''
+[ShaderRegexHideSecondMesh]
+shader_model = vs_5_0
+dx12_match_cb0_size = 16
+handling = skip
+'''
     open(path, 'w').write(ini)
 
 if 30 <= mode <= 35 or mode == 47:

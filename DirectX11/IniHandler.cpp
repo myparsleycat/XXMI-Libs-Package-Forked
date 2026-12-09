@@ -4251,6 +4251,19 @@ static SkinBindingSize skin_binding_size(const SkinBinding &binding)
 	return { (uint64_t)last_vertex + 1 };
 }
 
+struct SkinCandidateHash {
+	size_t operator()(const Dx12SkinCandidate &candidate) const
+	{
+		const uint64_t fields[] = {
+			candidate.position, candidate.ib, candidate.texcoord,
+			reinterpret_cast<uintptr_t>(candidate.override), reinterpret_cast<uintptr_t>(candidate.binding),
+			candidate.unconditional, candidate.original_position, candidate.shared_directory,
+			candidate.native_weights, candidate.vertices, candidate.spare_uv_vertices,
+		};
+		return crc32c_hw(0, fields, sizeof(fields));
+	}
+};
+
 static void infer_skin_candidates()
 {
 	struct SkinNamespace {
@@ -4263,7 +4276,6 @@ static void infer_skin_candidates()
 	};
 	std::map<wstring, SkinNamespace, WStringInsensitiveLess> namespaces;
 	auto &candidates = G->dx12_inferred_skin_candidates;
-	candidates.clear();
 	if (!G->extended_rendering)
 		return;
 
@@ -4300,8 +4312,10 @@ static void infer_skin_candidates()
 	}
 
 	for (const auto &[name, assets] : namespaces) {
-		if (assets.positions.empty())
+		if (assets.positions.empty() || assets.outputs.empty())
 			continue;
+		std::vector<Dx12SkinCandidate> group;
+		std::unordered_set<Dx12SkinCandidate, SkinCandidateHash> seen;
 		for (const auto &[override, binding] : assets.bindings) {
 			const auto size = assets.positions.size() > 1 ? skin_binding_size(binding) : SkinBindingSize{};
 			const auto directory = asset_directory(binding.resource);
@@ -4330,13 +4344,17 @@ static void infer_skin_candidates()
 					candidate.shared_directory = directories.contains(directory);
 					// A UV buffer can cover a subset of the positions, or have spare entries.
 					candidate.spare_uv_vertices = (uint64_t)layout.count <= size.uv_vertices ? size.uv_vertices - layout.count : UINT64_MAX;
-					for (const auto &[hash, byte_width] : assets.outputs) {
-						candidate.output_capacity_bytes = byte_width;
-						candidates[hash].push_back(candidate);
-					}
+					if (seen.insert(candidate).second)
+						group.push_back(candidate);
 				}
 			}
 		}
+		if (group.empty())
+			continue;
+		const size_t group_index = candidates.groups.size();
+		candidates.groups.push_back(std::move(group));
+		for (const auto &[hash, byte_width] : assets.outputs)
+			candidates.outputs[hash].push_back({ group_index, byte_width });
 	}
 }
 
@@ -4362,6 +4380,8 @@ static void ParseTextureOverrideSections()
 	//  We actually already lock the entire config reload, so this is redundant -DSS
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
+	G->dx12_inferred_skin_candidates.outputs.clear();
+	G->dx12_inferred_skin_candidates.groups.clear();
 	G->mTextureOverrideMap.clear();
 	G->mFuzzyTextureOverrides.clear();
 	InvalidateTextureOverrideCandidates();
@@ -4453,6 +4473,7 @@ static void ParseTextureOverrideSections()
 	}
 
 	infer_skin_candidates();
+	++G->dx12_inferred_skin_candidates.generation;
 
 	// Note whether any TextureOverride uses one of the options that the hot
 	// resource and copy paths would otherwise have to look up on every call.
