@@ -1,7 +1,6 @@
 #include "SpirvConvert.h"
 
 #include <algorithm>
-#include <fstream>
 #include <map>
 #include <memory>
 
@@ -754,76 +753,4 @@ void VkConvertShaderRegexGroups()
 
 	ShaderRegexConfigUpdate update;
 	vk_converted_regex_groups.swap(groups);
-}
-
-// For local-patches/spirv-regex: the conversion of the D3D11 groups of one
-// ini file, written to out_path as the ini it would be, with what was not
-// converted as comments. Returns how many groups it wrote, -1 if the file
-// could not be read.
-extern "C" __declspec(dllexport) int VkSpirvConvertIniFile(const wchar_t *ini_path, const wchar_t *out_path)
-{
-	std::ifstream file(ini_path, std::ios::binary);
-	std::vector<ShaderRegexSource> sources;
-	std::set<std::wstring> vulkan_files;
-	std::vector<SpirvConverted> converted;
-	std::vector<std::pair<std::wstring, std::string>> not_converted;
-	std::map<std::wstring, size_t> by_name;
-	std::string raw, ns;
-	std::vector<std::string> *section = NULL;
-	int written = 0;
-
-	if (!file)
-		return -1;
-	while (std::getline(file, raw)) {
-		std::string line = trim(raw);
-
-		if (line.empty() || line[0] == ';')
-			continue;
-		if (line[0] == '[' && line.back() == ']') {
-			std::string name = line.substr(1, line.size() - 2);
-			std::string low = lower(name);
-			size_t dot = low.find('.');
-
-			if (low.find("vulkan") != low.npos)
-				vulkan_files.insert(ini_path);
-			section = NULL;
-			if (low.compare(0, 11, "shaderregex"))
-				continue;
-			std::wstring group(name.begin() + 11, name.begin() + (dot == low.npos ? name.size() : dot));
-			std::wstring sub(low.begin() + (dot == low.npos ? low.size() : dot + 1), low.end());
-			auto found = by_name.find(group);
-			if (found == by_name.end()) {
-				found = by_name.emplace(group, sources.size()).first;
-				sources.emplace_back();
-				sources.back().name = group;
-				sources.back().file = ini_path;
-			}
-			section = &sources[found->second].sections[sub];
-			continue;
-		}
-		if (section) {
-			section->push_back(line);
-		} else if (sources.empty() && !lower(line).compare(0, 9, "namespace")) {
-			size_t equals = line.find('=');
-			if (equals != line.npos)
-				ns = trim(line.substr(equals + 1));
-		}
-	}
-	std::wstring prefix = ns.empty() ? L"ShaderRegex" : L"ShaderRegex\\" + std::wstring(ns.begin(), ns.end()) + L"\\";
-	for (ShaderRegexSource &source : sources)
-		source.prefix = prefix;
-
-	SpirvConvertSources(sources, vulkan_files, &converted, &not_converted);
-	std::ofstream out(out_path, std::ios::binary);
-	if (!ns.empty())
-		out << "namespace = " << ns << "\n";
-	for (const SpirvConverted &one : converted) {
-		out << "\n";
-		for (const std::string &line : one.lines)
-			out << line << "\n";
-		written++;
-	}
-	for (const auto &one : not_converted)
-		out << "; not converted: [" << narrow(one.first) << "]: " << one.second << "\n";
-	return written;
 }
