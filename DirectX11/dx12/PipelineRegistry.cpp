@@ -11,6 +11,7 @@
 #include "DxilMetadata.h"
 #include "HashDump.h"
 #include "ResourceTracker.h"
+#include "../ByteCodeReader.h"
 #include "../profiling.h"
 
 const char *const dx12_stage_names[DX12_STAGE_COUNT] = { "vs", "ps", "gs", "hs", "ds", "cs" };
@@ -164,6 +165,12 @@ static void mark_registers(UINT64 *mask, unsigned words, UINT32 first, UINT32 co
 		mask[reg / 64] |= 1ull << (reg % 64);
 }
 
+static void record_srv_types(Dx12ShaderInfo *info, UINT first, UINT count, ShaderResourceType type)
+{
+	for (UINT slot = first; count && slot < ARRAYSIZE(info->srv_types); ++slot, --count)
+		info->srv_types[slot] = type;
+}
+
 // PSV0, the pipeline state validation part of a DXIL container
 // (DxilPipelineStateValidation.h in DirectXShaderCompiler):
 //
@@ -205,6 +212,10 @@ static bool reflect_psv0(Blob psv, Dx12ShaderInfo *info)
 			info->unmasked |= upper >= 64;
 			mark_registers(&info->cbv, 1, lower, upper - lower + 1);
 		} else if (type <= 5) {
+			constexpr ShaderResourceType srv_types[] = {
+				ShaderResourceType::TYPED, ShaderResourceType::RAW, ShaderResourceType::STRUCTURED
+			};
+			record_srv_types(info, lower, upper == UINT_MAX ? UINT_MAX : upper - lower + 1, srv_types[type - 3]);
 			if (upper == UINT_MAX) {
 				info->unbounded_srv = true;
 			} else {
@@ -318,7 +329,13 @@ static bool reflect_rdef(Blob rdef, Dx12ShaderInfo *info)
 			case D3D_SIT_TBUFFER:
 			case D3D_SIT_TEXTURE:
 			case D3D_SIT_STRUCTURED:
-			case D3D_SIT_BYTEADDRESS:
+			case D3D_SIT_BYTEADDRESS: {
+				ShaderResourceType srv_type = ShaderResourceType::TYPED;
+				if (type == D3D_SIT_STRUCTURED)
+					srv_type = ShaderResourceType::STRUCTURED;
+				else if (type == D3D_SIT_BYTEADDRESS)
+					srv_type = ShaderResourceType::RAW;
+				record_srv_types(info, reg, reg_count ? reg_count : UINT_MAX, srv_type);
 				// A bind count of 0 is an unbounded array
 				if (!reg_count) {
 					info->unbounded_srv = true;
@@ -334,6 +351,7 @@ static bool reflect_rdef(Blob rdef, Dx12ShaderInfo *info)
 					}
 				}
 				break;
+			}
 			case D3D_SIT_UAV_RWTYPED:
 			case D3D_SIT_UAV_RWSTRUCTURED:
 			case D3D_SIT_UAV_RWBYTEADDRESS:
@@ -441,7 +459,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		else if (find_part(container, "OSGN", &part))
 			info->targets = count_targets(part, false);
 	}
-	Dx12ReflectShaderResources(bytecode->pShaderBytecode, bytecode->BytecodeLength, info);
+	info->has_srv_types = Dx12ReflectShaderResources(container.data, container.size, info)
+		|| (!info->dxil && get_shader_srv_types_from_bytecode(container.data, container.size, info->srv_types));
 
 	// DXIL ShaderRegex groups patch shaders the game made before the mods
 	// were loaded, at the first present. A group added by a later reload only

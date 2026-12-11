@@ -1,7 +1,7 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [filter] [present] [rename] [ref]: the
+# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [srv-type] [filter] [present] [rename] [ref]: the
 # checks of the D3D12 shim, in the run folder setup.sh makes (default: test decay refetch fold
-# move lowmip filter present rename).
+# move lowmip srv-type filter present rename).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
 #   reshade  test with ReShade injected before the DLL, hooking the same exports
@@ -53,6 +53,7 @@
 #   ref    the pictures of test and of the mod in case/Mods against those of
 #          the ref folder (setup.sh ref <older d3d11.dll>)
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
+#   srv-type  a declared pixel SRV passes the override condition in DXIL and DXBC with or without RDEF
 #   dxil-iniparams  a DXIL patch reads a 1D IniParams texture on a game draw
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
 #   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
@@ -458,6 +459,25 @@ run_root_uav() {
 		done
 	done
 	echo 'root-uav: OK (9 combinations, GPU validation)'
+}
+
+run_srv_type() {
+	local args baseline gated expected fixture=run/Mods/srv-type.ini
+	for args in '' dxil strip-dxbc-reflection 'dxbc-5.1 strip-dxbc-reflection'; do
+		sed 's/^if ps->srv_type.*$/if 0/' case/srv-type.ini > "$fixture" || { ok=0; return; }
+		baseline=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-base.bmp 2>&1) || { ok=0; echo "$baseline"; rm -f "$fixture"; return; }
+		cp case/srv-type.ini "$fixture" || { ok=0; rm -f "$fixture"; return; }
+		gated=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-gated.bmp 2>&1) || { ok=0; echo "$gated"; rm -f "$fixture"; return; }
+		sed -i 's/^if ps->srv_type.*$/if 1/' "$fixture" || { ok=0; rm -f "$fixture"; return; }
+		expected=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-expected.bmp 2>&1) || { ok=0; echo "$expected"; rm -f "$fixture"; return; }
+		rm -f "$fixture"
+		if [[ "$gated" == *'picture checksum '* && "$expected" == "$gated" && "$baseline" != "$gated" ]]; then
+			echo "srv-type: OK (${args:-dxbc})"
+		else
+			echo "srv-type: FAILED (${args:-dxbc}, base [$baseline], gated [$gated], unconditional [$expected])"
+			ok=0
+		fi
+	done
 }
 
 run_dxil_red_channel_patch() {
@@ -1278,7 +1298,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
+for what in ${@:-test decay refetch fold move lowmip srv-type filter present rename}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	reshade)
@@ -1307,6 +1327,7 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	rename) run_rename ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
+	srv-type) run_srv_type ;;
 	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
 	dxil-legacy-atlas) run_legacy_atlas ;;
 	dxil-failures) run_dxil_failures ;;

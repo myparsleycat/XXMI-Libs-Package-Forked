@@ -36,6 +36,7 @@ enum : UINT16 {
 	DX12_BUFFER_FLOAT = 0xfffc,
 };
 UINT16 Dx12BufferBinding(D3D_SHADER_INPUT_TYPE type, D3D_RESOURCE_RETURN_TYPE component, UINT stride);
+enum class ShaderResourceType : uint8_t;
 
 // One per distinct bytecode, never freed
 struct Dx12ShaderInfo {
@@ -47,6 +48,7 @@ struct Dx12ShaderInfo {
 	// Whether the registers below could be read from the shader: PSV0
 	// for DXIL, RDEF for DXBC
 	bool reflected;
+	bool has_srv_types;
 	// An SRV range without an upper bound. Any register may be read.
 	bool unbounded_srv;
 	// Whether this vertex shader actually reads POSITION0.
@@ -77,6 +79,7 @@ struct Dx12ShaderInfo {
 	// with hunting on, for marking a shader to write it to ShaderFixes,
 	// or with dx12_keep_shader_bytecode.
 	const BYTE *bytecode;
+	ShaderResourceType srv_types[128] = {};
 };
 
 struct Dx12RootRange {

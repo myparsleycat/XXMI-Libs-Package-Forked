@@ -60,7 +60,7 @@ void note_replacement_srv_slots(ID3D11DeviceChild* shader, const void* bytecode,
 	LeaveCriticalSection(&G->mShaderBindingsLock);
 }
 
-bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBindings* out)
+static bool read_shader_bindings(const void* data, size_t size, ShaderBindings* out, bool srv_only)
 {
 	if (!data || !out || size < 32)
 		return false;
@@ -97,8 +97,8 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		const uint32_t major = DECODE_D3D10_SB_TOKENIZED_PROGRAM_MAJOR_VERSION(version);
 		const uint32_t minor = DECODE_D3D10_SB_TOKENIZED_PROGRAM_MINOR_VERSION(version);
 
-		// This parser handles SM4.x and SM5.0 tokenized shader bytecode.
-		if (major != 4 && !(major == 5 && minor == 0))
+		const bool ranged = major == 5 && minor == 1;
+		if (major != 4 && !(major == 5 && minor == 0) && !(ranged && srv_only))
 			return false;
 
 		const uint32_t dword_count = read_u32(chunk + 12);
@@ -141,103 +141,69 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			switch (op)
 			{
 			case D3D10_SB_OPCODE_DCL_RESOURCE:
-			{
-				// dcl_resource_texture2d t0
-				//   slot = 0, type = TYPED, dimension = D3D_SRV_DIMENSION_TEXTURE2D
-
-				// DWORD 0: opcode
-				// DWORD 1: resource operand
-				// DWORD 2: slot
-				// DWORD 3: return type
-				if (length < 4)
-					return false;
-
-				const uint32_t resource = read_u32(tokens + 4);
-				const uint32_t slot = read_u32(tokens + 8);
-
-				if (DECODE_D3D10_SB_OPERAND_TYPE(resource) == D3D10_SB_OPERAND_TYPE_RESOURCE &&
-					DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(resource) == D3D10_SB_OPERAND_INDEX_1D &&
-					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(resource, 0) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-				{
-					if (slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-					{
-						auto& r = out->resources[slot];
-						r.type = ShaderResourceType::TYPED;
-						r.dimension = dxbc_dimension_to_srv(DECODE_D3D10_SB_RESOURCE_DIMENSION(token));
-						r.stride = 0;
-						out->resource_slots.include(slot);
-						//LogInfo("DCL SRV TYPED slot=%u\n", slot);
-					}
-				}
-				break;
-			}
-
 			case D3D11_SB_OPCODE_DCL_RESOURCE_RAW:
-			{
-				// dcl_resource_raw t0
-				//   slot = 1, type = RAW, stride = 0, dimension = D3D_SRV_DIMENSION_BUFFEREX
-
-				// DWORD 0: opcode
-				// DWORD 1: resource operand
-				// DWORD 2: slot
-				if (length < 3)
-					return false;
-
-				const uint32_t resource = read_u32(tokens + 4);
-				const uint32_t slot = read_u32(tokens + 8);
-
-				if (DECODE_D3D10_SB_OPERAND_TYPE(resource) == D3D10_SB_OPERAND_TYPE_RESOURCE &&
-					DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(resource) == D3D10_SB_OPERAND_INDEX_1D &&
-					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(resource, 0) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-				{
-					if (slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-					{
-						auto& r = out->resources[slot];
-						r.type = ShaderResourceType::RAW;
-						r.dimension = D3D_SRV_DIMENSION_BUFFEREX;
-						r.stride = 0;
-						out->resource_slots.include(slot);
-						//LogInfo("DCL SRV RAW slot=%u\n", slot);
-					}
-				}
-				break;
-			}
-
 			case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
 			{
-				// dcl_resource_structured t0, 16
-				//    slot = 2, stride = 16, type = STRUCTURED, dimension = D3D_SRV_DIMENSION_BUFFER
-
-				// DWORD 0: opcode
-				// DWORD 1: resource operand
-				// DWORD 2: slot
-				// DWORD 3: stride
-				if (length < 4)
+				if (length < 2)
 					return false;
 
+				const bool raw = op == D3D11_SB_OPCODE_DCL_RESOURCE_RAW;
+				const bool structured = op == D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED;
 				const uint32_t resource = read_u32(tokens + 4);
-				const uint32_t slot = read_u32(tokens + 8);
-				const uint32_t stride = read_u32(tokens + 12);
+				uint32_t index_token = 2;
+				for (uint32_t operand = resource; DECODE_IS_D3D10_SB_OPERAND_EXTENDED(operand); ++index_token) {
+					if (index_token >= length)
+						return false;
+					operand = read_u32(tokens + index_token * 4);
+				}
 
-				if (DECODE_D3D10_SB_OPERAND_TYPE(resource) == D3D10_SB_OPERAND_TYPE_RESOURCE &&
-					DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(resource) == D3D10_SB_OPERAND_INDEX_1D &&
-					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(resource, 0) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
-				{
-					if (slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
-					{
-						auto& r = out->resources[slot];
-						r.type = ShaderResourceType::STRUCTURED;
-						r.dimension = D3D_SRV_DIMENSION_BUFFER;
-						r.stride = stride;
-						out->resource_slots.include(slot);
-						//LogInfo("DCL SRV STRUCTURED slot=%u, stride=%u\n", slot, stride);
-					}
+				// SM5.1 encodes a range ID before its bounds, with the space after
+				// the optional return type or stride.
+				const uint32_t value_token = index_token + (ranged ? 3 : 1);
+				const uint32_t space_token = value_token + !raw;
+				if (length < space_token + ranged)
+					return false;
+
+				const auto index_dimension = ranged ? D3D10_SB_OPERAND_INDEX_3D : D3D10_SB_OPERAND_INDEX_1D;
+				if (DECODE_D3D10_SB_OPERAND_TYPE(resource) != D3D10_SB_OPERAND_TYPE_RESOURCE ||
+					DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(resource) != index_dimension ||
+					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, resource) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+					break;
+
+				const uint32_t first = read_u32(tokens + (index_token + ranged) * 4);
+				uint32_t last = first;
+				if (ranged) {
+					if (DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, resource) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
+						DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(2, resource) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
+						read_u32(tokens + space_token * 4) != 0)
+						break;
+					last = read_u32(tokens + (index_token + 2) * 4);
+				}
+
+				ShaderResource declaration;
+				if (raw) {
+					declaration.type = ShaderResourceType::RAW;
+					declaration.dimension = D3D_SRV_DIMENSION_BUFFEREX;
+				} else if (structured) {
+					declaration.type = ShaderResourceType::STRUCTURED;
+					declaration.dimension = D3D_SRV_DIMENSION_BUFFER;
+					declaration.stride = read_u32(tokens + value_token * 4);
+				} else {
+					declaration.type = ShaderResourceType::TYPED;
+					declaration.dimension = dxbc_dimension_to_srv(DECODE_D3D10_SB_RESOURCE_DIMENSION(token));
+				}
+				for (uint32_t slot = first; slot <= last && slot < out->resources.size(); ++slot) {
+					out->resources[slot] = declaration;
+					out->resource_slots.include(slot);
 				}
 				break;
 			}
 
 			case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER:
 			{
+				if (srv_only)
+					break;
+
 				// dcl_constantbuffer cb0[4], immediateIndexed
 				//   slot = 0, size = 4, type = IMMEDIATE_INDEXED
 				// dcl_constantbuffer cb1[16], dynamicIndexed
@@ -286,4 +252,21 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 	}
 
 	return false;
+}
+
+bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBindings* out)
+{
+	return read_shader_bindings(data, size, out, false);
+}
+
+bool get_shader_srv_types_from_bytecode(const void* data, size_t size,
+	std::span<ShaderResourceType, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> types)
+{
+	ShaderBindings bindings{};
+	if (!read_shader_bindings(data, size, &bindings, true))
+		return false;
+
+	for (size_t slot = 0; slot < types.size(); ++slot)
+		types[slot] = bindings.resources[slot].type;
+	return true;
 }

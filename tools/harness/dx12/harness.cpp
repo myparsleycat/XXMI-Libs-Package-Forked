@@ -8,7 +8,8 @@
 //             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N]
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
-//             [dxil] [no-srv] [rootconst] [debug] [threads=1] [rereach=K] [contend] [generated=N]
+//             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv] [rootconst]
+//             [debug] [threads=1] [rereach=K] [contend] [generated=N]
 //             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
@@ -532,6 +533,8 @@ static UINT64 signal()
 }
 
 static bool use_dxil;
+static bool use_dxbc_51;
+static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
 static bool early_depth;
@@ -1047,7 +1050,7 @@ static void create_pipelines()
 
 	for (i = 0; i < PIPELINES; i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		ID3DBlob *vs = compile(shader_source, "vs", "vs_5_0", i);
+		ID3DBlob *vs = compile(shader_source, "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
 		ID3DBlob *ps;
 		if (game_converted_ps) {
 			ID3DBlob *dxbc = NULL;
@@ -1069,7 +1072,13 @@ static void create_pipelines()
 			ps = convert_dxbc(dxbc);
 			dxbc->Release();
 		} else {
-			ps = compile(shader_source, "ps", "ps_5_0", i);
+			ps = compile(shader_source, "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
+			if (strip_dxbc_reflection) {
+				ID3DBlob *stripped = NULL;
+				CHECK(D3DStripShader(ps->GetBufferPointer(), ps->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped));
+				ps->Release();
+				ps = stripped;
+			}
 		}
 
 		desc.pRootSignature = root_signature;
@@ -1646,6 +1655,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "gpu-upload")) gpu_upload = true;
 		else if (!strcmp(argv[a], "upload-queue=copy")) copy_queue_uploads = true;
 		else if (!strcmp(argv[a], "dxil")) use_dxil = true;
+		else if (!strcmp(argv[a], "dxbc-5.1")) use_dxbc_51 = true;
+		else if (!strcmp(argv[a], "strip-dxbc-reflection")) strip_dxbc_reflection = true;
 		else if (!strcmp(argv[a], "debug")) debug = true;
 		else if (!strcmp(argv[a], "gpu-debug")) debug = gpu_debug = true;
 		else if (!strcmp(argv[a], "dump-sampler-dxil")) dump_sampler = true;

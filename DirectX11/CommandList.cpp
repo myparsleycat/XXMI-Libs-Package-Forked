@@ -4271,7 +4271,6 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 	}
 
 	if (!shader) {
-		// The shaders of a D3D12 game are known by hash alone
 		UINT64 hash = mHackerContext->Dx12CurrentShader(shader_target.shader_type);
 		if (!hash)
 			return -0.0;  // Negative zero means no shader bound.
@@ -4279,6 +4278,13 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 			const ShaderBindings *declared = mHackerContext->Dx12CurrentShaderBindings(shader_target.shader_type);
 			if (declared)
 				return evaluate_shader_bindings(state, *declared);
+			if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_SRV_TYPE) {
+				const auto types = Dx12ScopeShaderResourceTypes(shader_target.shader_type);
+				if (!types.empty()) {
+					UINT slot = (UINT)shader_target.member_args[0].GetValue(state);
+					return slot < types.size() ? (float)types[slot] : -1.0f;
+				}
+			}
 			switch (shader_target.evaluation_mode) {
 			case ShaderTargetEvaluationMode::DCL_CB_FIRST_SLOT:
 			case ShaderTargetEvaluationMode::DCL_CB_LAST_SLOT:
@@ -11200,8 +11206,7 @@ static const ShaderBindings* ResolvePixelShaderBindings(CommandListState* state)
 
 	ID3D11PixelShader* shader = state->mHackerContext->mCurrentPixelShaderHandle.Get();
 
-	// The shaders of a D3D12 or Vulkan game have no D3D11 object. Only a
-	// Vulkan draw says what its shader declares.
+	// Only Vulkan supplies a full ShaderBindings table for shim shaders.
 	if (!shader)
 		return state->mHackerContext->Dx12CurrentShaderBindings(L'p');
 
@@ -11236,7 +11241,7 @@ void InitialTexturesSnapshot::SnapshotInitialTextures(CommandListState* state)
 	// Resolve the resource slots declared by the currently bound pixel shader.
 	const ShaderBindings* bindings = ResolvePixelShaderBindings(state);
 
-	// A D3D12 draw's declarations are unknown: take every slot that has a view.
+	// Without a full binding table, snapshot the entire D3D12 SRV range.
 	if (!bindings && state->mHackerContext->IsDx12ShimContext())
 	{
 		first_srv_slot = 0;

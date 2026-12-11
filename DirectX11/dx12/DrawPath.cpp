@@ -2000,6 +2000,29 @@ bool Dx12ScopeHasShader(Dx12ShaderStage stage)
 	return !!scope->pipeline->shaders[stage];
 }
 
+std::span<const ShaderResourceType> Dx12ScopeShaderResourceTypes(wchar_t shader_type)
+{
+	if (!scope)
+		return {};
+
+	Dx12ShaderStage stage;
+	switch (shader_type) {
+	case L'v': stage = scope->skin ? DX12_STAGE_CS : DX12_STAGE_VS; break;
+	case L'p': stage = DX12_STAGE_PS; break;
+	case L'g': stage = DX12_STAGE_GS; break;
+	case L'h': stage = DX12_STAGE_HS; break;
+	case L'd': stage = DX12_STAGE_DS; break;
+	case L'c': stage = DX12_STAGE_CS; break;
+	default: return {};
+	}
+
+	const Dx12ShaderInfo *shader = scope->pipeline->shaders[stage];
+	if (!shader || !shader->has_srv_types)
+		return {};
+
+	return shader->srv_types;
+}
+
 void Dx12ScopeUnsupported(const char *what)
 {
 	static std::unordered_set<std::string> reported;
@@ -7130,8 +7153,6 @@ bool HackerContext::IsDx12ShimContext() const
 
 const ShaderBindings* HackerContext::Dx12CurrentShaderBindings(wchar_t shader_type)
 {
-	// Of a D3D12 shader the registers are known, but not what is declared
-	// at them
 	if (scope)
 		return NULL;
 
