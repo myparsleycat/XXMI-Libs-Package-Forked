@@ -1,6 +1,7 @@
 #include "ResourceHash.h"
 
 #include <bit>
+#include <type_traits>
 #include <wrl/implements.h>
 
 #include <INITGUID.h>
@@ -2306,11 +2307,26 @@ void find_texture_overrides_for_resource_by_hash_from_fuzzy_matches(ID3D11Resour
 	find_texture_overrides_by_hash_from_fuzzy_matches(hash, fuzzy_matches, matches, call_info);
 }
 
+template <typename DescType>
+static const auto &fuzzy_overrides_for_desc()
+{
+	const auto &overrides = G->fuzzy_texture_overrides_by_dimension;
+	if constexpr (std::is_same_v<DescType, D3D11_BUFFER_DESC>)
+		return overrides[D3D11_RESOURCE_DIMENSION_BUFFER];
+	else if constexpr (std::is_same_v<DescType, D3D11_TEXTURE1D_DESC>)
+		return overrides[D3D11_RESOURCE_DIMENSION_TEXTURE1D];
+	else if constexpr (std::is_same_v<DescType, D3D11_TEXTURE2D_DESC>)
+		return overrides[D3D11_RESOURCE_DIMENSION_TEXTURE2D];
+	else {
+		static_assert(std::is_same_v<DescType, D3D11_TEXTURE3D_DESC>);
+		return overrides[D3D11_RESOURCE_DIMENSION_TEXTURE3D];
+	}
+}
+
 // find_texture_overrides_for_desc without the draw context filter, for caching:
 template <typename DescType>
 static void collect_fuzzy_texture_overrides_for_desc(const DescType *desc, std::vector<TextureOverride*> *out)
 {
-	FuzzyTextureOverrides::iterator i;
 	Profiling::State profiling_state;
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY) {
@@ -2318,9 +2334,9 @@ static void collect_fuzzy_texture_overrides_for_desc(const DescType *desc, std::
 		Profiling::start(&profiling_state);
 	}
 
-	for (i = G->mFuzzyTextureOverrides.begin(); i != G->mFuzzyTextureOverrides.end(); i++) {
-		if ((*i)->matches(desc))
-			out->push_back((*i)->texture_override);
+	for (const auto *override : fuzzy_overrides_for_desc<DescType>()) {
+		if (override->matches(desc))
+			out->push_back(override->texture_override);
 	}
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY) {
@@ -2741,7 +2757,6 @@ void find_fuzzy_texture_overrides_for_resource(ID3D11Resource *resource, Texture
 template <typename DescType>
 static void find_texture_overrides_for_desc(const DescType *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info)
 {
-	FuzzyTextureOverrides::iterator i;
 	Profiling::State profiling_state;
 	size_t matches_before = 0;
 
@@ -2751,9 +2766,9 @@ static void find_texture_overrides_for_desc(const DescType *desc, TextureOverrid
 		Profiling::start(&profiling_state);
 	}
 
-	for (i = G->mFuzzyTextureOverrides.begin(); i != G->mFuzzyTextureOverrides.end(); i++) {
-		if ((*i)->matches(desc) && matches_draw_info((*i)->texture_override, call_info))
-			matches->push_back((*i)->texture_override);
+	for (const auto *override : fuzzy_overrides_for_desc<DescType>()) {
+		if (override->matches(desc) && matches_draw_info(override->texture_override, call_info))
+			matches->push_back(override->texture_override);
 	}
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY) {

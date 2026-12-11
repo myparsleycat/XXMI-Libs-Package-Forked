@@ -127,6 +127,7 @@ struct Dx12ExtendedSignature {
 struct Dx12RootSignatureInfo {
 	std::vector<Dx12RootParameter> parameters;
 	D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+	UINT cbv_registers[DX12_STAGE_COUNT] = {};
 	// What it was created from, for Dx12ExtendRootSignature
 	std::vector<BYTE> blob;
 	// For DrawPath: whether a register is one its shaders can be given

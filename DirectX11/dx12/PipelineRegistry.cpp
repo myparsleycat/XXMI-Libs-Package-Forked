@@ -651,6 +651,13 @@ void Dx12RegisterRootSignature(void **ppvRootSignature, const void *blob, SIZE_T
 		info->parameters.clear();
 	} else {
 		info->blob.assign((const BYTE*)blob, (const BYTE*)blob + size);
+		for (int stage = DX12_STAGE_VS; stage < DX12_STAGE_CS; stage++) {
+			for (UINT reg = 0; reg < DX12_CB_SIZES; reg++) {
+				Dx12RegisterLocation location;
+				if (Dx12LocateRegister(info, (Dx12ShaderStage)stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, &location))
+					info->cbv_registers[stage] |= 1u << reg;
+			}
+		}
 	}
 
 	AcquireSRWLockExclusive(&signature_lock);

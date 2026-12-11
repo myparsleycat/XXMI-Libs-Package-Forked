@@ -3805,7 +3805,7 @@ static bool parse_masked_flags_field(const wstring setting, unsigned *val, unsig
 	return true;
 }
 
-static void parse_texture_override_fuzzy_match(const wchar_t *section)
+static void parse_texture_override_fuzzy_match(const wchar_t *section, FuzzyTextureOverrides &overrides)
 {
 	FuzzyMatchResourceDesc *fuzzy;
 	wchar_t setting[MAX_PATH];
@@ -3890,40 +3890,33 @@ static void parse_texture_override_fuzzy_match(const wchar_t *section)
 	parse_texture_override_common(section, fuzzy->texture_override, true);
 	fuzzy->texture_override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(section));
 
-	if (!G->mFuzzyTextureOverrides.insert(std::shared_ptr<FuzzyMatchResourceDesc>(fuzzy)).second) {
+	if (!overrides.insert(std::shared_ptr<FuzzyMatchResourceDesc>(fuzzy)).second) {
 		IniWarning("BUG: Unexpected error inserting fuzzy texture override\n");
 		DoubleBeepExit();
 	}
 }
 
-static void warn_if_duplicate_texture_hash(TextureOverride *override, uint32_t hash)
+static void warn_if_duplicate_texture_hash(const TextureOverride *override, uint32_t hash, const TextureOverrideList &overrides)
 {
-	TextureOverrideMap::iterator i;
-	TextureOverrideList::iterator j;
-
 	if (override->allows_duplicate_hash())
 		return;
 
-	i = lookup_textureoverride(hash);
-	if (i == G->mTextureOverrideMap.end())
-		return;
-
-	for (j = i->second.begin(); j != i->second.end(); j++) {
-		if (&(*j) == override)
+	for (const auto &other : overrides) {
+		if (&other == override)
 			continue;
 
 		// Duplicate hashes are permitted (or at least not warned about) for:
 		// 1. Fuzzy resource description matching (no hash - will have bailed above)
 		// 2. Draw context matching
 		// 3. Whenever a match_priority has been specified
-		if (j->allows_duplicate_hash())
+		if (other.allows_duplicate_hash())
 			continue;
 
 		IniWarningW(L"Possible Mod Conflict: Duplicate TextureOverride hash=%08lx\n"
 			   "[%ls]\n"
 			   "[%ls]\n"
 			   "If this is intentional, add a match_priority=n to suppress warning and disambiguate order\n",
-			   hash, j->ini_section.c_str(), override->ini_section.c_str());
+			   hash, other.ini_section.c_str(), override->ini_section.c_str());
 	}
 }
 
@@ -3937,7 +3930,7 @@ static void index_byte_width_override(TextureOverride* override, uint32_t hash, 
 	}
 }
 
-static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map)
+static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map, TextureOverrideMap &overrides)
 {
 	map<uint32_t, int>::iterator max_byte_width;
 
@@ -3948,9 +3941,9 @@ static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map)
 	for (max_byte_width = max_byte_width_map.begin(); max_byte_width != max_byte_width_map.end(); max_byte_width++) {
 		//IniWarningW(L"Evaluated target size for %08lx buffer: %d", max_byte_width->first, max_byte_width->second);
 
-		i = lookup_textureoverride(max_byte_width->first);
+		i = overrides.find(max_byte_width->first);
 
-		if (i == G->mTextureOverrideMap.end())
+		if (i == overrides.end())
 			return;
 
 		for (j = i->second.begin(); j != i->second.end(); j++) {
@@ -4264,7 +4257,7 @@ struct SkinCandidateHash {
 	}
 };
 
-static void infer_skin_candidates()
+static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 {
 	struct SkinNamespace {
 		std::map<uint32_t, uint32_t> outputs;
@@ -4280,7 +4273,7 @@ static void infer_skin_candidates()
 		return;
 
 	SkinCommandStack stack;
-	for (const auto &[hash, overrides] : G->mTextureOverrideMap) {
+	for (const auto &[hash, overrides] : texture_overrides) {
 		for (const auto &override : overrides) {
 			if (override.dx12_skin_role != Dx12SkinRole::NONE)
 				continue;
@@ -4323,9 +4316,9 @@ static void infer_skin_candidates()
 			for (const auto &[hash, counts] : assets.positions) {
 				if ((uint64_t)counts.rbegin()->first.count < size.minimum_vertices)
 					continue;
-				const auto &sections = G->mTextureOverrideMap.at(hash);
+				const auto &sections = texture_overrides.at(hash);
 				const auto equivalent = std::ranges::find_if(compatible, [&](const auto &entry) {
-					const auto &other = G->mTextureOverrideMap.at(entry.second);
+					const auto &other = texture_overrides.at(entry.second);
 					return sections.size() == 1 && other.size() == 1 && same_skin_position(sections.front(), other.front());
 				});
 				compatible.emplace(hash, equivalent == compatible.end() ? hash : equivalent->second);
@@ -4365,6 +4358,9 @@ static void ParseTextureOverrideSections()
 	TextureOverride *override;
 	uint32_t hash;
 	bool found;
+	TextureOverrideMap texture_overrides;
+	FuzzyTextureOverrides fuzzy_overrides;
+	decltype(G->fuzzy_texture_overrides_by_dimension) fuzzy_by_dimension;
 	map<uint32_t, int> max_byte_width_map;
 	static EnumName_t<const wchar_t *, Dx12SkinRole> skin_roles[] = {
 		{ L"position", Dx12SkinRole::POSITION },
@@ -4382,9 +4378,6 @@ static void ParseTextureOverrideSections()
 
 	G->dx12_inferred_skin_candidates.outputs.clear();
 	G->dx12_inferred_skin_candidates.groups.clear();
-	G->mTextureOverrideMap.clear();
-	G->mFuzzyTextureOverrides.clear();
-	InvalidateTextureOverrideCandidates();
 
 	lower = ini_sections.lower_bound(wstring(L"TextureOverride"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
@@ -4397,7 +4390,7 @@ static void ParseTextureOverrideSections()
 		hash = (uint32_t)GetIniHash(id, L"Hash", 0, &found);
 		if (!found) {
 			if (texture_override_section_has_fuzzy_match_keys(id)) {
-				parse_texture_override_fuzzy_match(id);
+				parse_texture_override_fuzzy_match(id, fuzzy_overrides);
 				continue;
 			}
 
@@ -4408,8 +4401,8 @@ static void ParseTextureOverrideSections()
 		if (texture_override_section_has_fuzzy_match_keys(id))
 			IniWarningW(L"Cannot use hash= and match options together!\n - [%ls]\n", id);
 
-		G->mTextureOverrideMap[hash].emplace_back(); // C++ gotcha: invalidates pointers into the vector
-		override = &G->mTextureOverrideMap[hash].back();
+		auto &overrides = texture_overrides[hash];
+		override = &overrides.emplace_back();
 		override->ini_section = id;
 		override->desktop_hash = hash;
 		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
@@ -4433,7 +4426,7 @@ static void ParseTextureOverrideSections()
 
 		// Warn if same hash is used two or more times in sections that
 		// do not have a draw context match or match_priority:
-		warn_if_duplicate_texture_hash(override, hash);
+		warn_if_duplicate_texture_hash(override, hash, overrides);
 
 		// Record the largest `override_byte_width` value for the hash.
 		if (override->override_byte_width != -1) {
@@ -4442,9 +4435,9 @@ static void ParseTextureOverrideSections()
 	}
 
 	// Apply the largest per-hash buffer size overrides to all relevant TextureOverride sections.
-	update_byte_width_overrides(max_byte_width_map);
+	update_byte_width_overrides(max_byte_width_map, texture_overrides);
 
-	for (auto &tolkv : G->mTextureOverrideMap) {
+	for (auto &tolkv : texture_overrides) {
 		// Sort the TextureOverride sections sharing the same hash to
 		// ensure we get consistent results when processing them.
 		// TextureOverrideLess will sort by priority first and ini
@@ -4472,7 +4465,7 @@ static void ParseTextureOverrideSections()
 		}
 	}
 
-	infer_skin_candidates();
+	infer_skin_candidates(texture_overrides);
 	++G->dx12_inferred_skin_candidates.generation;
 
 	// Note whether any TextureOverride uses one of the options that the hot
@@ -4497,13 +4490,30 @@ static void ParseTextureOverrideSections()
 			G->any_deny_cpu_read = true;
 	};
 
-	for (auto &tolkv : G->mTextureOverrideMap) {
+	for (auto &tolkv : texture_overrides) {
 		for (TextureOverride &to : tolkv.second)
 			note_resource_overrides(to);
 	}
-	for (auto &tof : G->mFuzzyTextureOverrides)
+	for (const auto &tof : fuzzy_overrides) {
+		if (tof->matches_buffer)
+			fuzzy_by_dimension[D3D11_RESOURCE_DIMENSION_BUFFER].push_back(tof.get());
+		if (tof->matches_tex1d)
+			fuzzy_by_dimension[D3D11_RESOURCE_DIMENSION_TEXTURE1D].push_back(tof.get());
+		if (tof->matches_tex2d)
+			fuzzy_by_dimension[D3D11_RESOURCE_DIMENSION_TEXTURE2D].push_back(tof.get());
+		if (tof->matches_tex3d)
+			fuzzy_by_dimension[D3D11_RESOURCE_DIMENSION_TEXTURE3D].push_back(tof.get());
 		note_resource_overrides(*tof->texture_override);
+	}
 
+	// Creation threads keep using the previous rules while the new configuration is parsed.
+	{
+		CriticalSectionGuard(&G->resource_creation_overrides_lock);
+		G->mTextureOverrideMap.swap(texture_overrides);
+		G->mFuzzyTextureOverrides.swap(fuzzy_overrides);
+		G->fuzzy_texture_overrides_by_dimension.swap(fuzzy_by_dimension);
+	}
+	InvalidateTextureOverrideCandidates();
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 

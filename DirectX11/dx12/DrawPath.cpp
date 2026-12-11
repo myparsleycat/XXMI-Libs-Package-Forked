@@ -6973,7 +6973,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		if (!shader || cb >= DX12_CB_SIZES || !shader->cb_bytes[cb])
 			continue;
 		auto cached = boring_constants_slot(stage, cb, shader->cb_bytes[cb], &word);
-		if (*cached != word)
+		if (*cached != word && (!signature || (signature->cbv_registers[stage] & (1u << cb))))
 			return SLOW_CB;
 	}
 

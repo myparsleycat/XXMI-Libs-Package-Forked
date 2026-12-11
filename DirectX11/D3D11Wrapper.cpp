@@ -392,6 +392,7 @@ void InitCommon()
 	InitializeCriticalSectionPretty(&G->mCriticalSection);
 	InitializeCriticalSectionPretty(&G->mResourcesLock);
 	InitializeCriticalSectionPretty(&G->mResourceInfoLock);
+	InitializeCriticalSectionPretty(&G->resource_creation_overrides_lock);
 	InitializeCriticalSectionPretty(&resource_creation_mode_lock);
 	InitializeCriticalSectionPretty(&G->mShaderBindingsLock);
 

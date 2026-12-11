@@ -716,6 +716,8 @@ struct Globals
 	TextureOverrideMap mTextureOverrideMap;
 	Dx12InferredSkinCandidates dx12_inferred_skin_candidates;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
+	std::array<std::vector<const FuzzyMatchResourceDesc *>, D3D11_RESOURCE_DIMENSION_TEXTURE3D + 1> fuzzy_texture_overrides_by_dimension;
+	CRITICAL_SECTION resource_creation_overrides_lock;
 
 	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;
 
