@@ -14,6 +14,7 @@
 #include "HackerDevice.h"
 #include "Globals.h"
 #include "DHash64Gpu.h"
+#include "SlotCache.h"
 
 // {A3046B1E-336B-4D90-9FD6-234BC09B8687}
 DEFINE_GUID(IID_HackerContext,
@@ -567,7 +568,7 @@ public:
 	// declare (CustomShader::buffer_srv_slots), which the current handles do not say.
 	const UINT64 *mCustomShaderSrvSlots[6] = {};
 	void NoteCommandListSrv(wchar_t shader_type, UINT slot, bool bound);
-	void GuardShaderResources(bool compute);
+	bool GuardShaderResources(bool compute);
 	void ForgetCommandListSrvs(int stage, UINT first, UINT count)
 	{
 		UINT64 *slots = mCommandListSrvSlots[stage];
@@ -638,6 +639,9 @@ public:
 	bool IsImmediateContext() const { return mImmediateContext; }
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
 	InitialTexturesSnapshot& GetInitialTexturesSnapshot() { return mInitialTexturesSnapshot; }
+
+	// Public to allow CommandList access:
+	SlotCache mSlotCache;
 
 	HRESULT ComputeDHash(ID3D11Texture2D* texture, UINT mipLevel, DXGI_FORMAT srvFormat, uint64_t& outHash);
 

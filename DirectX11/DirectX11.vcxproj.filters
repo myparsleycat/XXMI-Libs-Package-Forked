@@ -68,6 +68,12 @@
     <ClCompile Include="CommandList.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
+    <ClCompile Include="SlotCache.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
+    <ClCompile Include="BindHazards.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
     <ClCompile Include="VideoTexture.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
@@ -210,6 +216,12 @@
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="CommandList.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="SlotCache.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="BindHazards.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="VideoTexture.h">

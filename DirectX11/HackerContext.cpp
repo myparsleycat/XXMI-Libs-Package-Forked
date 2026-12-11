@@ -571,7 +571,7 @@ void HackerContext::ProcessShaderOverride(ShaderOverride *shaderOverride, bool i
 		}
 	}
 
-	RunCommandList(mHackerDevice, this, &shaderOverride->command_list, &data->call_info, false);
+	RunCommandListInScope(mHackerDevice, this, &shaderOverride->command_list, &data->call_info, false);
 
 	if (ENABLE_LEGACY_FILTERS) {
 		// Deprecated since the logic can be moved into the shaders with far more flexibility
@@ -1270,6 +1270,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	}
 
 out_profile:
+	FlushSlotCache(this);
 	if (!data.call_info.skip)
 		GuardShaderResources(false);
 
@@ -1305,7 +1306,7 @@ void HackerContext::AfterDraw(DrawContext &data)
 
 	for (i = 0; i < 5; i++) {
 		if (data.post_commands[i]) {
-			RunCommandList(mHackerDevice, this, data.post_commands[i], &data.call_info, true);
+			RunCommandListInScope(mHackerDevice, this, data.post_commands[i], &data.call_info, true);
 		}
 	}
 
@@ -1331,6 +1332,8 @@ void HackerContext::AfterDraw(DrawContext &data)
 
 	if (mInputLayoutOverridden)
 		RestoreInputLayout();
+
+	EndSlotCacheScope(this);
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::draw_overhead);
@@ -2313,7 +2316,8 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 			// lot of it's logic doesn't really apply to
 			// compute shaders. The main thing we care
 			// about is the command list, so just run that:
-			RunCommandList(mHackerDevice, this, &shader_override->command_list, &context->call_info, false);
+			RunCommandListInScope(mHackerDevice, this, &shader_override->command_list, &context->call_info, false);
+			FlushSlotCache(this);
 			if (!context->call_info.skip)
 				GuardShaderResources(true);
 			return !context->call_info.skip;
@@ -2332,7 +2336,9 @@ void HackerContext::AfterDispatch(DispatchContext *context)
 	}
 
 	if (context->post_commands)
-		RunCommandList(mHackerDevice, this, context->post_commands, &context->call_info, true);
+		RunCommandListInScope(mHackerDevice, this, context->post_commands, &context->call_info, true);
+
+	EndSlotCacheScope(this);
 }
 
 STDMETHODIMP_(void) HackerContext::Dispatch(THIS_
