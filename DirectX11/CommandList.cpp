@@ -9,6 +9,8 @@
 #include "ResourceLoading.h"
 #include <algorithm>
 #include <bit>
+#include <cfloat>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <optional>
@@ -16,6 +18,8 @@
 #include <tuple>
 #include <utility>
 #include <wrl/client.h>
+#include <string_view>
+#include <system_error>
 #include "HackerDevice.h"
 #include "HackerContext.h"
 #include "Override.h"
@@ -294,6 +298,26 @@ static inline void profile_command_list_cmd_end(CommandListCommand *cmd, Command
 }
 
 static void forget_active_check_texture_bindings(CommandListState *state, const CommandListCommand *command = nullptr);
+// Drops every resolve this run has made.
+// Called by anything that binds:
+// a resolve says what a slot held at the moment it was read,
+// so after a bind a cached one would answer for the resource that was there before it.
+static void invalidate_resolved_resources(CommandListState *state)
+{
+	for (unsigned i = 0; i < state->resolved_count; i++)
+		state->resolved_resources[i].Release();
+
+	state->resolved_count = 0;
+}
+
+// Drops every resolve on the way in and again when it goes out of scope,
+// for a function that binds, has more than one way out and evaluates expressions in between.
+struct InvalidateResolvedAround {
+	CommandListState *state;
+
+	explicit InvalidateResolvedAround(CommandListState *state) : state(state) { invalidate_resolved_resources(state); }
+	~InvalidateResolvedAround() { invalidate_resolved_resources(state); }
+};
 
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
 {
@@ -669,6 +693,10 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.post = post;
 	state.frame = frame;
 	state.pass = pass;
+
+	// Every resource this run reads is resolved once,
+	// however many conditions and properties ask for it, until something binds:
+	ResolvedResourceScope resolved(&state);
 
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
@@ -1687,7 +1715,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 				if (!TextureOverrideViewKnownMiss(view))
 					view->GetResource(&resource);
 				if (resource) {
-					target.FindTextureOverridesForResource(state, resource, 0, 0, DXGI_FORMAT_UNKNOWN, &matches);
+					target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr), &matches);
 					NoteTextureOverrideViewResource(view, resource);
 					resource->Release();
 				}
@@ -1802,6 +1830,8 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 		run();
 	}
 	state->texture_override = saved_override;
+
+	invalidate_resolved_resources(state);
 	state->this_target = saved_this;
 }
 
@@ -2164,17 +2194,12 @@ void DrawCommand::do_indirect_draw_call(CommandListState *state, const char *nam
 		ID3D11Buffer *pBufferForArgs,
 		UINT AlignedByteOffsetForArgs))
 {
-	ID3D11Resource *resource = NULL;
-	ID3D11View *view = NULL;
-	UINT stride = 0;
-	UINT offset = 0;
-	UINT buf_size = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	ResourceCopyInfo info;
 	UINT arg = (UINT)args[0].evaluate(state);
 
-	resource = indirect_buffer.GetResource(state, &view, &stride, &offset, &format, NULL);
-	if (view)
-		view->Release();
+	ID3D11Resource *resource = indirect_buffer.GetResource(state, &info);
+	if (info.view)
+		info.view->Release();
 
 	if (!resource) {
 		COMMAND_LIST_LOG(state, "[%S] %s(%p, %u) -> INDIRECT BUFFER IS NULL\n",
@@ -2374,7 +2399,9 @@ void StoreCommand::run(CommandListState* state)
 
 	Microsoft::WRL::ComPtr<ID3D11View> src_view;
 	Microsoft::WRL::ComPtr<ID3D11Resource> src_resource;
-	src_resource.Attach(src.GetResource(state, src_view.GetAddressOf(), nullptr, nullptr, nullptr, nullptr, nullptr));
+	ResourceCopyInfo src_info;
+	src_resource.Attach(src.GetResource(state, &src_info));
+	src_view.Attach(src_info.view);
 
 	if (!src_resource)
 	{
@@ -2720,14 +2747,7 @@ static DXGI_FORMAT GetTextureFormat(ID3D11Resource* resource, D3D11_RESOURCE_DIM
 	}
 }
 
-static D3D11_RESOURCE_DIMENSION FillInMissingInfo(
-	ResourceCopyTargetType type,
-	ID3D11Resource* resource,
-	ID3D11View* view,
-	UINT* stride,
-	UINT* offset,
-	UINT* buf_size,
-	DXGI_FORMAT* format, UINT *view_byte_count = nullptr)
+static D3D11_RESOURCE_DIMENSION FillInMissingInfo(ResourceCopyTargetType type, ID3D11Resource *resource, ResourceCopyInfo *info, UINT *view_byte_count = nullptr)
 {
 	D3D11_RESOURCE_DIMENSION dimension;
 	resource->GetType(&dimension);
@@ -2742,60 +2762,60 @@ static D3D11_RESOURCE_DIMENSION FillInMissingInfo(
 
 		// Do not allow an existing buffer size to exceed the actual resource size.
 		// Otherwise, use the complete buffer.
-		if (*buf_size)
-			*buf_size = min(*buf_size, desc.ByteWidth);
+		if (info->size)
+			info->size = min(info->size, desc.ByteWidth);
 		else
-			*buf_size = desc.ByteWidth;
+			info->size = desc.ByteWidth;
 
 		// Structured buffers provide their element size directly.
-		if (!*stride)
-			*stride = desc.StructureByteStride;
+		if (!info->stride)
+			info->stride = desc.StructureByteStride;
 	}
 
-	if (view) {
+	if (info->view) {
 		// Extract format and, when applicable, buffer range information from the view.
-		const ViewInfo view_info = GetViewInfo(type, view);
+		const ViewInfo view_info = GetViewInfo(type, info->view);
 
 		// Preserve a caller-provided format; otherwise prefer the format of the view,
 		// since a view may reinterpret the underlying resource.
-		if (*format == DXGI_FORMAT_UNKNOWN)
-			*format = view_info.format;
+		if (info->format == DXGI_FORMAT_UNKNOWN)
+			info->format = view_info.format;
 
 		// For typed buffers, the DXGI format determines the element size.
 		// Structured buffers already obtained their stride from the resource description above.
-		if (!*stride)
-			*stride = dxgi_format_size(*format);
+		if (!info->stride)
+			info->stride = dxgi_format_size(info->format);
 
 		// FirstElement and NumElements are meaningful only for buffer views.
 		// Calculate these after determining the stride because both values are expressed in elements rather than bytes.
 		if (view_info.is_buffer_view) {
 			if (view_byte_count)
-				*view_byte_count = view_info.num_elements * *stride;
-			if (!*offset)
-				*offset =
-				view_info.first_element * *stride;
+				*view_byte_count = view_info.num_elements * info->stride;
+			if (!info->offset)
+				info->offset =
+				view_info.first_element * info->stride;
 
-			if (!*buf_size)
-				*buf_size =
-				view_info.num_elements * *stride + *offset;
+			if (!info->size)
+				info->size =
+				view_info.num_elements * info->stride + info->offset;
 		}
 	}
-	else if (*format == DXGI_FORMAT_UNKNOWN) {
+	else if (info->format == DXGI_FORMAT_UNKNOWN) {
 		// With no view available, fall back to the texture's native format.
 		// This is important for resources such as the back buffer, which may not have an associated view.
-		*format = GetTextureFormat(resource, dimension);
+		info->format = GetTextureFormat(resource, dimension);
 	}
 
-	if (!*stride) {
+	if (!info->stride) {
 		// This catches unstructured typed buffers, such as Index Buffers,
 		// which may not have a structured stride but do have a DXGI format.
-		*stride = dxgi_format_size(*format);
+		info->stride = dxgi_format_size(info->format);
 
 		// Constant Buffers and other unformatted, unstructured buffers have
 		// neither a format-derived element size nor StructureByteStride.
 		// In that case, treat the whole buffer as one element.
-		if (!*stride)
-			*stride = *buf_size;
+		if (!info->stride)
+			info->stride = info->size;
 	}
 
 	return dimension;
@@ -2803,12 +2823,7 @@ static D3D11_RESOURCE_DIMENSION FillInMissingInfo(
 
 void FrameAnalysisDumpCommand::run(CommandListState *state)
 {
-	ID3D11Resource *resource = NULL;
-	ID3D11View *view = NULL;
-	UINT stride = 0;
-	UINT offset = 0;
-	UINT buf_size = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	ResourceCopyInfo info;
 
 	// Fast exit if frame analysis is currently inactive:
 	if (!G->analyse_frame)
@@ -2847,7 +2862,7 @@ void FrameAnalysisDumpCommand::run(CommandListState *state)
 			}
 		}
 
-		resource = source.GetResource(state, &view, &stride, &offset, &format, NULL);
+		ID3D11Resource *resource = source.GetResource(state, &info);
 		if (!resource) {
 			COMMAND_LIST_LOG(state, "  No resource to dump (%S)\n", name.c_str());
 			continue;
@@ -2856,17 +2871,14 @@ void FrameAnalysisDumpCommand::run(CommandListState *state)
 		// Fill in any missing info before handing it to frame analysis. The
 		// format is particularly important to try to avoid saving TYPELESS
 		// resources:
-		FillInMissingInfo(target.type, resource, view, &stride, &offset, &buf_size, &format);
+		FillInMissingInfo(target.type, resource, &info);
 
-		state->mHackerContext->FrameAnalysisDump(resource, analyse_options, name.c_str(), format, stride, offset);
+		state->mHackerContext->FrameAnalysisDump(resource, analyse_options, name.c_str(), info.format, info.stride, info.offset);
 
 		resource->Release();
-		if (view)
-			view->Release();
-		resource = NULL;
-		view = NULL;
-		stride = offset = buf_size = 0;
-		format = DXGI_FORMAT_UNKNOWN;
+		if (info.view)
+			info.view->Release();
+		info = ResourceCopyInfo();
 	}
 }
 
@@ -3945,6 +3957,11 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	restore_om_state(mOrigContext1, &om_state);
 	state->mHackerContext->ForgetDrawOutputViews();
 
+	// restore_om_state() rebinds the render targets, the depth target and the UAVs with one OMSetRenderTargetsAndUnorderedAccessViews() of its own,
+	// so it is the one bind in a command list run that does not pass through SetResource().
+	// A resolve of o#, oD or u# made while this custom shader ran describes what it bound, not what is bound now:
+	invalidate_resolved_resources(state);
+
 	if (saved_vs)
 		saved_vs->Release();
 	if (saved_hs)
@@ -4112,12 +4129,12 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 				ID3D11Resource *resource = dx12_shim->shim_context->BorrowDx12PixelResource(texture_filter_target.ResolveSlot(state));
 				resource_found = !!resource;
 				if (resource)
-					texture_filter_target.FindTextureOverridesForResource(state, resource, 0, 0, DXGI_FORMAT_UNKNOWN, &matches);
+					texture_filter_target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr), &matches);
 			} else if ((type == ResourceCopyTargetType::RENDER_TARGET || type == ResourceCopyTargetType::DEPTH_STENCIL_TARGET)
 					&& !(dx12_shim && state->mOrigContext1 == dx12_shim->shim_context) && !VkInDrawScope())
 				resource_found = find_native_output_filter_overrides(texture_filter_target, state, &matches);
 			else
-				texture_filter_target.FindTextureOverrides(state, &resource_found, &matches);
+				return texture_filter_target.TextureFilterIndex(state);
 
 			// If there is no resource bound we want to return a special value that
 			// is distinct from simply not finding a texture override section. For
@@ -4167,8 +4184,9 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 			return texture_filter_target.GetResourceFormat(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH:
+			return texture_filter_target.GetResourceWidth(state);
 		case ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT:
-			return texture_filter_target.GetResourceExtent(state);
+			return texture_filter_target.GetResourceHeight(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY:
 			return texture_filter_target.GetResourceArray(state);
@@ -4508,6 +4526,9 @@ CommandListState::CommandListState() :
 	cursor_mask_view(NULL),
 	cursor_color_tex(NULL),
 	cursor_color_view(NULL),
+	resolved_resources(NULL),
+	resolved_count(0),
+	resolved_capacity(0),
 	recursion(0),
 	extra_indent(0),
 	aborted(false),
@@ -5205,7 +5226,7 @@ static inline bool is_operator_char(wchar_t c)
 	}
 }
 
-static size_t FindIdentifierTokenEnd(const std::wstring& str, const size_t start = 0, OptionalChars identifier_flags = OptionalChars::NONE)
+static size_t FindIdentifierTokenEnd(std::wstring_view str, const size_t start = 0, OptionalChars identifier_flags = OptionalChars::NONE)
 {
 	for (size_t i = start; i < str.size(); ++i)
 	{
@@ -5230,7 +5251,7 @@ enum class NamespaceState : uint8_t
 class NamespaceScanner
 {
 public:
-	bool Consume(wchar_t c, const std::wstring& str, size_t pos)
+	bool Consume(wchar_t c, std::wstring_view str, size_t pos)
     {
 		switch (state_)
 		{
@@ -5281,7 +5302,7 @@ public:
 	}
 
 private:
-	static bool IsFinalSegmentCandidate(const std::wstring& str, size_t start)
+	static bool IsFinalSegmentCandidate(std::wstring_view str, size_t start)
 	{
 		if (start >= str.size())
 			return false;
@@ -5305,7 +5326,7 @@ private:
 	NamespaceState state_ = NamespaceState::Waiting;
 };
 
-static size_t FindVariableTokenEnd(const std::wstring& str, size_t start = 0)
+static size_t FindVariableTokenEnd(std::wstring_view str, size_t start = 0)
 {
 	// Scans a variable token and returns the end position after performing minimal syntax validation:
 	// 1. Ensures identifier characters match `[a-z_0-9]+`.
@@ -5328,7 +5349,7 @@ static size_t FindVariableTokenEnd(const std::wstring& str, size_t start = 0)
 	return str.size();
 }
 
-static size_t FindResourceCopyTargetTokenEnd(const std::wstring& str, size_t start = 0)
+static size_t FindResourceCopyTargetTokenEnd(std::wstring_view str, size_t start = 0)
 {
 	// Scans a resource copy target token and returns the end position after performing minimal syntax validation:
 	// 1. Ensures identifier characters match `[a-z_-.0-9]+`.
@@ -5413,7 +5434,74 @@ static size_t FindResourceCopyTargetTokenEnd(const std::wstring& str, size_t sta
 	return end;
 }
 
-inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
+// True if a from_chars result of zero or a denormal can be trusted.
+// from_chars reports underflow differently from wcstof,
+// so only a literal whose mantissa is all zeros is accepted as zero.
+static bool FromCharsResultMatchesWcstof(float value, const char* first, const char* last)
+{
+	if (std::fabs(value) >= FLT_MIN)
+		return true;
+
+	if (value != 0.0f)
+		return false;
+
+	for (const char* p = first; p != last && *p != 'e' && *p != 'E'; ++p)
+	{
+		if (*p >= '1' && *p <= '9')
+			return false;
+	}
+
+	return true;
+}
+
+// Fast path for plain decimal literals ("1", "-.5", "1e-3") using from_chars.
+// Returns false whenever wcstof could parse the text differently (hex, inf/nan,
+// leading whitespace, rejected signs, over/underflow, denormals, "#INF" forms),
+// so the caller falls back to wcstof and the results stay identical.
+static bool TryParsePlainDecimal(std::wstring_view input, float& out, size_t& length)
+{
+	constexpr size_t max_literal_length = 64;
+	char narrow[max_literal_length];
+	size_t count = 0;
+
+	for (wchar_t c : input)
+	{
+		bool literal_char = (c >= L'0' && c <= L'9') || c == L'.' || c == L'e' || c == L'E' || c == L'+' || c == L'-';
+		if (!literal_char)
+		{
+			// "0x" starts a hex float that wcstof would read as a whole.
+			if (c == L'x' || c == L'X')
+				return false;
+			break;
+		}
+
+		if (count == max_literal_length)
+			return false;
+
+		narrow[count++] = static_cast<char>(c);
+	}
+
+	const char* first = narrow;
+	const char* last = narrow + count;
+
+	// wcstof accepts a leading '+' that from_chars rejects.
+	if (count >= 2 && narrow[0] == '+' && ((narrow[1] >= '0' && narrow[1] <= '9') || narrow[1] == '.'))
+		++first;
+
+	float value;
+	std::from_chars_result result = std::from_chars(first, last, value);
+	size_t parsed = static_cast<size_t>(result.ptr - narrow);
+	if (result.ec != std::errc() || !FromCharsResultMatchesWcstof(value, first, result.ptr) || (parsed < input.size() && input[parsed] == L'#'))
+		return false;
+
+	out = value;
+	length = parsed;
+	return true;
+}
+
+// `input` must view a null-terminated buffer (a wstring or a suffix of one):
+// the wcstof fallback reads up to the terminator, not up to input.size().
+inline bool ParseFloatToken(std::wstring_view input, float& out, size_t& length)
 {
 	// Binary literal.
 	if (input.size() >= 3 && input[0] == L'0' && input[1] == L'b')
@@ -5427,14 +5515,17 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 		return true;
 	}
 
+	if (TryParsePlainDecimal(input, out, length))
+		return true;
+
 	wchar_t* end = nullptr;
 
-	out = WcstofWithInfinity(input.c_str(), &end);
+	out = WcstofWithInfinity(input.data(), &end);
 
-	if (end == input.c_str())
+	if (end == input.data())
 		return false;
 
-	length = static_cast<std::size_t>(end - input.c_str());
+	length = static_cast<std::size_t>(end - input.data());
 
 	return true;
 }
@@ -5957,7 +6048,7 @@ end:
 #pragma endregion CommandArgumentReader
 
 
-static const wchar_t *function_tokens[] = {
+static constexpr std::wstring_view function_tokens[] = {
 	L"countbits",
 
 	L"sin",
@@ -5988,7 +6079,7 @@ static const wchar_t *function_tokens[] = {
 	L"random"
 };
 
-static const wchar_t *operator_tokens[] = {
+static constexpr std::wstring_view operator_tokens[] = {
 	// Three character tokens first:
 	L"===", L"!==",
 	// Two character tokens next:
@@ -6074,24 +6165,205 @@ static uint32_t GetOperatorMask(const wchar_t* token, size_t length)
 	return 0;
 }
 
+// Returns the operator token at the start of `remain`, or an empty view when there is none.
+// The result aliases operator_tokens, so its data() remains null terminated.
+static std::wstring_view lex_operator(std::wstring_view remain)
+{
+	for (std::wstring_view op : operator_tokens)
+	{
+		if (remain.starts_with(op))
+			return op;
+	}
+
+	return {};
+}
+
+// Same for function names,
+// which are only operators when applied to a parenthesised argument.
+static std::wstring_view lex_function(std::wstring_view remain)
+{
+	for (std::wstring_view fn : function_tokens)
+	{
+		if (remain.size() > fn.size() && remain.starts_with(fn) && remain[fn.size()] == L'(')
+			return fn;
+	}
+
+	return {};
+}
+
+// Lexes and constructs the operand at the start of `remain`, which must not begin with whitespace.
+// Returns the number of characters consumed, and throws CommandListSyntaxError when nothing matches.
+//
+// Where a token ends cannot be decided before knowing what it is:
+// `vb0->stride` ends the identifier at the arrow,
+// while a target may itself contain hyphens, brackets and namespace separators.
+// The boundary search therefore stays paired with the parse_* chain,
+// instead of running as a separate lexing pass.
+//
+// `token` is the caller's working token, shared across calls:
+// it carries the candidate into each parse_* attempt,
+// and the "Unrecognised identifier" message shows the last candidate it held.
+static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand, wstring& token, const wstring* ini_namespace, CommandListScope* scope)
+{
+	// Numeric Literal
+	if (std::isdigit(remain[0]) || remain[0] == L'.')
+	{
+		// - Supported inputs: DECIMAL 0.0001, HEX 0x0001, BIN 0b0001.
+		// - Must tokenise subtraction operation first.
+		// - Static optimisation will merge unary negation.
+		// - Special literals (inf, nan, etc) are being parsed last.
+		size_t float_len = remain.size();
+
+		if (operand->parse_float(remain, ini_namespace, scope, float_len))
+		{
+			token.assign(remain.substr(0, float_len));
+			LogDebug("      Float: \"%S\"\n", token.c_str());
+			return float_len;
+		}
+
+		throw CommandListSyntaxError(L"Float not recognized: " + wstring(remain), operand->token_pos);
+	}
+
+	// Variable
+	if (remain[0] == L'$')
+	{
+		bool is_pool_variable_candidate = remain.size() >= 6 && remain.starts_with(L"$pool");
+
+		if (is_pool_variable_candidate)
+		{
+			// More loose pool variable identifier match with hyphens, brackets and UTF-8.
+			// Allows strings like `$Pool\path like\namespace\chars_UTF-8[$index]`.
+			size_t pool_len = FindResourceCopyTargetTokenEnd(remain, 1);
+
+			if (pool_len)
+			{
+				token.assign(remain.substr(0, pool_len));
+
+				// Parse pool variable.
+				if (operand->parse_target(&token, ini_namespace, scope))
+				{
+					LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
+					return pool_len;
+				}
+			}
+		}
+
+		size_t var_len = FindVariableTokenEnd(remain, 1);
+
+		if (var_len)
+		{
+			token.assign(remain.substr(0, var_len));
+
+			if (operand->parse_variable(&token, ini_namespace, scope))
+			{
+				LogDebug("      Variable: \"%S\"\n", token.c_str());
+				return var_len;
+			}
+		}
+
+		throw CommandListSyntaxError(L"Variable not recognized: " + wstring(remain), operand->token_pos);
+	}
+
+	bool has_prefix = remain[0] == L'@' || remain[0] == L'#';
+
+	// Other Tokens
+	if (!has_prefix)
+	{
+		size_t len = FindIdentifierTokenEnd(remain, 0, OptionalChars::NONE);
+
+		// Do not match identifiers followed by `->` (e.g. `vb0->stride`).
+		if (len && len + 1 < remain.size() && remain[len] == '-' && remain[len + 1] == '>')
+			len = 0;
+
+		if (len)
+		{
+			token.assign(remain.substr(0, len));
+
+			// Parse target without hyphen (e.g. `ib`, `vb0`).
+			if (operand->parse_slot(&token, ini_namespace, scope))
+			{
+				LogDebug("      ResourceCopyTarget: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse ini params (e.g. `x`, `y0`, `z128`).
+			if (operand->parse_ini_param(&token, ini_namespace, scope))
+			{
+				LogDebug("      IniParam: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse INI "ParamOverride" value getters (e.g. `TIME`, `INDEX_COUNT`).
+			if (operand->parse_ini_keywords(&token, ini_namespace, scope))
+			{
+				LogDebug("      IniKeyword: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse special float (e.g. `inf`, `NaN`). Hyphen before `inf` is handled by operator.
+			if (operand->parse_float(remain, ini_namespace, scope, len))
+			{
+				token.assign(remain.substr(0, len));
+				LogDebug("      Float: \"%S\"\n", token.c_str());
+				return len;
+			}
+
+			// Parse scissor (e.g. `scissor0_top`).
+			if (operand->parse_scissor(&token, ini_namespace, scope))
+			{
+				LogDebug("      Scissor: \"%S\"\n", token.c_str());
+				return len;
+			}
+		}
+	}
+
+	// More loose match with hyphens, brackets and UTF-8.
+	// Allows strings like `Pool\path like\namespace\chars_UTF-8[$index]->Call($PoolFoo[$index], 1)`.
+	size_t len_target = FindResourceCopyTargetTokenEnd(remain, has_prefix ? 1 : 0);
+	if (len_target)
+	{
+		token.assign(remain.substr(0, len_target));
+
+		// Parse custom resource, pool or other target (e.g. `ResourceFoo`, `PoolFoo`, `cs-cb0`, `ib`).
+		if (operand->parse_target(&token, ini_namespace, scope))
+		{
+			LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
+			return len_target;
+		}
+
+		// Parse Filter section value getters (e.g. `FilterA`).
+		if (operand->parse_resource_filter(&token, ini_namespace, scope))
+		{
+			LogDebug("      Filter: \"%S\"\n", token.c_str());
+			return len_target;
+		}
+
+		// Must be attempted after target, otherwise it'll win over slots (e.g. `vs` over `vs-cb0`).
+		if (!has_prefix)
+		{
+			// Parse shader (e.g. `vs`, `cs`).
+			if (operand->parse_shader(&token, ini_namespace, scope))
+			{
+				LogDebug("      Shader: \"%S\"\n", token.c_str());
+				return len_target;
+			}
+		}
+	}
+
+	// Operand parsing failed.
+	throw CommandListSyntaxError(L"Unrecognised identifier: " + token, operand->token_pos);
+}
+
 static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, const wstring* ini_namespace, CommandListScope* scope, uint32_t* operator_mask)
 {
 	const wstring& expr = *expression;
 
-	ResourceCopyTarget texture_filter_target;
-	shared_ptr<CommandListOperand> operand;
 	wstring token;
-	wstring remain;
 	size_t pos = 0;
-	size_t friendly_pos = 0;
-	int i;
 	bool last_was_operand = false;
 
 	LogDebug("    Tokenising \"%S\"\n", expr.c_str());
 
-	// TODO: C++20 refactor.
-	// This rewrite stays close to the old (mostly missing) architecture to simplify transition.
-	// Proper refactor should implement Lexer and CommandParser classes and use `std::wstring_view` once it's available.
 	while (true)
 	{
 		// Skip whitespace:
@@ -6099,228 +6371,43 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 		if (pos == wstring::npos)
 			return;
 
-		friendly_pos = pos;
+		size_t friendly_pos = pos;
 
-		remain = expr.substr(pos);
-
-		bool matched = false;
-		bool has_variable_prefix;
-		bool has_prefix;
-		size_t len;
-		size_t len_target;
+		// A suffix view of `expr` is still null-terminated,
+		// which the wcstof fallback in ParseFloatToken relies on.
+		std::wstring_view remain = std::wstring_view(expr).substr(pos);
 
 		// Operators:
-		for (i = 0; i < ARRAYSIZE(operator_tokens); i++)
+		if (std::wstring_view op = lex_operator(remain); !op.empty())
 		{
-			size_t len = wcslen(operator_tokens[i]);
+			*operator_mask |= GetOperatorMask(op.data(), op.size());
 
-			if (remain.compare(0, len, operator_tokens[i]) == 0)
-			{
-				*operator_mask |= GetOperatorMask(operator_tokens[i], len);
+			LogDebug("      Operator: \"%S\"\n", op.data());
 
-				LogDebug("      Operator: \"%S\"\n", remain.substr(0, len).c_str());
+			tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(op)));
 
-				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, remain.substr(0, len)));
-
-				pos += len;
-				last_was_operand = false;
-				matched = true;
-				break;
-			}
-		}
-
-		if (matched)
+			pos += op.size();
+			last_was_operand = false;
 			continue;
+		}
 
 		// Functions:
-		for (i = 0; i < ARRAYSIZE(function_tokens); i++)
+		if (std::wstring_view fn = lex_function(remain); !fn.empty())
 		{
-			size_t len = wcslen(function_tokens[i]);
+			*operator_mask |= OP_UNARY;
 
-			if (remain.size() > len && remain.compare(0, len, function_tokens[i]) == 0 && remain[len] == L'(')
-			{
-				*operator_mask |= OP_UNARY;
+			LogDebug("      Function: \"%S\"\n", fn.data());
 
-				LogDebug("      Function: \"%S\"\n", function_tokens[i]);
-				
-				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, remain.substr(0, len)));
+			tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(fn)));
 
-				pos += len;
-				last_was_operand = false;
-				matched = true;
-				break;
-			}
-		}
-
-		if (matched)
+			pos += fn.size();
+			last_was_operand = false;
 			continue;
-
-		operand = make_shared<CommandListOperand>(friendly_pos, token);
-
-		// Numeric Literal
-		if (std::isdigit(remain[0]) || remain[0] == L'.')
-		{
-			// - Supported inputs: DECIMAL 0.0001, HEX 0x0001, BIN 0b0001.
-			// - Must tokenise subtraction operation first.
-			// - Static optimisation will merge unary negation.
-			// - Special literals (inf, nan, etc) are being parsed last.
-			size_t float_len = remain.size();
-
-			if (operand->parse_float(&remain, ini_namespace, scope, float_len))
-			{
-				token = remain.substr(0, float_len);
-				LogDebug("      Float: \"%S\"\n", token.c_str());
-				pos += float_len;
-				goto import_operand;
-			}
-
-			throw CommandListSyntaxError(L"Float not recognized: " + remain, friendly_pos);
 		}
 
-		has_variable_prefix = remain[0] == L'$';
+		auto operand = make_shared<CommandListOperand>(friendly_pos, token);
 
-		// Variable
-		if (has_variable_prefix)
-		{
-			bool is_pool_variable_candidate = remain.size() >= 6 && wcsncmp(remain.c_str(), L"$pool", 5) == 0;
-
-			if (is_pool_variable_candidate)
-			{
-				// More loose pool variable identifier match with hyphens, brackets and UTF-8.
-				// Allows strings like `$Pool\path like\namespace\chars_UTF-8[$index]`.
-				size_t pool_len = FindResourceCopyTargetTokenEnd(remain, 1);
-
-				if (pool_len)
-				{
-					token = remain.substr(0, pool_len);
-
-					// Parse pool variable.
-					if (operand->parse_target(&token, ini_namespace, scope))
-					{
-						LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
-						pos += pool_len;
-						goto import_operand;
-					}
-				}
-			}
-
-			size_t var_len = FindVariableTokenEnd(remain, 1);
-
-			if (var_len)
-			{
-				token = remain.substr(0, var_len);
-
-				if (operand->parse_variable( &token, ini_namespace, scope))
-				{
-					LogDebug("      Variable: \"%S\"\n", token.c_str());
-					pos += var_len;
-					goto import_operand;
-				}
-			}
-
-			throw CommandListSyntaxError(L"Variable not recognized: " + remain, friendly_pos);
-		}
-
-		has_prefix = has_variable_prefix || remain[0] == L'@' || remain[0] == L'#';
-
-		len = 0;
-
-		// Other Tokens
-		if (!has_prefix)
-		{
-			len = FindIdentifierTokenEnd(remain, 0, OptionalChars::NONE);
-			
-			// Do not match identifiers followed by `->` (e.g. `vb0->stride`).
-			if (len && len + 1 < remain.size() && remain[len] == '-' && remain[len + 1] == '>')
-				len = 0;
-
-			if (len)
-			{
-				token = remain.substr(0, len);
-
-				// Parse target without hyphen (e.g. `ib`, `vb0`).
-				if (operand->parse_slot(&token, ini_namespace, scope))
-				{
-					LogDebug("      ResourceCopyTarget: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse ini params (e.g. `x`, `y0`, `z128`).
-				if (operand->parse_ini_param(&token, ini_namespace, scope))
-				{
-					LogDebug("      IniParam: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse INI "ParamOverride" value getters (e.g. `TIME`, `INDEX_COUNT`).
-				if (operand->parse_ini_keywords(&token, ini_namespace, scope))
-				{
-					LogDebug("      IniKeyword: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse special float (e.g. `inf`, `NaN`). Hyphen before `inf` is handled by operator.
-				if (operand->parse_float(&remain, ini_namespace, scope, len))
-				{
-					token = remain.substr(0, len);
-					LogDebug("      Float: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-
-				// Parse scissor (e.g. `scissor0_top`).
-				if (operand->parse_scissor(&token, ini_namespace, scope))
-				{
-					LogDebug("      Scissor: \"%S\"\n", token.c_str());
-					pos += len;
-					goto import_operand;
-				}
-			}
-		}
-		
-		// More loose match with hyphens, brackets and UTF-8.
-		// Allows strings like `Pool\path like\namespace\chars_UTF-8[$index]->Call($PoolFoo[$index], 1)`.
-		len_target = FindResourceCopyTargetTokenEnd(remain, has_prefix ? 1 : 0);
-		if (len_target)
-		{
-			token = remain.substr(0, len_target);
-
-			// Parse custom resource, pool or other target (e.g. `ResourceFoo`, `PoolFoo`, `cs-cb0`, `ib`).
-			if (operand->parse_target(&token, ini_namespace, scope))
-			{
-				LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
-				pos += len_target;
-				goto import_operand;
-			}
-
-			// Parse Filter section value getters (e.g. `FilterA`).
-			if (operand->parse_resource_filter(&token, ini_namespace, scope))
-			{
-				LogDebug("      Filter: \"%S\"\n", token.c_str());
-				pos += len_target;
-				goto import_operand;
-			}
-
-			// Must be attempted after target, otherwise it'll win over slots (e.g. `vs` over `vs-cb0`).
-			if (!has_prefix)
-			{
-				// Parse shader (e.g. `vs`, `cs`).
-				if (operand->parse_shader(&token, ini_namespace, scope))
-				{
-					LogDebug("      Shader: \"%S\"\n", token.c_str());
-					pos += len_target;
-					goto import_operand;
-				}
-			}
-		}
-
-		// Operand parsing failed.
-		throw CommandListSyntaxError(L"Unrecognised identifier: " + token, friendly_pos);
-
-import_operand:
+		pos += lex_operand(remain, operand.get(), token, ini_namespace, scope);
 
 		tree->tokens.emplace_back(std::move(operand));
 
@@ -7496,9 +7583,9 @@ bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespa
 	return false;
 }
 
-bool CommandListOperand::parse_float(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length)
+bool CommandListOperand::parse_float(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length)
 {
-	if (ParseFloatToken(*operand, val, out_length))
+	if (ParseFloatToken(operand, val, out_length))
 	{
 		type = ParamOverrideType::VALUE;
 		return operand_allowed_in_context(type, scope);
@@ -11132,6 +11219,9 @@ void PoolCopyOperation::run(CommandListState* state)
 {
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
+	// Pools change without going through SetResource():
+	invalidate_resolved_resources(state);
+
 	switch (src.type)
 	{
 	case ResourceCopyTargetType::POOL:
@@ -11388,7 +11478,7 @@ void RestoreInitialTexturesOperation::run(CommandListState* state)
 		// Restore this slot through the inherited resource-copy mechanism.
 		dst.slot = slot;
 
-		CopyResourceToResource(state, initial_resource, initial_srv, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+		CopyResourceToResource(state, ResourceCopyInfo(initial_resource, initial_srv));
 
 		initial_resource->Release();
 	}
@@ -11469,7 +11559,7 @@ unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter
 // Replace the initial SRVs whose distance equals the best distance found for the current filter,
 // provided that distance is no worse than the best distance accepted for each slot.
 void SlotFilterOperation::ReplaceBestMatchingTextures(
-	CommandListState* state, ID3D11Resource* source_resource, ID3D11View* source_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance
+	CommandListState* state, const ResourceCopyInfo& source_info, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance
 )
 {
 	InitialTexturesSnapshot& snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
@@ -11490,7 +11580,7 @@ void SlotFilterOperation::ReplaceBestMatchingTextures(
 		dst.slot = slot;
 
 		// Use the base resource-copy operation to create and bind the compatible SRV reference in the destination slot.
-		CopyResourceToResource(state, source_resource, source_view, stride, offset, format, buf_size);
+		CopyResourceToResource(state, source_info);
 
 		// A less accurate filter cannot replace this match later in the draw.
 		snapshot.hamming_distance[slot] = distance;
@@ -11539,16 +11629,16 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	if (best_distance > max_distance)
 		return;
 
-	Microsoft::WRL::ComPtr<ID3D11View> source_view;
+	ResourceCopyInfo source_info;
 	Microsoft::WRL::ComPtr<ID3D11Resource> source_resource;
-	UINT stride = 0, offset = 0, buf_size = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-
-	source_resource.Attach(src.GetResource(state, source_view.GetAddressOf(), &stride, &offset, &format, &buf_size, &dst));
-	if (!source_resource && src.type != ResourceCopyTargetType::EMPTY)
+	source_resource.Attach(src.GetResource(state, &source_info, &dst));
+	source_info.resource = source_resource.Get();
+	Microsoft::WRL::ComPtr<ID3D11View> source_view;
+	source_view.Attach(source_info.view);
+	if (!source_info.resource && src.type != ResourceCopyTargetType::EMPTY)
 		return;
 
-	ReplaceBestMatchingTextures(state, source_resource.Get(), source_view.Get(), stride, offset, format, buf_size, distances, best_distance);
+	ReplaceBestMatchingTextures(state, source_info, distances, best_distance);
 }
 
 void SlotFilterOperation::run(CommandListState* state)
@@ -12803,7 +12893,7 @@ static void SetUnorderedAccessViewsBatch(ID3D11DeviceContext1 *context, wchar_t 
 // passing the view's reference on to the caller through *view.
 // A view of nothing is released here and reads as no resource at all,
 // which is also what an empty slot reads as.
-static ID3D11Resource *resource_from_view(ID3D11View *slot_view, ID3D11View **view)
+static ID3D11Resource *resource_from_view(ID3D11View *slot_view, ResourceCopyInfo *info)
 {
 	ID3D11Resource *res = NULL;
 
@@ -12816,32 +12906,26 @@ static ID3D11Resource *resource_from_view(ID3D11View *slot_view, ID3D11View **vi
 		return NULL;
 	}
 
-	*view = slot_view;
+	info->view = slot_view;
 	return res;
 }
 
 // A resource the fork holds itself, rather than one read back from the pipeline:
 // the caller is given a reference of its own on both it and its view,
 // since it releases what it is handed and these have to outlive that.
-static ID3D11Resource *share_resource(ID3D11Resource *res, ID3D11View *held_view, ID3D11View **view)
+static ID3D11Resource *share_resource(ID3D11Resource *res, ID3D11View *held_view, ResourceCopyInfo *info)
 {
 	if (held_view)
 		held_view->AddRef();
-	*view = held_view;
+	info->view = held_view;
 
 	if (res)
 		res->AddRef();
 	return res;
 }
 
-ID3D11Resource *ResourceCopyTarget::GetResource(
-		CommandListState *state,
-		ID3D11View **view,   // Used by textures, render targets, depth/stencil buffers & UAVs
-		UINT *stride,        // Used by vertex buffers
-		UINT *offset,        // Used by vertex & index buffers
-		DXGI_FORMAT *format, // Used by index buffers
-		UINT *buf_size,      // Used when creating a view of the buffer
-		ResourceCopyTarget *dst) // Used to get bind flags when substantiating a custom resource
+ID3D11Resource *ResourceCopyTarget::GetResource(CommandListState *state, ResourceCopyInfo *info, ResourceCopyTarget *dst,
+		CustomResource *resolved_custom)
 {
 	HackerDevice *mHackerDevice = state->mHackerDevice;
 	ID3D11Device1 *mOrigDevice1 = state->mOrigDevice1;
@@ -12866,29 +12950,23 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 	{
 		// Not written by the call for a stage it does not know, which is a bug:
 		// keep the unit conversion below from working on garbage.
-		if (offset)
-			*offset = 0;
-		if (buf_size)
-			*buf_size = 0;
+		info->offset = 0;
+		info->size = 0;
 
-		GetConstantBuffersBatch(mOrigContext1, shader_type, slot, 1, &buf, offset, buf_size);
+		GetConstantBuffersBatch(mOrigContext1, shader_type, slot, 1, &buf, &info->offset, &info->size);
 
 		// Derive data offset in bytes from FirstConstant, where each constant is 16 bytes long (4 * 32-bit components).
 		// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
-		// Runtime sets *FirstConstant (pointer!) to NULL if it is not defined in VSSetConstantBuffers(1) call used to bind CB.
-		if (offset)
-			*offset *= 16;
+		info->offset *= 16;
 		// Derive data size in bytes from NumConstants, where each constant is 16 bytes long (4 * 32-bit components).
 		// NumConstants define length of CB region in constants that is currently visible to shaders (bound via VSSetConstantBuffers1).
-		// Runtime sets *NumConstants (pointer!) to NULL if it is not defined in VSSetConstantBuffers(1) call used to bind CB.
-		if (buf_size)
-			*buf_size *= 16;
+		info->size *= 16;
 
 		return buf;
 	}
 	case ResourceCopyTargetType::SHADER_RESOURCE:
 		GetShaderResourcesBatch(mOrigContext1, shader_type, slot, 1, &resource_view);
-		return resource_from_view(resource_view, view);
+		return resource_from_view(resource_view, info);
 
 	// TODO: case ResourceCopyTargetType::SAMPLER: // Not an ID3D11Resource, need to think about this one
 	// TODO: 	break;
@@ -12897,15 +12975,14 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 		// TODO: If copying this to a constant buffer, provide some
 		// means to get the strides + offsets from within the shader.
 		// Perhaps as an IniParam, or in another constant buffer?
-		mOrigContext1->IAGetVertexBuffers(slot, 1, &buf, stride, offset);
+		mOrigContext1->IAGetVertexBuffers(slot, 1, &buf, &info->stride, &info->offset);
 		return buf;
 
 	case ResourceCopyTargetType::INDEX_BUFFER:
 		// TODO: Similar comment as vertex buffers above, provide a
 		// means for a shader to get format + offset.
-		mOrigContext1->IAGetIndexBuffer(&buf, format, offset);
-		if (stride && format)
-			*stride = dxgi_format_size(*format);
+		mOrigContext1->IAGetIndexBuffer(&buf, &info->format, &info->offset);
+		info->stride = dxgi_format_size(info->format);
 		return buf;
 
 	case ResourceCopyTargetType::STREAM_OUTPUT:
@@ -12917,21 +12994,21 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 
 	case ResourceCopyTargetType::RENDER_TARGET:
 		mOrigContext1->OMGetRenderTargets(slot + 1, render_view, NULL);
-		return resource_from_view(take_slot(render_view, slot), view);
+		return resource_from_view(take_slot(render_view, slot), info);
 
 	case ResourceCopyTargetType::DEPTH_STENCIL_TARGET:
 		mOrigContext1->OMGetRenderTargets(0, NULL, &depth_view);
 
 		// Depth buffers can't be buffers
-		return resource_from_view(depth_view, view);
+		return resource_from_view(depth_view, info);
 
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 		GetUnorderedAccessViewsBatch(mOrigContext1, shader_type, slot, 1, &unordered_view);
-		return resource_from_view(unordered_view, view);
+		return resource_from_view(unordered_view, info);
 
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
 		{
-			CustomResource* custom_resource = GetCustomResource(state);
+			CustomResource* custom_resource = resolved_custom ? resolved_custom : GetCustomResource(state);
 
 			if (!custom_resource)
 				return nullptr;
@@ -12965,52 +13042,43 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 				custom_resource->Substantiate(mOrigDevice1, bind_flags, misc_flags);
 			}
 
-			if (stride)
-				*stride = custom_resource->stride;
-			if (offset)
-				*offset = custom_resource->offset;
-			if (format)
-				*format = custom_resource->format;
-			if (buf_size)
-				*buf_size = custom_resource->buf_size;
+			info->stride = custom_resource->stride;
+			info->offset = custom_resource->offset;
+			info->format = custom_resource->format;
+			info->size = custom_resource->buf_size;
 
 			if (custom_resource->is_null) {
 				// Optimisation to allow the resource to be set to null
 				// without throwing away the cache so we don't
 				// endlessly create & destroy temporary resources.
-				*view = NULL;
+				info->view = NULL;
 				return NULL;
 			}
 
-			return share_resource(custom_resource->resource, custom_resource->view, view);
+			return share_resource(custom_resource->resource, custom_resource->view, info);
 		}
 
 	case ResourceCopyTargetType::INI_PARAMS:
-		return share_resource(mHackerDevice->mIniTexture, mHackerDevice->mIniResourceView, view);
+		return share_resource(mHackerDevice->mIniTexture, mHackerDevice->mIniResourceView, info);
 
 	case ResourceCopyTargetType::CURSOR_MASK:
 		UpdateCursorResources(state);
-		return share_resource(state->cursor_mask_tex, state->cursor_mask_view, view);
+		return share_resource(state->cursor_mask_tex, state->cursor_mask_view, info);
 
 	case ResourceCopyTargetType::CURSOR_COLOR:
 		UpdateCursorResources(state);
-		return share_resource(state->cursor_color_tex, state->cursor_color_view, view);
+		return share_resource(state->cursor_color_tex, state->cursor_color_view, info);
 
 	case ResourceCopyTargetType::THIS_RESOURCE:
 		if (state->this_target)
-			return state->this_target->GetResource(state, view, stride, offset, format, buf_size);
+			return state->this_target->GetResource(state, info);
 
 		if (state->resource) {
 			if (state->view_resource_pending) {
 				state->view->GetResource(state->resource);
 				state->view_resource_pending = false;
 			}
-			if (state->view)
-				state->view->AddRef();
-			*view = state->view;
-			if (*state->resource)
-				(*state->resource)->AddRef();
-			return (*state->resource);
+			return share_resource(*state->resource, state->view, info);
 		}
 
 		COMMAND_LIST_LOG(state, "  \"this\"  is not valid in this context\n");
@@ -13053,26 +13121,149 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 	return NULL;
 }
 
-void ResourceCopyTarget::SetResource(
-		CommandListState *state,
-		ID3D11Resource *res,
-		ID3D11View *view,
-		UINT stride,
-		UINT offset,
-		DXGI_FORMAT format,
-		UINT buf_size,
-		const UINT *source_stride,
-		const ResourceCopyOperation *binding)
+// Binds one stream output slot, which means rebinding all four:
+// the offset the shader starts writing at goes with the buffer.
+static void set_stream_output_slot(ID3D11DeviceContext1 *context, unsigned slot, ID3D11Buffer *buf, UINT offset)
 {
-	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
-	ID3D11Buffer *buf = NULL;
 	ID3D11Buffer *so_bufs[D3D11_SO_STREAM_COUNT];
 	UINT so_offsets[D3D11_SO_STREAM_COUNT] = {};
-	ID3D11ShaderResourceView *resource_view = NULL;
+
+	context->SOGetTargets(D3D11_SO_STREAM_COUNT, so_bufs);
+	if (so_bufs[slot])
+		so_bufs[slot]->Release();
+	so_bufs[slot] = buf;
+
+	// An offset has the shader write into part of the buffer,
+	// not from the start of it,
+	// so a draw call can re-skin one object out of a shared mesh:
+	//   so0 = ref ResourceFoo->Region($start * $stride, $count * $stride)
+	//
+	// SOGetTargets() does not report where the other slots were bound,
+	// so they are rebound at (UINT)-1, which D3D11 reads as "append":
+	// the stage carries on after whatever it last wrote,
+	// instead of starting over and overwriting what is there.
+	std::fill_n(so_offsets, D3D11_SO_STREAM_COUNT, UINT(-1));
+	so_offsets[slot] = offset;
+	context->SOSetTargets(D3D11_SO_STREAM_COUNT, so_bufs, so_offsets);
+	release_slots(so_bufs, D3D11_SO_STREAM_COUNT, slot);
+}
+
+// Binds one render target slot.
+// D3D11 sets the whole array and the depth target in one call,
+// so the rest is read back to be put straight back.
+static void set_render_target_slot(ID3D11DeviceContext1 *context, unsigned slot, ID3D11RenderTargetView *rtv)
+{
 	ID3D11RenderTargetView *render_view[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
 	ID3D11DepthStencilView *depth_view = NULL;
+
+	context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, &depth_view);
+
+	if (render_view[slot])
+		render_view[slot]->Release();
+	render_view[slot] = rtv;
+
+	context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, depth_view);
+
+	release_slots(render_view, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, slot);
+	if (depth_view)
+		depth_view->Release();
+}
+
+// The other half of the same call:
+// the depth target, with the render targets read back and put straight back.
+static void set_depth_target(ID3D11DeviceContext1 *context, ID3D11DepthStencilView *dsv)
+{
+	ID3D11RenderTargetView *render_view[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+	ID3D11DepthStencilView *depth_view = NULL;
+
+	context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, &depth_view);
+
+	if (depth_view)
+		depth_view->Release();
+
+	context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, dsv);
+
+	// Only the depth view was replaced, and it is the caller's,
+	// so no slot of this array is kept:
+	release_slots(render_view, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+}
+
+// A custom resource destination is also the cache a copy keeps its resource in,
+// so what is stored here is what the next run binds, metadata included.
+void ResourceCopyTarget::StoreInCustomResource(CommandListState *state, const ResourceCopyInfo &binding, const UINT *source_stride)
+{
+	CustomResource* custom_resource = GetCustomResource(state, true);
+	auto video_lock = custom_resource->LockVideo();
+
+	if (custom_resource_undo_log) {
+		save_custom_resource_for_undo(custom_resource);
+		if (custom_resource_keep_log && presentation_owned_depth)
+			custom_resource_keep_log->push_back(custom_resource);
+	}
+	custom_resource->vk_buffer_binding = binding.resource && is_shim_device(state->mOrigDevice1)
+		? VkScopeRetainBuffer(binding.resource) : nullptr;
+	custom_resource->stride = binding.stride;
+	if (source_stride)
+		custom_resource->source_stride = *source_stride;
+	custom_resource->offset = binding.offset;
+	custom_resource->format = binding.format;
+	custom_resource->buf_size = binding.size;
+
+	if (binding.resource == NULL && binding.view == NULL) {
+		custom_resource->hash_reference = nullptr;
+		custom_resource->handle_info.reset();
+		// Optimisation to allow the resource to be set to null
+		// without throwing away the cache so we don't
+		// endlessly create & destroy temporary resources.
+		custom_resource->is_null = true;
+		if (custom_resource->override_type == CustomResourceType::VIDEO)
+			custom_resource->video_binding_overridden = true;
+		return;
+	}
+	custom_resource->is_null = false;
+
+	// If we are passed our own resource (might happen if the
+	// resource is used directly in the run() function, or if
+	// someone assigned a resource to itself), don't needlessly
+	// AddRef() and Release(), and definitely don't Release()
+	// before AddRef()
+	if (custom_resource->view != binding.view) {
+		if (custom_resource->view)
+			custom_resource->view->Release();
+		custom_resource->view = binding.view;
+		if (custom_resource->view)
+			custom_resource->view->AddRef();
+	}
+
+	if (custom_resource->resource != binding.resource) {
+		if (custom_resource->resource)
+			custom_resource->resource->Release();
+		custom_resource->resource = binding.resource;
+		custom_resource->device = state->mOrigDevice1;
+		if (custom_resource->resource)
+			custom_resource->resource->AddRef();
+	}
+	if (custom_resource->override_type == CustomResourceType::VIDEO)
+		custom_resource->video_binding_overridden = !VideoOwnsTexture(custom_resource);
+}
+
+void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopyInfo &binding, const UINT *source_stride, const ResourceCopyOperation *operation)
+{
+	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
+
+	// Whatever a resolve made earlier in this run says about a slot, it no longer says it after this.
+	// Also on the way in, since ResolveSlot() and the custom resource lookup below evaluate expressions of their own,
+	// and one of them could resolve a slot or pool that the copy before this has just replaced:
+	InvalidateResolvedAround invalidate(state);
+
+	ID3D11Buffer *buf = NULL;
+	ID3D11ShaderResourceView *resource_view = NULL;
 	ID3D11UnorderedAccessView *unordered_view = NULL;
 	UINT uav_counter = -1; // TODO: Allow this to be set
+	// The vertex buffer and constant buffer region calls take these by address,
+	// so they need somewhere of their own to live:
+	UINT vb_stride = 0, vb_offset = 0;
+	UINT cb_first = 0, cb_count = 0;
 
 	// Shadows the member for the dynamic slot case (ps-t[$i]):
 	unsigned slot = ResolveSlot(state);
@@ -13082,27 +13273,27 @@ void ResourceCopyTarget::SetResource(
 	switch(type) {
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
 
-		buf = (ID3D11Buffer*)res;
+		buf = (ID3D11Buffer*)binding.resource;
 
-		if (!buf_size) {
-			if (offset > 0)
-				LogOverlayW(LOG_DIRE, L"BUG: SetResource called with offset=%d but buf_size=0 for CONSTANT_BUFFER, falling back to plugging the entire buffer\n", offset);
+		if (!binding.size) {
+			if (binding.offset > 0)
+				LogOverlayW(LOG_DIRE, L"BUG: SetResource called with offset=%d but buf_size=0 for CONSTANT_BUFFER, falling back to plugging the entire buffer\n", binding.offset);
 			SetConstantBuffersBatch(mOrigContext1, shader_type, slot, 1, &buf);
 			return;
 		}
 
 		// Derive FirstConstant from data offset in bytes, where each constant is 16 bytes long (4 * 32-bit components).
 		// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
-		offset /= 16;
+		cb_first = binding.offset / 16;
 		// Derive NumConstants from data size in bytes, where each constant is 16 bytes long (4 * 32-bit components).
 		// NumConstants define length of CB region in constants that is currently visible to shaders (bound via VSSetConstantBuffers1).
-		buf_size /= 16;
+		cb_count = binding.size / 16;
 
-		SetConstantBufferRegionsBatch(mOrigContext1, shader_type, slot, 1, &buf, &offset, &buf_size);
+		SetConstantBufferRegionsBatch(mOrigContext1, shader_type, slot, 1, &buf, &cb_first, &cb_count);
 		return;
 
 	case ResourceCopyTargetType::SHADER_RESOURCE:
-		resource_view = (ID3D11ShaderResourceView*)view;
+		resource_view = (ID3D11ShaderResourceView*)binding.view;
 		BindCommandListSrvs(state, shader_type, slot, 1, &resource_view);
 		break;
 
@@ -13110,147 +13301,54 @@ void ResourceCopyTarget::SetResource(
 	// TODO: 	break;
 
 	case ResourceCopyTargetType::VERTEX_BUFFER:
-		buf = (ID3D11Buffer*)res;
-		mOrigContext1->IASetVertexBuffers(slot, 1, &buf, &stride, &offset);
-		if (slot == 1 && binding && res && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
-			Dx12NoteSkinBinding(false, state->texture_override, binding);
+		buf = (ID3D11Buffer*)binding.resource;
+		vb_stride = binding.stride;
+		vb_offset = binding.offset;
+		mOrigContext1->IASetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
+		if (slot == 1 && operation && binding.resource && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
+			Dx12NoteSkinBinding(false, state->texture_override, operation);
 		break;
 
 	case ResourceCopyTargetType::INDEX_BUFFER:
-		buf = (ID3D11Buffer*)res;
-		mOrigContext1->IASetIndexBuffer(buf, format, offset);
-		if (binding && res && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
-			Dx12NoteSkinBinding(true, state->texture_override, binding);
+		buf = (ID3D11Buffer*)binding.resource;
+		mOrigContext1->IASetIndexBuffer(buf, binding.format, binding.offset);
+		if (operation && binding.resource && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
+			Dx12NoteSkinBinding(true, state->texture_override, operation);
 		break;
 
 	case ResourceCopyTargetType::STREAM_OUTPUT:
-		buf = (ID3D11Buffer*)res;
-		mOrigContext1->SOGetTargets(D3D11_SO_STREAM_COUNT, so_bufs);
-		if (so_bufs[slot])
-			so_bufs[slot]->Release();
-		so_bufs[slot] = buf;
-
-		// An offset has the shader write into part of the buffer,
-		// not from the start of it,
-		// so a draw call can re-skin one object out of a shared mesh:
-		//   so0 = ref ResourceFoo->Region($start * $stride, $count * $stride)
-		//
-		// SOGetTargets() does not report where the other slots were bound,
-		// so they are rebound at (UINT)-1, which D3D11 reads as "append":
-		// the stage carries on after whatever it last wrote,
-		// instead of starting over and overwriting what is there.
-		std::fill_n(so_offsets, D3D11_SO_STREAM_COUNT, UINT(-1));
-		so_offsets[slot] = offset;
-		mOrigContext1->SOSetTargets(D3D11_SO_STREAM_COUNT, so_bufs, so_offsets);
-		release_slots(so_bufs, D3D11_SO_STREAM_COUNT, slot);
-
+		set_stream_output_slot(mOrigContext1, slot, (ID3D11Buffer*)binding.resource, binding.offset);
 		break;
 
 	case ResourceCopyTargetType::RENDER_TARGET:
-		mOrigContext1->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, &depth_view);
-
-		if (render_view[slot])
-			render_view[slot]->Release();
-		render_view[slot] = (ID3D11RenderTargetView*)view;
-
-		mOrigContext1->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, depth_view);
-		state->mHackerContext->ForgetDrawOutputViews();
-
-		release_slots(render_view, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, slot);
-		if (depth_view)
-			depth_view->Release();
-
+		set_render_target_slot(mOrigContext1, slot, (ID3D11RenderTargetView*)binding.view);
 		break;
 
 	case ResourceCopyTargetType::DEPTH_STENCIL_TARGET:
-		mOrigContext1->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, &depth_view);
-
-		if (depth_view)
-			depth_view->Release();
-		depth_view = (ID3D11DepthStencilView*)view;
-
-		mOrigContext1->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_view, depth_view);
-		state->mHackerContext->ForgetDrawOutputViews();
-
-		// Only the depth view was replaced, and it is the caller's,
-		// so no slot of this array is kept:
-		release_slots(render_view, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+		set_depth_target(mOrigContext1, (ID3D11DepthStencilView*)binding.view);
 		break;
 
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 		// XXX: HERE BE UNTESTED CODE PATHS!
-		unordered_view = (ID3D11UnorderedAccessView*)view;
+		unordered_view = (ID3D11UnorderedAccessView*)binding.view;
 		// XXX: Not clear if this will unbind other UAVs or not?
 		// TODO: Allow pUAVInitialCounts to optionally be set
 		SetUnorderedAccessViewsBatch(mOrigContext1, shader_type, slot, 1, &unordered_view, &uav_counter);
 		break;
 
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
-	{
-		CustomResource* custom_resource = GetCustomResource(state, true);
-		auto video_lock = custom_resource->LockVideo();
-
-		if (custom_resource_undo_log) {
-			save_custom_resource_for_undo(custom_resource);
-			if (custom_resource_keep_log && presentation_owned_depth)
-				custom_resource_keep_log->push_back(custom_resource);
-		}
-		custom_resource->vk_buffer_binding = res && is_shim_device(state->mOrigDevice1)
-			? VkScopeRetainBuffer(res) : nullptr;
-		custom_resource->stride = stride;
-		if (source_stride)
-			custom_resource->source_stride = *source_stride;
-		custom_resource->offset = offset;
-		custom_resource->format = format;
-		custom_resource->buf_size = buf_size;
-
-		if (res == NULL && view == NULL) {
-			custom_resource->hash_reference = nullptr;
-			custom_resource->handle_info.reset();
-			// Optimisation to allow the resource to be set to null
-			// without throwing away the cache so we don't
-			// endlessly create & destroy temporary resources.
-			custom_resource->is_null = true;
-			if (custom_resource->override_type == CustomResourceType::VIDEO)
-				custom_resource->video_binding_overridden = true;
-			return;
-		}
-		custom_resource->is_null = false;
-
-		// If we are passed our own resource (might happen if the
-		// resource is used directly in the run() function, or if
-		// someone assigned a resource to itself), don't needlessly
-		// AddRef() and Release(), and definitely don't Release()
-		// before AddRef()
-		if (custom_resource->view != view) {
-			if (custom_resource->view)
-				custom_resource->view->Release();
-			custom_resource->view = view;
-			if (custom_resource->view)
-				custom_resource->view->AddRef();
-		}
-
-		if (custom_resource->resource != res) {
-			if (custom_resource->resource)
-				custom_resource->resource->Release();
-			custom_resource->resource = res;
-			custom_resource->device = state->mOrigDevice1;
-			if (custom_resource->resource)
-				custom_resource->resource->AddRef();
-		}
-		if (custom_resource->override_type == CustomResourceType::VIDEO)
-			custom_resource->video_binding_overridden = !VideoOwnsTexture(custom_resource);
+		StoreInCustomResource(state, binding, source_stride);
 		break;
-	}
+
 	case ResourceCopyTargetType::THIS_RESOURCE:
 		if (state->this_target)
-			return state->this_target->SetResource(state, res, view, stride, offset, format, buf_size, nullptr, binding);
+			return state->this_target->SetResource(state, binding, nullptr, operation);
 
 		if (state->resource) {
 			state->view_resource_pending = false;
 			if (*state->resource)
 				(*state->resource)->Release();
-			*state->resource = res;
+			*state->resource = binding.resource;
 			break;
 		}
 
@@ -13388,7 +13486,7 @@ static bool find_native_output_filter_overrides(ResourceCopyTarget &target, Comm
 			output_view->GetResource(&resource);
 			bound = resource != nullptr;
 			if (resource) {
-				target.FindTextureOverridesForResource(state, resource, 0, 0, DXGI_FORMAT_UNKNOWN, matches);
+				target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr), matches);
 				NoteTextureOverrideViewResource(output_view, resource);
 				resource->Release();
 			}
@@ -13401,28 +13499,20 @@ static bool find_native_output_filter_overrides(ResourceCopyTarget &target, Comm
 
 void ResourceCopyTarget::FindTextureOverrides(CommandListState *state, bool *resource_found, TextureOverrideMatches *matches)
 {
-	ID3D11View *view = NULL;
-	UINT stride = 0, offset = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-
-	ID3D11Resource* resource = GetResource(state, &view, &stride, &offset, &format, NULL);
+	ResolvedResourceRead resolved(*this, state);
 
 	if (resource_found)
-		*resource_found = !!resource;
+		*resource_found = !!resolved->info.resource;
 
-	if (!resource)
-		return;
-
-	FindTextureOverridesForResource(state, resource, stride, offset, format, matches);
-
-	resource->Release();
-	if (view)
-		view->Release();
+	if (resolved->info.resource)
+		MatchTextureOverrides(state, resolved->info, matches);
 }
 
-void ResourceCopyTarget::FindTextureOverridesForResource(CommandListState *state, ID3D11Resource *resource,
-		UINT stride, UINT offset, DXGI_FORMAT format, TextureOverrideMatches *matches)
+// What `o0 == 1234` compares, and what CheckTextureOverride runs:
+// the [TextureOverride] sections matching a resource that has already been resolved.
+void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches)
 {
+	ID3D11Resource *resource = info.resource;
 	// For vertex and index buffers the game may pack multiple meshes into
 	// one buffer and bind them at different offsets. In that case the base
 	// resource hash alone is not enough – we must use the same region data hash 
@@ -13436,13 +13526,13 @@ void ResourceCopyTarget::FindTextureOverridesForResource(CommandListState *state
 		UINT region_offset = 0, region_size = 0;
 		switch (this->type) {
 			case ResourceCopyTargetType::VERTEX_BUFFER:
-				region_offset = GetVertexBufferRegionOffset(stride, state->call_info, offset);
-				region_size = GetVertexBufferRegionSize(stride, state->call_info);
+				region_offset = GetVertexBufferRegionOffset(info.stride, state->call_info, info.offset);
+				region_size = GetVertexBufferRegionSize(info.stride, state->call_info);
 				break;
 
 			case ResourceCopyTargetType::INDEX_BUFFER:
-				region_offset = GetIndexBufferRegionOffset(format, state->call_info, offset);
-				region_size = GetIndexBufferRegionSize(format, state->call_info);
+				region_offset = GetIndexBufferRegionOffset(info.format, state->call_info, info.offset);
+				region_size = GetIndexBufferRegionSize(info.format, state->call_info);
 				break;
 		}
 
@@ -13504,19 +13594,77 @@ void ResourceCopyTarget::FindTextureOverridesForResource(CommandListState *state
 	//COMMAND_LIST_LOG(state, "  found texture hash = %08llx\n", hash);
 }
 
+// The filter_index of the highest priority match for a resource that was bound.
+static float matches_filter_index(TextureOverrideMatches &matches)
+{
+	TextureOverrideMatches::reverse_iterator rit;
+
+	// A resource was bound, but no matching texture override was found:
+	if (matches.empty())
+		return 0.0f;
+
+	// If there are multiple matches, we want the filter_index with the
+	// highest priority, which will be the last in the list that has a
+	// filter index. In the future we may also want a namespaced version of
+	// this (and checktextureoverride) to limit the check to sections
+	// appearing in the same namespace or with a given prefix (but we don't
+	// want to do string processing on the namespace here - the candidates
+	// should already be narrowed down during ini parsing):
+	for (rit = matches.rbegin(); rit != matches.rend(); rit++) {
+		if ((*rit)->filter_index != FLT_MAX)
+			return (*rit)->filter_index;
+	}
+
+	// No match had a filter_index, but there was at least one match:
+	return 1.0f;
+}
+
+// `o0 == 1234`: the filter_index of the [TextureOverride] matching whatever this target holds.
+// Worked out on the first comparison of a run and reused by the rest,
+// since the matching costs a handle info lookup, the global lock and a walk of the resource's candidates.
+float ResourceCopyTarget::TextureFilterIndex(CommandListState *state)
+{
+	ResolvedResourceRead resolved(*this, state);
+	float filter_index;
+
+	if (resolved->FilterIndex(&filter_index))
+		return filter_index;
+
+	// If there is no resource bound we want to return a special value that
+	// is distinct from simply not finding a texture override section. For
+	// backwards compatibility we use negative zero -0.0, because any
+	// existing fixes that test for zero/non-zero to check if a matching
+	// [TextureOverride] is present would expect an unbound texture to
+	// never have a hash and therefore be equal to 0, and -0.0 *is* equal
+	// to +0, so these will continue to work. To explicitly test for an
+	// unassigned resource, use this HLSL to reinterpret the values as
+	// integers and check the sign bit:
+	//
+	// if (asint(IniParams[0].x) == asint(-0.0)) { ... }
+	//
+	filter_index = -0.0f;
+
+	if (resolved->info.resource) {
+		TextureOverrideMatches matches;
+
+		MatchTextureOverrides(state, resolved->info, &matches);
+		filter_index = matches_filter_index(matches);
+	}
+
+	resolved->SetFilterIndex(filter_index);
+
+	return filter_index;
+}
+
 float ResourceCopyTarget::GetResourceId(CommandListState* state)
 {
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
+	ResolvedResourceRead resolved(*this, state);
 
-	if (!resource)
+	if (!resolved->info.resource)
 		return 0.0f;
 
 	// Hash 64-bit pointer to mix bits
-	uint64_t hash = HashPointer(resource);
-	resource->Release();
-	if (view)
-		view->Release();
+	uint64_t hash = HashPointer(resolved->info.resource);
 
 	// Encode 64-bit hash as float30 to preserve as much precision as possible at low cost.
 	return EncodeFloat30((uint32_t)hash);
@@ -13543,294 +13691,371 @@ namespace ResourcePropertyResult {
 	constexpr float NOT_A_TEXTURE       = -4.0f;
 }
 
-float ResourceCopyTarget::GetResourceStride(CommandListState* state)
+static ResourceDescInfo describe_resource(ID3D11Resource *resource)
 {
-	switch (type) {
-		case ResourceCopyTargetType::CUSTOM_RESOURCE:
+	ResourceDescInfo info;
+
+	resource->GetType(&info.dimension);
+
+	switch (info.dimension) {
+		case D3D11_RESOURCE_DIMENSION_BUFFER:
 		{
-			CustomResource* custom_resource = GetCustomResource(state);
-			if (!custom_resource)
-				return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-			if (custom_resource->override_stride != -1)
-				return (float)custom_resource->override_stride;
-			if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
-				custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
-				return (float)dxgi_format_size(custom_resource->override_format);
+			D3D11_BUFFER_DESC desc;
+			static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
+			info.width = desc.ByteWidth;
+			info.stride = desc.StructureByteStride;
+			info.bind_flags = desc.BindFlags;
 			break;
 		}
-		case ResourceCopyTargetType::CONSTANT_BUFFER:
+		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
 		{
-			// Constant Buffers have fixed stride of 16 bytes (4 x 32-bit values).
-			return 16.0f;
+			D3D11_TEXTURE1D_DESC desc;
+			static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
+			info.width = desc.Width;
+			info.height = 1;
+			info.array_size = desc.ArraySize;
+			info.mip_levels = desc.MipLevels;
+			info.bind_flags = desc.BindFlags;
+			info.format = desc.Format;
+			break;
+		}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+		{
+			D3D11_TEXTURE2D_DESC desc;
+			static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+			info.width = desc.Width;
+			info.height = desc.Height;
+			info.array_size = desc.ArraySize;
+			info.mip_levels = desc.MipLevels;
+			info.bind_flags = desc.BindFlags;
+			info.format = desc.Format;
+			break;
+		}
+		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+		{
+			D3D11_TEXTURE3D_DESC desc;
+			static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
+			info.width = desc.Width;
+			info.height = desc.Height;
+			info.mip_levels = desc.MipLevels;
+			info.bind_flags = desc.BindFlags;
+			info.format = desc.Format;
+			break;
 		}
 	}
 
-	UINT stride = 0;
+	return info;
+}
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, &stride, nullptr, nullptr, nullptr);
-
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-		if (stride != 0) {
-			ret = (float)stride;
-		} else {
-			D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-			resource->GetType(&dimension);
-
-			if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
-				ret = ResourcePropertyResult::NOT_A_BUFFER;
-			} else {
-				auto buf = static_cast<ID3D11Buffer*>(resource);
-
-				D3D11_BUFFER_DESC desc;
-				buf->GetDesc(&desc);
-
-				if (desc.StructureByteStride != 0)
-					ret = (float)desc.StructureByteStride;
-			}
-		}
-
-		resource->Release();
+// Read on the first ask, and handed to every later property of the same resolve.
+const ResourceDescInfo &ResolvedResource::Description()
+{
+	if (!described) {
+		desc = describe_resource(info.resource);
+		described = true;
 	}
 
-	if (view)
-		view->Release();
+	return desc;
+}
+
+bool ResolvedResource::FilterIndex(float *filter_index) const
+{
+	if (!filtered)
+		return false;
+
+	*filter_index = filter;
+	return true;
+}
+
+void ResolvedResource::SetFilterIndex(float filter_index)
+{
+	filter = filter_index;
+	filtered = true;
+}
+
+void ResolvedResource::Release()
+{
+	if (info.resource)
+		info.resource->Release();
+	if (info.view)
+		info.view->Release();
+
+	key = ResolvedResourceKey();
+	info = ResourceCopyInfo();
+	described = false;
+	filtered = false;
+}
+
+// A run has a state of its own, so there is never a scope already open on it to share.
+// The references the resolves took are dropped when the run ends.
+ResolvedResourceScope::ResolvedResourceScope(CommandListState *state) :
+	owner(state)
+{
+	owner->resolved_resources = resolved;
+	owner->resolved_capacity = ARRAYSIZE(resolved);
+	owner->resolved_count = 0;
+}
+
+ResolvedResourceScope::~ResolvedResourceScope()
+{
+	for (unsigned i = 0; i < owner->resolved_count; i++)
+		resolved[i].Release();
+
+	owner->resolved_resources = NULL;
+	owner->resolved_capacity = 0;
+	owner->resolved_count = 0;
+}
+
+// Resolves the target for a property read or a filter index comparison.
+// A resolve of the same resource made earlier in this run is handed back instead,
+// and a new one is kept for the rest of the run.
+// `local` is where a resolve goes when there is no cache to keep it in, and is the caller's to release.
+ResolvedResource *ResourceCopyTarget::ResolveForProperty(CommandListState *state, ResolvedResource *local, CustomResource *custom_resource)
+{
+	ResolvedResource *entry = local;
+	bool custom = type == ResourceCopyTargetType::CUSTOM_RESOURCE;
+
+	// Resolved here rather than inside GetResource(),
+	// so that a dynamic pool index is evaluated once and its element can go in the key:
+	if (custom && !custom_resource)
+		custom_resource = GetCustomResource(state);
+
+	// An unassigned pool element has nothing to resolve:
+	// handing it to GetResource() would evaluate its index a second time.
+	if (custom && !custom_resource)
+		return local;
+
+	// A slot given as an expression is left out:
+	// resolving it is GetResource()'s job,
+	// and asking for it here as well would evaluate that expression, and repeat anything it warns about, a second time.
+	// The back buffer is left out because holding a reference on it blocks ResizeBuffers(),
+	// which is what forbid_view_cache already says about it.
+	if (state && state->resolved_resources && !slot_expression && !forbid_view_cache) {
+		ResolvedResourceKey key;
+		key.type = type;
+		key.shader_type = shader_type;
+		key.slot = slot;
+		key.custom_resource = custom_resource;
+		key.pool = custom_resource_pool;
+
+		for (unsigned i = 0; i < state->resolved_count; i++) {
+			if (state->resolved_resources[i].key == key)
+				return &state->resolved_resources[i];
+		}
+
+		if (state->resolved_count < state->resolved_capacity) {
+			entry = &state->resolved_resources[state->resolved_count++];
+			entry->key = key;
+		}
+	}
+
+	entry->info.resource = GetResource(state, &entry->info, NULL, custom_resource);
+	return entry;
+}
+
+ResolvedResourceRead::ResolvedResourceRead(ResourceCopyTarget &target, CommandListState *state, CustomResource *custom_resource) :
+	resolved(target.ResolveForProperty(state, &local, custom_resource))
+{
+}
+
+ResolvedResourceRead::~ResolvedResourceRead()
+{
+	if (resolved == &local)
+		local.Release();
+}
+
+// A custom resource answers for a property out of its own metadata,
+// which lets an ini line read back what it asked for before the resource exists.
+// Returns true with no metadata for ordinary targets.
+// Returns false for a pool element that is not assigned yet:
+// it has no metadata to answer from,
+// and must not reach GetResource(), whose CUSTOM_RESOURCE case dereferences it without a null check.
+bool ResourceCopyTarget::TryResolvePropertyMetadata(CommandListState *state, CustomResource **custom_resource)
+{
+	*custom_resource = NULL;
+
+	if (type != ResourceCopyTargetType::CUSTOM_RESOURCE)
+		return true;
+
+	*custom_resource = GetCustomResource(state);
+	return *custom_resource != NULL;
+}
+
+// The bookkeeping every <target>->Property accessor shares:
+// resolve the target, read one property off the resource,
+// then release what the resolve took unless it is being kept for the rest of the run.
+// A target with nothing bound reads as RESOURCE_NOT_FOUND,
+// and read() returns UNKNOWN for a resource that cannot answer for the property.
+template <typename ReadProperty>
+float ResourceCopyTarget::ResourceProperty(CommandListState *state, ReadProperty read, CustomResource *custom_resource)
+{
+	ResolvedResourceRead resolved(*this, state, custom_resource);
+
+	float ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (resolved->info.resource)
+		ret = read(*resolved);
 
 	return ret;
+}
+
+// Where in the buffer the slot's contents start.
+// A vertex or index buffer is offset by the draw call as well as by the bind,
+// which is what the call_info is for;
+// a constant buffer carries only the offset it was bound at.
+UINT ResourceCopyTarget::BufferRegionOffset(CommandListState *state, const ResourceCopyInfo &info)
+{
+	switch (type) {
+		case ResourceCopyTargetType::VERTEX_BUFFER:
+			return GetVertexBufferRegionOffset(info.stride, state->call_info, info.offset);
+		case ResourceCopyTargetType::INDEX_BUFFER:
+			return GetIndexBufferRegionOffset(info.format, state->call_info, info.offset);
+		case ResourceCopyTargetType::CONSTANT_BUFFER:
+			return info.offset;
+	}
+
+	return 0;
+}
+
+// Every <target>->Property below reads from the resource description rather than from the view,
+// so for a texture array or a mip level SRV they report the whole resource,
+// not the part the view exposes.
+
+float ResourceCopyTarget::GetResourceStride(CommandListState* state)
+{
+	// Constant Buffers have fixed stride of 16 bytes (4 x 32-bit values).
+	if (type == ResourceCopyTargetType::CONSTANT_BUFFER)
+		return 16.0f;
+
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
+	if (custom_resource) {
+		if (custom_resource->override_stride != -1)
+			return (float)custom_resource->override_stride;
+
+		if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
+			custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
+			return (float)dxgi_format_size(custom_resource->override_format);
+	}
+
+	return ResourceProperty(state, [](ResolvedResource &resolved) {
+		if (resolved.info.stride)
+			return (float)resolved.info.stride;
+
+		const ResourceDescInfo &desc = resolved.Description();
+		if (!desc.is_buffer())
+			return ResourcePropertyResult::NOT_A_BUFFER;
+
+		// A buffer that is not structured has no stride of its own to report:
+		return desc.stride ? (float)desc.stride : ResourcePropertyResult::UNKNOWN;
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceFormat(CommandListState* state)
 {
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
-				custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
-				return (float)custom_resource->override_format;
-			auto video_lock = custom_resource->LockVideo();
-			const DXGI_FORMAT format = custom_resource->format;
-			if (format != DXGI_FORMAT_UNKNOWN)
-				return (float)format;
-		} else {
-			// GetResource()'s CUSTOM_RESOURCE branch dereferences
-			// GetCustomResource() without a null check, so bail out for an
-			// unassigned pool resource instead of falling through.
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		}
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
+	if (custom_resource) {
+		if (custom_resource->override_format != (DXGI_FORMAT)-1 &&
+			custom_resource->override_format != DXGI_FORMAT_UNKNOWN)
+			return (float)custom_resource->override_format;
+
+		auto lock = custom_resource->LockVideo();
+		if (custom_resource->format != DXGI_FORMAT_UNKNOWN)
+			return (float)custom_resource->format;
 	}
 
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	// The slot's own format first, then the view's, then the resource's:
+	return ResourceProperty(state, [this](ResolvedResource &resolved) {
+		DXGI_FORMAT format = resolved.info.format;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, &format, nullptr);
-
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-
-		if (format == DXGI_FORMAT_UNKNOWN && view)
-		{
-			const ViewInfo view_info = GetViewInfo(type, view);
-			format = view_info.format;
-		}
+		if (format == DXGI_FORMAT_UNKNOWN && resolved.info.view)
+			format = GetViewInfo(type, resolved.info.view).format;
 
 		if (format == DXGI_FORMAT_UNKNOWN)
-		{
-			D3D11_RESOURCE_DIMENSION dimension;
-			resource->GetType(&dimension);
+			format = resolved.Description().format;
 
-			format = GetTextureFormat(resource, dimension);
-		}
-
-		if (format != DXGI_FORMAT_UNKNOWN)
-			ret = (float)format;
-
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+		return format == DXGI_FORMAT_UNKNOWN ? ResourcePropertyResult::UNKNOWN : (float)format;
+	}, custom_resource);
 }
 
-// Returns the requested extent (0 = width, 1 = height) of a texture resource,
-// or NOT_A_TEXTURE for buffers. Uses the resource description, so for texture
-// arrays / mip-level SRVs this is the full resource dimension, not the view's.
-static float GetTextureExtent(ID3D11Resource* resource, bool width)
+float ResourceCopyTarget::GetResourceWidth(CommandListState* state)
 {
-	D3D11_RESOURCE_DIMENSION dimension;
-	resource->GetType(&dimension);
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	switch (dimension) {
-		case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-			D3D11_TEXTURE1D_DESC desc;
-			static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
-			return width ? (float)desc.Width : 1.0f;
-		}
-		case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-			D3D11_TEXTURE2D_DESC desc;
-			static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
-			return width ? (float)desc.Width : (float)desc.Height;
-		}
-		case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-			D3D11_TEXTURE3D_DESC desc;
-			static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
-			return width ? (float)desc.Width : (float)desc.Height;
-		}
-	}
+	if (custom_resource && custom_resource->override_width != -1)
+		return (float)custom_resource->override_width;
 
-	return ResourcePropertyResult::NOT_A_TEXTURE;
+	return ResourceProperty(state, [](ResolvedResource &resolved) {
+		const ResourceDescInfo &desc = resolved.Description();
+		return desc.is_texture() ? (float)desc.width : ResourcePropertyResult::NOT_A_TEXTURE;
+	}, custom_resource);
 }
 
-float ResourceCopyTarget::GetResourceExtent(CommandListState* state)
+float ResourceCopyTarget::GetResourceHeight(CommandListState* state)
 {
-	const bool width = evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH;
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource *custom = GetCustomResource(state);
-		if (!custom)
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		int extent = width ? custom->override_width : custom->override_height;
-		if (extent != -1)
-			return (float)extent;
-	}
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	Microsoft::WRL::ComPtr<ID3D11View> view;
-	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
-	resource.Attach(GetResource(state, view.GetAddressOf(), nullptr, nullptr, nullptr, nullptr));
-	return resource ? GetTextureExtent(resource.Get(), width) : ResourcePropertyResult::RESOURCE_NOT_FOUND;
+	if (custom_resource && custom_resource->override_height != -1)
+		return (float)custom_resource->override_height;
+
+	return ResourceProperty(state, [](ResolvedResource &resolved) {
+		const ResourceDescInfo &desc = resolved.Description();
+		return desc.is_texture() ? (float)desc.height : ResourcePropertyResult::NOT_A_TEXTURE;
+	}, custom_resource);
 }
 
-// Returns the array dimension of a texture resource, or NOT_A_TEXTURE for buffers.
-// Uses the resource description, so for texture arrays / mip-level SRVs this is the full resource ArraySize, not the view's.
 float ResourceCopyTarget::GetResourceArray(CommandListState* state)
 {
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			if (custom_resource->override_array != -1)
-				return (float)custom_resource->override_array;
-		} else {
-			// GetResource()'s CUSTOM_RESOURCE branch dereferences without null check,
-			// so bail out for an unassigned pool resource.
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		}
-	}
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
+	if (custom_resource && custom_resource->override_array != -1)
+		return (float)custom_resource->override_array;
 
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-		D3D11_RESOURCE_DIMENSION dimension;
-		resource->GetType(&dimension);
-
-		switch (dimension) {
-			case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-				D3D11_TEXTURE1D_DESC desc;
-				static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
-				ret = (float)desc.ArraySize;
-				break;
-			}
-			case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-				D3D11_TEXTURE2D_DESC desc;
-				static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
-				ret = (float)desc.ArraySize;
-				break;
-			}
-		}
-
-		if (ret == ResourcePropertyResult::UNKNOWN) {
-			ret = ResourcePropertyResult::NOT_A_TEXTURE;
-		}
-
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+	return ResourceProperty(state, [](ResolvedResource &resolved) {
+		// A 3D texture has depth where the others have an array,
+		// and reads as NOT_A_TEXTURE here rather than reporting one:
+		const ResourceDescInfo &desc = resolved.Description();
+		return desc.has_array()
+			? (float)desc.array_size : ResourcePropertyResult::NOT_A_TEXTURE;
+	}, custom_resource);
 }
 
-// Returns the mipmap level count of a texture resource, or NOT_A_TEXTURE for buffers.
-// Uses the resource description, so for mip-level SRVs this is the full resource MipLevels, not the view's.
 float ResourceCopyTarget::GetResourceMips(CommandListState* state)
 {
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			if (custom_resource->override_mips != -1)
-				return (float)custom_resource->override_mips;
-		} else {
-			// GetResource()'s CUSTOM_RESOURCE branch dereferences without null check,
-			// so bail out for an unassigned pool resource.
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		}
-	}
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
+	if (custom_resource && custom_resource->override_mips != -1)
+		return (float)custom_resource->override_mips;
 
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-		D3D11_RESOURCE_DIMENSION dimension;
-		resource->GetType(&dimension);
-
-		switch (dimension) {
-			case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-				D3D11_TEXTURE1D_DESC desc;
-				static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
-				ret = (float)desc.MipLevels;
-				break;
-			}
-			case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-				D3D11_TEXTURE2D_DESC desc;
-				static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
-				ret = (float)desc.MipLevels;
-				break;
-			}
-			case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-				D3D11_TEXTURE3D_DESC desc;
-				static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
-				ret = (float)desc.MipLevels;
-				break;
-			}
-		}
-
-		if (ret == ResourcePropertyResult::UNKNOWN) {
-			ret = ResourcePropertyResult::NOT_A_TEXTURE;
-		}
-
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+	return ResourceProperty(state, [](ResolvedResource &resolved) {
+		const ResourceDescInfo &desc = resolved.Description();
+		return desc.is_texture()
+			? (float)desc.mip_levels : ResourcePropertyResult::NOT_A_TEXTURE;
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceHammingDistance(CommandListState* state)
 {
 	float ret = ResourcePropertyResult::UNKNOWN;
 
-
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
 	uint64_t resource_dhash = 0;
+	bool has_resource_dhash = false;
+
+	ResourceCopyInfo info;
+	ID3D11Resource* resource = GetResource(state, &info);
+	ID3D11View* view = info.view;
 
 	if (!resource)
 	{
@@ -13838,7 +14063,9 @@ float ResourceCopyTarget::GetResourceHammingDistance(CommandListState* state)
 		goto cleanup;
 	}
 
-	if (GetDhash(state->mHackerContext, resource, G->dhash_mip_size, G->dhash_allow_rehash, resource_dhash, view))
+	has_resource_dhash = GetDhash(state->mHackerContext, resource, G->dhash_mip_size, G->dhash_allow_rehash, resource_dhash, view);
+
+	if (has_resource_dhash)
 	{
 		auto* target_ptr = member_args[0].filter.get();
 
@@ -13868,219 +14095,86 @@ cleanup:
 // Returns the D3D11_BIND_FLAGs of a resource.
 D3D11_BIND_FLAG ResourceCopyTarget::GetResourceBindFlags(CommandListState *state)
 {
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			return custom_resource->bind_flags;
-		}
-		// GetResource()'s CUSTOM_RESOURCE branch dereferences without null check,
-		// so bail out for an unassigned pool resource.
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
 		return (D3D11_BIND_FLAG)0;
-	}
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
+	if (custom_resource)
+		return custom_resource->bind_flags;
+
+	// Not through ResourceProperty(): bind flags are not a float,
+	// and a target with nothing bound simply has none, which 0 already says.
+	ResolvedResourceRead resolved(*this, state, custom_resource);
 
 	D3D11_BIND_FLAG ret = (D3D11_BIND_FLAG)0;
-
-	if (resource) {
-		D3D11_RESOURCE_DIMENSION dimension;
-		resource->GetType(&dimension);
-
-		switch (dimension) {
-			case D3D11_RESOURCE_DIMENSION_BUFFER: {
-				D3D11_BUFFER_DESC desc;
-				static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
-				ret = (D3D11_BIND_FLAG)desc.BindFlags;
-				break;
-			}
-			case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
-				D3D11_TEXTURE1D_DESC desc;
-				static_cast<ID3D11Texture1D*>(resource)->GetDesc(&desc);
-				ret = (D3D11_BIND_FLAG)desc.BindFlags;
-				break;
-			}
-			case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
-				D3D11_TEXTURE2D_DESC desc;
-				static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
-				ret = (D3D11_BIND_FLAG)desc.BindFlags;
-				break;
-			}
-			case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
-				D3D11_TEXTURE3D_DESC desc;
-				static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
-				ret = (D3D11_BIND_FLAG)desc.BindFlags;
-				break;
-			}
-		}
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
+	if (resolved->info.resource)
+		ret = (D3D11_BIND_FLAG)resolved->Description().bind_flags;
 
 	return ret;
 }
 
 float ResourceCopyTarget::GetResourceSize(CommandListState* state)
 {
-	if (type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		CustomResource* custom_resource = GetCustomResource(state);
-		if (custom_resource) {
-			if (custom_resource->buf_size > 0)
-				return (float)custom_resource->buf_size;
-		} else {
-			return ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		}
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
+	if (custom_resource) {
+		auto lock = custom_resource->LockVideo();
+		if (custom_resource->buf_size > 0)
+			return (float)custom_resource->buf_size;
 	}
 
-	UINT size = 0;
+	return ResourceProperty(state, [](ResolvedResource &resolved) {
+		if (resolved.info.size)
+			return (float)resolved.info.size;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, &size);
+		const ResourceDescInfo &desc = resolved.Description();
+		if (!desc.is_buffer())
+			return ResourcePropertyResult::NOT_A_BUFFER;
 
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	} else {
-		if (size > 0) {
-			ret = (float)size;
-		} else {
-			D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-			resource->GetType(&dimension);
-
-			if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
-				ret = ResourcePropertyResult::NOT_A_BUFFER;
-			} else {
-				auto buf = static_cast<ID3D11Buffer*>(resource);
-
-				D3D11_BUFFER_DESC desc;
-				buf->GetDesc(&desc);
-
-				if (desc.ByteWidth != 0)
-					ret = (float)desc.ByteWidth;
-			}
-		}
-
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+		return desc.width ? (float)desc.width : ResourcePropertyResult::UNKNOWN;
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceOffset(CommandListState* state)
 {
-	UINT stride = 0, offset = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	return ResourceProperty(state, [&](ResolvedResource &resolved) {
+		if (!resolved.Description().is_buffer())
+			return ResourcePropertyResult::NOT_A_BUFFER;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, &stride, &offset, &format, nullptr);
-
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	}
-	else {
-
-		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-		resource->GetType(&dimension);
-
-		if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
-			ret = ResourcePropertyResult::NOT_A_BUFFER;
-		}
-		else {
-			auto buf = static_cast<ID3D11Buffer*>(resource);
-
-			switch (this->type) {
+		switch (type) {
 			case ResourceCopyTargetType::VERTEX_BUFFER:
-				ret = (float)GetVertexBufferRegionOffset(stride, state->call_info, offset);
-				break;
-
 			case ResourceCopyTargetType::INDEX_BUFFER:
-				ret = (float)GetIndexBufferRegionOffset(format, state->call_info, offset);
-				break;
-
 			case ResourceCopyTargetType::CONSTANT_BUFFER:
-				ret = (float)offset;
-				break;
-			}
+				return (float)BufferRegionOffset(state, resolved.info);
 		}
-		resource->Release();
-	}
 
-	if (view)
-		view->Release();
-
-	return ret;
+		// Every other buffer slot is bound whole:
+		return ResourcePropertyResult::UNKNOWN;
+	});
 }
 
 float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 {
-	UINT stride = 0, offset = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, &stride, &offset, &format, nullptr);
+	return ResourceProperty(state, [&](ResolvedResource &resolved) {
+		if (!resolved.Description().is_buffer())
+			return ResourcePropertyResult::NOT_A_BUFFER;
 
-	float ret = ResourcePropertyResult::UNKNOWN;
+		UINT region_offset = BufferRegionOffset(state, resolved.info) + (UINT)member_args[0].GetValue(state);
+		UINT region_size = (UINT)member_args[1].GetValue(state);
 
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	}
-	else {
-		const bool buffer_slot = type == ResourceCopyTargetType::CONSTANT_BUFFER ||
-			type == ResourceCopyTargetType::INDEX_BUFFER || type == ResourceCopyTargetType::VERTEX_BUFFER;
-		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
-		if (!buffer_slot)
-			resource->GetType(&dimension);
+		uint32_t region_hash = GetRegionHash(state->mHackerContext, static_cast<ID3D11Buffer*>(resolved.info.resource),
+				region_offset, region_size, custom_resource);
 
-		if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
-			ret = ResourcePropertyResult::NOT_A_BUFFER;
-		}
-		else {
-			auto buf = static_cast<ID3D11Buffer*>(resource);
+		//LogOverlay(LOG_INFO, "^- hash=%08lx offset=%d (arg0=%d) size=%d (arg1=%d)\n", region_hash, region_offset, (UINT)member_args[0].GetValue(), region_size, (UINT)member_args[1].GetValue());
 
-			UINT region_offset = 0;
-
-			switch (this->type) {
-			case ResourceCopyTargetType::VERTEX_BUFFER:
-				region_offset = GetVertexBufferRegionOffset(stride, state->call_info, offset);
-				break;
-
-			case ResourceCopyTargetType::INDEX_BUFFER:
-				region_offset = GetIndexBufferRegionOffset(format, state->call_info, offset);
-				break;
-
-			case ResourceCopyTargetType::CONSTANT_BUFFER:
-				region_offset = offset;
-				break;
-			}
-
-			region_offset += (UINT)member_args[0].GetValue(state);
-
-			UINT region_size = (UINT)member_args[1].GetValue(state);
-
-			uint32_t region_hash = GetRegionHash(state->mHackerContext, buf, region_offset, region_size,
-				buffer_slot ? nullptr : GetCustomResource(state));
-
-			if (region_hash)
-				ret = EncodeFloat30(HashUnsigned32(region_hash));
-
-			//LogOverlay(LOG_INFO, "^- hash=%08lx offset=%d (arg0=%d) size=%d (arg1=%d)\n", region_hash, region_offset, (UINT)member_args[0].GetValue(), region_size, (UINT)member_args[1].GetValue());
-		}
-
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+		return region_hash ? EncodeFloat30(HashUnsigned32(region_hash)) : ResourcePropertyResult::UNKNOWN;
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceConstant(CommandListState* state, bool as_float)
@@ -14111,63 +14205,32 @@ float ResourceCopyTarget::GetResourceConstant(CommandListState* state, bool as_f
 
 float ResourceCopyTarget::GetResourceSpatialHash(CommandListState* state)
 {
-	UINT stride = 0, offset = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	ID3D11View* view = nullptr;
-	ID3D11Resource* resource = GetResource(state, &view, &stride, &offset, &format, nullptr);
+	return ResourceProperty(state, [&](ResolvedResource &resolved) {
+		if (!resolved.Description().is_buffer())
+			return ResourcePropertyResult::NOT_A_BUFFER;
 
-	float ret = ResourcePropertyResult::UNKNOWN;
+		UINT region_offset = BufferRegionOffset(state, resolved.info);
+		// The cell coordinates below are in floats, not bytes,
+		// so a constant buffer's byte offset has to come down to the same unit:
+		if (type == ResourceCopyTargetType::CONSTANT_BUFFER)
+			region_offset /= 4;
 
-	if (!resource) {
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-	}
-	else {
-		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-		resource->GetType(&dimension);
+		UINT offset_x = region_offset + (UINT)member_args[0].GetValue(state);
+		UINT offset_y = region_offset + (UINT)member_args[1].GetValue(state);
+		UINT offset_z = region_offset + (UINT)member_args[2].GetValue(state);
+		float cell_size = member_args[3].GetValue(state);
 
-		if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
-			ret = ResourcePropertyResult::NOT_A_BUFFER;
-		}
-		else {
-			auto buf = static_cast<ID3D11Buffer*>(resource);
+		uint32_t spatial_hash = GetSpatialHash(state->mHackerContext, static_cast<ID3D11Buffer*>(resolved.info.resource),
+				offset_x, offset_y, offset_z, cell_size, custom_resource);
 
-			UINT region_offset = 0;
+		//LogOverlay(LOG_INFO, "GetResourceSpatialHash hash=%08lx x=%.3f y=%.3f z=%.3f\n", spatial_hash, member_args[0].GetValue(), member_args[1].GetValue(), member_args[2].GetValue());
 
-			switch (this->type) {
-			case ResourceCopyTargetType::VERTEX_BUFFER:
-				region_offset = GetVertexBufferRegionOffset(stride, state->call_info, offset);
-				break;
-
-			case ResourceCopyTargetType::INDEX_BUFFER:
-				region_offset = GetIndexBufferRegionOffset(format, state->call_info, offset);
-				break;
-
-			case ResourceCopyTargetType::CONSTANT_BUFFER:
-				region_offset = offset / 4;
-				break;
-			}
-
-			UINT offset_x = region_offset + (UINT)member_args[0].GetValue(state);
-			UINT offset_y = region_offset + (UINT)member_args[1].GetValue(state);
-			UINT offset_z = region_offset + (UINT)member_args[2].GetValue(state);
-			float cell_size = member_args[3].GetValue(state);
-
-			uint32_t spatial_hash = GetSpatialHash(state->mHackerContext, buf, offset_x, offset_y, offset_z, cell_size, GetCustomResource(state));
-
-			if (spatial_hash)
-				ret = BitCastToFloat(spatial_hash);
-
-			//LogOverlay(LOG_INFO, "GetResourceSpatialHash hash=%08lx x=%.3f y=%.3f z=%.3f\n", spatial_hash, member_args[0].GetValue(), member_args[1].GetValue(), member_args[2].GetValue());
-		}
-
-		resource->Release();
-	}
-
-	if (view)
-		view->Release();
-
-	return ret;
+		return spatial_hash ? BitCastToFloat(spatial_hash) : ResourcePropertyResult::UNKNOWN;
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetPoolElementLastFrame(CommandListState* state)
@@ -15065,15 +15128,8 @@ template <typename ViewType,
 			 const DescType *pDesc,
 			 ViewType **ppView)
 	>
-static ID3D11View* _CreateCompatibleView(
-		ID3D11Resource *resource,
-		CommandListState *state,
-		UINT stride,
-		UINT offset,
-		DXGI_FORMAT format,
-		UINT buf_src_size,
-		ResourceCopyOptions options,
-		HRESULT *create_hr = NULL)
+static ID3D11View* _CreateCompatibleView(ID3D11Resource *resource,
+		CommandListState *state, const ResourceCopyInfo &info, ResourceCopyOptions options, HRESULT *create_hr = nullptr)
 {
 	D3D11_RESOURCE_DIMENSION dimension;
 	ID3D11Buffer *buf;
@@ -15092,10 +15148,10 @@ static ID3D11View* _CreateCompatibleView(
 			// description as DirectX doesn't have enough information from the
 			// buffer alone to create a view.
 
-			view_desc.Format = format;
+			view_desc.Format = info.format;
 
 			buf = (ID3D11Buffer*)resource;
-			pDesc = FillOutBufferDesc(buf, &view_desc, stride, offset, buf_src_size, options);
+			pDesc = FillOutBufferDesc(buf, &view_desc, info.stride, info.offset, info.size, options);
 
 			// This should already handle things like:
 			// - Copying a vertex buffer to a SRV or constant buffer
@@ -15121,15 +15177,15 @@ static ID3D11View* _CreateCompatibleView(
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
 			tex1d = (ID3D11Texture1D*)resource;
 			tex1d->GetDesc(&tex1d_desc);
-			pDesc = FillOutTex1DDesc(&view_desc, &tex1d_desc, format);
+			pDesc = FillOutTex1DDesc(&view_desc, &tex1d_desc, info.format);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
 			tex2d = (ID3D11Texture2D*)resource;
 			tex2d->GetDesc(&tex2d_desc);
-			pDesc = FillOutTex2DDesc(&view_desc, &tex2d_desc, format);
+			pDesc = FillOutTex2DDesc(&view_desc, &tex2d_desc, info.format);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-			pDesc = FillOutTex3DDesc(&view_desc, format);
+			pDesc = FillOutTex3DDesc(&view_desc, info.format);
 			break;
 	}
 
@@ -15153,41 +15209,33 @@ static ID3D11View* _CreateCompatibleView(
 	return view;
 }
 
-static ID3D11View* CreateCompatibleView(
-		ResourceCopyTarget *dst,
-		ID3D11Resource *resource,
-		CommandListState *state,
-		UINT stride,
-		UINT offset,
-		DXGI_FORMAT format,
-		UINT buf_src_size,
-		ResourceCopyOptions options,
-		HRESULT *create_hr = NULL)
+static ID3D11View* CreateCompatibleView(ResourceCopyTarget *dst, ID3D11Resource *resource,
+		CommandListState *state, const ResourceCopyInfo &info, ResourceCopyOptions options, HRESULT *create_hr = nullptr)
 {
 	switch (dst->type) {
 		case ResourceCopyTargetType::SHADER_RESOURCE:
 			return _CreateCompatibleView<ID3D11ShaderResourceView,
 			       D3D11_SHADER_RESOURCE_VIEW_DESC,
 			       &ID3D11Device::CreateShaderResourceView>
-				       (resource, state, stride, offset, format, buf_src_size, options, create_hr);
+				       (resource, state, info, options, create_hr);
 		case ResourceCopyTargetType::RENDER_TARGET:
 			return _CreateCompatibleView<ID3D11RenderTargetView,
 			       D3D11_RENDER_TARGET_VIEW_DESC,
 			       &ID3D11Device::CreateRenderTargetView>
-				       (resource, state, stride, offset, format, buf_src_size, options, create_hr);
+				       (resource, state, info, options, create_hr);
 		case ResourceCopyTargetType::DEPTH_STENCIL_TARGET:
 			return _CreateCompatibleView<ID3D11DepthStencilView,
 			       D3D11_DEPTH_STENCIL_VIEW_DESC,
 			       &ID3D11Device::CreateDepthStencilView>
-				       (resource, state, stride, offset, format, buf_src_size, options, create_hr);
+				       (resource, state, info, options, create_hr);
 		case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 			return _CreateCompatibleView<ID3D11UnorderedAccessView,
 			       D3D11_UNORDERED_ACCESS_VIEW_DESC,
 			       &ID3D11Device::CreateUnorderedAccessView>
-				       (resource, state, stride, offset, format, buf_src_size, options, create_hr);
+				       (resource, state, info, options, create_hr);
 		case ResourceCopyTargetType::THIS_RESOURCE:
 			if (state->this_target)
-				return CreateCompatibleView(state->this_target, resource, state, stride, offset, format, buf_src_size, options, create_hr);
+				return CreateCompatibleView(state->this_target, resource, state, info, options, create_hr);
 			break;
 	}
 	return NULL;
@@ -15393,13 +15441,9 @@ static UINT get_resource_bind_flags(ID3D11Resource *resource)
 	return 0;
 }
 
-ID3D11View* ClearViewCommand::create_best_view(
-		ID3D11Resource *resource,
-		CommandListState *state,
-		UINT stride,
-		UINT offset,
-		DXGI_FORMAT format,
-		UINT buf_src_size)
+// info is by value: there was no view to describe the resource with,
+// so the gaps are filled in here from the resource itself.
+ID3D11View* ClearViewCommand::create_best_view(ID3D11Resource *resource, CommandListState *state, ResourceCopyInfo info)
 {
 	UINT bind_flags;
 
@@ -15411,8 +15455,7 @@ ID3D11View* ClearViewCommand::create_best_view(
 	// which type? We will guess based on what the user specified
 	// and what bind flags the resource has.
 
-	FillInMissingInfo(target.type, resource, NULL, &stride, &offset,
-			&buf_src_size, &format);
+	FillInMissingInfo(target.type, resource, &info);
 
 	// If the user specified "depth" and/or "stencil" they gave us
 	// the answer:
@@ -15420,7 +15463,7 @@ ID3D11View* ClearViewCommand::create_best_view(
 		return _CreateCompatibleView<ID3D11DepthStencilView,
 		       D3D11_DEPTH_STENCIL_VIEW_DESC,
 		       &ID3D11Device::CreateDepthStencilView>
-			       (resource, state, stride, offset, format, buf_src_size, options);
+			       (resource, state, info, options);
 	}
 
 	// If the user specified "int" or used a hex string then it
@@ -15429,7 +15472,7 @@ ID3D11View* ClearViewCommand::create_best_view(
 		return _CreateCompatibleView<ID3D11UnorderedAccessView,
 		       D3D11_UNORDERED_ACCESS_VIEW_DESC,
 		       &ID3D11Device::CreateUnorderedAccessView>
-			       (resource, state, stride, offset, format, buf_src_size, options);
+			       (resource, state, info, options);
 	}
 
 	// Otherwise just make whatever view is compatible with the bind flags.
@@ -15442,19 +15485,19 @@ ID3D11View* ClearViewCommand::create_best_view(
 		return _CreateCompatibleView<ID3D11DepthStencilView,
 		       D3D11_DEPTH_STENCIL_VIEW_DESC,
 		       &ID3D11Device::CreateDepthStencilView>
-			       (resource, state, stride, offset, format, buf_src_size, options);
+			       (resource, state, info, options);
 	}
 	if (bind_flags & D3D11_BIND_UNORDERED_ACCESS) {
 		return _CreateCompatibleView<ID3D11UnorderedAccessView,
 		       D3D11_UNORDERED_ACCESS_VIEW_DESC,
 		       &ID3D11Device::CreateUnorderedAccessView>
-			       (resource, state, stride, offset, format, buf_src_size, options);
+			       (resource, state, info, options);
 	}
 	if (bind_flags & D3D11_BIND_RENDER_TARGET) {
 		return _CreateCompatibleView<ID3D11RenderTargetView,
 		       D3D11_RENDER_TARGET_VIEW_DESC,
 		       &ID3D11Device::CreateRenderTargetView>
-			       (resource, state, stride, offset, format, buf_src_size, options);
+			       (resource, state, info, options);
 	}
 	// TODO: In DX 11.1 there is a generic clear routine, so SRVs might work?
 	return NULL;
@@ -15523,23 +15566,21 @@ void ClearViewCommand::clear_unknown_view(ID3D11View *view, CommandListState *st
 
 void ClearViewCommand::run(CommandListState *state)
 {
+	ResourceCopyInfo info;
 	ID3D11Resource *resource = NULL;
 	ID3D11View *view = NULL;
-	UINT stride = 0;
-	UINT offset = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	UINT buf_src_size = 0;
 
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
-	resource = target.GetResource(state, &view, &stride, &offset, &format, &buf_src_size);
+	resource = target.GetResource(state, &info);
+	view = info.view;
 	if (!resource) {
 		COMMAND_LIST_LOG(state, "  No resource to clear\n");
 		return;
 	}
 
 	if (!view)
-		view = create_best_view(resource, state, stride, offset, format, buf_src_size);
+		view = create_best_view(resource, state, info);
 
 	if (view && target.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
 		D3D11_RESOURCE_DIMENSION dimension;
@@ -15697,18 +15738,46 @@ static ID3D11View* UsableRefView(ResourceCopyTarget *dst, CommandListState *stat
 	return view;
 }
 
-void ResourceCopyOperation::CopyResourceToResource(
-	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
-)
+// The copy pipeline, from one "dst = <copy|ref> src" ini line:
+//
+//   run()                      resolves the source, dispatches on destination
+//    CopyResourceToPool()      a pool destination: once per element
+//     CopyResourceToTarget()   all of the below, for one destination
+//      PrepareDestination()    where to cache the result, whether to go ahead
+//      CopyToCachedResource()  copy: into a resource of our own
+//      ReferenceSource()       ref: the source resource itself
+//      BindCopyResult()        creates the view the slot needs, then binds
+//       SetOrDeferResource()   binds now, or hands the binding to a batch
+//
+// Two references are in play throughout.
+// The source's is held by whoever resolved it;
+// the cache's by this operation, or by the custom resource being copied to.
+// Nothing in between takes one of its own:
+// SetResource() and the batches AddRef() what they are handed.
+// The copy pipeline, from one "dst = <copy|ref> src" ini line:
+//
+//   run()                      resolves the source, dispatches on destination
+//    CopyResourceToPool()      a pool destination: once per element
+//     CopyResourceToTarget()   all of the below, for one destination
+//      PrepareDestination()    where to cache the result, whether to go ahead
+//      CopyToCachedResource()  copy: into a resource of our own
+//      ReferenceSource()       ref: the source resource itself
+//      BindCopyResult()        creates the view the slot needs, then binds
+//       SetOrDeferResource()   binds now, or hands the binding to a batch
+//
+// Two references are in play throughout.
+// The source's is held by whoever resolved it;
+// the cache's by this operation, or by the custom resource being copied to.
+// Nothing in between takes one of its own:
+// SetResource() and the batches AddRef() what they are handed.
+void ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
 {
-	CopyResourceToTarget(state, dst, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
+	CopyResourceToTarget(state, dst, src_info, deferred);
 }
 
-void ResourceCopyOperation::CopyResourceToTarget(
-	CommandListState* state, ResourceCopyTarget& dst_target, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
-)
+void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
 {
-	if (!src_resource) {
+	if (!src_info.resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
 		if (!(options & ResourceCopyOptions::UNLESS_NULL)) {
 			// Still set destination to NULL - if we are copying a
@@ -15716,221 +15785,269 @@ void ResourceCopyOperation::CopyResourceToTarget(
 			// this will make errors more obvious if we copy
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
-			SetOrDeferResource(state, dst_target, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
+			SetOrDeferResource(state, dst_target, ResourceCopyInfo(), deferred);
 		}
 		return;
 	}
 
-	CustomResource* dst_custom_resource = nullptr;
-	bool video_destination = false;
-	CustomResource *src_custom_resource = nullptr;
-	UINT source_stride = 0;
-	Microsoft::WRL::ComPtr<ID3D11Resource> video_copy_resource;
-	Microsoft::WRL::ComPtr<ID3D11View> video_copy_view;
+	ResourceCopyCache cache;
+	if (!PrepareDestination(state, dst_target, &src_info, &cache))
+		return;
 
-	ID3D11Resource** pp_cached_resource = &cached_resource;
-	ID3D11Device** pp_cached_device = NULL;
-	ResourcePool* p_resource_pool = &resource_pool;
-	ID3D11View** pp_cached_view = &cached_view;
+	cache.source_dimension = FillInMissingInfo(src.type, src_info.resource, &src_info, &cache.view_byte_count);
 
-	if (dst_target.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		dst_custom_resource = dst_target.GetCustomResource(state, true);
-		p_resource_pool = &dst_custom_resource->resource_pool;
-		video_destination = dst_custom_resource->override_type == CustomResourceType::VIDEO;
-		if (video_destination) {
-			// The published binding stays readable until the copy is recorded.
-			pp_cached_resource = video_copy_resource.GetAddressOf();
-			pp_cached_view = video_copy_view.GetAddressOf();
+	if (G->analyse_frame)
+		LogBindFlags(state, dst_target, cache, src_info);
+
+	// What the destination slot ends up bound to.
+	// The resource, the view and the size are its own;
+	// the rest is taken from the source, once the stage below has refined it:
+	ResourceCopyInfo dst_info;
+	bool have_destination = true;
+
+	// Region(offset, size) is a byte offset and a byte count.
+	// The size is the requested destination copy size,
+	// and the copy helper works out the exclusive source end from both:
+	cache.source_region = src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_REGION
+		&& cache.source_dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
+	if (cache.source_region) {
+		src_info.offset = (UINT)src.member_args[0].GetValue(state);
+		dst_info.size = (UINT)src.member_args[1].GetValue(state);
+	}
+
+	if (options & ResourceCopyOptions::COPY_MASK)
+		have_destination = CopyToCachedResource(state, dst_target, &src_info, cache, &dst_info);
+	else
+		ReferenceSource(state, dst_target, &src_info, cache, &dst_info);
+
+	if (have_destination) {
+		dst_info.TakeLayoutFrom(src_info);
+		BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
+	}
+
+	// A cached view holds a reference on its resource until the next run.
+	// The back buffer cannot allow that - it would block ResizeBuffers().
+	// The no_view_cache option asks for the same by hand:
+	if ((options & ResourceCopyOptions::NO_VIEW_CACHE || src.forbid_view_cache) && *cache.view)
+	{
+		(*cache.view)->Release();
+		*cache.view = NULL;
+	}
+}
+
+// Settles where this copy caches what it creates,
+// and everything else about the destination that has to be known up front.
+// False means the copy must not go ahead at all.
+bool ResourceCopyOperation::PrepareDestination(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, ResourceCopyCache* cache)
+{
+	if (dst_target.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		cache->resource = &cached_resource;
+		cache->pool = &resource_pool;
+		cache->view = &cached_view;
+		return true;
+	}
+
+	cache->custom_resource = dst_target.GetCustomResource(state, true);
+	cache->pool = &cache->custom_resource->resource_pool;
+	cache->video_destination = cache->custom_resource->override_type == CustomResourceType::VIDEO;
+	if (cache->video_destination) {
+		// The published binding stays readable until the copy is recorded.
+		cache->resource = cache->video_resource.GetAddressOf();
+		cache->view = cache->video_view.GetAddressOf();
+	} else {
+		cache->resource = &cache->custom_resource->resource;
+		cache->device = &cache->custom_resource->device;
+		cache->view = &cache->custom_resource->view;
+	}
+
+	if (!WithinCopyBudget(state, cache->custom_resource))
+		return false;
+
+	if (custom_resource_undo_log)
+		SaveCustomResourceForUndo(cache->custom_resource);
+	cache->custom_resource->OverrideOutOfBandInfo(&src_info->format, &src_info->stride);
+
+	cache->source_stride = src_info->stride;
+	if (src.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		cache->source = src.GetCustomResource(state);
+		if (cache->source) {
+			auto video_lock = cache->source->LockVideo();
+			if (cache->source->source_stride)
+				cache->source_stride = cache->source->source_stride;
+		}
+	}
+	if (!cache->video_destination)
+		cache->custom_resource->source_stride = cache->source_stride;
+	return true;
+}
+
+bool ResourceCopyOperation::WithinCopyBudget(CommandListState* state, CustomResource* custom_resource)
+{
+	if (!custom_resource->max_copies_per_frame)
+		return true;
+
+	auto video_lock = custom_resource->LockVideo();
+	const unsigned frame_no = limit_frame(state);
+	if (custom_resource->frame_no != frame_no) {
+		custom_resource->frame_no = frame_no;
+		custom_resource->copies_this_frame = 1;
+		return true;
+	}
+
+	if (custom_resource->copies_this_frame++ < custom_resource->max_copies_per_frame)
+		return true;
+
+	COMMAND_LIST_LOG(state, "  max_copies_per_frame exceeded\n");
+	Profiling::max_copies_per_frame_exceeded++;
+	return false;
+}
+
+void ResourceCopyOperation::LogBindFlags(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyCache& cache, const ResourceCopyInfo& src_info)
+{
+	UINT src_bind_flags = get_resource_bind_flags(src_info.resource);
+	// Reuse the already resolved custom resource,
+	// to avoid evaluating a dynamic pool index twice:
+	D3D11_BIND_FLAG dst_bind_flags = cache.custom_resource ? cache.custom_resource->bind_flags : dst_target.BindFlags(state);
+
+	COMMAND_LIST_LOG(state, "  src bind_flags=0x%03x [%S] dst bind_flags=0x%03x [%S]\n",
+		src_bind_flags, lookup_enum_bit_names(CustomResourceBindFlagNames, (CustomResourceBindFlags)src_bind_flags).c_str(),
+		dst_bind_flags, lookup_enum_bit_names(CustomResourceBindFlagNames, (CustomResourceBindFlags)dst_bind_flags).c_str());
+
+	if (!(options & ResourceCopyOptions::COPY_MASK) && (dst_bind_flags & ~src_bind_flags))
+		COMMAND_LIST_LOG(state, "  WARNING: referenced resource is missing bind flags required by destination, view creation will fail\n");
+}
+
+bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info)
+{
+	invalidate_resolved_resources(state);
+	RecreateCompatibleResource(&ini_line, &src, &dst_target, src_info->resource, cache.resource, cache.pool, src_info->view, cache.view,
+		state, options, src_info->stride, src_info->offset, src_info->format, &src_info->size, &dst_info->size);
+
+	if (!*cache.resource) {
+		COMMAND_LIST_LOG(state, "  error creating/updating destination resource\n");
+		return false;
+	}
+	dst_info->resource = *cache.resource;
+	if (cache.device)
+		*cache.device = state->mOrigDevice1;
+	dst_info->view = *cache.view;
+
+	const bool description_or_resolve = (options & ResourceCopyOptions::COPY_DESC) ||
+		(options & ResourceCopyOptions::RESOLVE_MSAA);
+	if (cache.custom_resource && description_or_resolve) {
+		cache.custom_resource->hash_reference = nullptr;
+		cache.custom_resource->handle_info.reset();
+	}
+	const bool native_buffer = cache.custom_resource && cache.source_dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
+		!description_or_resolve &&
+		G->cache_resource_data != DataCacheBindFlags::INVALID && !is_shim_device(state->mOrigDevice1);
+	if (native_buffer)
+		cache.custom_resource->SetHashReference(dst_info->resource, 0, dst_info->size);
+	if (options & ResourceCopyOptions::COPY_DESC) {
+		// RecreateCompatibleResource has already done the work
+		COMMAND_LIST_LOG(state, "  copying resource description\n");
+	} else if (options & ResourceCopyOptions::RESOLVE_MSAA) {
+		COMMAND_LIST_LOG(state, "  resolving MSAA\n");
+		Profiling::msaa_resolutions++;
+		ResolveMSAA(dst_info->resource, src_info->resource, state);
+	} else if (dst_info->size) {
+		COMMAND_LIST_LOG(state, "  performing region copy (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", src_info->stride, src_info->offset, src_info->size, dst_info->size);
+		Profiling::buffer_region_copies++;
+		const UINT first = src_info->offset;
+		const UINT copied = SpecialCopyBufferRegion(dst_info->resource, src_info->resource, state, &src_info->offset, src_info->size, dst_info->size);
+		if (native_buffer) {
+			if (state->mHackerContext->IsImmediateContext())
+				PublishBufferCopy(dst_info->resource, src_info->resource, first, copied);
+			else
+				state->mHackerContext->RecordCommandListBufferWrite(dst_info->resource);
+		} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && cache.custom_resource) {
+			if (copied)
+				cache.custom_resource->SetHandleInfo(src_info->resource, first, copied, cache.source, 0);
+			else {
+				cache.custom_resource->hash_reference = nullptr;
+				cache.custom_resource->handle_info.reset();
+			}
+		}
+		// The destination only holds the copied range, so a view of
+		// it must not be sized by the source:
+		src_info->size = dst_info->size;
+	} else {
+		COMMAND_LIST_LOG(state, "  performing full copy (src_stride=%d src_offset=%d src_size=%d)\n", src_info->stride, src_info->offset, src_info->size);
+		Profiling::resource_full_copies++;
+		state->mOrigContext1->CopyResource(dst_info->resource, src_info->resource);
+		if (native_buffer) {
+			if (state->mHackerContext->IsImmediateContext())
+				PublishBufferCopy(dst_info->resource, src_info->resource, 0, src_info->size);
+			else
+				state->mHackerContext->RecordCommandListBufferWrite(dst_info->resource);
+		} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && cache.custom_resource) {
+			cache.custom_resource->SetHandleInfo(src_info->resource, 0, dst_info->size, cache.source, 0);
+		}
+	}
+	return true;
+}
+
+void ResourceCopyOperation::ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info)
+{
+	COMMAND_LIST_LOG(state, "  copying by reference (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", src_info->stride, src_info->offset, src_info->size, dst_info->size);
+	Profiling::resource_reference_copies++;
+	if (cache.custom_resource && G->cache_resource_data != DataCacheBindFlags::INVALID) {
+		const UINT size = dst_info->size ? dst_info->size : src_info->size;
+		if (cache.source && !cache.source_region &&
+				(cache.source->hash_reference || cache.source->GetHandleInfo())) {
+			cache.custom_resource->CopyHashStateFrom(*cache.source);
+		} else if (cache.source_dimension == D3D11_RESOURCE_DIMENSION_BUFFER && !is_shim_device(state->mOrigDevice1)) {
+			const UINT available = !cache.source_region && cache.view_byte_count ? cache.view_byte_count : size;
+			cache.custom_resource->SetHashReference(src_info->resource, src_info->offset, available);
 		} else {
-			pp_cached_resource = &dst_custom_resource->resource;
-			pp_cached_device = &dst_custom_resource->device;
-			pp_cached_view = &dst_custom_resource->view;
+			cache.custom_resource->SetHandleInfo(src_info->resource, src_info->offset, size, cache.source, src_info->offset);
 		}
-
-		if (dst_custom_resource->max_copies_per_frame) {
-			auto video_lock = dst_custom_resource->LockVideo();
-			const unsigned frame_no = limit_frame(state);
-			if (dst_custom_resource->frame_no != frame_no) {
-				dst_custom_resource->frame_no = frame_no;
-				dst_custom_resource->copies_this_frame = 1;
-			} else if (dst_custom_resource->copies_this_frame++ >= dst_custom_resource->max_copies_per_frame) {
-				COMMAND_LIST_LOG(state, "  max_copies_per_frame exceeded\n");
-				Profiling::max_copies_per_frame_exceeded++;
-				return;
-			}
-		}
-
-		if (custom_resource_undo_log)
-			SaveCustomResourceForUndo(dst_custom_resource);
-		dst_custom_resource->OverrideOutOfBandInfo(&format, &stride);
-
-		source_stride = stride;
-		if (src.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-			src_custom_resource = src.GetCustomResource(state);
-			if (src_custom_resource) {
-				auto video_lock = src_custom_resource->LockVideo();
-				if (src_custom_resource->source_stride)
-					source_stride = src_custom_resource->source_stride;
-			}
-		}
-		if (!video_destination)
-			dst_custom_resource->source_stride = source_stride;
 	}
+	dst_info->resource = src_info->resource;
 
-	UINT view_byte_count = 0;
-	const D3D11_RESOURCE_DIMENSION src_dimension =
-		FillInMissingInfo(src.type, src_resource, src_view, &stride, &offset, &buf_src_size, &format, &view_byte_count);
-
-	ID3D11Resource* dst_resource = NULL;
-	ID3D11View* dst_view = NULL;
-	UINT buf_dst_size = 0;
-
-	if (G->analyse_frame) {
-		UINT src_bind_flags = get_resource_bind_flags(src_resource);
-		// Reuse the already resolved custom resource to avoid evaluating
-		// a dynamic pool index twice:
-		D3D11_BIND_FLAG dst_bind_flags = dst_custom_resource ? dst_custom_resource->bind_flags : dst_target.BindFlags(state);
-		COMMAND_LIST_LOG(state, "  src bind_flags=0x%03x [%S] dst_target bind_flags=0x%03x [%S]\n",
-			src_bind_flags, lookup_enum_bit_names(CustomResourceBindFlagNames, (CustomResourceBindFlags)src_bind_flags).c_str(),
-			dst_bind_flags, lookup_enum_bit_names(CustomResourceBindFlagNames, (CustomResourceBindFlags)dst_bind_flags).c_str());
-		if (!(options & ResourceCopyOptions::COPY_MASK) && (dst_bind_flags & ~src_bind_flags))
-			COMMAND_LIST_LOG(state, "  WARNING: referenced resource is missing bind flags required by destination, view creation will fail\n");
-	}
-
-	// Region(offset, size) specifies a byte offset and a byte count.
-	// Keep size as the requested destination copy size.
-	// The copy helper calculates the exclusive source end offset from both values.
-	// A region of a texture means nothing, and the region copy only takes buffers.
-	const bool src_region = src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_REGION
-		&& src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
-	if (src_region) {
-		offset = (UINT)src.member_args[0].GetValue(state);
-		buf_dst_size = (UINT)src.member_args[1].GetValue(state);
-	}
-
-	if (options & ResourceCopyOptions::COPY_MASK) {
-		RecreateCompatibleResource(&ini_line, &src, &dst_target, src_resource, pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
-			state, options, stride, offset, format, &buf_src_size, &buf_dst_size);
-
-		if (!*pp_cached_resource) {
-			COMMAND_LIST_LOG(state, "  error creating/updating destination resource\n");
-			goto out_release;
-		}
-		dst_resource = *pp_cached_resource;
-		if (pp_cached_device)
-			*pp_cached_device = state->mOrigDevice1;
-		dst_view = *pp_cached_view;
-
-		const bool description_or_resolve = (options & ResourceCopyOptions::COPY_DESC) ||
-			(options & ResourceCopyOptions::RESOLVE_MSAA);
-		if (dst_custom_resource && description_or_resolve) {
-			dst_custom_resource->hash_reference = nullptr;
-			dst_custom_resource->handle_info.reset();
-		}
-		const bool native_buffer = dst_custom_resource && src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER &&
-			!description_or_resolve &&
-			G->cache_resource_data != DataCacheBindFlags::INVALID && !is_shim_device(state->mOrigDevice1);
-		if (native_buffer)
-			dst_custom_resource->SetHashReference(dst_resource, 0, buf_dst_size);
-		if (options & ResourceCopyOptions::COPY_DESC) {
-			// RecreateCompatibleResource has already done the work
-			COMMAND_LIST_LOG(state, "  copying resource description\n");
-		} else if (options & ResourceCopyOptions::RESOLVE_MSAA) {
-			COMMAND_LIST_LOG(state, "  resolving MSAA\n");
-			Profiling::msaa_resolutions++;
-			ResolveMSAA(dst_resource, src_resource, state);
-		} else if (buf_dst_size) {
-			COMMAND_LIST_LOG(state, "  performing region copy (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", stride, offset, buf_src_size, buf_dst_size);
-			Profiling::buffer_region_copies++;
-			const UINT first = offset;
-			const UINT copied = SpecialCopyBufferRegion(dst_resource, src_resource, state, &offset, buf_src_size, buf_dst_size);
-			if (native_buffer) {
-				if (state->mHackerContext->IsImmediateContext())
-					PublishBufferCopy(dst_resource, src_resource, first, copied);
-				else
-					state->mHackerContext->RecordCommandListBufferWrite(dst_resource);
-			} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource) {
-				if (copied)
-					dst_custom_resource->SetHandleInfo(src_resource, first, copied, src_custom_resource, 0);
-				else {
-					dst_custom_resource->hash_reference = nullptr;
-					dst_custom_resource->handle_info.reset();
-				}
-			}
-			// The destination only holds the copied range, so a view of
-			// it must not be sized by the source:
-			buf_src_size = buf_dst_size;
-		} else {
-			COMMAND_LIST_LOG(state, "  performing full copy (src_stride=%d src_offset=%d src_size=%d)\n", stride, offset, buf_src_size);
-			Profiling::resource_full_copies++;
-			state->mOrigContext1->CopyResource(dst_resource, src_resource);
-			if (native_buffer) {
-				if (state->mHackerContext->IsImmediateContext())
-					PublishBufferCopy(dst_resource, src_resource, 0, buf_src_size);
-				else
-					state->mHackerContext->RecordCommandListBufferWrite(dst_resource);
-			} else if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource) {
-				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size, src_custom_resource, 0);
-			}
+	// A Region() bound to a view slot needs a view of that range. The
+	// source's view and the view cache, which is only matched by
+	// resource, are of other ranges. Views take the end of the range:
+	ResourceCopyTargetType dst_type = dst_target.type;
+	if (dst_type == ResourceCopyTargetType::THIS_RESOURCE && state->this_target)
+		dst_type = state->this_target->type;
+	bool region_view = cache.source_region && dst_info->size
+		&& (dst_type == ResourceCopyTargetType::SHADER_RESOURCE
+			|| dst_type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW
+			|| dst_type == ResourceCopyTargetType::RENDER_TARGET);
+	if (region_view) {
+		D3D11_BUFFER_DESC src_desc;
+		static_cast<ID3D11Buffer*>(src_info->resource)->GetDesc(&src_desc);
+		src_info->size = (UINT)min((UINT64)src_desc.ByteWidth, (UINT64)src_info->offset + dst_info->size);
+		if (*cache.view) {
+			(*cache.view)->Release();
+			*cache.view = NULL;
 		}
 	} else {
-		COMMAND_LIST_LOG(state, "  copying by reference (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", stride, offset, buf_src_size, buf_dst_size);
-		Profiling::resource_reference_copies++;
-		if (dst_custom_resource && G->cache_resource_data != DataCacheBindFlags::INVALID) {
-			const UINT size = buf_dst_size ? buf_dst_size : buf_src_size;
-			if (src_custom_resource && !src_region &&
-					(src_custom_resource->hash_reference || src_custom_resource->GetHandleInfo())) {
-				dst_custom_resource->CopyHashStateFrom(*src_custom_resource);
-			} else if (src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER && !is_shim_device(state->mOrigDevice1)) {
-				const UINT available = !src_region && view_byte_count ? view_byte_count : size;
-				dst_custom_resource->SetHashReference(src_resource, offset, available);
-			} else {
-				dst_custom_resource->SetHandleInfo(src_resource, offset, size, src_custom_resource, offset);
-			}
-		}
-		dst_resource = src_resource;
-
-		// A Region() bound to a view slot needs a view of that range. The
-		// source's view and the view cache, which is only matched by
-		// resource, are of other ranges. Views take the end of the range:
-		ResourceCopyTargetType dst_type = dst_target.type;
-		if (dst_type == ResourceCopyTargetType::THIS_RESOURCE && state->this_target)
-			dst_type = state->this_target->type;
-		bool region_view = src_region && buf_dst_size
-			&& (dst_type == ResourceCopyTargetType::SHADER_RESOURCE
-				|| dst_type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW
-				|| dst_type == ResourceCopyTargetType::RENDER_TARGET);
-		if (region_view) {
-			D3D11_BUFFER_DESC src_desc;
-			static_cast<ID3D11Buffer*>(src_resource)->GetDesc(&src_desc);
-			buf_src_size = (UINT)min((UINT64)src_desc.ByteWidth, (UINT64)offset + buf_dst_size);
-			if (*pp_cached_view) {
-				(*pp_cached_view)->Release();
-				*pp_cached_view = NULL;
-			}
+		dst_info->view = UsableRefView(&dst_target, state, src_info->view, dst_info->resource);
+	}
+	if (!dst_info->view && *cache.view) {
+		if (ViewMatchesResource(*cache.view, dst_info->resource)) {
+			dst_info->view = *cache.view;
 		} else {
-			dst_view = UsableRefView(&dst_target, state, src_view, dst_resource);
+			LogDebug("Resource copying: Releasing stale view cache\n");
+			(*cache.view)->Release();
+			*cache.view = NULL;
 		}
-		if (!dst_view && *pp_cached_view) {
-			if (ViewMatchesResource(*pp_cached_view, dst_resource)) {
-				dst_view = *pp_cached_view;
-			} else {
-				LogDebug("Resource copying: Releasing stale view cache\n");
-				(*pp_cached_view)->Release();
-				*pp_cached_view = NULL;
-			}
+	}
+}
+
+void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
+{
+	if (cache.video_destination && !dst_info->view) {
+		auto video_lock = cache.custom_resource->LockVideo();
+		if (cache.custom_resource->resource == dst_info->resource) {
+			cache.video_view = cache.custom_resource->view;
+			dst_info->view = cache.video_view.Get();
 		}
 	}
 
-	if (video_destination && !dst_view) {
-		auto video_lock = dst_custom_resource->LockVideo();
-		if (dst_custom_resource->resource == dst_resource) {
-			video_copy_view = dst_custom_resource->view;
-			dst_view = video_copy_view.Get();
-		}
-	}
-
-	if (!dst_view) {
+	if (!dst_info->view) {
 		// A resource referenced to a t slot may well have had a view
 		// created for it before, by this operation or another, see
 		// HackerContext::mShaderResourceViewCache:
@@ -15940,29 +16057,30 @@ void ResourceCopyOperation::CopyResourceToTarget(
 			&& !src.forbid_view_cache;
 
 		if (recall_view) {
-			dst_view = state->mHackerContext->RecallShaderResourceView(dst_resource,
-					stride, offset, format, buf_src_size, options);
+			dst_info->view = state->mHackerContext->RecallShaderResourceView(dst_info->resource,
+					dst_info->stride, dst_info->offset, dst_info->format, src_info.size, options);
 		}
 
-		if (!dst_view && !RepeatsFailedView(state, dst_target, dst_resource, stride, offset, format, buf_src_size)) {
+		if (!dst_info->view && !RepeatsFailedView(state, dst_target, dst_info->resource, dst_info->stride, dst_info->offset, dst_info->format, src_info.size)) {
 			HRESULT hr = S_OK;
 
-			dst_view = CreateCompatibleView(&dst_target, dst_resource, state,
-					stride, offset, format, buf_src_size, options, &hr);
+			ResourceCopyInfo view_info = *dst_info;
+			view_info.size = src_info.size;
+			dst_info->view = CreateCompatibleView(&dst_target, dst_info->resource, state, view_info, options, &hr);
 			if (hr == E_INVALIDARG)
-				NoteFailedView(state, dst_target, dst_resource, stride, offset, format, buf_src_size);
+				NoteFailedView(state, dst_target, dst_info->resource, dst_info->stride, dst_info->offset, dst_info->format, src_info.size);
 
-			if (recall_view && dst_view) {
-				state->mHackerContext->NoteShaderResourceView(dst_view, dst_resource,
-						stride, offset, format, buf_src_size, options);
+			if (recall_view && dst_info->view) {
+				state->mHackerContext->NoteShaderResourceView(dst_info->view, dst_info->resource,
+						dst_info->stride, dst_info->offset, dst_info->format, src_info.size, options);
 			}
 		}
 		// Not checking for NULL return as view's are not applicable to
 		// all types. Legitimate failures are logged.
-		*pp_cached_view = dst_view;
+		*cache.view = dst_info->view;
 	}
 
-	// SetResource supports branching to SetConstantBuffers1 when offset and buf_dst_size are specified.
+	// SetResource supports branching to SetConstantBuffers1 when a buffer range is specified.
 	// 
 	// For `ref` copy to DST ConstantBuffer with `->Region` specified for SRC, we should use SetConstantBuffers1.
 	//   `cs-cb0 = ref vs-cb0->Region($offset, $size)`
@@ -15972,29 +16090,18 @@ void ResourceCopyOperation::CopyResourceToTarget(
 		&& src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE_REGION
 		&& !(options & ResourceCopyOptions::COPY_MASK))
 	{
-		offset = 0;
-		buf_dst_size = 0;
+		dst_info->offset = 0;
+		dst_info->size = 0;
 	}
 
-	if (video_destination && !deferred)
-		dst_target.SetResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size, &source_stride);
+	if (cache.video_destination && !deferred)
+		dst_target.SetResource(state, *dst_info, &cache.source_stride);
 	else
-		SetOrDeferResource(state, dst_target, dst_resource, dst_view, stride, offset, format, buf_dst_size, deferred);
-
-	if (options & ResourceCopyOptions::SET_VIEWPORT)
-		SetViewportFromResource(state, dst_resource);
-
-out_release:
-
-	if ((options & ResourceCopyOptions::NO_VIEW_CACHE || src.forbid_view_cache) && *pp_cached_view)
-	{
-		(*pp_cached_view)->Release();
-		*pp_cached_view = NULL;
-	}
+		SetOrDeferResource(state, dst_target, *dst_info, deferred);
 }
 
 void ResourceCopyOperation::CopyResourceToPool(
-	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
+	CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred
 )
 {
 	CustomResourcePool* custom_resource_pool = dst.custom_resource_pool;
@@ -16013,27 +16120,27 @@ void ResourceCopyOperation::CopyResourceToPool(
 	{
 		// Force ring index usage to directly get custom resources from pool slots.
 		element_target.SetCustomResource(custom_resource_pool->GetResource((float)slot_index, false, true, true));
-		CopyResourceToTarget(state, element_target, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
+		CopyResourceToTarget(state, element_target, src_info, deferred);
 	}
 }
 
 void ResourceCopyOperation::SetOrDeferResource(CommandListState *state, ResourceCopyTarget &dst_target,
-		ID3D11Resource *res, ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size,
+		const ResourceCopyInfo &binding,
 		DeferredBinding *deferred)
 {
 	if (!deferred) {
-		dst_target.SetResource(state, res, view, stride, offset, format, buf_size, nullptr, this);
+		dst_target.SetResource(state, binding, nullptr, this);
 		return;
 	}
 
-	if (res)
-		res->AddRef();
-	if (view)
-		view->AddRef();
-	deferred->resource = res;
-	deferred->view = view;
-	deferred->offset = offset;
-	deferred->size = buf_size;
+	if (binding.resource)
+		binding.resource->AddRef();
+	if (binding.view)
+		binding.view->AddRef();
+	deferred->resource = binding.resource;
+	deferred->view = binding.view;
+	deferred->offset = binding.offset;
+	deferred->size = binding.size;
 	deferred->assigned = true;
 }
 
@@ -16043,7 +16150,7 @@ void ResourceCopyOperation::RunWithSource(CommandListState *state, ID3D11Resourc
 
 	// Same as run() for a pipeline slot source, which GetResource() returns
 	// without stride/offset/format/size:
-	CopyResourceToResource(state, src_resource, src_view, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
+	CopyResourceToResource(state, ResourceCopyInfo(src_resource, src_view));
 }
 
 void ResourceCopyOperation::run(CommandListState *state)
@@ -16057,49 +16164,47 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 	if (src.type == ResourceCopyTargetType::EMPTY) {
-		SetOrDeferResource(state, dst, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
+		SetOrDeferResource(state, dst, ResourceCopyInfo(), deferred);
 		return;
 	}
 
-	ID3D11Resource* src_resource = NULL;
-	ID3D11View* src_view = NULL;
-	UINT stride = 0;
-	UINT offset = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	UINT buf_src_size = 0;
+	ResourceCopyInfo src_info;
+	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr);
+	CopyResolvedSource(state, src_info, deferred);
+}
 
-	src_resource = src.GetResource(state, &src_view, &stride, &offset, &format, &buf_src_size, ((options & ResourceCopyOptions::REFERENCE) ? &dst : NULL));
-
+void ResourceCopyOperation::CopyResolvedSource(CommandListState *state, const ResourceCopyInfo &src_info, DeferredBinding *deferred)
+{
 	// A D3D12 constant buffer of the game does not keep its contents: a
 	// reference kept for later draws would be to whatever that draw has in
 	// the slot, so the contents are copied instead.
 	const ResourceCopyOptions ini_options = options;
-	const bool copy_constants = dx12_shim && src_resource && (options & ResourceCopyOptions::REFERENCE)
+	const bool copy_constants = dx12_shim && src_info.resource && (options & ResourceCopyOptions::REFERENCE)
 		&& src.type == ResourceCopyTargetType::CONSTANT_BUFFER
 		&& (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE || dst.type == ResourceCopyTargetType::POOL)
-		&& Dx12ShimIsGameConstants(src_resource);
+		&& Dx12ShimIsGameConstants(src_info.resource);
 	if (copy_constants)
 		options = (ResourceCopyOptions)(((int)options & ~(int)ResourceCopyOptions::REFERENCE) | (int)ResourceCopyOptions::COPY);
 
 	switch (dst.type)
 	{
 	case ResourceCopyTargetType::POOL:
-		CopyResourceToPool(state, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
+		CopyResourceToPool(state, src_info, deferred);
 		break;
 
 	default:
-		CopyResourceToResource(state, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
+		CopyResourceToResource(state, src_info, deferred);
 		break;
 	}
 
 	if (copy_constants)
 		options = ini_options;
 
-	if (src_view)
-		src_view->Release();
+	if (src_info.view)
+		src_info.view->Release();
 
-	if (src_resource)
-		src_resource->Release();
+	if (src_info.resource)
+		src_info.resource->Release();
 }
 
 #pragma endregion ResourceCopyOperation
@@ -16160,6 +16265,8 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 	}
 
 	BindCommandListSrvs(state, shader_type, first_slot, count, views, assigned);
+	SetShaderResourcesBatch(state->mOrigContext1, shader_type, first_slot, count, views);
+	invalidate_resolved_resources(state);
 
 	for (unsigned i = 0; i < count; i++) {
 		if (views[i])
@@ -17079,7 +17186,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		}
 
 		if (resource) {
-			command->target.FindTextureOverridesForResource(state, resource, stride, offset, format, &matches);
+			command->target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr, stride, offset, format), &matches);
 			if (fetch.type == ResourceCopyTargetType::SHADER_RESOURCE) {
 				NoteTextureOverrideViewResource(bindings.views[b], resource);
 				resource->Release();
@@ -17532,6 +17639,10 @@ static void GetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, unsigned first, unsigned count, const SlotRangeBindings &bindings)
 {
 	ID3D11DeviceContext1 *context = state->mOrigContext1;
+
+	// As in SetResource(): a resolve describes what was bound before this.
+	invalidate_resolved_resources(state);
+
 	UINT uav_counters[D3D11_1_UAV_SLOT_COUNT]; // TODO: Allow these to be set
 	UINT cb_first[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
 	UINT cb_counts[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
@@ -17679,7 +17790,9 @@ ID3D11View* SlotRangeCopyOperation::ViewForSlot(CommandListState *state, unsigne
 		cached_views[index] = NULL;
 	}
 
-	ID3D11View *view = CreateCompatibleView(&dst, resource, state, 0, 0, DXGI_FORMAT_UNKNOWN, 0, options);
+	// Nothing to describe the resource with:
+	// a range binds whole elements, and a buffer one would have come with a view of its own above.
+	ID3D11View *view = CreateCompatibleView(&dst, resource, state, ResourceCopyInfo(), options);
 	if (view) {
 		cached_views[index] = view;
 		view->AddRef();
@@ -17762,10 +17875,7 @@ static std::string slot_log_name(const ResourceCopyTarget &target, unsigned slot
 void SlotRangeCopyOperation::BindSlotOp(CommandListState *state, SlotRangeBindings &bindings, unsigned index, unsigned slot, CustomResource *source)
 {
 	ResourceCopyOperation *op = SlotOp(index, slot);
-	ID3D11Resource *resource = NULL;
-	ID3D11View *src_view = NULL;
-	UINT stride = 0, offset = 0, buf_src_size = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	ResourceCopyInfo src_info;
 	DeferredBinding binding;
 
 	SLOT_RANGE_LOG(state, "  %s = %s %S\n", slot_log_name(dst, slot).c_str(), copy_type_name(options), source ? source->name.c_str() : L"null");
@@ -17773,14 +17883,14 @@ void SlotRangeCopyOperation::BindSlotOp(CommandListState *state, SlotRangeBindin
 	op->src.SetCustomResource(source);
 	// Same as ResourceCopyOperation::run() without the log line; its own
 	// lines are nested under the one above:
-	resource = op->src.GetResource(state, &src_view, &stride, &offset, &format, &buf_src_size, (options & ResourceCopyOptions::REFERENCE) ? &op->dst : NULL);
+	src_info.resource = op->src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &op->dst : NULL);
 	state->extra_indent += 2;
-	op->CopyResourceToResource(state, resource, src_view, stride, offset, format, buf_src_size, &binding);
+	op->CopyResourceToResource(state, src_info, &binding);
 	state->extra_indent -= 2;
-	if (src_view)
-		src_view->Release();
-	if (resource)
-		resource->Release();
+	if (src_info.view)
+		src_info.view->Release();
+	if (src_info.resource)
+		src_info.resource->Release();
 
 	// Nothing assigned means unless_null found a null source and the slot
 	// keeps whatever it was bound to:
@@ -17799,7 +17909,9 @@ void SlotRangeCopyOperation::BindSlotRef(CommandListState *state, SlotRangeBindi
 		ResourceCopyTarget element;
 		element.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 		element.SetCustomResource(source);
-		resource = element.GetResource(state, &src_view, NULL, NULL, NULL, NULL, &dst);
+		ResourceCopyInfo element_info;
+		resource = element.GetResource(state, &element_info, &dst);
+		src_view = element_info.view;
 	}
 
 	if (!resource) {
@@ -17873,10 +17985,14 @@ void SlotRangeCopyOperation::FetchSlotOp(CommandListState *state, const SlotRang
 
 	SLOT_RANGE_LOG(state, "  %S = %s %s\n", element->name.c_str(), copy_type_name(options), slot_log_name(src, slot).c_str());
 
+	ResourceCopyInfo src_info(resource, bindings.View(index));
+	src_info.offset = bindings.Offset(index);
+	src_info.size = bindings.Size(index);
+
 	op->dst.SetCustomResource(element);
 	// Its own lines are nested under the one above:
 	state->extra_indent += 2;
-	op->CopyResourceToResource(state, resource, bindings.View(index), 0, bindings.Offset(index), DXGI_FORMAT_UNKNOWN, bindings.Size(index));
+	op->CopyResourceToResource(state, src_info);
 	state->extra_indent -= 2;
 }
 
@@ -17918,7 +18034,7 @@ void SlotRangeCopyOperation::FetchSlotRef(CommandListState *state, const SlotRan
 				element->SetHashReference(resource, view_offset, view_size);
 		}
 	}
-	target.SetResource(state, resource, view, 0, view_offset, DXGI_FORMAT_UNKNOWN, bindings.Size(index));
+	target.SetResource(state, ResourceCopyInfo(resource, view, 0, view_offset, DXGI_FORMAT_UNKNOWN, bindings.Size(index)));
 }
 
 void SlotRangeCopyOperation::RunFetch(CommandListState *state, unsigned first, unsigned count, int pool_first)
@@ -18046,12 +18162,13 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 		element_copy.src.SetCustomResource(pool_element(src_pool, 0, src_index, false));
 		element_copy.dst.SetCustomResource(dst_pool->resource_template);
 
-		UINT stride = 0, offset = 0, size = 0;
-		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		ResourceCopyInfo source;
 		Microsoft::WRL::ComPtr<ID3D11View> view;
 		Microsoft::WRL::ComPtr<ID3D11Resource> resource;
-		resource.Attach(element_copy.src.GetResource(state, view.GetAddressOf(), &stride, &offset, &format, &size,
+		resource.Attach(element_copy.src.GetResource(state, &source,
 			(options & ResourceCopyOptions::REFERENCE) ? &element_copy.dst : nullptr));
+		view.Attach(source.view);
+		source.resource = resource.Get();
 
 		// Resolving a destination for assignment can refresh its expiration and change its element type.
 		if (!resource && (options & ResourceCopyOptions::UNLESS_NULL))
@@ -18060,7 +18177,7 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 		COMMAND_LIST_LOG(state, "  %S[%u] = %s %S[%u]\n", dst_pool->name.c_str(), dst_index,
 			copy_type_name(options), src_pool->name.c_str(), src_index);
 		element_copy.dst.SetCustomResource(pool_element(dst_pool, 0, dst_index, true));
-		element_copy.CopyResourceToResource(state, resource.Get(), view.Get(), stride, offset, format, size);
+		element_copy.CopyResourceToResource(state, source);
 	}
 }
 
