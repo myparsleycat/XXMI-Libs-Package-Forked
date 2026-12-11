@@ -13,6 +13,7 @@
 // dx12/Bridge.h held.
 
 bool VkInDrawScope();
+void VkScopeNoteConstantCopy(ID3D11Resource *destination, ID3D11Resource *source);
 // stage is a Dx12ShaderStage
 bool VkScopeHasShader(int stage);
 // The object stands for the index buffer as the draw has it bound: its

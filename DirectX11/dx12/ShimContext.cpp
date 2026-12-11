@@ -1436,8 +1436,13 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 		Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, game, game_offset + src_offset, size);
 	} else if (src->resource && dst->resource && src != dst && Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
 		   && Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, whole)) {
-		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
-		Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, src->resource, src_offset, size);
+		{
+			Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
+			Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, src->resource, src_offset, size);
+		}
+		if (whole && !src_offset && !src->foreign && !dst->foreign
+		    && dst_desc.bind_flags == D3D11_BIND_CONSTANT_BUFFER && (src_desc.bind_flags & D3D11_BIND_UNORDERED_ACCESS))
+			VkScopeNoteConstantCopy(dst11, src11);
 	}
 }
 

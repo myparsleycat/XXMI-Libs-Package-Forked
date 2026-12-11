@@ -3312,7 +3312,8 @@ struct Brought {
 // the meshes it moves
 static std::map<std::tuple<ShimResource*, UINT64, UINT64>, Brought> brought;
 
-static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UINT64 reach, ModBuffer *buffer)
+static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UINT64 reach, ModBuffer *buffer,
+		ShimResource *copy_source = nullptr)
 {
 	auto key = std::make_tuple(resource, offset, bytes);
 	const BYTE *data;
@@ -3346,7 +3347,8 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 	data = buffer_contents(resource);
 	if (data && offset + bytes > resource->shadow.size())
 		data = NULL;
-	if (!data && share_from_gpu(resource, offset, bytes, reach, &buffer->buffer, &buffer->offset)) {
+	if (!data && ((copy_source && share_from_gpu(copy_source, offset, bytes, reach, &buffer->buffer, &buffer->offset))
+			|| share_from_gpu(resource, offset, bytes, reach, &buffer->buffer, &buffer->offset))) {
 		stats.brought_from_gpu++;
 		fence = Dx12ShimPendingFence();
 		reads_shim(fence);
@@ -6444,6 +6446,11 @@ struct Scope {
 	// stage, and what it was given
 	UINT cbs_asked[DX12_STAGE_COUNT];
 	ID3D11Buffer *cbs[DX12_STAGE_COUNT][SHIM_CBV_SLOTS];
+	struct ConstantCopy {
+		Microsoft::WRL::ComPtr<ID3D11Resource> destination, source;
+		UINT64 destination_version, source_version;
+		UINT epoch;
+	} constant_copy;
 	// The same of the buffers at the first t registers
 	UINT srvs_asked[DX12_STAGE_COUNT];
 	ID3D11ShaderResourceView *srvs[DX12_STAGE_COUNT][SCOPE_SRVS];
@@ -6547,6 +6554,14 @@ static void reads_shim(UINT64 fence)
 bool VkInDrawScope()
 {
 	return !!scope;
+}
+
+void VkScopeNoteConstantCopy(ID3D11Resource *destination, ID3D11Resource *source)
+{
+	if (scope && handle_properties) {
+		scope->constant_copy = { destination, source, ShimResourceOf(destination)->version,
+			ShimResourceOf(source)->version, dx12_shim_epoch };
+	}
 }
 
 bool VkScopeHasShader(int stage)
@@ -7657,8 +7672,16 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 			bytes = state->cb_count[slot] ? (UINT64)state->cb_count[slot] * 16 : buffer->mDesc.ByteWidth;
 			if (offset < buffer->mDesc.ByteWidth)
 				bytes = min(bytes, min(buffer->mDesc.ByteWidth - offset, (UINT64)shader->cbs[slot].bytes));
+			const auto &copy = scope->constant_copy;
+			ShimResource *copy_source = nullptr;
+			// The unchanged source can supply the Vulkan copy without transitioning the destination to COPY_SOURCE.
+			if (copy.destination.Get() == buffer && copy.destination_version == buffer->r.version && copy.epoch == dx12_shim_epoch) {
+				auto *source = ShimResourceOf(copy.source.Get());
+				if (source->version == copy.source_version)
+					copy_source = source;
+			}
 			if (*count == MAX_REPLACED || offset >= buffer->mDesc.ByteWidth
-			    || !bring_buffer(&buffer->r, offset, bytes, shader->cbs[slot].bytes, &replaced[*count].buffer)) {
+			    || !bring_buffer(&buffer->r, offset, bytes, shader->cbs[slot].bytes, &replaced[*count].buffer, copy_source)) {
 				// Like a texture that is missing
 				if (stage == DX12_STAGE_PS)
 					continue;
@@ -9058,6 +9081,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	}
 
 	scope = NULL;
+	opened.constant_copy = {};
 	Dx12CloseForeignScope();
 
 	if (timed) {
