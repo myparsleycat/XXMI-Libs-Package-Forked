@@ -79,6 +79,8 @@ void GetIniSection(IniSectionVector **key_vals, const wchar_t *section);
 int GetIniInt(const wchar_t *section, const wchar_t *key, int def, bool *found, bool warn=true);
 bool GetIniBool(const wchar_t *section, const wchar_t *key, bool def, bool *found, bool warn=true);
 float GetIniFloat(const wchar_t *section, const wchar_t *key, float def, bool *found);
+bool TryParseFloatLiteral(const wstring &val, float &out);
+float WcstofWithInfinity(const wchar_t *str, wchar_t **end);
 int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 		 wchar_t *ret, unsigned size);
 bool GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def, std::string *ret);
@@ -89,7 +91,6 @@ T2 GetIniEnumClass(const wchar_t *section, const wchar_t *key, T2 def, bool *fou
 		struct EnumName_t<T1, T2> *enum_names);
 
 bool ParseBinaryLiterals(const wstring& input, size_t start, uint64_t& out, size_t& length);
-float ParseWideFloat(const wchar_t* input, wchar_t** end);
 
 inline wchar_t ascii_tolower(wchar_t c)
 {

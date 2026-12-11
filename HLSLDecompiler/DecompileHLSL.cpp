@@ -3951,11 +3951,11 @@ public:
 	string GetComponentStrFromInstruction(Instruction * instr, int opIndex)
 	{
 		assert(instr != NULL);
-		const char *componentX = "x";
-		const char *componentY = "y";
-		const char *componentZ = "z";
-		const char *componentW = "w";
-		const char *component[] = { componentX, componentY, componentZ, componentW };
+		const char * componentX = "x";
+		const char * componentY = "y";
+		const char * componentZ = "z";
+		const char * componentW = "w";
+		const char * component[] = { componentX, componentY, componentZ, componentW };
 
 
 		char buff[opcodeSize];

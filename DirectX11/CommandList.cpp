@@ -186,6 +186,16 @@ std::vector<std::shared_ptr<CommandList>> dynamically_allocated_command_lists;
 			(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, state->recursion + state->extra_indent, "", __VA_ARGS__); \
 	} while (0)
 
+// %f prints the tiny floats an @ identity encodes to as 0.000000,
+// so values below 0.001 get nine significant digits instead.
+static std::string log_float(float value)
+{
+	char buf[64];
+
+	sprintf_s(buf, value != 0.0f && fabsf(value) < 0.001f ? "%.9g" : "%f", value);
+	return buf;
+}
+
 
 #pragma region CommandListProfiling
 
@@ -2375,7 +2385,7 @@ void StoreCommand::run(CommandListState* state)
 	D3D11_BUFFER_DESC src_desc = {};
 	static_cast<ID3D11Buffer*>(src_resource.Get())->GetDesc(&src_desc);
 
-	const UINT value_index = offset_expression->evaluate(state);
+	const UINT value_index = (UINT)offset_expression->evaluate(state);
 	const UINT value_size = sizeof(float);
 
 	// StoreCommand historically treats the source as a flat sequence of 4-byte values.
@@ -2493,7 +2503,7 @@ bool StoreCommand::ReadValueFromGPU(
 	//
 	// Its size is the complete copy region, which may contain multiple
 	// structures when the requested value crosses a structure boundary.
-	ID3D11Buffer* staging = hacker_context->GetReadbackBuffer(copy_size);
+	ID3D11Buffer* staging = hacker_context->GetReadbackBuffer(static_cast<UINT>(copy_size));
 
 	if (!staging)
 	{
@@ -4170,7 +4180,7 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 			return texture_filter_target.GetResourceHammingDistance(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS:
-			return texture_filter_target.GetResourceBindFlags(state);
+			return (float)texture_filter_target.GetResourceBindFlags(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_SIZE:
 			return texture_filter_target.GetResourceSize(state);
@@ -5419,7 +5429,7 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 
 	wchar_t* end = nullptr;
 
-	out = ParseWideFloat(input.c_str(), &end);
+	out = WcstofWithInfinity(input.c_str(), &end);
 
 	if (end == input.c_str())
 		return false;
@@ -6094,6 +6104,10 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 		remain = expr.substr(pos);
 
 		bool matched = false;
+		bool has_variable_prefix;
+		bool has_prefix;
+		size_t len;
+		size_t len_target;
 
 		// Operators:
 		for (i = 0; i < ARRAYSIZE(operator_tokens); i++)
@@ -6142,8 +6156,6 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 			continue;
 
 		operand = make_shared<CommandListOperand>(friendly_pos, token);
-		bool has_variable_prefix, has_prefix;
-		size_t len, len_target;
 
 		// Numeric Literal
 		if (std::isdigit(remain[0]) || remain[0] == L'.')
@@ -6152,13 +6164,13 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 			// - Must tokenise subtraction operation first.
 			// - Static optimisation will merge unary negation.
 			// - Special literals (inf, nan, etc) are being parsed last.
-			size_t len = remain.size();
+			size_t float_len = remain.size();
 
-			if (operand->parse_float(&remain, ini_namespace, scope, len))
+			if (operand->parse_float(&remain, ini_namespace, scope, float_len))
 			{
-				token = remain.substr(0, len);
+				token = remain.substr(0, float_len);
 				LogDebug("      Float: \"%S\"\n", token.c_str());
-				pos += len;
+				pos += float_len;
 				goto import_operand;
 			}
 
@@ -6176,32 +6188,32 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 			{
 				// More loose pool variable identifier match with hyphens, brackets and UTF-8.
 				// Allows strings like `$Pool\path like\namespace\chars_UTF-8[$index]`.
-				size_t len_target = FindResourceCopyTargetTokenEnd(remain, 1);
+				size_t pool_len = FindResourceCopyTargetTokenEnd(remain, 1);
 
-				if (len_target)
+				if (pool_len)
 				{
-					token = remain.substr(0, len_target);
+					token = remain.substr(0, pool_len);
 
 					// Parse pool variable.
 					if (operand->parse_target(&token, ini_namespace, scope))
 					{
 						LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
-						pos += len_target;
+						pos += pool_len;
 						goto import_operand;
 					}
 				}
 			}
 
-			size_t len = FindVariableTokenEnd(remain, 1);
+			size_t var_len = FindVariableTokenEnd(remain, 1);
 
-			if (len)
+			if (var_len)
 			{
-				token = remain.substr(0, len);
+				token = remain.substr(0, var_len);
 
 				if (operand->parse_variable( &token, ini_namespace, scope))
 				{
 					LogDebug("      Variable: \"%S\"\n", token.c_str());
-					pos += len;
+					pos += var_len;
 					goto import_operand;
 				}
 			}
@@ -6383,7 +6395,7 @@ public: \
 		) : CommandListOperator(lhs, t, rhs) \
 	{} \
 	static const wchar_t* pattern() { return L##operator_pattern; } \
-	float evaluate(float lhs, float rhs) override { return (fn); } \
+	float evaluate(float lhs, float rhs) override { return (float)(fn); } \
 }; \
 static CommandListOperatorFactory<name##T> name;
 
@@ -7371,7 +7383,8 @@ void ParamOverride::run(CommandListState *state)
 
 	*dest = expression.evaluate(state);
 
-	COMMAND_LIST_LOG(state, "  ini param override = %f\n", *dest);
+	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
+		COMMAND_LIST_LOG(state, "  ini param override = %s\n", log_float(*dest).c_str());
 
 	state->update_params |= (*dest != orig);
 }
@@ -7385,7 +7398,8 @@ void VariableAssignment::run(CommandListState *state)
 	LogVariableWrite(&var->fval);
 	var->fval = expression.evaluate(state);
 
-	COMMAND_LIST_LOG(state, "  = %f\n", var->fval);
+	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
+		COMMAND_LIST_LOG(state, "  = %s\n", log_float(var->fval).c_str());
 
 	if ((var->flags & VariableFlags::PERSIST) && var->fval != orig)
 		G->user_config_dirty = true;
@@ -9704,6 +9718,7 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 
 	default:
 		assert(false);
+		return SIZE_MAX;
 	}
 }
 
@@ -9932,7 +9947,7 @@ void CustomResourcePool::InitializeResource(size_t pool_index)
 
 		element.resource->name = resource_id;
 		element.resource->pool = this;
-		element.resource->pool_index = pool_index;
+		element.resource->pool_index = (int)pool_index;
 	}
 
 	element.resource->CopyMetadataFrom(*resource_template);
@@ -10669,9 +10684,8 @@ IniParserResult ResourceCopyTarget::ParseTargetPool(const wchar_t*& target, size
 	if (custom_resource_pool->index_type == PoolIndexType::STATIC)
 	{
 		// Parse value for STATIC index type.
-		wchar_t* end;
-		float static_pool_index = wcstof(pool_index_text.c_str(), &end);
-		if (*end != L'\0')
+		float static_pool_index;
+		if (!TryParseFloatLiteral(pool_index_text, static_pool_index))
 			return IniParserResult::SYNTAX_ERROR;
 
 		// Statically resolve custom resource or variable from pool.
@@ -10827,7 +10841,7 @@ IniParserResult ResourceCopyTarget::ParseTargetPipelineSlot(const wchar_t*& targ
 		ResourceCopyTargetType type;
 		bool source_only;
 		bool parse_shader = false;
-		int max_slot_count = 0;
+		unsigned max_slot_count = 0;
 	};
 
 	static constexpr TargetInfo targets[] = {
@@ -11744,11 +11758,11 @@ static CommandListCommand* parse_layout_operation(
 	{
 		//LogInfo("Parsed LAYOUT_ELEMENT_OFFSET: ");
 
-		wchar_t* end = nullptr;
-		operation->override.replace.aligned_byte_offset = (UINT)wcstof(val->c_str(), &end);
-
-		if (*end != L'\0')
+		float aligned_byte_offset;
+		if (!TryParseFloatLiteral(*val, aligned_byte_offset))
 			goto bail;
+
+		operation->override.replace.aligned_byte_offset = (UINT)aligned_byte_offset;
 
 		break;
 	}
@@ -11792,7 +11806,7 @@ void LayoutElementOperation::run(CommandListState* state)
 {
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
-	override.match.semantic_index = dst.member_args[1].GetValue(state);
+	override.match.semantic_index = (UINT)dst.member_args[1].GetValue(state);
 
 	if (state->input_layout_overrides.empty())
 		state->input_layout_overrides.reserve(16);
@@ -11866,7 +11880,8 @@ void PoolVariableOperation::SetVariableValue(CommandListState* state, CommandLis
 	LogVariableWrite(&dst->fval);
 	dst->fval = value;
 
-	COMMAND_LIST_LOG(state, "  = %f\n", dst->fval);
+	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
+		COMMAND_LIST_LOG(state, "  = %s\n", log_float(dst->fval).c_str());
 
 	if ((dst->flags & VariableFlags::PERSIST) && dst->fval != orig)
 		G->user_config_dirty = true;
@@ -12651,6 +12666,174 @@ static void release_slots(T **array, unsigned count, unsigned keep = UINT_MAX)
 	}
 }
 
+#pragma region PipelineStageCalls
+
+// D3D11 splits most of the pipeline per shader stage,
+// as six near-identical methods where one with a stage argument would have done.
+// Every slot read and bind in the fork goes through the wrappers below,
+// so that a stage is spelled out once instead of in each caller:
+// a single slot passes a count of 1,
+// and the slot range batches pass the whole range, hence the names.
+//
+// A stage with no slots of that kind is rejected at parse time,
+// so reaching one here is a bug and is reported as such.
+
+static void LogUnknownShaderType(wchar_t shader_type)
+{
+	LogOverlay(LOG_DIRE, "BUG: Unknown shader type: \"%C\"\n", shader_type);
+}
+
+static void GetConstantBuffersBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
+		ID3D11Buffer **buffers, UINT *cb_offsets, UINT *cb_sizes)
+{
+	switch (shader_type) {
+		case L'v': context->VSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
+		case L'h': context->HSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
+		case L'd': context->DSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
+		case L'g': context->GSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
+		case L'p': context->PSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
+		case L'c': context->CSGetConstantBuffers1(first, count, buffers, cb_offsets, cb_sizes); break;
+		default: LogUnknownShaderType(shader_type); break;
+	}
+}
+
+static void SetConstantBuffersBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
+		ID3D11Buffer *const *buffers)
+{
+	switch (shader_type) {
+		case L'v': context->VSSetConstantBuffers(first, count, buffers); break;
+		case L'h': context->HSSetConstantBuffers(first, count, buffers); break;
+		case L'd': context->DSSetConstantBuffers(first, count, buffers); break;
+		case L'g': context->GSSetConstantBuffers(first, count, buffers); break;
+		case L'p': context->PSSetConstantBuffers(first, count, buffers); break;
+		case L'c': context->CSSetConstantBuffers(first, count, buffers); break;
+		default: LogUnknownShaderType(shader_type); break;
+	}
+}
+
+// Binds a window of each buffer rather than all of it, in constants of 16 bytes.
+// A driver may refuse to support constant buffer offsetting,
+// so this is only used where a region was actually asked for.
+static void SetConstantBufferRegionsBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
+		ID3D11Buffer *const *buffers, const UINT *cb_first, const UINT *cb_counts)
+{
+	switch (shader_type) {
+		case L'v': context->VSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
+		case L'h': context->HSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
+		case L'd': context->DSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
+		case L'g': context->GSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
+		case L'p': context->PSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
+		case L'c': context->CSSetConstantBuffers1(first, count, buffers, cb_first, cb_counts); break;
+		default: LogUnknownShaderType(shader_type); break;
+	}
+}
+
+static void GetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView **views)
+{
+	switch (shader_type) {
+		case L'v': context->VSGetShaderResources(first, count, views); break;
+		case L'h': context->HSGetShaderResources(first, count, views); break;
+		case L'd': context->DSGetShaderResources(first, count, views); break;
+		case L'g': context->GSGetShaderResources(first, count, views); break;
+		case L'p': context->PSGetShaderResources(first, count, views); break;
+		case L'c': context->CSGetShaderResources(first, count, views); break;
+		default: LogUnknownShaderType(shader_type); break;
+	}
+}
+
+static void SetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView *const *views)
+{
+	switch (shader_type) {
+		case L'v': context->VSSetShaderResources(first, count, views); break;
+		case L'h': context->HSSetShaderResources(first, count, views); break;
+		case L'd': context->DSSetShaderResources(first, count, views); break;
+		case L'g': context->GSSetShaderResources(first, count, views); break;
+		case L'p': context->PSSetShaderResources(first, count, views); break;
+		case L'c': context->CSSetShaderResources(first, count, views); break;
+		default: LogUnknownShaderType(shader_type); break;
+	}
+}
+
+// Only the pixel and compute stages have UAV slots,
+// and the pixel ones are part of the output merger rather than of the stage,
+// which is why they come and go with the render targets.
+static void GetUnorderedAccessViewsBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
+		ID3D11UnorderedAccessView **views)
+{
+	switch (shader_type) {
+		case L'c':
+			context->CSGetUnorderedAccessViews(first, count, views);
+			break;
+		case L'p':
+			// XXX: Not clear if the start slot is ok like this from the docs?
+			// Particularly, what happens if we retrieve a subsequent UAV?
+			context->OMGetRenderTargetsAndUnorderedAccessViews(0, NULL, NULL, first, count, views);
+			break;
+		default:
+			LogUnknownShaderType(shader_type);
+			break;
+	}
+}
+
+static void SetUnorderedAccessViewsBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
+		ID3D11UnorderedAccessView *const *views, const UINT *initial_counts)
+{
+	switch (shader_type) {
+		case L'c':
+			context->CSSetUnorderedAccessViews(first, count, views, initial_counts);
+			break;
+		case L'p':
+			// Other UAV slots keep their bindings, but render targets do not:
+			// with NumRTVs = KEEP, D3D11 still unbinds every render target in a slot >= UAVStartSlot,
+			// along with anything sharing a subresource with these views
+			// (render target, shader resource, stream output target).
+			// Binding ps-u2 therefore drops o2 and above.
+			context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+				NULL, NULL, first, count, views, initial_counts);
+			break;
+		default:
+			LogUnknownShaderType(shader_type);
+			break;
+	}
+}
+
+#pragma endregion PipelineStageCalls
+
+// The resource a view a Get call just handed us is of,
+// passing the view's reference on to the caller through *view.
+// A view of nothing is released here and reads as no resource at all,
+// which is also what an empty slot reads as.
+static ID3D11Resource *resource_from_view(ID3D11View *slot_view, ID3D11View **view)
+{
+	ID3D11Resource *res = NULL;
+
+	if (!slot_view)
+		return NULL;
+
+	slot_view->GetResource(&res);
+	if (!res) {
+		slot_view->Release();
+		return NULL;
+	}
+
+	*view = slot_view;
+	return res;
+}
+
+// A resource the fork holds itself, rather than one read back from the pipeline:
+// the caller is given a reference of its own on both it and its view,
+// since it releases what it is handed and these have to outlive that.
+static ID3D11Resource *share_resource(ID3D11Resource *res, ID3D11View *held_view, ID3D11View **view)
+{
+	if (held_view)
+		held_view->AddRef();
+	*view = held_view;
+
+	if (res)
+		res->AddRef();
+	return res;
+}
+
 ID3D11Resource *ResourceCopyTarget::GetResource(
 		CommandListState *state,
 		ID3D11View **view,   // Used by textures, render targets, depth/stencil buffers & UAVs
@@ -12681,29 +12864,15 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 	switch(type) {
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
 	{
-		switch (shader_type) {
-		case L'v':
-			mOrigContext1->VSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'h':
-			mOrigContext1->HSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'd':
-			mOrigContext1->DSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'g':
-			mOrigContext1->GSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'p':
-			mOrigContext1->PSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		case L'c':
-			mOrigContext1->CSGetConstantBuffers1(slot, 1, &buf, offset, buf_size);
-			break;
-		default:
-			// Should not happen
-			return NULL;
-		}
+		// Not written by the call for a stage it does not know, which is a bug:
+		// keep the unit conversion below from working on garbage.
+		if (offset)
+			*offset = 0;
+		if (buf_size)
+			*buf_size = 0;
+
+		GetConstantBuffersBatch(mOrigContext1, shader_type, slot, 1, &buf, offset, buf_size);
+
 		// Derive data offset in bytes from FirstConstant, where each constant is 16 bytes long (4 * 32-bit components).
 		// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
 		// Runtime sets *FirstConstant (pointer!) to NULL if it is not defined in VSSetConstantBuffers(1) call used to bind CB.
@@ -12718,41 +12887,8 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 		return buf;
 	}
 	case ResourceCopyTargetType::SHADER_RESOURCE:
-		switch(shader_type) {
-		case L'v':
-			mOrigContext1->VSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'h':
-			mOrigContext1->HSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'd':
-			mOrigContext1->DSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'g':
-			mOrigContext1->GSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'p':
-			mOrigContext1->PSGetShaderResources(slot, 1, &resource_view);
-			break;
-		case L'c':
-			mOrigContext1->CSGetShaderResources(slot, 1, &resource_view);
-			break;
-		default:
-			// Should not happen
-			return NULL;
-		}
-
-		if (!resource_view)
-			return NULL;
-
-		resource_view->GetResource(&res);
-		if (!res) {
-			resource_view->Release();
-			return NULL;
-		}
-
-		*view = resource_view;
-		return res;
+		GetShaderResourcesBatch(mOrigContext1, shader_type, slot, 1, &resource_view);
+		return resource_from_view(resource_view, view);
 
 	// TODO: case ResourceCopyTargetType::SAMPLER: // Not an ID3D11Resource, need to think about this one
 	// TODO: 	break;
@@ -12781,61 +12917,17 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 
 	case ResourceCopyTargetType::RENDER_TARGET:
 		mOrigContext1->OMGetRenderTargets(slot + 1, render_view, NULL);
-
-		if (!take_slot(render_view, slot))
-			return NULL;
-
-		render_view[slot]->GetResource(&res);
-		if (!res) {
-			render_view[slot]->Release();
-			return NULL;
-		}
-
-		*view = render_view[slot];
-		return res;
+		return resource_from_view(take_slot(render_view, slot), view);
 
 	case ResourceCopyTargetType::DEPTH_STENCIL_TARGET:
 		mOrigContext1->OMGetRenderTargets(0, NULL, &depth_view);
-		if (!depth_view)
-			return NULL;
-
-		depth_view->GetResource(&res);
-		if (!res) {
-			depth_view->Release();
-			return NULL;
-		}
 
 		// Depth buffers can't be buffers
-
-		*view = depth_view;
-		return res;
+		return resource_from_view(depth_view, view);
 
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
-		switch(shader_type) {
-		case L'p':
-			// XXX: Not clear if the start slot is ok like this from the docs?
-			// Particularly, what happens if we retrieve a subsequent UAV?
-			mOrigContext1->OMGetRenderTargetsAndUnorderedAccessViews(0, NULL, NULL, slot, 1, &unordered_view);
-			break;
-		case L'c':
-			mOrigContext1->CSGetUnorderedAccessViews(slot, 1, &unordered_view);
-			break;
-		default:
-			// Should not happen
-			return NULL;
-		}
-
-		if (!unordered_view)
-			return NULL;
-
-		unordered_view->GetResource(&res);
-		if (!res) {
-			unordered_view->Release();
-			return NULL;
-		}
-
-		*view = unordered_view;
-		return res;
+		GetUnorderedAccessViewsBatch(mOrigContext1, shader_type, slot, 1, &unordered_view);
+		return resource_from_view(unordered_view, view);
 
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
 		{
@@ -12890,39 +12982,19 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 				return NULL;
 			}
 
-			if (custom_resource->view)
-				custom_resource->view->AddRef();
-			*view = custom_resource->view;
-			if (custom_resource->resource)
-				custom_resource->resource->AddRef();
-			return custom_resource->resource;
+			return share_resource(custom_resource->resource, custom_resource->view, view);
 		}
 
 	case ResourceCopyTargetType::INI_PARAMS:
-		if (mHackerDevice->mIniResourceView)
-			mHackerDevice->mIniResourceView->AddRef();
-		*view = mHackerDevice->mIniResourceView;
-		if (mHackerDevice->mIniTexture)
-			mHackerDevice->mIniTexture->AddRef();
-		return mHackerDevice->mIniTexture;
+		return share_resource(mHackerDevice->mIniTexture, mHackerDevice->mIniResourceView, view);
 
 	case ResourceCopyTargetType::CURSOR_MASK:
 		UpdateCursorResources(state);
-		if (state->cursor_mask_view)
-			state->cursor_mask_view->AddRef();
-		*view = state->cursor_mask_view;
-		if (state->cursor_mask_tex)
-			state->cursor_mask_tex->AddRef();
-		return state->cursor_mask_tex;
+		return share_resource(state->cursor_mask_tex, state->cursor_mask_view, view);
 
 	case ResourceCopyTargetType::CURSOR_COLOR:
 		UpdateCursorResources(state);
-		if (state->cursor_color_view)
-			state->cursor_color_view->AddRef();
-		*view = state->cursor_color_view;
-		if (state->cursor_color_tex)
-			state->cursor_color_tex->AddRef();
-		return state->cursor_color_tex;
+		return share_resource(state->cursor_color_tex, state->cursor_color_view, view);
 
 	case ResourceCopyTargetType::THIS_RESOURCE:
 		if (state->this_target)
@@ -13015,63 +13087,19 @@ void ResourceCopyTarget::SetResource(
 		if (!buf_size) {
 			if (offset > 0)
 				LogOverlayW(LOG_DIRE, L"BUG: SetResource called with offset=%d but buf_size=0 for CONSTANT_BUFFER, falling back to plugging the entire buffer\n", offset);
-			switch (shader_type) {
-				case L'v':
-					mOrigContext1->VSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'h':
-					mOrigContext1->HSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'd':
-					mOrigContext1->DSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'g':
-					mOrigContext1->GSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'p':
-					mOrigContext1->PSSetConstantBuffers(slot, 1, &buf);
-					return;
-				case L'c':
-					mOrigContext1->CSSetConstantBuffers(slot, 1, &buf);
-					return;
-			default:
-				// Should not happen
-				return;
-			}
-		} else {
-			// Derive FirstConstant from data offset in bytes, where each constant is 16 bytes long (4 * 32-bit components).
-			// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
-			if (offset)
-				offset /= 16;
-			// Derive NumConstants from data size in bytes, where each constant is 16 bytes long (4 * 32-bit components).
-			// NumConstants define length of CB region in constants that is currently visible to shaders (bound via VSSetConstantBuffers1).
-			if (buf_size)
-				buf_size /= 16;
-			switch (shader_type) {
-				case L'v':
-					mOrigContext1->VSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'h':
-					mOrigContext1->HSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'd':
-					mOrigContext1->DSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'g':
-					mOrigContext1->GSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'p':
-					mOrigContext1->PSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				case L'c':
-					mOrigContext1->CSSetConstantBuffers1(slot, 1, &buf, &offset, &buf_size);
-					return;
-				default:
-					// Should not happen
-					return;
-			}
+			SetConstantBuffersBatch(mOrigContext1, shader_type, slot, 1, &buf);
+			return;
 		}
-		break;
+
+		// Derive FirstConstant from data offset in bytes, where each constant is 16 bytes long (4 * 32-bit components).
+		// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
+		offset /= 16;
+		// Derive NumConstants from data size in bytes, where each constant is 16 bytes long (4 * 32-bit components).
+		// NumConstants define length of CB region in constants that is currently visible to shaders (bound via VSSetConstantBuffers1).
+		buf_size /= 16;
+
+		SetConstantBufferRegionsBatch(mOrigContext1, shader_type, slot, 1, &buf, &offset, &buf_size);
+		return;
 
 	case ResourceCopyTargetType::SHADER_RESOURCE:
 		resource_view = (ID3D11ShaderResourceView*)view;
@@ -13152,21 +13180,9 @@ void ResourceCopyTarget::SetResource(
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 		// XXX: HERE BE UNTESTED CODE PATHS!
 		unordered_view = (ID3D11UnorderedAccessView*)view;
-		switch(shader_type) {
-		case L'p':
-			// XXX: Not clear if this will unbind other UAVs or not?
-			// TODO: Allow pUAVInitialCounts to optionally be set
-			mOrigContext1->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
-				NULL, NULL, slot, 1, &unordered_view, &uav_counter);
-			return;
-		case L'c':
-			// TODO: Allow pUAVInitialCounts to optionally be set
-			mOrigContext1->CSSetUnorderedAccessViews(slot, 1, &unordered_view, &uav_counter);
-			return;
-		default:
-			// Should not happen
-			return;
-		}
+		// XXX: Not clear if this will unbind other UAVs or not?
+		// TODO: Allow pUAVInitialCounts to optionally be set
+		SetUnorderedAccessViewsBatch(mOrigContext1, shader_type, slot, 1, &unordered_view, &uav_counter);
 		break;
 
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
@@ -13810,6 +13826,7 @@ float ResourceCopyTarget::GetResourceMips(CommandListState* state)
 float ResourceCopyTarget::GetResourceHammingDistance(CommandListState* state)
 {
 	float ret = ResourcePropertyResult::UNKNOWN;
+
 
 	ID3D11View* view = nullptr;
 	ID3D11Resource* resource = GetResource(state, &view, nullptr, nullptr, nullptr, nullptr);
@@ -15573,28 +15590,28 @@ ResourceCopyOperation::~ResourceCopyOperation()
 }
 
 // The kind of view CreateCompatibleView makes for the destination
-ResourceCopyTargetType ResourceCopyOperation::ViewTargetType(CommandListState *state) const
+ResourceCopyTargetType ResourceCopyOperation::ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const
 {
-	if (dst.type == ResourceCopyTargetType::THIS_RESOURCE)
+	if (target.type == ResourceCopyTargetType::THIS_RESOURCE)
 		return state->this_target ? state->this_target->type : ResourceCopyTargetType::INVALID;
-	return dst.type;
+	return target.type;
 }
 
-bool ResourceCopyOperation::RepeatsFailedView(CommandListState *state, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const
+bool ResourceCopyOperation::RepeatsFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const
 {
 	return resource && failed_view.resource == resource
-		&& failed_view.type == ViewTargetType(state)
+		&& failed_view.type == ViewTargetType(state, target)
 		&& failed_view.stride == stride && failed_view.offset == offset
 		&& failed_view.format == format && failed_view.size == size
 		&& failed_view.options == options;
 }
 
-void ResourceCopyOperation::NoteFailedView(CommandListState *state, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size)
+void ResourceCopyOperation::NoteFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size)
 {
 	resource->AddRef();
 	if (failed_view.resource)
 		failed_view.resource->Release();
-	failed_view = { resource, ViewTargetType(state), stride, offset, size, format, options };
+	failed_view = { resource, ViewTargetType(state, target), stride, offset, size, format, options };
 }
 
 static bool ViewMatchesResource(ID3D11View *view, ID3D11Resource *resource)
@@ -15684,6 +15701,13 @@ void ResourceCopyOperation::CopyResourceToResource(
 	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
 )
 {
+	CopyResourceToTarget(state, dst, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
+}
+
+void ResourceCopyOperation::CopyResourceToTarget(
+	CommandListState* state, ResourceCopyTarget& dst_target, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
+)
+{
 	if (!src_resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
 		if (!(options & ResourceCopyOptions::UNLESS_NULL)) {
@@ -15692,7 +15716,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 			// this will make errors more obvious if we copy
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
-			SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
+			SetOrDeferResource(state, dst_target, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
 		}
 		return;
 	}
@@ -15709,8 +15733,8 @@ void ResourceCopyOperation::CopyResourceToResource(
 	ResourcePool* p_resource_pool = &resource_pool;
 	ID3D11View** pp_cached_view = &cached_view;
 
-	if (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
-		dst_custom_resource = dst.GetCustomResource(state, true);
+	if (dst_target.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		dst_custom_resource = dst_target.GetCustomResource(state, true);
 		p_resource_pool = &dst_custom_resource->resource_pool;
 		video_destination = dst_custom_resource->override_type == CustomResourceType::VIDEO;
 		if (video_destination) {
@@ -15765,8 +15789,8 @@ void ResourceCopyOperation::CopyResourceToResource(
 		UINT src_bind_flags = get_resource_bind_flags(src_resource);
 		// Reuse the already resolved custom resource to avoid evaluating
 		// a dynamic pool index twice:
-		D3D11_BIND_FLAG dst_bind_flags = dst_custom_resource ? dst_custom_resource->bind_flags : dst.BindFlags(state);
-		COMMAND_LIST_LOG(state, "  src bind_flags=0x%03x [%S] dst bind_flags=0x%03x [%S]\n",
+		D3D11_BIND_FLAG dst_bind_flags = dst_custom_resource ? dst_custom_resource->bind_flags : dst_target.BindFlags(state);
+		COMMAND_LIST_LOG(state, "  src bind_flags=0x%03x [%S] dst_target bind_flags=0x%03x [%S]\n",
 			src_bind_flags, lookup_enum_bit_names(CustomResourceBindFlagNames, (CustomResourceBindFlags)src_bind_flags).c_str(),
 			dst_bind_flags, lookup_enum_bit_names(CustomResourceBindFlagNames, (CustomResourceBindFlags)dst_bind_flags).c_str());
 		if (!(options & ResourceCopyOptions::COPY_MASK) && (dst_bind_flags & ~src_bind_flags))
@@ -15785,7 +15809,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 	}
 
 	if (options & ResourceCopyOptions::COPY_MASK) {
-		RecreateCompatibleResource(&ini_line, &src, &dst, src_resource, pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
+		RecreateCompatibleResource(&ini_line, &src, &dst_target, src_resource, pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
 			state, options, stride, offset, format, &buf_src_size, &buf_dst_size);
 
 		if (!*pp_cached_resource) {
@@ -15869,7 +15893,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 		// A Region() bound to a view slot needs a view of that range. The
 		// source's view and the view cache, which is only matched by
 		// resource, are of other ranges. Views take the end of the range:
-		ResourceCopyTargetType dst_type = dst.type;
+		ResourceCopyTargetType dst_type = dst_target.type;
 		if (dst_type == ResourceCopyTargetType::THIS_RESOURCE && state->this_target)
 			dst_type = state->this_target->type;
 		bool region_view = src_region && buf_dst_size
@@ -15885,7 +15909,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 				*pp_cached_view = NULL;
 			}
 		} else {
-			dst_view = UsableRefView(&dst, state, src_view, dst_resource);
+			dst_view = UsableRefView(&dst_target, state, src_view, dst_resource);
 		}
 		if (!dst_view && *pp_cached_view) {
 			if (ViewMatchesResource(*pp_cached_view, dst_resource)) {
@@ -15911,7 +15935,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 		// created for it before, by this operation or another, see
 		// HackerContext::mShaderResourceViewCache:
 		bool recall_view = !(options & ResourceCopyOptions::COPY_MASK)
-			&& dst.type == ResourceCopyTargetType::SHADER_RESOURCE
+			&& dst_target.type == ResourceCopyTargetType::SHADER_RESOURCE
 			&& !(options & ResourceCopyOptions::NO_VIEW_CACHE)
 			&& !src.forbid_view_cache;
 
@@ -15920,13 +15944,13 @@ void ResourceCopyOperation::CopyResourceToResource(
 					stride, offset, format, buf_src_size, options);
 		}
 
-		if (!dst_view && !RepeatsFailedView(state, dst_resource, stride, offset, format, buf_src_size)) {
+		if (!dst_view && !RepeatsFailedView(state, dst_target, dst_resource, stride, offset, format, buf_src_size)) {
 			HRESULT hr = S_OK;
 
-			dst_view = CreateCompatibleView(&dst, dst_resource, state,
+			dst_view = CreateCompatibleView(&dst_target, dst_resource, state,
 					stride, offset, format, buf_src_size, options, &hr);
 			if (hr == E_INVALIDARG)
-				NoteFailedView(state, dst_resource, stride, offset, format, buf_src_size);
+				NoteFailedView(state, dst_target, dst_resource, stride, offset, format, buf_src_size);
 
 			if (recall_view && dst_view) {
 				state->mHackerContext->NoteShaderResourceView(dst_view, dst_resource,
@@ -15944,7 +15968,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 	//   `cs-cb0 = ref vs-cb0->Region($offset, $size)`
 	// 
 	// Here we ensure that SetConstantBuffers1 is never called for non-ref copies to CB.
-	if (dst.type == ResourceCopyTargetType::CONSTANT_BUFFER
+	if (dst_target.type == ResourceCopyTargetType::CONSTANT_BUFFER
 		&& src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE_REGION
 		&& !(options & ResourceCopyOptions::COPY_MASK))
 	{
@@ -15953,9 +15977,9 @@ void ResourceCopyOperation::CopyResourceToResource(
 	}
 
 	if (video_destination && !deferred)
-		dst.SetResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size, &source_stride);
+		dst_target.SetResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size, &source_stride);
 	else
-		SetOrDeferResource(state, dst_resource, dst_view, stride, offset, format, buf_dst_size, deferred);
+		SetOrDeferResource(state, dst_target, dst_resource, dst_view, stride, offset, format, buf_dst_size, deferred);
 
 	if (options & ResourceCopyOptions::SET_VIEWPORT)
 		SetViewportFromResource(state, dst_resource);
@@ -15973,34 +15997,32 @@ void ResourceCopyOperation::CopyResourceToPool(
 	CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred
 )
 {
-	// TODO: Implement a proper way to do the same without hacks.
 	CustomResourcePool* custom_resource_pool = dst.custom_resource_pool;
 
-	// Make pool's ResourceCopyTarget object to pretend it's one of a custom resource.
-	dst.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
-	dst.custom_resource_pool = nullptr;
-	
+	// Each element is copied to as if it had been named directly,
+	// through a local target rather than `dst` rewritten for the duration:
+	// `dst` belongs to the command and is shared by every context running it.
+	// A bare target is enough:
+	// a custom resource destination is only asked for its type and its element,
+	// and caches the resource and view on the element itself,
+	// so none of the expressions `dst` owns (and cannot copy) apply.
+	ResourceCopyTarget element_target;
+	element_target.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+
 	for (size_t slot_index = 0; slot_index < custom_resource_pool->GetPoolSize(); ++slot_index)
 	{
 		// Force ring index usage to directly get custom resources from pool slots.
-		CustomResource* dst_resource = custom_resource_pool->GetResource((float)slot_index, false, true, true);
-		// Change target custom resource to one of the current pool slot.
-		dst.SetCustomResource(dst_resource);
-		// DST ResourceCopyTarget setup is complete, invoke CopyResourceToResource.
-		CopyResourceToResource(state, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
+		element_target.SetCustomResource(custom_resource_pool->GetResource((float)slot_index, false, true, true));
+		CopyResourceToTarget(state, element_target, src_resource, src_view, stride, offset, format, buf_src_size, deferred);
 	}
-	// Restore original state of pool's ResourceCopyTarget object.
-	dst.type = ResourceCopyTargetType::POOL;
-	dst.custom_resource_pool = custom_resource_pool;
-	dst.SetCustomResource(nullptr);
 }
 
-void ResourceCopyOperation::SetOrDeferResource(CommandListState *state,
+void ResourceCopyOperation::SetOrDeferResource(CommandListState *state, ResourceCopyTarget &dst_target,
 		ID3D11Resource *res, ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size,
 		DeferredBinding *deferred)
 {
 	if (!deferred) {
-		dst.SetResource(state, res, view, stride, offset, format, buf_size, nullptr, this);
+		dst_target.SetResource(state, res, view, stride, offset, format, buf_size, nullptr, this);
 		return;
 	}
 
@@ -16035,7 +16057,7 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 	if (src.type == ResourceCopyTargetType::EMPTY) {
-		SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
+		SetOrDeferResource(state, dst, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0, deferred);
 		return;
 	}
 
@@ -16084,30 +16106,6 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 
 
 #pragma region ShaderResourceBatches
-
-static void GetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView **views)
-{
-	switch (shader_type) {
-		case L'v': context->VSGetShaderResources(first, count, views); break;
-		case L'h': context->HSGetShaderResources(first, count, views); break;
-		case L'd': context->DSGetShaderResources(first, count, views); break;
-		case L'g': context->GSGetShaderResources(first, count, views); break;
-		case L'p': context->PSGetShaderResources(first, count, views); break;
-		case L'c': context->CSGetShaderResources(first, count, views); break;
-	}
-}
-
-static void SetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView *const *views)
-{
-	switch (shader_type) {
-		case L'v': context->VSSetShaderResources(first, count, views); break;
-		case L'h': context->HSSetShaderResources(first, count, views); break;
-		case L'd': context->DSSetShaderResources(first, count, views); break;
-		case L'g': context->GSSetShaderResources(first, count, views); break;
-		case L'p': context->PSSetShaderResources(first, count, views); break;
-		case L'c': context->CSSetShaderResources(first, count, views); break;
-	}
-}
 
 static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UINT first, UINT count,
 	ID3D11ShaderResourceView *const *views, const bool *assigned)
@@ -17518,20 +17516,10 @@ static void GetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 		GetShaderResourcesBatch(context, target.shader_type, first, count, (ID3D11ShaderResourceView**)bindings.views);
 		break;
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
-		if (target.shader_type == L'c')
-			context->CSGetUnorderedAccessViews(first, count, (ID3D11UnorderedAccessView**)bindings.views);
-		else
-			context->OMGetRenderTargetsAndUnorderedAccessViews(0, NULL, NULL, first, count, (ID3D11UnorderedAccessView**)bindings.views);
+		GetUnorderedAccessViewsBatch(context, target.shader_type, first, count, (ID3D11UnorderedAccessView**)bindings.views);
 		break;
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
-		switch (target.shader_type) {
-			case L'v': context->VSGetConstantBuffers1(first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes); break;
-			case L'h': context->HSGetConstantBuffers1(first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes); break;
-			case L'd': context->DSGetConstantBuffers1(first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes); break;
-			case L'g': context->GSGetConstantBuffers1(first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes); break;
-			case L'p': context->PSGetConstantBuffers1(first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes); break;
-			case L'c': context->CSGetConstantBuffers1(first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes); break;
-		}
+		GetConstantBuffersBatch(context, target.shader_type, first, count, bindings.buffers, bindings.cb_offsets, bindings.cb_sizes);
 		// Same unit conversion as GetResource(): constants -> bytes
 		for (unsigned i = 0; i < count; i++) {
 			bindings.cb_offsets[i] *= 16;
@@ -17576,32 +17564,15 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 		BindCommandListSrvs(state, target.shader_type, first, count, (ID3D11ShaderResourceView *const *)bindings.views, bindings.assigned);
 		break;
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
-		if (target.shader_type == L'c')
-			context->CSSetUnorderedAccessViews(first, count, (ID3D11UnorderedAccessView *const *)bindings.views, uav_counters);
-		else
-			context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, NULL, NULL,
-				first, count, (ID3D11UnorderedAccessView *const *)bindings.views, uav_counters);
+		SetUnorderedAccessViewsBatch(context, target.shader_type, first, count,
+				(ID3D11UnorderedAccessView *const *)bindings.views, uav_counters);
 		break;
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
 		if (cb_regions) {
-			switch (target.shader_type) {
-				case L'v': context->VSSetConstantBuffers1(first, count, bindings.buffers, cb_first, cb_counts); break;
-				case L'h': context->HSSetConstantBuffers1(first, count, bindings.buffers, cb_first, cb_counts); break;
-				case L'd': context->DSSetConstantBuffers1(first, count, bindings.buffers, cb_first, cb_counts); break;
-				case L'g': context->GSSetConstantBuffers1(first, count, bindings.buffers, cb_first, cb_counts); break;
-				case L'p': context->PSSetConstantBuffers1(first, count, bindings.buffers, cb_first, cb_counts); break;
-				case L'c': context->CSSetConstantBuffers1(first, count, bindings.buffers, cb_first, cb_counts); break;
-			}
+			SetConstantBufferRegionsBatch(context, target.shader_type, first, count, bindings.buffers, cb_first, cb_counts);
 			break;
 		}
-		switch (target.shader_type) {
-			case L'v': context->VSSetConstantBuffers(first, count, bindings.buffers); break;
-			case L'h': context->HSSetConstantBuffers(first, count, bindings.buffers); break;
-			case L'd': context->DSSetConstantBuffers(first, count, bindings.buffers); break;
-			case L'g': context->GSSetConstantBuffers(first, count, bindings.buffers); break;
-			case L'p': context->PSSetConstantBuffers(first, count, bindings.buffers); break;
-			case L'c': context->CSSetConstantBuffers(first, count, bindings.buffers); break;
-		}
+		SetConstantBuffersBatch(context, target.shader_type, first, count, bindings.buffers);
 		break;
 	}
 }

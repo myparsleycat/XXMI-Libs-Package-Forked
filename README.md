@@ -77,13 +77,7 @@ Or use the helper script from Git Bash:
 bash tools/harness/common/build_dll.sh
 ```
 
-The bundled x64 Debug libraries for PCRE2, DirectXTex and DirectXTK were built
-with MSVC 14.52 and vcpkg at `93ad765c7b66ab9ce97469ec23a90b15c3a14ee5`.
-Use that vcpkg checkout to run the following command from the repository root.
-
-```powershell
-vcpkg install --classic --triplet x64-windows-static --overlay-triplets=vcpkg-overlays/triplets 'pcre2[jit]' 'directxtex[core,dx11]' directxtk
-```
+The first build restores the pinned dependencies. See [Building XXMI DLL](docs/BUILDING.md) for the build configurations and dependency setup.
 
 ### Testing
 Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and desktop-channel checks live under `tools/harness/`. See [Test Harnesses](tools/harness/README.md) for prerequisites and usage.

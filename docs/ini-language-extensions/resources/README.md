@@ -10,6 +10,7 @@
 * [Slot Indexing](slot-indexing.md) — dynamic slot indices and slot ranges
 * [Sampler States](sampler-states.md) — sampler state resources bound to `ps-s0` and the other sampler slots
 * [Stream Output](stream-output.md) — binding `so0`–`so3`, the bind flags they need, and what D3D11 does not report back
+* [Buffer Resizing](buffer-resizing.md) — buffer size override options, including vertex count and stride
 * [Video Textures](video-textures.md) — a video file played into a texture resource
 
 ## Direct3D 12 skinning

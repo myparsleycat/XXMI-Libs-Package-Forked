@@ -57,7 +57,7 @@ static struct format_type format_names[] = {
 	{3, 2, "min2_8f" }, // min10float
 };
 
-static void parse_format(char *format, uint32_t *format_number, uint32_t *min_precision)
+static void parse_format(const char *format, uint32_t *format_number, uint32_t *min_precision)
 {
 	uint32_t i;
 

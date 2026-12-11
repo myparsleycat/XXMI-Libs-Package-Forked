@@ -301,10 +301,8 @@
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\include;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)D3D_Shaders;
@@ -318,9 +316,9 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8d.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\debug\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\debug\lib\DirectXTK.lib;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\debug\lib\pcre2-8d.lib;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\debug\lib\DirectXTex.lib;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\debug\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -331,8 +329,7 @@
       <ForceSymbolReferences>CreateDXGIFactory</ForceSymbolReferences>
     </Link>
     <PostBuildEvent>
-      <Command>xcopy "$(SolutionDir)Dependencies\*.*" "$(TargetDir)"  /E /Y /s
-if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"</Command>
+      <Command>xcopy /Y /R /S "$(SolutionDir)Dependencies\*.*" "$(TargetDir)"</Command>
       <Message>Copy all Dependencies to target directory.</Message>
     </PostBuildEvent>
   </ItemDefinitionGroup>
@@ -352,10 +349,8 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\include;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)D3D_Shaders;
@@ -372,9 +367,9 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\lib\pcre2-8.lib;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\lib\DirectXTex.lib;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -405,10 +400,8 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\include;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)D3D_Shaders;
@@ -425,9 +418,9 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\lib\pcre2-8.lib;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\lib\DirectXTex.lib;
+		$(SolutionDir)vcpkg-installed\x64-windows-static\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -451,6 +444,14 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
     <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)DHash64Dx12.h&quot; -Vn dhash_dx12 &quot;$(ProjectDir)DHash64.hlsl&quot;" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="RestoreVcpkgDependencies"
+          BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(SkipVcpkgRestore)' != 'true'">
+    <Message Importance="High" Text="Checking pinned vcpkg dependencies..." />
+    <Exec Command="powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\restore-deps.ps1&quot;"
+          WorkingDirectory="$(SolutionDir)"
+          EchoOff="false" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <Target Name="GenerateVersionHeader" BeforeTargets="PrepareForBuild">

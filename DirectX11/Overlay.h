@@ -132,3 +132,4 @@ public:
 
 bool OverlayHasAnythingToDraw();
 void ClearNotices();
+// LogLevel, LogOverlay and LogOverlayW are declared in log.h

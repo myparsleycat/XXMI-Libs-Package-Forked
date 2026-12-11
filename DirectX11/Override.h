@@ -152,6 +152,7 @@ public:
 	virtual void CollectCycleMaxima(OverrideVars &out) const {}
 };
 
+#pragma warning(suppress : 4250) // Suppress ParseIniSection inheritance via dominance warning
 class KeyOverride : public KeyOverrideBase, public Override
 {
 private:

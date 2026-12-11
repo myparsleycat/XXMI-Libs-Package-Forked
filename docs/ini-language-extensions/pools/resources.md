@@ -68,18 +68,18 @@ Pool range bounds are always element indices that wrap like [Ring](indexing.md/#
 
 See [Slot Indexing → Slot Ranges](../resources/slot-indexing.md/#slot-ranges) for details.
 
-### Copies Between Pools
+### Pool to Pool Ranges
 
-Use two equally sized ranges to copy the corresponding elements:
+A range of pool elements can also be copied to a range of elements of the same or another pool. Both copy types are supported, and `copy` is the default:
 
 ```ini
-PoolDst[2:4] = ref PoolSrc[0:2]
-PoolDst[2:4] = copy PoolSrc[0:2]
+PoolFoo[0:3] = copy PoolBar[0:3]             ; Full copy (expensive)
+PoolFoo[0:3] = PoolBar[0:3]                  ; Same as above
+PoolFoo[0:3] = ref PoolBar[0:3]              ; Reference copy (cheap)
+PoolFoo[0:3] = ref PoolBar[4:7] unless_null  ; Skip elements whose source is null
 ```
 
-The default is `copy`. Use `unless_null` to preserve the destination element when the corresponding source has no resource. Elements outside the destination range keep their bindings.
-
-Overlapping ranges within the same pool are copied in an order that preserves unread source elements. If the ranges overlap in both directions around the ring, the operation is skipped with a warning.
+See [Slot Indexing → Pool Ranges](../resources/slot-indexing.md/#pool-ranges) for details.
 
 ### Full Range Reset
 

@@ -4,17 +4,18 @@
 #include <cerrno>
 #include <limits>
 #include <ranges>
+#include <charconv>
 #include <iterator>
 #include <string>
 #include <strsafe.h>
 #include <fstream>
 #include <filesystem>
 #include <sstream>
+#include <system_error>
 #include <memory>
 #include <optional>
 #include <tuple>
 #include <pcre2.h>
-#include <codecvt>
 
 #include "log.h"
 #include "Globals.h"
@@ -35,6 +36,8 @@
 #include "vector"
 #include <locale>
 #include <cmath>
+#include <limits>
+#include <cwctype>
 
 #define INI_FILENAME L"d3dx.ini"
 
@@ -729,6 +732,29 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 	ParseIniStream(&stream, NULL);
 }
 
+static bool ReadIniFileBytes(const wchar_t *ini, string *bytes)
+{
+	// Text mode so CRLF line endings are translated as before.
+	FILE *f = _wfsopen(long_path_for_open(ini).c_str(), L"rt", _SH_DENYNO);
+	if (!f)
+		return false;
+
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		bytes->append(buf, n);
+	fclose(f);
+
+	return true;
+}
+
+static size_t Utf8BomLength(const string &bytes)
+{
+	if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF)
+		return 3;
+	return 0;
+}
+
 // Parse the ini file into data structures. We used to use the
 // GetPrivateProfile family of Windows API calls to parse the ini file, but
 // they have the disadvantage that they open and parse the whole ini file every
@@ -750,17 +776,19 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namespace)
 {
 	const wchar_t *source_path = ini_namespace ? ini_namespace->c_str() : INI_FILENAME;
-	wifstream f(long_path_for_open(ini).c_str(), ios::in, _SH_DENYNO);
-	if (!f) {
+	string bytes;
+	if (!ReadIniFileBytes(ini, &bytes)) {
 		DesktopParseContextGuard parse_context_guard;
 		if (DesktopChannelCapturingDiagnostics())
 			DesktopChannelSetParseFile(source_path);
 		LogOverlay(LOG_WARNING, "  Error opening %S\n", ini);
 		return;
 	}
-	f.imbue(std::locale(f.getloc(), new std::codecvt_utf8<wchar_t, 0x10ffff, std::consume_header>));
+
+	const char *start = bytes.data() + Utf8BomLength(bytes);
+	std::wistringstream stream(utf8_to_wstring(start, bytes.data() + bytes.size()));
 	loaded_ini_files_count++;
-	ParseIniStream(&f, ini_namespace, source_path);
+	ParseIniStream(&stream, ini_namespace, source_path);
 }
 
 static void ParseIniFile(const wchar_t *ini)
@@ -1262,21 +1290,104 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 	return true;
 }
 
-float ParseWideFloat(const wchar_t* input, wchar_t** end)
+// std::from_chars only accepts narrow characters.
+// Numeric literals are pure ASCII once the leading whitespace is skipped,
+// so a value containing anything else is left to the expression parser.
+// The whitespace set is iswspace, as wcstoll and wcstof used,
+// and a single '+' is dropped since from_chars rejects it.
+static bool NarrowNumericLiteral(const wstring& val, std::string& out)
+{
+	out.clear();
+	out.reserve(val.size());
+
+	size_t i = 0;
+	while (i < val.size() && std::iswspace(val[i]))
+		i++;
+
+	for (; i < val.size(); i++)
+	{
+		if (val[i] > 0x7F)
+			return false;
+		out.push_back(static_cast<char>(val[i]));
+	}
+
+	// Leave the '+' of "+-5" or "++5" in place so from_chars rejects them.
+	if (out.size() > 1 && out[0] == '+' && out[1] != '+' && out[1] != '-')
+		out.erase(0, 1);
+
+	return true;
+}
+
+// Returns true for a whole-string literal and sets ec from from_chars.
+// An empty value counts as zero. On result_out_of_range, out is left untouched:
+// ParseIntValue saturates it, and TryParseFloatLiteral falls back to wcstof.
+// Returns false for anything else.
+template <typename T, typename... Args>
+static bool TryParseNumericLiteral(const wstring& val, std::string& narrow, T& out, std::errc& ec, Args... args)
+{
+	// wcstoll and wcstof read an empty value as a literal zero.
+	if (val.empty())
+	{
+		out = T{};
+		ec = std::errc{};
+		narrow.clear();
+		return true;
+	}
+
+	if (!NarrowNumericLiteral(val, narrow))
+		return false;
+
+	const char* first = narrow.data();
+	const char* last = first + narrow.size();
+	auto result = std::from_chars(first, last, out, args...);
+	ec = result.ec;
+
+	return result.ptr == last && ec != std::errc::invalid_argument;
+}
+
+// wcstof, with out-of-range results set here rather than left to the CRT:
+// overflow is ±infinity, and underflow keeps the ±0 or denormal wcstof gives.
+// MSVC documents HUGE_VALF as the largest representable float,
+// so ±infinity on overflow is not taken for granted.
+float WcstofWithInfinity(const wchar_t* str, wchar_t** end)
 {
 	errno = 0;
-	float value = std::wcstof(input, end);
-	// ERANGE also reports underflow, for which wcstof returns a subnormal or signed zero.
-	if (errno == ERANGE && std::fabs(value) >= 1.0f)
-		return std::copysign(std::numeric_limits<float>::infinity(), value);
-	return value;
+	float out = std::wcstof(str, end);
+
+	// An underflow result is below 1 in magnitude, an overflow result is not:
+	if (errno == ERANGE && std::fabs(out) >= 1.0f)
+		out = std::copysign(std::numeric_limits<float>::infinity(), out);
+
+	return out;
+}
+
+// Hex floats (0x1p3) have no from_chars equivalent without stripping the prefix,
+// so anything it rejects gets the wcstof it replaced; this keeps the accepted set.
+// It also serves out_of_range literals: from_chars gives no value for them,
+// and no way to tell overflow from underflow.
+static bool TryParseFloatWithWcstof(const wstring& val, float& out)
+{
+	wchar_t* end = nullptr;
+	out = WcstofWithInfinity(val.c_str(), &end);
+
+	return *end == L'\0';
+}
+
+// Whole-string literal only: for callers that must not use the expression parser.
+bool TryParseFloatLiteral(const wstring& val, float& out)
+{
+	std::string narrow;
+	std::errc ec;
+
+	if (TryParseNumericLiteral(val, narrow, out, ec) && ec != std::errc::result_out_of_range)
+		return true;
+
+	return TryParseFloatWithWcstof(val, out);
 }
 
 bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
 {
-	wchar_t* end = nullptr;
-	out = ParseWideFloat(val.c_str(), &end);
-	if (*end == L'\0')
+	if (TryParseFloatLiteral(val, out))
 		return true;
 
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
@@ -1309,15 +1420,16 @@ inline bool ConvertExpressionToInt(float expr, int& out) noexcept
 
 bool ParseIntValue(const wchar_t* section, const wchar_t* key, const wstring& val, int& out, bool warn = false, const wstring* ini_namespace_override = nullptr)
 {
-	wchar_t* end = nullptr;
-	errno = 0;
-	long long n = std::wcstoll(val.c_str(), &end, 10); // TODO: C++17: use std::from_chars
-	
-	if (*end == L'\0') {
-		if (errno == ERANGE)
+	std::string narrow;
+	std::errc ec;
+	long long n = 0;
+
+	if (TryParseNumericLiteral(val, narrow, n, ec, 10))
+	{
+		if (ec == std::errc::result_out_of_range)
 		{
 			// Saturate integer literal overflow.
-			out = (n < 0) ? INT_MIN : INT_MAX;
+			out = (narrow[0] == '-') ? INT_MIN : INT_MAX;
 		}
 		else
 		{
@@ -1434,7 +1546,7 @@ class EnumParseError: public exception {} enumParseError;
 static int ParseEnum(wchar_t *str, const wchar_t *prefix, const wchar_t *const names[], int names_len, int first)
 {
 	size_t prefix_len;
-	wchar_t *ptr = str;
+	const wchar_t *ptr = str;
 	int i;
 
 	if (prefix) {
@@ -3638,7 +3750,7 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 	if (G->allow_buffer_resize) 
 	{
 		// Handle buffer resize aka vertex limit raise feature.
-		int override_vertex_count = GetIniInt(id, L"override_vertex_count", -1.0f, &found);
+		int override_vertex_count = GetIniInt(id, L"override_vertex_count", -1, &found);
 		if (override_vertex_count > 0) {
 			// Ensure that stride is specified.
 			int override_byte_stride = GetIniInt(id, L"override_byte_stride", -1, NULL);
@@ -3650,7 +3762,7 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 			override->override_byte_width = override_byte_stride * override_vertex_count;
 
 			// Handle UAV resize
-			int uav_byte_stride = GetIniInt(id, L"uav_byte_stride", -1.0f, &found);
+			int uav_byte_stride = GetIniInt(id, L"uav_byte_stride", -1, &found);
 			if (uav_byte_stride > 0) {
 				// Use StructureByteStride override (useful when actual buffer stride is different from the one declared by a game)
 				override->override_num_elements = override_vertex_count * override_byte_stride / uav_byte_stride;

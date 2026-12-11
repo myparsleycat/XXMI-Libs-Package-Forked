@@ -210,3 +210,9 @@ $RECYCLE.BIN/
 # https://github.com/github/gitignore
 .idea/
 .vscode/
+
+# Generated dependency and tool installations
+/vcpkg-installed/
+/.tools/
+
+/.vcpkg-binary-cache/

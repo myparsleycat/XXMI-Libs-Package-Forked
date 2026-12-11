@@ -4,7 +4,6 @@
 #include <string>
 #include <sstream>
 #include <D3Dcompiler.h>
-#include <codecvt>
 
 #include "ScreenGrab.h"
 #include "wincodec.h"
@@ -426,7 +425,6 @@ ShaderIncludeRead::ShaderIncludeRead(const std::wstring &resolved_path)
 
 STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID *ppData, UINT *pBytes)
 {
-	std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> codec;
 	string apath = pFileName;
 	wstring wpath;
 
@@ -452,10 +450,10 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 		apath.insert(0, dir);
 		if (dir.starts_with(R"(\\?\)")) {
 			// Win32 does not resolve relative include components under an extended path.
-			apath = to_utf8(std::filesystem::path(codec.from_bytes(apath)).lexically_normal().native());
+			apath = to_utf8(std::filesystem::path(utf8_to_wstring(apath)).lexically_normal().native());
 		}
 	}
-	wpath = codec.from_bytes(apath);
+	wpath = utf8_to_wstring(apath);
 
 	ShaderIncludeRead read(ShaderIncludeRead::resolve_path(wpath));
 	if (!read.opened && !G->recursive_include && apath != pFileName) {
@@ -472,7 +470,7 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 		if (files)
 			files->push_back({wpath, std::nullopt});
 		apath = pFileName;
-		wpath = codec.from_bytes(apath);
+		wpath = utf8_to_wstring(apath);
 		read = ShaderIncludeRead(ShaderIncludeRead::resolve_path(wpath));
 	}
 	if (!read.opened) {
@@ -666,8 +664,7 @@ static bool RegenerateShader(wchar_t *shaderFixPath, wchar_t *fileName, const ch
 
 	// For success, let's add the first line of text from the file to the OriginalShaderInfo,
 	// so the ShaderHacker can edit the line and reload and have it live.
-	std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> utf8_to_utf16;
-	headerLine = utf8_to_utf16.from_bytes(srcData.data(), strchr(srcData.data(), '\n'));
+	headerLine = utf8_first_line_to_wstring(srcData.data(), srcData.size());
 
 	// pCode on return == NULL for error cases, valid if made it this far.
 	*pCode = pByteCode;
@@ -734,7 +731,7 @@ static bool ReloadShader(wchar_t *shaderPath, wchar_t *fileName, HackerDevice *d
 	// This needs to use the value to find the key, so a linear search.
 	// It's notable that the map can contain multiple copies of the same hash, used for different visual
 	// items, but with same original code.  We need to update all copies.
-	for (auto iter : G->mReloadedShaders)
+	for (pair<ID3D11DeviceChild *, OriginalShaderInfo> iter : G->mReloadedShaders)
 	{
 		if (iter.second.hash == hash)
 		{
@@ -1061,7 +1058,7 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 	string asmText, hlslText, errText;
 
 	// The key of the map is the actual shader, we thus need to do a linear search to find our marked hash.
-	for (auto iter : G->mReloadedShaders)
+	for (pair<ID3D11DeviceChild *, OriginalShaderInfo> iter : G->mReloadedShaders)
 	{
 		if (iter.second.hash == hash)
 		{
@@ -1490,7 +1487,7 @@ static void HuntNext(const char *type, std::set<ItemType> *visited,
 				it = visited->begin();
 				*selectedPos = 0;
 			} else {
-				*selectedPos = std::distance(visited->begin(), it);
+				*selectedPos = (int)std::distance(visited->begin(), it);
 			}
 			*selected = *it;
 		} else {
@@ -1619,7 +1616,7 @@ static void HuntPrev(const char *type, std::set<ItemType> *visited,
 				*selectedPos = size - 1;
 			} else {
 				--it;
-				*selectedPos = std::distance(visited->begin(), it);
+				*selectedPos = (int)std::distance(visited->begin(), it);
 			}
 			*selected = *it;
 		} else {

@@ -16,7 +16,6 @@
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
-#include <codecvt>
 #include <algorithm>
 #include <memory>
 #include <unordered_set>
@@ -774,8 +773,7 @@ static bool ReplaceHLSLShader(__in UINT64 hash, const wchar_t *pShaderType,
 			// Any HLSL compiled shaders are reloading candidates, if moved to ShaderFixes
 			pShaderModel = shaderModel;
 			pTimeStamp = ftWrite;
-			std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> utf8_to_utf16;
-			pHeaderLine = utf8_to_utf16.from_bytes(srcData, strchr(srcData, '\n'));
+			pHeaderLine = utf8_first_line_to_wstring(srcData, srcDataSize);
 
 			// Way too many obscure interractions in this function, using another
 			// temporary variable to not modify anything already here and reduce
@@ -904,8 +902,7 @@ static bool ReplaceASMShader(__in UINT64 hash, const wchar_t *pShaderType, const
 			// Any ASM shaders are reloading candidates, if moved to ShaderFixes
 			pShaderModel = shaderModel;
 			pTimeStamp = ftWrite;
-			std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> utf8_to_utf16;
-			pHeaderLine = utf8_to_utf16.from_bytes(asmTextBytes.data(), strchr(asmTextBytes.data(), '\n'));
+			pHeaderLine = utf8_first_line_to_wstring(asmTextBytes.data(), asmTextBytes.size());
 
 			vector<BYTE> byteCode(pBytecodeLength);
 			memcpy(byteCode.data(), pShaderBytecode, pBytecodeLength);
@@ -1753,7 +1750,7 @@ STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 				}
 			}
 
-			if (override_num_elements != -1 && pDesc->Buffer.NumElements < override_num_elements) {
+			if (override_num_elements != -1 && pDesc->Buffer.NumElements < (UINT)override_num_elements) {
 				D3D11_UNORDERED_ACCESS_VIEW_DESC pNewDesc = *pDesc;
 				pNewDesc.Buffer.NumElements = override_num_elements;
 				//LogOverlayW(LOG_INFO, L"UAV resized: %d->%d\n", pDesc->Buffer.NumElements, override_num_elements);
@@ -2192,7 +2189,7 @@ static void override_resource_desc_common_2d_3d(DescType *desc, TextureOverride 
 
 static void override_resource_desc(D3D11_BUFFER_DESC *desc, TextureOverride *textureOverride) {
 	if (textureOverride->override_byte_width != -1) {
-		if (desc->ByteWidth < textureOverride->override_byte_width) {
+		if (desc->ByteWidth < (UINT)textureOverride->override_byte_width) {
 			LogInfo("  resizing buffer: %d->%d\n", desc->ByteWidth, textureOverride->override_byte_width);
 			//LogOverlayW(LOG_WARNING, L"Buffer resized: %d->%d\n - [%s]\n", desc->ByteWidth, textureOverride->override_byte_width, textureOverride->ini_section.c_str());
 			desc->ByteWidth = textureOverride->override_byte_width;
@@ -2714,16 +2711,7 @@ template <class ID3D11Shader,
 			 __in_opt ID3D11ClassLinkage *pClassLinkage,
 			 __out_opt ID3D11Shader **ppShader)
 	 >
-STDMETHODIMP HackerDevice::CreateShader(THIS_
-	/* [annotation] */
-	__in  const void *pShaderBytecode,
-	/* [annotation] */
-	__in  SIZE_T BytecodeLength,
-	/* [annotation] */
-	__in_opt  ID3D11ClassLinkage *pClassLinkage,
-	/* [annotation] */
-	__out_opt  ID3D11Shader **ppShader,
-	const wchar_t *shaderType)
+HRESULT STDMETHODCALLTYPE HackerDevice::CreateShader(const void *pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage *pClassLinkage, ID3D11Shader **ppShader, const wchar_t *shaderType)
 {
 	HRESULT hr;
 	UINT64 hash;
