@@ -287,6 +287,7 @@ void ShimRecreateView(ShimView *view)
 		break;
 	case ShimView::UAV:
 		dx12_shim->device->CreateUnorderedAccessView(resource, NULL, &view->desc12.uav, view->handle);
+		view->compute_uav_heap_generation = 0;
 		break;
 	case ShimView::RTV:
 		dx12_shim->device->CreateRenderTargetView(resource, &view->desc12.rtv, view->handle);

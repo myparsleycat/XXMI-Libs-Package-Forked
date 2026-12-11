@@ -25,7 +25,6 @@
 // The order of the root parameters is the order of for_each_table.
 
 const Dx12ShaderStage graphics_stages[] = { DX12_STAGE_VS, DX12_STAGE_PS, DX12_STAGE_GS, DX12_STAGE_HS, DX12_STAGE_DS };
-const Dx12ShaderStage compute_stages[] = { DX12_STAGE_CS };
 
 struct RootKey {
 	using SrvMask = std::array<UINT64, 2>;
@@ -69,11 +68,17 @@ struct PipelineKeyHash {
 	}
 };
 
+struct ComputePipeline {
+	RootKey root;
+	ID3D12RootSignature *signature;
+	ID3D12PipelineState *pipeline;
+};
+
 static std::map<RootKey, ID3D12RootSignature*> root_signatures;
 // A NULL pipeline is one that could not be created, which is not tried again
 static std::unordered_map<PipelineKey, ID3D12PipelineState*, PipelineKeyHash> pipelines;
 // By the id of the compute shader
-static std::map<UINT64, ID3D12PipelineState*> compute_pipelines;
+static std::map<UINT64, ComputePipeline> compute_pipelines;
 
 static D3D12_CPU_DESCRIPTOR_HANDLE default_sampler;
 static D3D12_CPU_DESCRIPTOR_HANDLE null_rtv;
@@ -127,9 +132,9 @@ void Dx12ShimForgetPipelines(UINT64 id)
 
 	auto compute = compute_pipelines.find(id);
 	if (compute != compute_pipelines.end()) {
-		if (compute->second) {
-			Dx12ShimDeferRelease(compute->second);
-			compute->second->Release();
+		if (auto *pipeline = compute->second.pipeline) {
+			Dx12ShimDeferRelease(pipeline);
+			pipeline->Release();
 		}
 		compute_pipelines.erase(compute);
 	}
@@ -476,7 +481,7 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 	ID3D12DescriptorHeap *game_heaps[2];
 	UINT game_heap_count = 0;
 	UINT views = 0, sampler_count = 0, count = 0, i;
-	const ShimView *uav_views[SHIM_UAV_SLOTS] = {};
+	ShimView *uav_views[SHIM_UAV_SLOTS] = {};
 	bool resident = true;
 
 	for_each_table(key, [&](TableKind kind, Dx12ShaderStage stage, UINT registers) {
@@ -503,7 +508,7 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 	while (uavs_remaining) {
 		UINT uav_slot = std::countr_zero(uavs_remaining);
 		uavs_remaining &= uavs_remaining - 1;
-		const ShimView *view = ShimViewOf(uavs[uav_slot]);
+		ShimView *view = ShimViewOf(uavs[uav_slot]);
 		if (!view)
 			continue;
 		bool retry = false;
@@ -534,6 +539,17 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 			return;
 		}
 
+		if (kind == TABLE_UAV && compute && !game && uav_used == 1 && uav_views[0]) {
+			ShimView &view = *uav_views[0];
+			const UINT64 generation = Dx12ShimViewHeapGeneration();
+			if (view.compute_uav_heap_generation != generation) {
+				dx12_shim->device->CopyDescriptorsSimple(1, cpu, view.handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				view.compute_uav_table = gpu;
+				view.compute_uav_heap_generation = generation;
+			}
+			tables[count++] = view.compute_uav_table;
+			return;
+		}
 		tables[count++] = gpu;
 		if (kind == TABLE_SRV) {
 			SIZE_T first = cpu.ptr;
@@ -928,7 +944,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		if (!bind_tables(state, &root, shaders, uav_used, false))
 			return false;
 	}
-	list->SetPipelineState(pipeline);
+	Dx12ShimSetPipelineState(pipeline);
 
 	list->OMSetRenderTargets(key.rtv_count, rtvs, FALSE, dsv ? &dsv->handle : NULL);
 	list->OMSetBlendFactor(state->blend_factor);
@@ -1137,52 +1153,53 @@ static void note_made(const ShimShader *shader, ID3D12RootSignature *signature, 
 bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_PREPARE_DISPATCH);
-	D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
-	const ShimShader *shaders[DX12_STAGE_COUNT];
-	ID3D12GraphicsCommandList *list;
-	ID3D12RootSignature *signature;
-	ID3D12PipelineState *pipeline;
-	const ShimShader *shader;
-	UINT64 uav_used;
-	RootKey root;
-
-	if (!root_key(state, compute_stages, ARRAYSIZE(compute_stages), false, &root, shaders, &uav_used))
-		return false;
-	shader = shaders[DX12_STAGE_CS];
+	const ShimShader *shader = ShimShaderOf(state->stages[DX12_STAGE_CS].shader);
 	if (!shader)
 		return false;
 
-	signature = get_root_signature(&root);
-	if (!signature)
-		return false;
-
 	auto found = compute_pipelines.find(shader->id);
-	if (found != compute_pipelines.end()) {
-		pipeline = found->second;
-	} else {
-		pipeline = take_made_ahead(shader, signature);
-		if (!pipeline) {
-			desc.pRootSignature = signature;
+	if (found == compute_pipelines.end()) {
+		if (!Dx12ShimSupportsShaderBindings(shader))
+			return false;
+		ComputePipeline entry = {};
+		add_to_root_key(DX12_STAGE_CS, shader, &entry.root);
+		entry.signature = get_root_signature(&entry.root);
+		if (!entry.signature)
+			return false;
+
+		entry.pipeline = take_made_ahead(shader, entry.signature);
+		if (!entry.pipeline) {
+			D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+			desc.pRootSignature = entry.signature;
 			desc.CS.pShaderBytecode = shader->bytecode.data();
 			desc.CS.BytecodeLength = shader->bytecode.size();
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, cs", shader->id);
-			if (FAILED(dx12_shim->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline))))
+			if (FAILED(dx12_shim->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&entry.pipeline))))
 				Dx12LogInfo("*** Failed to create a compute pipeline state for shader %llu of a mod\n", shader->id);
-			note_made(shader, signature, pipeline);
+			note_made(shader, entry.signature, entry.pipeline);
 		}
-		compute_pipelines[shader->id] = pipeline;
+		found = compute_pipelines.emplace_hint(found, shader->id, entry);
 	}
-	if (!pipeline)
+	const ComputePipeline &entry = found->second;
+	if (!entry.pipeline)
 		return false;
 
-	list = game ? game->list->mOrig : Dx12ShimList();
-	if (game)
-		Dx12ShimPin(game->list, signature);
-	list->SetComputeRootSignature(signature);
-	if (!bind_tables(state, &root, shaders, uav_used, true, game))
+	if (game) {
+		Dx12ShimPin(game->list, entry.signature);
+		game->list->mOrig->SetComputeRootSignature(entry.signature);
+	} else {
+		Dx12ShimList();
+		Dx12ShimSetComputeRootSignature(entry.signature);
+	}
+	const ShimShader *shaders[DX12_STAGE_COUNT] = {};
+	shaders[DX12_STAGE_CS] = shader;
+	if (!bind_tables(state, &entry.root, shaders, shader->uav_used, true, game))
 		return false;
-	if (game)
-		Dx12ShimPin(game->list, pipeline);
-	list->SetPipelineState(pipeline);
+	if (game) {
+		Dx12ShimPin(game->list, entry.pipeline);
+		game->list->mOrig->SetPipelineState(entry.pipeline);
+	} else {
+		Dx12ShimSetPipelineState(entry.pipeline);
+	}
 	return true;
 }

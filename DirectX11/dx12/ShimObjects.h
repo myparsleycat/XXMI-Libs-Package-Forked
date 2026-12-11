@@ -360,6 +360,8 @@ UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state,
 struct ShimView {
 	D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
 	D3D12_CPU_DESCRIPTOR_HANDLE handle;
+	D3D12_GPU_DESCRIPTOR_HANDLE compute_uav_table;
+	UINT64 compute_uav_heap_generation;
 	// Referenced
 	ID3D11Resource *resource11;
 	ShimResource *resource;

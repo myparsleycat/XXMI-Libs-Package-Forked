@@ -122,6 +122,9 @@ void Dx12LogDebugMessages();
 
 // The command list to record to. Stays valid until the next submission.
 ID3D12GraphicsCommandList* Dx12ShimList();
+// Set state after opening the shim's command list.
+void Dx12ShimSetComputeRootSignature(ID3D12RootSignature *signature);
+void Dx12ShimSetPipelineState(ID3D12PipelineState *pipeline);
 // One executed before it in the same submission, for what is only known by
 // then and is to be in place for all of it. Its transitions are not tracked:
 // a resource the submission has not transitioned yet starts it in the state
@@ -156,8 +159,7 @@ bool Dx12ShimFenceReached(UINT64 value);
 // The fence reaches the value of a submission that failed to close too, but
 // nothing of it was executed: what it was to copy is not there
 bool Dx12ShimSubmissionDiscarded(UINT64 value);
-// Counts submissions. Memory from Dx12ShimUpload and descriptors from
-// Dx12ShimAllocViews are gone when it changes.
+// Counts submissions, which delimit the lifetime of allocations from Dx12ShimUpload.
 extern UINT dx12_shim_epoch;
 
 // Releases the object once nothing recorded so far can still be using it
@@ -173,6 +175,8 @@ BYTE* Dx12ShimUpload(UINT64 size, UINT64 alignment, ID3D12Resource **buffer, UIN
 // submission. Both make their heap one of the two current ones, which the
 // next Dx12ShimBindHeaps sets on the list.
 D3D12_CPU_DESCRIPTOR_HANDLE Dx12ShimAllocViews(UINT count, D3D12_GPU_DESCRIPTOR_HANDLE *gpu);
+// Identifies the current view heap, including when it is recycled.
+UINT64 Dx12ShimViewHeapGeneration();
 // Makes sure the next count calls of Dx12ShimSamplerTable end up in one heap
 bool Dx12ShimReserveSamplers(UINT count);
 // A table of count samplers, reused if the same table was asked for before

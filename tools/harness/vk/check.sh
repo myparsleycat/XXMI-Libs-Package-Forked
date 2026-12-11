@@ -89,6 +89,9 @@ run_tests() {
 		args=(--pool)
 		if [[ "$name" = test_srv_ranges || "$name" = test_srv_retained ]]; then
 			args+=(--bonetick --frames 100 --min-seconds 0)
+		elif [[ "$name" = test_texwrite ]]; then
+			# The compute shader must keep writing the texture as its descriptor heap recycles.
+			args+=(--draws 64)
 		fi
 		cp "$ini" Mods/test.ini
 		cp ../ref/d3d11.dll d3d11.dll || { echo "tests: FAILED, cannot put the DLL of ref in place"; ok=0; break; }

@@ -570,6 +570,7 @@ struct DescriptorPages {
 	// heap is NULL until the first allocation
 	DescriptorPage current;
 	std::vector<DescriptorPage> idle;
+	UINT64 generation;
 };
 static DescriptorPages view_pages = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEW_PAGE_SIZE };
 static DescriptorPages sampler_pages = { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_PAGE_SIZE };
@@ -578,6 +579,8 @@ using SamplerTableKey = std::pair<UINT, std::array<SIZE_T, SHIM_SAMPLER_SLOTS>>;
 static std::map<SamplerTableKey, UINT> sampler_tables;
 static ID3D12DescriptorHeap *bound_view_heap;
 static ID3D12DescriptorHeap *bound_sampler_heap;
+static ID3D12RootSignature *bound_compute_signature;
+static ID3D12PipelineState *bound_pipeline;
 
 static bool next_descriptor_page(DescriptorPages *pages)
 {
@@ -585,6 +588,8 @@ static bool next_descriptor_page(DescriptorPages *pages)
 	D3D12_DESCRIPTOR_HEAP_DESC desc = {};
 	DescriptorPage page = {};
 	size_t i;
+
+	pages->generation++;
 
 	if (pages->current.heap) {
 		pages->current.fence = Dx12ShimPendingFence();
@@ -633,6 +638,11 @@ D3D12_CPU_DESCRIPTOR_HANDLE Dx12ShimAllocViews(UINT count, D3D12_GPU_DESCRIPTOR_
 	gpu->ptr = view_pages.current.gpu.ptr + (UINT64)view_pages.current.used * view_pages.increment;
 	view_pages.current.used += count;
 	return cpu;
+}
+
+UINT64 Dx12ShimViewHeapGeneration()
+{
+	return view_pages.generation;
 }
 
 bool Dx12ShimReserveSamplers(UINT count)
@@ -2161,6 +2171,8 @@ static void open_list()
 	list_open = true;
 	bound_view_heap = NULL;
 	bound_sampler_heap = NULL;
+	bound_compute_signature = NULL;
+	bound_pipeline = NULL;
 }
 
 static void flush_barriers()
@@ -2192,6 +2204,22 @@ ID3D12GraphicsCommandList* Dx12ShimList()
 	Dx12GpuTimingShimLine(shim_list);
 	flush_barriers();
 	return shim_list;
+}
+
+void Dx12ShimSetComputeRootSignature(ID3D12RootSignature *signature)
+{
+	if (bound_compute_signature != signature) {
+		shim_list->SetComputeRootSignature(signature);
+		bound_compute_signature = signature;
+	}
+}
+
+void Dx12ShimSetPipelineState(ID3D12PipelineState *pipeline)
+{
+	if (bound_pipeline != pipeline) {
+		shim_list->SetPipelineState(pipeline);
+		bound_pipeline = pipeline;
+	}
 }
 
 ID3D12GraphicsCommandList* Dx12ShimEarlyList()

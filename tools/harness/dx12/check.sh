@@ -1,7 +1,7 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [srv-type] [filter] [present] [rename] [ref]: the
-# checks of the D3D12 shim, in the run folder setup.sh makes (default: test decay refetch fold
-# move lowmip srv-type filter present rename).
+# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [srv-type] [filter] [present] [rename] [rename-uav] [ref]
+# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch fold
+# move lowmip srv-type filter present rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
 #   reshade  test with ReShade injected before the DLL, hooking the same exports
@@ -50,6 +50,9 @@
 #   rename  the mod's vertex buffer copied whole from a constant buffer at
 #          every draw, which a game list still uses from the draw before: the
 #          picture has to be that of the mod without the copies, with renames
+#   rename-uav  a compute shader writes a texture a game list still reads:
+#          the new backing resource must give the same picture as a write
+#          without the game list holding the previous resource
 #   ref    the pictures of test and of the mod in case/Mods against those of
 #          the ref folder (setup.sh ref <older d3d11.dll>)
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
@@ -995,6 +998,42 @@ run_rename() {
 	fi
 }
 
+run_rename_uav() {
+	local mod=run/Mods/mod/mod.ini ini=run/d3dx.ini shader=run/Mods/mod/rename-uav.hlsl
+	local name status renamed expected actual
+	cp "$mod" "$mod.rename-uav-backup" || { ok=0; return; }
+	if ! cp "$ini" "$ini.rename-uav-backup"; then
+		rm "$mod.rename-uav-backup"
+		ok=0
+		return
+	fi
+	if sed -i '/^\[TextureOverrideMesh100\]/,/^\[/{ /^ps-t0 = ResourceModDiffuse$/d; s/^drawindexed = auto$/run = CommandListRenameUavDraw/; }' "$mod" \
+		&& cat case/rename-uav.ini >> "$mod" \
+		&& cp case/rename-uav.hlsl "$shader" \
+		&& sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' "$ini"; then
+		for name in expected actual; do
+			if [ "$name" = actual ]; then
+				sed -i 's/^global \$rename_uav_pin = 0$/global $rename_uav_pin = 1/' "$mod" || break
+			fi
+			rm -f run/dx12_report.txt
+			(cd run && timeout 60 ./harness.exe frames=330 meshes=101 draw-from=100 passes=1 dump=rename-uav-$name.bmp >rename-uav-$name.out 2>&1)
+			status=$?
+			[ "$status" = 0 ] || { echo "rename-uav: $name exited $status"; break; }
+			printf -v "$name" '%s' "$(sed -n 's/^picture checksum //p' "run/rename-uav-$name.out")"
+		done
+		renamed=$(grep -o '[0-9]* times a resource of a mod' run/dx12_report.txt 2>/dev/null \
+			| awk '{ n += $1 } END { print n + 0 }')
+	fi
+	mv "$mod.rename-uav-backup" "$mod"
+	mv "$ini.rename-uav-backup" "$ini"
+	rm -f "$shader"
+	if [[ "$expected" =~ ^[0-9a-f]+$ && "$expected" = "$actual" && "${renamed:-0}" -gt 0 ]]; then
+		echo "rename-uav: OK ($renamed renames)"
+	else
+		echo "rename-uav: FAILED (without pin: ${expected:-?}, with pin: ${actual:-?}, ${renamed:-0} renames)"; ok=0
+	fi
+}
+
 present_prepare() {
 	# The mod of case/present.ini on the mesh, the log on for the counts,
 	# fake_nvapi for markers=1
@@ -1298,7 +1337,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch fold move lowmip srv-type filter present rename}; do
+for what in ${@:-test decay refetch fold move lowmip srv-type filter present rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	reshade)
@@ -1325,6 +1364,7 @@ for what in ${@:-test decay refetch fold move lowmip srv-type filter present ren
 	bb-scope) run_bb_scope ;;
 	side) run_side ;;
 	rename) run_rename ;;
+	rename-uav) run_rename_uav ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
 	srv-type) run_srv_type ;;

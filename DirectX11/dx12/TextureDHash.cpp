@@ -94,8 +94,8 @@ bool record(Dx12DHashResult &result, ID3D12Resource *source, DXGI_FORMAT format,
 	if (transition)
 		list->ResourceBarrier(1, &change);
 	Dx12ShimBindHeaps();
-	list->SetComputeRootSignature(pipeline.root.Get());
-	list->SetPipelineState(pipeline.state.Get());
+	Dx12ShimSetComputeRootSignature(pipeline.root.Get());
+	Dx12ShimSetPipelineState(pipeline.state.Get());
 	list->SetComputeRootDescriptorTable(0, gpu);
 	list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
 	list->Dispatch(1, 1, 1);
