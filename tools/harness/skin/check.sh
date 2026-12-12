@@ -124,15 +124,42 @@ run_case() {
 	fi
 }
 
+if (cd run && ./skin.exe frames=2 nodll dump=original-skin-frame.bmp) >/dev/null; then
+	for mode in 23 44; do
+		if bash try.sh "$mode" 2 >/dev/null && cmp -s "run/mode$mode.bmp" run/original-skin-frame.bmp; then
+			echo "mode $mode: original mesh while mod skinning is pending: OK"
+		else
+			echo "mode $mode: original mesh while mod skinning is pending: FAILED"
+			ok=0
+		fi
+	done
+else
+	echo "original skinning reference frame: FAILED"
+	ok=0
+fi
+
+if (cd run && ./skin.exe frames=2 nodll nonindexed dump=original-nonindexed-frame.bmp) >/dev/null &&
+    bash try.sh 62 2 nonindexed >/dev/null && cmp -s run/mode62.bmp run/original-nonindexed-frame.bmp; then
+	echo 'mode 62: original non-indexed draw while mod skinning is pending: OK'
+else
+	echo 'mode 62: original non-indexed draw while mod skinning is pending: FAILED'
+	ok=0
+fi
+run_case 61 '' 'square rigid' '' 2
+run_case 63 '' 'square rigid' '' 2
+run_case 64 '' 'bar low' '' 2
+run_case 62 'nonindexed' 'bar low' '' 3
+
 while IFS='|' read -r mode args want colour frames; do
 	run_case "$mode" "$args" "$want" "$colour" "$frames"
 done <<< "$cases"
 
 run_case 60 'second' 'bar low second' '' 20
+run_case 60 'second second_shader_at=5' 'bar low' '' 7
 run_case 60 'second second_shader_at=5' 'bar low' '' 20
 report=run/dx12_report.txt
 if [ "$(grep -ac '^Skinning: .* inferred candidates,' "$report")" = 1 ] &&
-	grep -axq 'Skinning: 129 inferred candidates, 514 output links, 66306 candidate-output combinations' "$report" &&
+	grep -aExq $'Skinning: 129 inferred candidates, 514 output links, 66306 candidate-output combinations\r?' "$report" &&
 	! grep -aq '^Skinning: inferred position ' "$report"; then
 	echo 'skinning candidate collection: OK'
 else

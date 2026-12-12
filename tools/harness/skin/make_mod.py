@@ -37,11 +37,20 @@
 # Modes 51 and 52 bind the IB through a resource reference and resolve the UV slot at runtime.
 # Mode 53 declares the same output capacity with a different element count and stride.
 # Mode 60 adds unmatched IB and output hashes to mode 27.
+# Modes 61 and 62 exercise pending skinning with a decoration draw or a non-indexed caller.
+# Mode 63 draws the decoration with the pending mesh's IB binding.
+# Mode 64 retries the pending mesh with its positions and rebinds the same IB.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 candidate_fanout = mode == 60
+decoration_with_pending_skin = mode in (61, 63)
+decoration_rebinds_ib = mode == 61
+nonindexed_caller = mode == 62
+retry_pending_skin_draw = mode == 64
 if candidate_fanout:
     mode = 27
+elif decoration_with_pending_skin or nonindexed_caller or retry_pending_skin_draw:
+    mode = 23
 os.makedirs(out, exist_ok=True)
 GX, GY = 30, 30
 pos, blend, ib = bytearray(), bytearray(), bytearray()
@@ -594,6 +603,41 @@ if mode == 23:
     ini = ini.replace('[TextureOverrideSkinTexcoord]', '[TextureOverride040]\nvb1 = ref ResourceTexcoord')
     ini = ini.replace('[TextureOverrideSkinVertexLimitRaise]', f'[TextureOverride037]\noverride_byte_stride = 40\noverride_vertex_count = {V}')
     ini = ini.replace('[TextureOverrideSkinIB]', '[TextureOverride044]')
+    if retry_pending_skin_draw:
+        draw = f'drawindexed = {count}, 0, 0'
+        ini = ini.replace(draw, f'{draw}\nvb0 = ResourceSkinPosition\nib = ResourceSkinIB\n{draw}', 1)
+    if decoration_with_pending_skin:
+        decoration = bytearray(pos)
+        for offset in range(4, len(decoration), 40):
+            y, = struct.unpack_from('<f', decoration, offset)
+            struct.pack_into('<f', decoration, offset, y + 0.8)
+        with open(os.path.join(out, 'decoration.buf'), 'wb') as file:
+            file.write(decoration)
+        index_binding = '    ib = ResourceSkinIB\n' if decoration_rebinds_ib else ''
+        ini += f'''
+[ShaderRegexDecoration]
+shader_model = vs_5_0
+post run = CommandListDecoration
+
+[CommandListDecoration]
+if DRAW_TYPE == 4
+    vb0 = ResourceDecoration
+{index_binding}    drawindexed = {count}, 0, 0
+endif
+
+[ResourceDecoration]
+type = Buffer
+stride = 40
+filename = decoration.buf
+'''
+    if nonindexed_caller:
+        ini += '''
+[ShaderRegexCheckIB]
+shader_model = vs_5_0
+if DRAW_TYPE == 3
+    checktextureoverride = ib
+endif
+'''
     open(path, 'w').write(ini + '''
 [TextureOverride039]
 hash = 69bfccb7

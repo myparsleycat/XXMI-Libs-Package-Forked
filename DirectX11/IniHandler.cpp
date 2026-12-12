@@ -4413,7 +4413,8 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 	SkinCommandStack stack;
 	for (const auto &[hash, overrides] : texture_overrides) {
 		for (const auto &override : overrides) {
-			if (override.dx12_skin_role != Dx12SkinRole::NONE)
+			const auto role = override.dx12_skin_role;
+			if (role != Dx12SkinRole::NONE && role != Dx12SkinRole::POSITION)
 				continue;
 			const bool resize = override.override_byte_width > 0 && override.override_num_elements >= 0;
 			const bool without_commands = override.command_list.commands.empty() && override.post_command_list.commands.empty();
@@ -4424,6 +4425,14 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
 				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, stack);
 			}
+			if (!commands.positions.empty()) {
+				auto &resources = candidates.position_resources[hash];
+				for (const auto &position : commands.positions)
+					if (std::ranges::find(resources, position.vertices) == resources.end())
+						resources.push_back(position.vertices);
+			}
+			if (role == Dx12SkinRole::POSITION)
+				continue;
 			if (!resize && !without_commands && commands.positions.empty() && commands.bindings.empty())
 				continue;
 			auto &assets = namespaces[ini_sections.at(override.ini_section).ini_namespace];
@@ -4516,6 +4525,7 @@ static void ParseTextureOverrideSections()
 
 	G->dx12_inferred_skin_candidates.outputs.clear();
 	G->dx12_inferred_skin_candidates.groups.clear();
+	G->dx12_inferred_skin_candidates.position_resources.clear();
 
 	lower = ini_sections.lower_bound(wstring(L"TextureOverride"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));

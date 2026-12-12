@@ -317,6 +317,7 @@ struct Dx12SkinCandidateGroupRef {
 struct Dx12InferredSkinCandidates {
 	std::vector<std::vector<Dx12SkinCandidate>> groups;
 	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidateGroupRef>> outputs;
+	std::unordered_map<uint32_t, std::vector<const CustomResource *>> position_resources;
 	uint64_t generation = 0;
 };
 

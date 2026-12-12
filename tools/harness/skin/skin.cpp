@@ -26,6 +26,7 @@
 // own; prints the time recording and executing a frame took.
 // second_at=N: the second mesh only from frame N on.
 // drawfirst: each frame draws what the frame before skinned, then skins.
+// nonindexed: draw six collinear vertices with the index buffer still bound.
 // unhashed: the weights are copied into their buffers from other GPU
 // buffers, so nothing could hash what is in them.
 // reuse_at=N: until frame N the buffer the square is skinned to has the second
@@ -337,7 +338,7 @@ int main(int argc, char **argv)
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	UINT second_shader_at = 0;
-	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
+	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	bool skin_motion = false, two_pass = false, uv = false, shared_ib = false;
 	const char *dump = NULL;
 	HMODULE dll = NULL;
@@ -355,6 +356,7 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "others=", 7)) others = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "second_at=", 10)) second_at = atoi(argv[a] + 10);
 		else if (!strcmp(argv[a], "drawfirst")) draw_first = true;
+		else if (!strcmp(argv[a], "nonindexed")) nonindexed = true;
 		else if (!strcmp(argv[a], "unhashed")) unhashed = true;
 		else if (!strncmp(argv[a], "reuse_at=", 9)) reuse_at = atoi(argv[a] + 9);
 		else if (!strncmp(argv[a], "replace_at=", 11)) replace_at = atoi(argv[a] + 11);
@@ -950,7 +952,10 @@ int main(int argc, char **argv)
 			list->IASetIndexBuffer(f < reuse_at ? &ib_view_reuse : &ib_view);
 			if (two_pass)
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
-			list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
+			if (nonindexed)
+				list->DrawInstanced(6, 1, 0, 0);
+			else
+				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			if (replace_at) {
 				D3D12_VERTEX_BUFFER_VIEW vb_view3 = { replace_output->GetGPUVirtualAddress(), replace_count * (UINT)sizeof(Vertex), sizeof(Vertex) };
 				list->IASetVertexBuffers(0, 1, &vb_view3);
