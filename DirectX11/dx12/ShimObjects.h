@@ -276,6 +276,17 @@ class ShimBuffer final : public ShimResourceObject<ID3D11Buffer>
 {
 public:
 	D3D11_BUFFER_DESC mDesc;
+	UINT64 id = 0;
+	struct {
+		UINT64 source, source_version, version, fence;
+	} copied = {};
+
+	bool HasCopyOf(const ShimBuffer *source, size_t writes = 0) const
+	{
+		return copied.source && copied.source == source->id && copied.source_version == source->r.version
+			&& copied.version + writes == r.version && !ShimNotReady(&source->r) && !ShimNotReady(&r)
+			&& !Dx12ShimSubmissionDiscarded(copied.fence);
+	}
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11Resource), &__uuidof(ID3D11Buffer))
 	void STDMETHODCALLTYPE GetDesc(D3D11_BUFFER_DESC *pDesc) override

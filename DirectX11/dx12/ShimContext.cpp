@@ -965,8 +965,8 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 			mState->cs_uavs[slot] = NULL;
 		}
 		Dx12ScopeDispatched(prepared);
-	} else {
-		dispatch_mod(mState, nullptr, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+	} else if (dispatch_mod(mState, nullptr, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ)) {
+		mRecordedDispatches++;
 	}
 }
 
@@ -1434,12 +1434,26 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 			return;
 		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
 		Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, game, game_offset + src_offset, size);
-	} else if (src->resource && dst->resource && src != dst && Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
-		   && Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, whole)) {
+	} else if (src->resource && dst->resource && src != dst) {
+		// Each INI copy can have its own destination. Only a complete copy
+		// survives a repeat, and only while neither buffer has been written.
+		const auto *source = static_cast<ShimBuffer*>(src11);
+		auto *target = static_cast<ShimBuffer*>(dst11);
+		const bool track = whole && !src_offset && size == src_desc.byte_width
+			&& (dst_desc.bind_flags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS))
+			&& !src->foreign && !dst->foreign && !src->post_skin_frame && !dst->post_skin_frame
+			&& !Dx12InDrawScope() && !VkModsHaveDevice();
+		if (track && dst_desc.bind_flags == D3D11_BIND_SHADER_RESOURCE && target->HasCopyOf(source))
+			return;
+		if (!Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
+		    || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, whole))
+			return;
 		{
 			Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
 			Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, src->resource, src_offset, size);
 		}
+		if (track)
+			target->copied = { source->id, src->version, dst->version, Dx12ShimPendingFence() };
 		if (whole && !src_offset && !src->foreign && !dst->foreign
 		    && dst_desc.bind_flags == D3D11_BIND_CONSTANT_BUFFER && (src_desc.bind_flags & D3D11_BIND_UNORDERED_ACCESS))
 			VkScopeNoteConstantCopy(dst11, src11);

@@ -2,6 +2,8 @@
 
 #include "ShimObjects.h"
 
+bool ShimAnalyzeElementwiseCompute(const ShimShader &shader, std::vector<UINT> &param_rows);
+
 // The D3D11 device the engine creates its objects on. There is one, and it
 // lives as long as the process.
 class ShimDevice final : public ID3D11Device1

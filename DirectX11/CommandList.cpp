@@ -747,6 +747,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.post = post;
 	state.frame = frame;
 	state.pass = pass;
+	state.present = command_list == &G->present_command_list;
 
 	// Every resource this run reads is resolved once,
 	// however many conditions and properties ask for it, until something binds:
@@ -3050,6 +3051,31 @@ void CopyCommandListCommand::run(CommandListState* state)
 
 #pragma region CustomShader
 
+struct Dx12ComputeCache {
+	struct Input {
+		UINT slot;
+		UINT64 id = 0, version = 0;
+	};
+	struct Parameter {
+		ParamOverride *assignment;
+		bool initial;
+		UINT last = 0;
+	};
+
+	ResourceCopyOperation *reset = nullptr;
+	std::vector<ResourceCopyOperation*> copies;
+	std::vector<Input> inherited;
+	std::vector<Parameter> parameters;
+	std::vector<UINT> rows;
+	std::vector<DirectX::XMFLOAT4> previous;
+	CommandList replay;
+	UINT dispatches = 0;
+	UINT64 output_id = 0, output_version = 0;
+
+	static std::unique_ptr<Dx12ComputeCache> Match(CommandList &list, const ShimShader &shader);
+	void Run(CommandList &list, CommandListState *state, const ShimShader &shader);
+};
+
 CustomShader::CustomShader() :
 	vs_override(false), hs_override(false), ds_override(false),
 	gs_override(false), ps_override(false), cs_override(false),
@@ -3581,6 +3607,8 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 	if (cs_bytecode) {
 		note_buffer_srv_slots(cs_bytecode, buffer_srv_slots[5]);
 		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
+		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && !VkModsHaveDevice())
+			compute_cache = Dx12ComputeCache::Match(command_list, *ShimShaderOf(cs));
 		CleanupShaderMaps(cs);
 		cs_bytecode->Release();
 		cs_bytecode = NULL;
@@ -3890,6 +3918,214 @@ struct saved_shader_inst
 	}
 };
 
+static bool compute_expression(const CommandListEvaluatable *node)
+{
+	if (auto op = dynamic_cast<const CommandListOperator*>(node))
+		return (!op->lhs || compute_expression(op->lhs.get())) && compute_expression(op->rhs.get());
+	auto value = dynamic_cast<const CommandListOperand*>(node);
+	return value && (value->type == ParamOverrideType::VALUE || value->type == ParamOverrideType::VARIABLE);
+}
+
+std::unique_ptr<Dx12ComputeCache> Dx12ComputeCache::Match(CommandList &list, const ShimShader &shader)
+{
+	using Type = ResourceCopyTargetType;
+	auto plan = std::make_unique<Dx12ComputeCache>();
+	if (list.runtime_populated || list.ResolveCommandList() != &list || !ShimAnalyzeElementwiseCompute(shader, plan->rows))
+		return nullptr;
+
+	const UINT output = std::countr_zero(shader.uav_used);
+	auto uav = [output](const ResourceCopyTarget &target) {
+		return target.type == Type::UNORDERED_ACCESS_VIEW && target.shader_type == L'c' && !target.slot_filter
+			&& !target.slot_expression && target.slot == output && target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE;
+	};
+	bool bound[SHIM_SRV_SLOTS] = {};
+	bool finished = false;
+	CustomResource *published = nullptr;
+	auto input = [&](ResourceCopyOperation *op) {
+		const auto &dst = op->dst;
+		if (typeid(*op) != typeid(ResourceCopyOperation) || dst.type != Type::SHADER_RESOURCE
+		    || dst.shader_type != L'c' || dst.slot_expression || dst.slot_filter || dst.slot >= SHIM_SRV_SLOTS
+		    || !shader.srv_buffer[dst.slot] || dst.slot == G->IniParamsReg)
+			return false;
+		if (op->src.type == Type::EMPTY) {
+			finished = true;
+			bound[dst.slot] = false;
+			return true;
+		}
+		if (finished || op->options != ResourceCopyOptions::COPY || !op->src.StaticCustomResource()
+		    || op->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+			return false;
+		bound[dst.slot] = true;
+		plan->copies.push_back(op);
+		return true;
+	};
+
+	// Only replace the full reset and the dispatches. Keep references, copies
+	// out of the final result, parameter assignments and binding changes.
+	plan->replay.ini_section = list.ini_section;
+	for (const auto &command : list.commands) {
+		if (auto draw = dynamic_cast<DrawCommand*>(command.get())) {
+			if (draw->type != DrawCommandType::DISPATCH || !plan->reset || finished)
+				return nullptr;
+			for (unsigned j = 0; j < 3; j++) {
+				auto arg = dynamic_cast<CommandListOperand*>(draw->args[j].evaluatable.get());
+				if (!arg || arg->type != ParamOverrideType::VALUE || (j && arg->val != 1))
+					return nullptr;
+			}
+			if (!plan->dispatches) {
+				for (UINT i = 0; i < SHIM_SRV_SLOTS; i++)
+					if (shader.srv_buffer[i] && !bound[i])
+						plan->inherited.push_back({ i });
+			}
+			plan->dispatches++;
+			continue;
+		}
+		if (auto param = dynamic_cast<ParamOverride*>(command.get())) {
+			if (!compute_expression(param->expression.evaluatable.get()))
+				return nullptr;
+			plan->parameters.push_back({ param, !plan->dispatches });
+		} else if (auto batch = dynamic_cast<ShaderResourceBindBatch*>(command.get())) {
+			for (auto &op : batch->operations)
+				if (!input(op.get()))
+					return nullptr;
+		} else if (typeid(*command) == typeid(ResourceCopyOperation)) {
+			auto op = static_cast<ResourceCopyOperation*>(command.get());
+			if (uav(op->dst)) {
+				if (op->src.type == Type::EMPTY) {
+					finished = true;
+				} else {
+					if (plan->reset || !op->src.StaticCustomResource() || op->options != ResourceCopyOptions::COPY
+					    || op->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+						return nullptr;
+					plan->reset = op;
+					continue;
+				}
+			} else if (uav(op->src) && op->dst.type == Type::CUSTOM_RESOURCE) {
+				auto dst = op->dst.StaticCustomResource();
+				if (!plan->reset || !dst || (published && published != dst) || dst->max_copies_per_frame)
+					return nullptr;
+				published = dst;
+				const auto copy_ref = ResourceCopyOptions(ResourceCopyOptions::COPY | ResourceCopyOptions::REFERENCE);
+				if (op->options == ResourceCopyOptions::COPY || op->options == copy_ref)
+					finished = true;
+				else if (op->options != ResourceCopyOptions::REFERENCE)
+					return nullptr;
+			} else if (!input(op)) {
+				return nullptr;
+			}
+		} else {
+			return nullptr;
+		}
+		plan->replay.commands.push_back(command);
+	}
+	if (!plan->dispatches || !published || plan->reset->src.StaticCustomResource() == published)
+		return nullptr;
+	for (auto op : plan->copies)
+		if (op->src.StaticCustomResource() == published)
+			return nullptr;
+
+	// A temporary SRV cleared by the list has no consumer on a cache hit.
+	std::erase_if(plan->replay.commands, [&](const auto &command) {
+		if (auto batch = dynamic_cast<ShaderResourceBindBatch*>(command.get()))
+			return std::all_of(batch->operations.begin(), batch->operations.end(), [&](const auto &op) {
+				return op->src.type != Type::EMPTY && !bound[op->dst.slot];
+			});
+		auto op = dynamic_cast<ResourceCopyOperation*>(command.get());
+		return op && op->dst.type == Type::SHADER_RESOURCE && op->src.type != Type::EMPTY && !bound[op->dst.slot];
+	});
+	plan->previous.resize(plan->rows.size());
+	return plan;
+}
+
+static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride, size_t writes = 0)
+{
+	auto input = copy->src.StaticCustomResource();
+	if (input->is_null || !input->resource || !is_shim_device(input->device)
+	    || input->offset || input->stride != stride || !copy->cached_resource || !copy->cached_view
+	    || ShimResourceOf(input->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER
+	    || ShimResourceOf(copy->cached_resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+		return nullptr;
+	auto src = static_cast<ShimBuffer*>(input->resource);
+	auto dst = static_cast<ShimBuffer*>(copy->cached_resource);
+	if ((input->buf_size && input->buf_size != src->r.byte_width) || dst->mDesc.StructureByteStride != stride)
+		return nullptr;
+	return dst->HasCopyOf(src, writes) ? dst : nullptr;
+}
+
+void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const ShimShader &shader)
+{
+	auto *context = dx12_shim->shim_context;
+	const auto &cs = context->mState->stages[DX12_STAGE_CS];
+	auto output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
+	bool hit = output && output->id == output_id && output->r.version == output_version;
+	output_id = 0;
+	if (ShimShaderOf(cs.shader) != &shader || (!rows.empty() && (G->IniParamsReg >= SHIM_SRV_SLOTS
+	    || !state->mHackerDevice->mIniResourceView || cs.srvs[G->IniParamsReg] != state->mHackerDevice->mIniResourceView))) {
+		_RunCommandList(&list, state);
+		return;
+	}
+
+	for (auto &input : inherited) {
+		auto view = ShimViewOf(cs.srvs[input.slot]);
+		if (!view || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->resource->foreign
+		    || view->resource->post_skin_frame || ShimNotReady(view->resource) || !view->resource->resource
+		    || view->desc12.srv.Buffer.FirstElement || view->desc12.srv.Buffer.StructureByteStride != shader.srv_buffer[input.slot]
+		    || UINT64(view->desc12.srv.Buffer.NumElements) * shader.srv_buffer[input.slot] != view->resource->byte_width) {
+			_RunCommandList(&list, state);
+			return;
+		}
+		auto buffer = static_cast<ShimBuffer*>(view->resource11);
+		if (buffer->copied.source && Dx12ShimSubmissionDiscarded(buffer->copied.fence)) {
+			_RunCommandList(&list, state);
+			return;
+		}
+		hit &= input.id == buffer->id && input.version == buffer->r.version;
+		input.id = buffer->id;
+		input.version = buffer->r.version;
+	}
+	for (auto &param : parameters) {
+		UINT value = std::bit_cast<UINT>(param.assignment->expression.evaluate(state));
+		hit &= value == param.last;
+		param.last = value;
+	}
+	for (size_t i = 0; i < rows.size(); i++) {
+		if (rows[i] >= G->iniParams.size()) {
+			_RunCommandList(&list, state);
+			return;
+		}
+		auto value = G->iniParams[rows[i]];
+		// The first dispatch cannot see incoming components overwritten
+		// by the list. Their expressions are compared separately above.
+		for (auto &param : parameters)
+			if (param.initial && param.assignment->param_idx == rows[i])
+				value.*param.assignment->param_component = 0;
+		hit &= !memcmp(&value, &previous[i], sizeof(value));
+		previous[i] = value;
+	}
+	auto inputs_valid = [&] {
+		for (auto copy : copies)
+			if (!compute_buffer(copy, shader.srv_buffer[copy->dst.slot]))
+				return false;
+		return true;
+	};
+	if (hit && inputs_valid()) {
+		auto *view = static_cast<ID3D11UnorderedAccessView*>(reset->cached_view);
+		context->CSSetUnorderedAccessViews(reset->dst.slot, 1, &view, nullptr);
+		_RunCommandList(&replay, state);
+		CommandListFlushState(state);
+	} else {
+		const UINT64 before = context->mRecordedDispatches;
+		_RunCommandList(&list, state);
+		if (context->mRecordedDispatches - before != dispatches || state->update_params)
+			return;
+		output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
+		if (!output || output->copied.fence != Dx12ShimPendingFence() || !inputs_valid())
+			return;
+	}
+	output_id = output->id;
+	output_version = output->r.version;
+}
+
 void RunCustomShaderCommand::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_CUSTOM_SHADER);
@@ -4014,7 +4250,11 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	// write 'ps-t100 = ResourceFoo; post ps-t100 = null' and have it work.
 	saved_post = state->post;
 	state->post = false;
-	_RunCommandList(&custom_shader->command_list, state);
+	if (custom_shader->compute_cache && state->present && is_shim_device(state->mOrigDevice1)
+	    && !VkModsHaveDevice() && !G->analyse_frame && state->recursion <= MAX_COMMAND_LIST_RECURSION)
+		custom_shader->compute_cache->Run(custom_shader->command_list, state, *ShimShaderOf(custom_shader->cs));
+	else
+		_RunCommandList(&custom_shader->command_list, state);
 	state->post = true;
 	_RunCommandList(&custom_shader->post_command_list, state);
 

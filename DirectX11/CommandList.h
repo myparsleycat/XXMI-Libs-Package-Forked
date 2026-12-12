@@ -97,6 +97,7 @@ public:
 	bool post;
 	const CommandListFrame *frame = nullptr;
 	CommandListPass pass = CommandListPass::NORMAL;
+	bool present = false;
 	bool aborted;
 
 	bool scissor_valid;
@@ -524,6 +525,7 @@ public:
 
 	bool substantiated;
 	bool dxil_added;
+	std::unique_ptr<struct Dx12ComputeCache> compute_cache;
 
 	int max_executions_per_frame;
 	unsigned frame_no;

@@ -18,6 +18,7 @@ public:
 	// Set by whatever changes a binding, for the draw path to tell whether
 	// a draw left mScopeState as it found it
 	bool mChanged;
+	UINT64 mRecordedDispatches = 0;
 
 	// A draw of a mod in the draw of a game that is not D3D12's, with a
 	// vertex and a pixel shader of its own: recorded on our list, where

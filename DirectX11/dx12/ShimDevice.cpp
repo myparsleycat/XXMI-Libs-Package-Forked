@@ -1,6 +1,9 @@
 #include "ShimDevice.h"
 
 #include <algorithm>
+#include <bit>
+#include <span>
+#include "um/d3d11TokenizedProgramFormat.hpp"
 #include <d3dcompiler.h>
 
 #include "Dxc.h"
@@ -538,6 +541,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDes
 	*ppBuffer = NULL;
 
 	buffer = new ShimBuffer();
+	buffer->id = ShimNextId();
 	buffer->mDesc = *pDesc;
 	// D3D11 reports no stride for a buffer that is not structured, and the
 	// engine compares descriptions to tell whether a copy needs a new buffer
@@ -1191,6 +1195,141 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateDepthStencilView(ID3D11Resource *pRe
 // -----------------------------------------------------------------------------
 // Shaders
 
+static std::span<const UINT32> dxbc_instructions(const ShimShader &shader)
+{
+	const BYTE *data = shader.bytecode.data();
+	size_t size = shader.bytecode.size();
+	const UINT32 *code = NULL;
+	UINT32 chunks, offset, bytes = 0, i;
+
+	if (size < 32 || memcmp(data, "DXBC", 4))
+		return {};
+	memcpy(&chunks, data + 28, 4);
+	for (i = 0; i < chunks && 32 + (size_t)(i + 1) * 4 <= size; i++) {
+		memcpy(&offset, data + 32 + i * 4, 4);
+		if ((size_t)offset + 8 > size)
+			return {};
+		memcpy(&bytes, data + offset + 4, 4);
+		if ((!memcmp(data + offset, "SHDR", 4) || !memcmp(data + offset, "SHEX", 4))
+		    && bytes >= 8 && (size_t)offset + 8 + bytes <= size) {
+			code = (const UINT32*)(data + offset + 8);
+			break;
+		}
+	}
+	if (!code || (code[0] >> 4 & 0xf) > 5 || ((code[0] >> 4 & 0xf) == 5 && (code[0] & 0xf)))
+		return {};
+
+	if (code[1] < 2 || code[1] != bytes / sizeof(UINT32))
+		return {};
+	return {code + 2, code[1] - 2};
+}
+
+// A reset makes the previous contents irrelevant only if no thread can
+// observe another thread's writes. Accept direct per-element accesses and
+// literal IniParams loads. Unknown instructions leave the dispatch intact.
+bool ShimAnalyzeElementwiseCompute(const ShimShader &shader, std::vector<UINT> &param_rows)
+{
+	if (shader.dxil || !std::has_single_bit(shader.uav_used) || shader.cbv_used
+	    || shader.sampler_used || shader.unsupported_srv_range)
+		return false;
+
+	const UINT output = std::countr_zero(shader.uav_used);
+	auto code = dxbc_instructions(shader);
+	bool writes = false, group = false;
+	while (!code.empty()) {
+		auto opcode = DECODE_D3D10_SB_OPCODE_TYPE(code[0]);
+		UINT length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(code[0]);
+		if (!length || length > code.size())
+			return false;
+		auto args = code.first(length);
+		code = code.subspan(length);
+		while (DECODE_IS_D3D10_SB_OPCODE_EXTENDED(args.front())) {
+			args = args.subspan(1);
+			if (args.empty())
+				return false;
+			auto extension = DECODE_D3D10_SB_EXTENDED_OPCODE_TYPE(args.front());
+			if (extension != D3D11_SB_EXTENDED_OPCODE_RESOURCE_DIM && extension != D3D11_SB_EXTENDED_OPCODE_RESOURCE_RETURN_TYPE)
+				return false;
+		}
+		args = args.subspan(1);
+		switch (opcode) {
+		case D3D11_SB_OPCODE_DCL_THREAD_GROUP:
+			if (args.size() != 3 || args[1] != 1 || args[2] != 1)
+				return false;
+			group = true;
+			break;
+		case D3D10_SB_OPCODE_DCL_RESOURCE:
+			if (args.size() != 3 || args[1] != G->IniParamsReg || args[1] >= SHIM_SRV_SLOTS
+			    || shader.srv_dimension[args[1]] != D3D12_SRV_DIMENSION_TEXTURE1D)
+				return false;
+			break;
+		case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
+			if (args.size() != 3 || args[1] >= SHIM_SRV_SLOTS || !args[2] || args[2] != shader.srv_buffer[args[1]])
+				return false;
+			break;
+		case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED:
+			if (args.size() != 3 || args[1] != output || !args[2] || args[2] != shader.uav_buffer[output])
+				return false;
+			break;
+		case D3D10_SB_OPCODE_LD:
+			// Destination register, literal int4 coordinates and source register.
+			if (args.size() != 9 || DECODE_D3D10_SB_OPERAND_TYPE(args[0]) != D3D10_SB_OPERAND_TYPE_TEMP
+			    || DECODE_D3D10_SB_OPERAND_TYPE(args[2]) != D3D10_SB_OPERAND_TYPE_IMMEDIATE32
+			    || DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(args[2]) != D3D10_SB_OPERAND_4_COMPONENT
+			    || DECODE_D3D10_SB_OPERAND_TYPE(args[7]) != D3D10_SB_OPERAND_TYPE_RESOURCE || args[8] != G->IniParamsReg)
+				return false;
+			if (std::find(param_rows.begin(), param_rows.end(), args[3]) == param_rows.end())
+				param_rows.push_back(args[3]);
+			break;
+		case D3D11_SB_OPCODE_STORE_STRUCTURED:
+		case D3D11_SB_OPCODE_LD_STRUCTURED:
+			// The first operand is a register. The next two are the
+			// element index (SV_DispatchThreadID.x) and a byte offset.
+			if (args.size() != 7 || DECODE_D3D10_SB_OPERAND_TYPE(args[2]) != D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID
+			    || DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(args[2]) != D3D10_SB_OPERAND_4_COMPONENT_SELECT_1_MODE
+			    || DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECT_1(args[2]) != D3D10_SB_4_COMPONENT_X
+			    || DECODE_D3D10_SB_OPERAND_TYPE(args[3]) != D3D10_SB_OPERAND_TYPE_IMMEDIATE32
+			    || DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(args[3]) != D3D10_SB_OPERAND_1_COMPONENT)
+				return false;
+			if (opcode == D3D11_SB_OPCODE_STORE_STRUCTURED) {
+				if (DECODE_D3D10_SB_OPERAND_TYPE(args[0]) != D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW || args[1] != output)
+					return false;
+				writes = true;
+			}
+			break;
+		case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
+		case D3D10_SB_OPCODE_DCL_INPUT:
+		case D3D10_SB_OPCODE_DCL_TEMPS:
+		case D3D10_SB_OPCODE_ADD:
+		case D3D10_SB_OPCODE_MUL:
+		case D3D10_SB_OPCODE_MAD:
+		case D3D10_SB_OPCODE_DIV:
+		case D3D10_SB_OPCODE_MIN:
+		case D3D10_SB_OPCODE_MAX:
+		case D3D10_SB_OPCODE_DP2:
+		case D3D10_SB_OPCODE_DP3:
+		case D3D10_SB_OPCODE_DP4:
+		case D3D10_SB_OPCODE_RSQ:
+		case D3D10_SB_OPCODE_SQRT:
+		case D3D10_SB_OPCODE_MOV:
+		case D3D10_SB_OPCODE_MOVC:
+		case D3D10_SB_OPCODE_EQ:
+		case D3D10_SB_OPCODE_NE:
+		case D3D10_SB_OPCODE_LT:
+		case D3D10_SB_OPCODE_GE:
+		case D3D10_SB_OPCODE_IF:
+		case D3D10_SB_OPCODE_ELSE:
+		case D3D10_SB_OPCODE_ENDIF:
+		case D3D10_SB_OPCODE_RET:
+		case D3D10_SB_OPCODE_RETC:
+			break;
+		default:
+			return false;
+		}
+	}
+	return writes && group;
+}
+
 // DXBC declarations supply buffer strides even when reflection is stripped.
 // Shader model 4 and 5.0 only, where a register is its own binding.
 static void reflect_declarations(ShimShader *shader)
@@ -1201,36 +1340,18 @@ static void reflect_declarations(ShimShader *shader)
 		D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
 		D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
 	};
-	const BYTE *data = shader->bytecode.data();
-	size_t size = shader->bytecode.size();
-	const UINT32 *code = NULL, *end, *operand;
 	// Opcodes of the shader bytecode, from d3d11TokenizedProgramFormat.hpp
 	enum {
 		CUSTOMDATA = 53, DCL_RESOURCE = 88, DCL_CONSTANT_BUFFER = 89, DCL_SAMPLER = 90,
 		DCL_UAV_TYPED = 156, DCL_UAV_RAW = 157, DCL_UAV_STRUCTURED = 158,
 		DCL_RESOURCE_RAW = 161, DCL_RESOURCE_STRUCTURED = 162,
 	};
-	UINT32 chunks, offset, bytes = 0, token, opcode, length, reg, dimension, i;
-
-	if (size < 32 || memcmp(data, "DXBC", 4))
+	UINT32 token, opcode, length, reg, dimension;
+	auto instructions = dxbc_instructions(*shader);
+	if (instructions.empty())
 		return;
-	memcpy(&chunks, data + 28, 4);
-	for (i = 0; i < chunks && 32 + (size_t)(i + 1) * 4 <= size; i++) {
-		memcpy(&offset, data + 32 + i * 4, 4);
-		if ((size_t)offset + 8 > size)
-			return;
-		memcpy(&bytes, data + offset + 4, 4);
-		if ((!memcmp(data + offset, "SHDR", 4) || !memcmp(data + offset, "SHEX", 4))
-		    && bytes >= 8 && (size_t)offset + 8 + bytes <= size) {
-			code = (const UINT32*)(data + offset + 8);
-			break;
-		}
-	}
-	if (!code || (code[0] >> 4 & 0xf) > 5 || ((code[0] >> 4 & 0xf) == 5 && (code[0] & 0xf)))
-		return;
-
-	end = code + min(code[1], bytes / 4);
-	for (code += 2; code < end; code += length) {
+	const UINT32 *code = instructions.data(), *end = code + instructions.size(), *operand;
+	for (; code < end; code += length) {
 		token = code[0];
 		opcode = token & 0x7ff;
 		length = opcode == CUSTOMDATA ? (code + 1 < end ? code[1] : 0) : token >> 24 & 0x7f;
