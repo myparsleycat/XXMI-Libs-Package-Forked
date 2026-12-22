@@ -1181,6 +1181,22 @@ static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn crea
 	expect("the last created window does not capture another window's menu",
 		SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
 		&& SendMessageW(other, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+	CHECK(secondary->Present(0, 0));
+	expect("the secondary window captures its own panel",
+		SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(other, WM_LBUTTONUP, 0, inside) == 0);
+	expect("a secondary Present preserves the primary panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == 0);
+
+	CHECK(swap->Present(0, 0));
+	SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside);
+	expect("the secondary window takes capture from the mod drag", SetCapture(other) == window);
+	SendMessageW(other, WM_LBUTTONUP, 0, outside);
+	ReleaseCapture();
+	SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, outside);
+	SendMessageW(window, WM_RBUTTONUP, 0, outside);
+	expect("a release in another window does not restart the mod drag", !GetCapture());
 	secondary->Release();
 	device->Release();
 	DestroyWindow(other);
@@ -1223,8 +1239,8 @@ static void write_mod_ini(const std::string &folder)
 		exit(1);
 	}
 	if (mouse_test) {
-		fprintf(f, "[Constants]\nglobal $open = 1\nglobal $x = 0.25\n"
-			"[Present]\nif $open\nrun = CommandListPanel\n$open = 0\nendif\n"
+		fprintf(f, "[Constants]\nglobal $frames = 3\nglobal $x = 0.25\n"
+			"[Present]\nif $frames\nrun = CommandListPanel\n$frames = $frames - 1\nendif\n"
 			"[CommandListPanel]\ncapture_mouse = VK_LBUTTON, $x, 0.25, 1 - 2 * $x, 0.5\n"
 			"capture_mouse = VK_MBUTTON, 0, 0, $x, $x\n");
 		fclose(f);
