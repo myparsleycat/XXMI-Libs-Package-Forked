@@ -558,7 +558,7 @@
     <Message Importance="High" Text="Checking pinned vcpkg dependencies..." />
     <Exec Command="powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\restore-deps.ps1&quot;"
           WorkingDirectory="$(SolutionDir)"
-          EchoOff="false" />
+          IgnoreStandardErrorWarningFormat="true" />
   </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
