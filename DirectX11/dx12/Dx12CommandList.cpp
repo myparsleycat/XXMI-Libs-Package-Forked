@@ -1,4 +1,5 @@
 #include "../Globals.h"
+#include "../FrameCapture.h"
 #include "Dx12CommandList.h"
 
 #include <algorithm>
@@ -193,6 +194,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mAfterAliasing = 0;
 	mDHashWrites.clear();
 	mDHashRequests.clear();
+	mCaptureFence.reset();
 	mDHashAliasingBarrier = false;
 	if (!mExecuted) {
 		Dx12AbandonTextureUploads(&mTextureUploads);
@@ -275,6 +277,23 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 	UINT size = sizeof(info);
 	if (FAILED(pCommandSignature->GetPrivateData(Dx12IndirectSignature::key, &size, &info)) || size != sizeof(info))
 		info = {};
+	if (G->analyse_frame && MaxCommandCount && info.arguments && (info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
+			info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)) {
+		Dx12ShimLock();
+		DrawCallInfo call;
+		call.type = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? DrawCall::DispatchIndirect :
+			info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
+		UINT64 hashes[DX12_STAGE_COUNT]{};
+		if (auto *pipeline = Dx12ListPipeline(this))
+			for (UINT i = 0; i < DX12_STAGE_COUNT; ++i)
+				if (pipeline->shaders[i])
+					hashes[i] = pipeline->shaders[i]->hash;
+		auto &session = FrameCapture::Begin("D3D12", this, call, hashes);
+		if (session.log)
+			fprintf(session.log, "       maximum commands=%u stride=%u argument offset=%llu\n",
+				MaxCommandCount, info.stride, ArgumentBufferOffset);
+		Dx12ShimUnlock();
+	}
 	if (MaxCommandCount && info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)
 		mRays.RecordDXR();
 	if (!mRays.TracksCommands() || !mRays.Indirect(this, info, pCommandSignature, MaxCommandCount, pArgumentBuffer,

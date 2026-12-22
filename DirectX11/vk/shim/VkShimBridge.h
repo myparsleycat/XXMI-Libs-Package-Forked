@@ -138,6 +138,7 @@ bool VkShimDispatch(const ShimState &state, ShimShader *shader, UINT x, UINT y, 
 void VkShimDestroyShader(ShimShader *s);
 void VkShimForgetInputLayout(UINT64 id);
 HRESULT VkShimFormatSupport(DXGI_FORMAT format, UINT *support);
+VkImageAspectFlags VkShimImageAspects(VkFormat format);
 void VkShimFootprint(ShimResource *r, UINT subresource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout,
 		UINT *rows, UINT64 *row_bytes, UINT64 *bytes);
 class FileContents;
@@ -156,6 +157,7 @@ HRESULT VkShimFetchReadback(ShimResource *r, UINT bytes, bool wait);
 // submission order with the shim's own commands. The image goes from
 // SHADER_READ_ONLY_OPTIMAL (UNDEFINED unless filled) back to it.
 bool VkShimCopyOut(ShimResource *src, UINT64 offset, UINT64 bytes, VkBuffer dst, VkDeviceSize at);
+bool VkShimReadPresentImage(ShimResource *resource, BYTE *pixels, size_t bytes);
 bool VkShimCopyImageOut(ShimResource *src, VkImage dst, bool filled);
 void VkShimClearColor(ShimView *v, const void *values, bool integer);
 void VkShimClearDepth(ShimView *v, UINT flags, float depth, UINT8 stencil);

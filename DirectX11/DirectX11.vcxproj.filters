@@ -89,6 +89,7 @@
     <ClCompile Include="Override.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
+    <ClCompile Include="FrameCapture.cpp" />
     <ClCompile Include="FrameAnalysis.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
@@ -273,6 +274,7 @@
     <ClInclude Include="Override.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
+    <ClInclude Include="FrameCapture.h" />
     <ClInclude Include="FrameAnalysis.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>

@@ -1066,7 +1066,7 @@ HRESULT HackerContext::ComputeDHash(ID3D11Texture2D* texture, UINT mipLevel, DXG
 	return mDHasher.ComputeHash(GetPassThroughOrigContext1(), texture, mipLevel, srvFormat, outHash);
 }
 
-void HackerContext::BeforeDraw(DrawContext &data)
+void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::DRAW_PRE);
 
@@ -1099,7 +1099,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	if (G->hunting == HUNTING_MODE_ENABLED)
 	{
 		// Register currently set index and vertex buffers for browsing in Shader Hunting Mode overlay.
-		if (G->track_region_hashes) 
+		if (G->track_region_hashes && !IsDx12ShimContext())
 		{
 			// Register Index Buffer hash.
 			if (G->mSelectedIndexBuffer != 0 && G->mSelectedIndexBuffer != UINT32_MAX || G->mSelectedIndexBufferPos == INT_MAX) {
@@ -1219,7 +1219,8 @@ void HackerContext::BeforeDraw(DrawContext &data)
 					if (mCurrentIndexBuffer)
 						G->mSelectedPixelShader_IndexBuffer.insert(mCurrentIndexBuffer);
 				}
-				if (G->marking_mode == MarkingMode::SKIP)
+				data.marking = G->marking_mode;
+				if (data.marking == MarkingMode::SKIP)
 				{
 					data.call_info.skip = true;
 
@@ -1230,7 +1231,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 					// use a second skip flag specifically for hunting:
 					data.call_info.hunting_skip = true;
 				}
-				else if (G->marking_mode == MarkingMode::PINK)
+				else if (data.marking == MarkingMode::PINK && !IsDx12ShimContext())
 				{
 					if (G->mPinkingShader)
 						data.oldPixelShader = SwitchPSShader(G->mPinkingShader);
@@ -1240,7 +1241,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
-	if (!G->fix_enabled)
+	if (!G->fix_enabled || hunting_only || (data.marking == MarkingMode::ORIGINAL && IsDx12ShimContext()))
 		goto out_profile;
 
 	DeferredShaderReplacementBeforeDraw();

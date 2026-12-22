@@ -5,6 +5,10 @@ from pathlib import Path
 draw = Path(sys.argv[1]).read_text(encoding="utf-8-sig")
 context = Path(sys.argv[2]).read_text(encoding="utf-8-sig")
 types = draw[draw.index("struct SetBinding {"):draw.index("static SRWLOCK descriptor_lock")]
+view_start = draw.find("struct GameView {")
+if view_start < 0:
+    view_start = draw.index("static std::unordered_map<VkImageView, VkImage> game_views;")
+types += draw[view_start:draw.index(" game_views;", view_start) + len(" game_views;")] + "\n"
 scoped_images = "GameImage *original_images[SCOPE_SRVS];" in draw
 if scoped_images:
     types = "#define SCOPED_GAME_IMAGES 1\n" + types

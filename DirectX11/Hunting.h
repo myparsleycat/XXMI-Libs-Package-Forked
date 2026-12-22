@@ -8,6 +8,9 @@
 #include <optional>
 #include <unordered_map>
 
+inline constexpr char hunting_pixel_shader[] = "float4 main() : SV_Target0 { return float4(1,0,1,1); }";
+ID3DBlob *HuntingPixelShader(bool spirv);
+
 struct ShaderIncludeRead {
 	static std::wstring resolve_path(const std::wstring &path);
 	explicit ShaderIncludeRead(const std::wstring &resolved_path);
@@ -60,6 +63,5 @@ void RegisterVisitedIndexBufferNoLock(uint32_t hash);
 void RegisterVisitedIndexBuffer(uint32_t hash);
 void RegisterVisitedVertexBufferNoLock(uint32_t hash, uint32_t slot_id);
 void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id);
-void PurgeStaleVisitedBufferHashes(HackerDevice* device);
 // Once a frame while hunting, before the keys are looked at
 void UpdateHuntingBufferSelection(HackerDevice* device);

@@ -17,10 +17,8 @@ public:
 	virtual void submit(bool post) = 0;
 	virtual void refresh_markers() {}
 	virtual void prepare_pipelines() {}
-	virtual void capture_window() {}
 	virtual void frame_ended() {}
 	virtual void frame_presented() {}
-	virtual void dump_presented() {}
 };
 
 void FrameReloadConfig();

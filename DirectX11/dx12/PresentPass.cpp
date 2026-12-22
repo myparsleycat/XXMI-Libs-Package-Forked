@@ -8,7 +8,6 @@
 #include "Dx12Device.h"
 #include "Dx12SwapChain.h"
 #include "FrameBoundary.h"
-#include "FrameDump.h"
 #include "RayTrace.h"
 #include "RasterCapture.h"
 #include "ShimObjects.h"
@@ -34,10 +33,8 @@ public:
 	void submit(bool post) override;
 	void refresh_markers() override { Dx12HookLatencyMarkers(0); }
 	void prepare_pipelines() override { Dx12ShimMakeComputePipelinesAhead(); }
-	void capture_window() override { Dx12FrameDumpAdvanceCaptureWindow(); }
 	void frame_ended() override { Dx12DrawPathFrameEnded(); }
 	void frame_presented() override { Dx12ShimFramePresented(); }
-	void dump_presented() override { Dx12FrameDumpFramePresented(); }
 };
 static Dx12Presenter presenter;
 

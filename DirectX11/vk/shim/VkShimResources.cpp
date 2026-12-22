@@ -271,7 +271,7 @@ UINT VkShimTexelBytes(DXGI_FORMAT format)
 	return dxgi_format_size(format);
 }
 
-static VkImageAspectFlags aspects(VkFormat format)
+VkImageAspectFlags VkShimImageAspects(VkFormat format)
 {
 	switch (format) {
 	case VK_FORMAT_D32_SFLOAT_S8_UINT:
@@ -333,7 +333,7 @@ HRESULT VkShimCreateResource(ShimResource *r, const D3D12_RESOURCE_DESC &desc, U
 		if (d.api.CreateImage(d.device, &ci, nullptr, &s->image) != VK_SUCCESS)
 			return E_FAIL;
 		s->format = ci.format;
-		s->aspects = aspects(ci.format);
+		s->aspects = VkShimImageAspects(ci.format);
 		s->range = {s->aspects, 0, ci.mipLevels, 0, ci.arrayLayers};
 		s->rest = desc.Flags ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		r->plane_count = (s->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2 : 1;

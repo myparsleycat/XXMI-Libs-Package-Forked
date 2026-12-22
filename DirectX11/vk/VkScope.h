@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <d3d11.h>
@@ -14,13 +15,15 @@
 // dx12/Bridge.h held.
 
 bool VkInDrawScope();
+class FrameCapture;
+void VkScopeDump(FrameCapture &session, ID3D11Resource *resource, const std::wstring &name, UINT stride, UINT offset);
 ID3D11RenderTargetView* VkScopeRenderTarget(UINT slot);
 ID3D11DepthStencilView* VkScopeDepthStencil();
 void VkScopeNoteConstantCopy(ID3D11Resource *destination, ID3D11Resource *source);
 // stage is a Dx12ShaderStage
 bool VkScopeHasShader(int stage);
-// The object stands for the index buffer as the draw has it bound: its
-// contents start at the offset the game bound the buffer with. Not referenced.
+// Buffer offsets are relative to the binding, including when several slots share one allocation.
+ID3D11Buffer* VkScopeVertexBuffer(UINT slot, UINT *stride);
 ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format);
 // The constant buffer a D3D11 shader of the stage would have at the register,
 // with what the draw has there for its contents. Not referenced.

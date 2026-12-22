@@ -49,6 +49,7 @@ struct ShaderOverride;
 
 struct DrawContext
 {
+	MarkingMode marking = MarkingMode::INVALID;
 	ID3D11PixelShader *oldPixelShader;
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
@@ -332,7 +333,7 @@ private:
 	FlatHashMap<UINT, ID3D11Buffer*> mReadbackBuffers = FlatHashMap<UINT, ID3D11Buffer*>(64);
 
 	// These private methods are utility routines for HackerContext.
-	void BeforeDraw(DrawContext &data);
+	void BeforeDraw(DrawContext &data, bool hunting_only = false);
 	void AfterDraw(DrawContext &data);
 	bool BeforeDispatch(DispatchContext *context);
 	void AfterDispatch(DispatchContext *context);
@@ -420,7 +421,7 @@ public:
 	// On D3D12 there are no Draw* and Dispatch methods of ours for the
 	// game to call: dx12/DrawPath.cpp tells us of the game's calls with
 	// these, along with the shaders the Set*Shader methods would have seen
-	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes);
+	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes, bool hunting_only = false);
 	void Dx12AfterDraw(DrawContext &data);
 	std::vector<std::pair<const CommandList*, PixelSlotMap>> material_restores;
 	struct MaterialMatch {
@@ -494,9 +495,9 @@ public:
 
 	// public to allow CommandList access
 	virtual void FrameAnalysisLog(const char *fmt, ...);
-	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options) {};
+	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options);
 	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
-		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
+		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset);
 
 	unsigned GetDrawNumber() const { return draw_number; };
 	unsigned GetDispatchNumber() const { return dispatch_number; };

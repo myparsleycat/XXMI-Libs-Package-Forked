@@ -12,6 +12,7 @@
 #include "overlay.h"
 #include "vk/VkScope.h"
 #include "dx12/TextureDHash.h"
+#include "dx12/DrawPath.h"
 
 #include <DirectXTex.h>
 
@@ -3504,11 +3505,9 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 			return 0;
 	}
 
-	// A buffer of a Vulkan game is not there to be read back, and has no
-	// calls that say when it is written to go by for the caches below
-	uint32_t vk_hash;
-	if (custom_resource == nullptr && VkScopeRegionHash(buffer, offset, size, &vk_hash))
-		return vk_hash;
+	uint32_t game_hash;
+	if (!custom_resource && context->IsDx12ShimContext() && Dx12ScopeRegionHash(buffer, offset, size, &game_hash))
+		return game_hash;
 
 	TLS *tls = custom_resource ? nullptr : get_tls();
 	const uint64_t generation = tls ? BufferCacheGeneration(buffer) : 0;

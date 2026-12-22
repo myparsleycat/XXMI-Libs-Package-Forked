@@ -80,7 +80,6 @@ struct GameImage {
 	bool used_by_format = false;
 #endif
 };
-static std::unordered_map<VkImageView, VkImage> game_views;
 #ifdef SCOPED_GAME_IMAGES
 static std::unordered_map<VkImage, std::unique_ptr<GameImage>> game_images;
 static std::vector<std::unique_ptr<GameImage>> retired_images;

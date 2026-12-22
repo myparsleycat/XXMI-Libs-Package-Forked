@@ -24,7 +24,7 @@
 #include "dx12/Bridge.h"
 #include "dx12/DrawPath.h"
 #include "dx12/Dxc.h"
-#include "dx12/FrameDump.h"
+#include "FrameCapture.h"
 #include "dx12/PipelineRegistry.h"
 #include "vk/SpirvTools.h"
 #include "vk/VkScope.h"
@@ -293,6 +293,11 @@ static void SimpleScreenShot(HackerDevice *pDevice, HashType hash, const char *s
 	HackerSwapChain *mHackerSwapChain = pDevice->GetHackerSwapChain();
 	int hash_len = sizeof(HashType) * 2;
 
+	swprintf_s(fullName, MAX_PATH, L"%ls\\%0*llx-%S.jpg", G->SHADER_PATH, hash_len, (UINT64)hash, shaderType);
+	if (dx12_shim) {
+		FrameCapture::Snapshot(fullName);
+		return;
+	}
 	if (!mHackerSwapChain) {
 		LogOverlay(LOG_DIRE, "marking_actions=mono_snapshot: Unable to get back buffer\n");
 		return;
@@ -306,7 +311,6 @@ static void SimpleScreenShot(HackerDevice *pDevice, HashType hash, const char *s
 	HRESULT hr = mHackerSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&backBuffer);
 	if (SUCCEEDED(hr))
 	{
-		swprintf_s(fullName, MAX_PATH, L"%ls\\%0*llx-%S.jpg", G->SHADER_PATH, hash_len, (UINT64)hash, shaderType);
 		hr = DirectX::SaveWICTextureToFile(pDevice->GetPassThroughOrigContext1(), backBuffer, GUID_ContainerFormatJpeg, fullName);
 		backBuffer->Release();
 	}
@@ -1393,6 +1397,9 @@ static void _AnalyseFrameStop()
 	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls\n", G->ANALYSIS_PATH);
 }
 
+// Reloading the INI rebuilds the input actions with no previous key state.
+static bool analysis_key_down;
+
 static void AnalyseFrame(HackerDevice *device, void *private_data)
 {
 	FrameAnalysisContext *factx = NULL;
@@ -1400,7 +1407,6 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 	time_t ltime;
 	struct tm tm;
 
-	// D3D12 has none: dx12/FrameDump.cpp writes what can be had of the frame
 	if (!dx12_shim) {
 		if (FAILED(device->GetHackerContext()->QueryInterface(IID_FrameAnalysisContext, (void**)&factx))) {
 			LogOverlay(LOG_DIRE, "Frame Analysis Context is missing: Restart the game with hunting enabled\n");
@@ -1409,14 +1415,11 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 		factx->Release();
 	}
 
-	if (dx12_shim && VkModsHaveDevice()) {
-		LogOverlay(LOG_NOTICE, "Frame analysis is not available for Vulkan games\n");
+	if (dx12_shim && std::exchange(analysis_key_down, true) && G->analyse_frame)
 		return;
-	}
-
 	if (G->analyse_frame) {
 		if (dx12_shim) {
-			Dx12FrameDumpCancelPending();
+			FrameCapture::Cancel();
 			LogOverlay(LOG_NOTICE, "Frame analysis aborted\n");
 			return;
 		}
@@ -1459,9 +1462,12 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 
 static void AnalyseFrameStop(HackerDevice *device, void *private_data)
 {
-	// D3D12 records one frame whatever the options are
-	if (dx12_shim)
+	if (dx12_shim) {
+		analysis_key_down = false;
+		if (G->analyse_frame && (G->def_analyse_options & FrameAnalysisOptions::HOLD))
+			FrameCapture::Cancel();
 		return;
+	}
 
 	// One of three places we can stop the frame analysis - the other is in
 	// the present call. We use this one when analyse_options=hold.
@@ -1520,6 +1526,22 @@ static void EnableDeferred(HackerDevice *device, void *private_data)
 
 	LogInfo("Enabling execution of deferred command lists\n");
 	G->deferred_contexts_enabled = true;
+}
+
+ID3DBlob *HuntingPixelShader(bool spirv)
+{
+	static Microsoft::WRL::ComPtr<ID3DBlob> shaders[2];
+	auto &shader = shaders[spirv];
+	if (!shader) {
+		std::string errors;
+		std::vector<std::wstring> args;
+		if (spirv)
+			args.emplace_back(L"-spirv");
+		if (!Dx12DxcCompile(hunting_pixel_shader, sizeof(hunting_pixel_shader) - 1, L"Hunting", L"ps_6_0",
+				nullptr, 0, Dx12HlslInput::Original, &shader, &errors, args))
+			LogOverlay(LOG_WARNING, "Hunting pixel shader compilation failed: %s\n", errors.c_str());
+	}
+	return shader.Get();
 }
 
 static void NextMarkingMode(HackerDevice *device, void *private_data)
@@ -1920,14 +1942,13 @@ static void MarkShaderEnd(HackerDevice *device, const char *long_type, const cha
 	if (G->marking_actions & MarkingAction::CLIPBOARD)
 		HashToClipboard(long_type, selected);
 
+	MarkingScreenShots(device, selected, short_type);
 	if (dx12_shim) {
 		if (G->marking_actions & MarkingAction::DUMP_MASK)
 			DumpMarkedShader(selected, short_type);
 		LeaveCriticalSection(&G->mCriticalSection);
 		return;
 	}
-
-	MarkingScreenShots(device, selected, short_type);
 
 	// We always test if a shader is already dumped even if neither HLSL or
 	// asm dumping is enabled, as this provides useful feedback on the
@@ -2300,13 +2321,17 @@ void ParseHuntingSection()
 	G->dump_mips = GetIniBool(L"Hunting", L"dump_mips", true, NULL);
 }
 
+// Vulkan can advance frame_no on submission, after recording the draws but
+// before the input event that consumes them. Age entries at input boundaries.
+static unsigned hunting_frame;
+
 void RegisterVisitedIndexBufferNoLock(uint32_t hash)
 {
 	if (!hash || hash == UINT32_MAX)
 		return;
 	G->mVisitedIndexBuffers.insert(hash);
 	if (G->overlay_buffer_hash_lifetime >= 0)
-		G->mVisitedIndexBuffersLastSeenFrame[hash] = G->frame_no;
+		G->mVisitedIndexBuffersLastSeenFrame[hash] = hunting_frame;
 }
 
 void RegisterVisitedIndexBuffer(uint32_t hash)
@@ -2325,7 +2350,7 @@ void RegisterVisitedVertexBufferNoLock(uint32_t hash, uint32_t slot_id)
 	}
 	G->mVisitedVertexBuffers.insert(hash);
 	if (G->overlay_buffer_hash_lifetime >= 0)
-		G->mVisitedVertexBuffersLastSeenFrame[hash] = G->frame_no;
+		G->mVisitedVertexBuffersLastSeenFrame[hash] = hunting_frame;
 }
 
 void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
@@ -2335,15 +2360,14 @@ void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
-static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uint32_t, unsigned>* lastSeenFrames, uint32_t* selectedHash, int* selectedPos)
+static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uint32_t, unsigned>* lastSeenFrames)
 {
-
 	for (auto it = lastSeenFrames->begin(); it != lastSeenFrames->end(); )
 	{
 		uint32_t hash = it->first;
 		unsigned last_frame = it->second;
 
-		bool stale = (G->frame_no - last_frame) > (unsigned)G->overlay_buffer_hash_lifetime;
+		bool stale = (hunting_frame - last_frame) > (unsigned)G->overlay_buffer_hash_lifetime;
 
 		if (stale) {
 			hashes->erase(hash);
@@ -2354,18 +2378,19 @@ static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uin
 	}
 }
 
-void PurgeStaleVisitedBufferHashes(HackerDevice* device)
+static void PurgeStaleVisitedBufferHashes()
 {
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	PurgeStaleBuffers(&G->mVisitedVertexBuffers, &G->mVisitedVertexBuffersLastSeenFrame, &G->mSelectedVertexBuffer, &G->mSelectedVertexBufferPos);
-	PurgeStaleBuffers(&G->mVisitedIndexBuffers, &G->mVisitedIndexBuffersLastSeenFrame, &G->mSelectedIndexBuffer, &G->mSelectedIndexBufferPos);
+	PurgeStaleBuffers(&G->mVisitedVertexBuffers, &G->mVisitedVertexBuffersLastSeenFrame);
+	PurgeStaleBuffers(&G->mVisitedIndexBuffers, &G->mVisitedIndexBuffersLastSeenFrame);
+	++hunting_frame;
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 void UpdateHuntingBufferSelection(HackerDevice* device)
 {
 	if (G->overlay_buffer_hash_lifetime >= 0)
-		PurgeStaleVisitedBufferHashes(device);
+		PurgeStaleVisitedBufferHashes();
 	if (G->mSelectedIndexBufferPos == INT_MAX && !G->mVisitedIndexBuffers.empty()) {
 		G->mSelectedIndexBufferPos = G->mVisitedIndexBuffers.size() - 1;
 		G->mSelectedIndexBuffer = *std::prev(G->mVisitedIndexBuffers.end());

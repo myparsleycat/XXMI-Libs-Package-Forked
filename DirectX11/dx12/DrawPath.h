@@ -159,7 +159,7 @@ bool Dx12FilterOnlyChecks(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_o
 // For the shim context. All but the first are only for while a scope is open,
 // and what they return is not referenced.
 bool Dx12InDrawScope();
-Dx12GraphicsCommandList *Dx12DHashCommandList();
+Dx12GraphicsCommandList *Dx12ScopeCommandList();
 bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 
 // A range of the game's constant buffer at the register, read on the CPU
@@ -171,6 +171,8 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
 UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline);
 struct Dx12DepthStencilAccess Dx12DrawDepthStencilAccess(const ShimState &mod, bool inherit_pipeline);
+bool Dx12ScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT bytes, uint32_t *hash);
+uint32_t ScopeMeshHash(ID3D11Buffer *buffer, DrawCallInfo &call, DXGI_FORMAT index_format, UINT stride);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
 // Once a command depends on the current scene or a game-list write,
 // subsequent commands in the scope must follow it on the same list.

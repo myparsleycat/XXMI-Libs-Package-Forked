@@ -148,6 +148,7 @@ public:
 	// executed, see Dx12TextureUpload
 	std::vector<Dx12TextureUpload> mTextureUploads;
 	std::vector<Dx12DHashRequest> mDHashRequests;
+	std::shared_ptr<struct Dx12CaptureFence> mCaptureFence;
 	bool mDHashAliasingBarrier = false;
 	void DHashAliasingBarrier();
 	struct TextureWrite {

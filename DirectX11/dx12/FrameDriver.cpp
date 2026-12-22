@@ -19,6 +19,7 @@
 #include "../HackerContext.h"
 #include "../HackerDevice.h"
 #include "../Hunting.h"
+#include "../FrameCapture.h"
 #include "../IniHandler.h"
 #include "../input.h"
 #include "../Override.h"
@@ -234,7 +235,7 @@ static bool frame_input_actions(HackerDevice *device)
 {
 	bool new_event;
 
-	presenting->capture_window();
+	FrameCapture::Advance();
 
 	if (G->hunting == HUNTING_MODE_ENABLED)
 		UpdateHuntingBufferSelection(device);
@@ -670,6 +671,8 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 		Profiling::Spike::sample_mod_state();
 		if (desktop_channel_enabled)
 			DesktopChannelFrame(dx12_shim->hacker_device, NULL, (ShimNative() || vk_mods_active) ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
+		if (!state_only)
+			FrameCapture::BeforeOverlay();
 		if (!state_only && !G->suppress_overlay)
 			Dx12DrawOverlay();
 		G->suppress_overlay = false;
@@ -679,7 +682,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 			presenting->frame_ended();
 		swap_chain->submit(false);
 		if (new_frame)
-			presenting->dump_presented();
+			FrameCapture::Presented();
 		swap_chain->phase_buffer = UINT_MAX;
 	}
 	const uint64_t serial = active ? pending_present : 0;

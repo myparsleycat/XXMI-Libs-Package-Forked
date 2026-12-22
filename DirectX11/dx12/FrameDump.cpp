@@ -1,4 +1,9 @@
 #include "FrameDump.h"
+#include "../FrameCapture.h"
+#include <bit>
+#include <DirectXTex.h>
+#include <atomic>
+#include <format>
 
 #include <string>
 #include <unordered_map>
@@ -44,18 +49,15 @@ const UINT64 BATCH_BYTES = 256ull << 20;
 
 static const unsigned CAPTURE_WAIT_PRESENTS = 5;
 
-static bool active;
-static std::wstring capture_path;
 static FILE *log_file;
 static std::unordered_map<std::shared_ptr<Dx12DHashResult>, std::vector<fpos_t>> pending_hashes;
 static UINT hash_presents;
-static UINT draw_number;
 static std::vector<DumpedTexture> textures;
 static std::unordered_map<ID3D12Resource*, size_t> texture_index;
 static UINT textures_written, textures_failed;
 static bool links_failed;
 
-static void finish_log(bool allow_pending)
+void Dx12FinishCaptureLog(bool allow_pending)
 {
 	if (!log_file)
 		return;
@@ -76,22 +78,11 @@ static void finish_log(bool allow_pending)
 	log_file = nullptr;
 }
 
-static void begin()
+void Dx12EndCaptureLog(FILE *file)
 {
-	wchar_t path[MAX_PATH];
-
-	finish_log(false);
+	log_file = file;
 	hash_presents = 0;
-	active = true;
-	capture_path = G->ANALYSIS_PATH;
-	draw_number = 0;
-	textures_written = textures_failed = 0;
-	links_failed = false;
-
-	swprintf_s(path, MAX_PATH, L"%ls\\log.txt", capture_path.c_str());
-	wfopen_ensuring_access(&log_file, path, L"w");
-	if (log_file)
-		fprintf(log_file, "D3D12: the draws in the order they were recorded in, which with several lists is not the order they are executed in\n\n");
+	Dx12FinishCaptureLog(true);
 }
 
 static uint32_t hash_of(ID3D11Resource *resource)
@@ -99,20 +90,226 @@ static uint32_t hash_of(ID3D11Resource *resource)
 	return resource ? GetResourceHash(resource) : 0;
 }
 
-// The shaders of the draw as D3D11 frame analysis has them in a file name
-static std::wstring shader_suffix(const Dx12PipelineInfo *pipeline)
-{
-	static const Dx12ShaderStage order[] = { DX12_STAGE_VS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_GS, DX12_STAGE_PS };
-	std::wstring suffix;
-	wchar_t text[32];
+using Microsoft::WRL::ComPtr;
+using Options = FrameAnalysisOptions;
+using Kind = CapturedBuffer::Kind;
 
-	for (Dx12ShaderStage stage : order) {
-		if (!pipeline->shaders[stage])
-			continue;
-		swprintf_s(text, L"-%S=%016llx", dx12_stage_names[stage], pipeline->shaders[stage]->hash);
-		suffix += text;
+struct Dx12CaptureFence {
+	ComPtr<ID3D12Fence> fence;
+	std::atomic<UINT64> submitted = 0;
+	bool timed_out = false;
+	ComPtr<ID3D12Resource> page;
+	UINT64 capacity = 0, used = 0;
+};
+
+void Dx12CaptureSubmitted(ID3D12CommandQueue *queue, Dx12CaptureFence &capture)
+{
+	auto value = capture.submitted.load() + 1;
+	if (SUCCEEDED(queue->Signal(capture.fence.Get(), value)))
+		capture.submitted.store(value);
+}
+
+struct Dx12Readback final : CaptureReadback {
+	ComPtr<ID3D12Resource> buffer;
+	std::shared_ptr<Dx12CaptureFence> completion;
+	size_t offset = 0, bytes;
+	BYTE *mapped = nullptr;
+
+	~Dx12Readback()
+	{
+		if (mapped) {
+			D3D12_RANGE nothing{};
+			buffer->Unmap(0, &nothing);
+		}
 	}
-	return suffix;
+
+	std::span<BYTE> Map() override
+	{
+		if (!mapped) {
+			auto value = completion->submitted.load();
+			auto *fence = completion->fence.Get();
+			if (!value || completion->timed_out)
+				return {};
+			if (fence->GetCompletedValue() < value) {
+				HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+				if (!event)
+					return {};
+				bool done = SUCCEEDED(fence->SetEventOnCompletion(value, event))
+					&& WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+				CloseHandle(event);
+				if (!done) {
+					completion->timed_out = true;
+					return {};
+				}
+			}
+			D3D12_RANGE range{offset, offset + bytes};
+			if (fence->GetCompletedValue() == UINT64_MAX || FAILED(buffer->Map(0, &range, reinterpret_cast<void**>(&mapped))))
+				return {};
+		}
+		return {mapped + offset, bytes};
+	}
+};
+
+static bool allocate_readback(UINT64 bytes, ID3D12Resource **out)
+{
+	D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK};
+	D3D12_RESOURCE_DESC buffer{};
+	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	buffer.Width = bytes;
+	buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	return SUCCEEDED(dx12_shim->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(out)));
+}
+
+bool Dx12ReadPresentImage(ShimResource *image, BYTE *pixels, size_t pitch, size_t size)
+{
+	D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+	UINT64 bytes, row;
+	UINT rows;
+	dx12_shim->device->GetCopyableFootprints(&image->desc, 0, 1, 0, &dst.PlacedFootprint, &rows, &row, &bytes);
+	ComPtr<ID3D12Resource> buffer;
+	if (!bytes || bytes == UINT64_MAX || row > pitch || rows > size / pitch ||
+			!allocate_readback(bytes, &buffer) || !Dx12ShimTransition(image, D3D12_RESOURCE_STATE_COPY_SOURCE))
+		return false;
+	src.pResource = image->resource;
+	src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	dst.pResource = buffer.Get();
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	Dx12ShimList()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	Dx12ShimDeferRelease(buffer.Get());
+	auto fence = Dx12ShimPendingFence();
+	if (!Dx12ShimTransition(image, D3D12_RESOURCE_STATE_PRESENT) || FAILED(Dx12ShimSubmitAndWait()) ||
+			!Dx12ShimFenceReached(fence) || Dx12ShimSubmissionDiscarded(fence))
+		return false;
+	void *mapped;
+	D3D12_RANGE range{0, bytes}, none{};
+	if (FAILED(buffer->Map(0, &range, &mapped)))
+		return false;
+	for (size_t y = 0; y < rows; ++y)
+		memcpy(pixels + pitch * y, static_cast<BYTE*>(mapped) + dst.PlacedFootprint.Footprint.RowPitch * y, row);
+	buffer->Unmap(0, &none);
+	return true;
+}
+
+static std::shared_ptr<Dx12Readback> readback(Dx12GraphicsCommandList *list, UINT64 bytes)
+{
+	if (!bytes || list->mBundle || list->mInRenderPass)
+		return {};
+	if (!list->mCaptureFence) {
+		auto completion = std::make_shared<Dx12CaptureFence>();
+		if (FAILED(dx12_shim->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completion->fence))))
+			return {};
+		list->mCaptureFence = std::move(completion);
+	}
+	auto &pool = *list->mCaptureFence;
+	constexpr UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+	if (bytes > UINT_MAX)
+		return {};
+	UINT64 padded = (bytes + alignment - 1) & ~(alignment - 1);
+	auto data = std::make_shared<Dx12Readback>();
+	data->completion = list->mCaptureFence;
+	data->bytes = bytes;
+	if (padded > pool.capacity - pool.used) {
+		UINT64 capacity = (std::max)(padded, UINT64(1 << 20));
+		ComPtr<ID3D12Resource> page;
+		if (!FrameCapture::Current()->Reserve(capacity) || !allocate_readback(capacity, &page))
+			return {};
+		Dx12ShimPin(list, page.Get());
+		if (padded == capacity) {
+			data->buffer = std::move(page);
+			return data;
+		}
+		pool.page = std::move(page);
+		pool.capacity = capacity;
+		pool.used = 0;
+	}
+	data->buffer = pool.page;
+	data->offset = pool.used;
+	pool.used += padded;
+	return data;
+}
+
+static std::shared_ptr<CaptureReadback> copy_buffer(Dx12GraphicsCommandList *list, UINT64 address, UINT64 bytes,
+		D3D12_RESOURCE_STATES usage)
+{
+	ID3D12Resource *source;
+	UINT64 offset;
+	Dx12ResourceInfo info;
+	if (!address || !Dx12FindBuffer(address, &source, &offset) || !Dx12GetResourceInfo(source, &info)
+			|| offset > info.desc.Width || bytes > info.desc.Width - offset)
+		return {};
+	const auto &transitions = list->TextureTransitions(source, 1, false);
+	LONG state = transitions.recorded ? transitions.states[0] : D3D12_RESOURCE_STATE_COMMON;
+	if (state < 0)
+		return {};
+	auto data = readback(list, bytes);
+	if (!data)
+		return {};
+	// A buffer promoted to a read-only state can also promote to COPY_SOURCE.
+	// An explicit transition, or UAV access, must be restored on the same list.
+	bool transition = info.heap_type != D3D12_HEAP_TYPE_UPLOAD && !(state & D3D12_RESOURCE_STATE_COPY_SOURCE)
+		&& (state != D3D12_RESOURCE_STATE_COMMON || usage == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	D3D12_RESOURCE_BARRIER barrier{};
+	barrier.Transition = {source, 0, state ? D3D12_RESOURCE_STATES(state) : usage, D3D12_RESOURCE_STATE_COPY_SOURCE};
+	if (transition)
+		list->mOrig->ResourceBarrier(1, &barrier);
+	list->mOrig->CopyBufferRegion(data->buffer.Get(), data->offset, source, offset, bytes);
+	if (transition) {
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		list->mOrig->ResourceBarrier(1, &barrier);
+	}
+	return data;
+}
+
+static DXGI_FORMAT plane_format(DXGI_FORMAT format);
+
+static bool copy_image(FrameCapture &session, Dx12GraphicsCommandList *list, ID3D11Resource *image,
+		DXGI_FORMAT format, const std::wstring &name)
+{
+	if (list->mBundle || list->mInRenderPass)
+		return false;
+	Dx12GameListResources resources(list);
+	auto *native = resources.TransitionGameTexture(image, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	if (!native)
+		return false;
+	auto desc = native->GetDesc();
+	if (desc.SampleDesc.Count != 1)
+		return false;
+	D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+	UINT64 bytes;
+	dx12_shim->device->GetCopyableFootprints(&desc, 0, 1, 0, &dst.PlacedFootprint, nullptr, nullptr, &bytes);
+	auto copy = readback(list, bytes);
+	if (!copy)
+		return false;
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	dst.pResource = copy->buffer.Get();
+	dst.PlacedFootprint.Offset = copy->offset;
+	src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	src.pResource = native;
+	list->mOrig->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+	auto &fp = dst.PlacedFootprint.Footprint;
+	if (fp.Format != desc.Format || format == DXGI_FORMAT_UNKNOWN)
+		format = plane_format(fp.Format);
+	session.Image(name, {format, fp.Width, fp.Height, fp.RowPitch}, std::move(copy));
+	return true;
+}
+
+void Dx12DumpResource(FrameCapture &session, ID3D11Resource *resource, const std::wstring &name,
+		DXGI_FORMAT format, UINT stride, UINT offset)
+{
+	auto *list = Dx12ScopeCommandList();
+	auto *binding = ShimResourceOf(resource);
+	if (list && binding->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && offset < binding->desc.Width) {
+		UINT64 va = binding->game_va ? binding->game_va : binding->foreign_va;
+		if (va)
+			return session.Buffer(name, {Kind::Resource, -1, stride}, copy_buffer(list, va + offset,
+				binding->desc.Width - offset, D3D12_RESOURCE_STATE_GENERIC_READ));
+	}
+	if (list && binding->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && binding->foreign &&
+			copy_image(session, list, resource, format, name))
+		return;
+	session.Missing(name, "no readable resource in this command list");
 }
 
 static void remember(ID3D12Resource *resource, uint32_t hash, DXGI_FORMAT view_format, const wchar_t *name)
@@ -127,15 +324,28 @@ static void remember(ID3D12Resource *resource, uint32_t hash, DXGI_FORMAT view_f
 	textures[found->second].names.push_back(name);
 }
 
-static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, Dx12ShaderStage stage,
-		const std::wstring &suffix)
+static void capture_view(FrameCapture &session, Dx12GraphicsCommandList *list, const std::wstring &name,
+		const Dx12ResourceInfo &info, const Dx12DescriptorSlot &view, UINT binding, D3D12_RESOURCE_STATES usage)
 {
-	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, false);
+	UINT stride = view.format ? UINT(DirectX::BitsPerPixel(DXGI_FORMAT(view.format)) / 8)
+		: binding < DX12_BUFFER_FLOAT ? binding : 4;
+	if (!stride || !view.size || !info.va || view.offset >= info.desc.Width / stride ||
+			view.size > info.desc.Width / stride - view.offset)
+		return session.Missing(name, "unknown buffer view range");
+	session.Buffer(name, {Kind::Resource, -1, stride}, copy_buffer(list, info.va + view.offset * stride,
+		UINT64(view.size) * stride, usage));
+}
+
+static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, Dx12ShaderStage stage,
+		FrameCapture &session)
+{
+	auto *log_file = session.log;
+	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, stage == DX12_STAGE_CS);
 	const Dx12ShaderInfo *shader = pipeline->shaders[stage];
 	ID3D11ShaderResourceView *srv;
 	Dx12DescriptorSlot view;
 	Dx12ResourceInfo info;
-	wchar_t name[MAX_PATH], hash_text[16];
+	wchar_t binding[32];
 	uint32_t hash;
 	UINT reg;
 
@@ -177,51 +387,113 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 			}
 		}
 
-		if (!(G->cur_analyse_options & FrameAnalysisOptions::DUMP_SRV))
+		if (!(session.options & Options::DUMP_SRV))
 			continue;
-		if (info.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || info.desc.SampleDesc.Count != 1)
-			continue;
-
-		hash_text[0] = 0;
-		if (hash)
-			swprintf_s(hash_text, L"=%08x", hash);
-		swprintf_s(name, MAX_PATH, L"%06u-%S-t%u%ls%ls.dds", draw_number, dx12_stage_names[stage], reg, hash_text, suffix.c_str());
-		remember(view.resource, hash, (DXGI_FORMAT)view.format, name);
+		swprintf_s(binding, L"%S-t%u", dx12_stage_names[stage], reg);
+		auto name = session.Name(binding, hash);
+		if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (session.options & Options::FMT_BUF_MASK)
+				capture_view(session, list, name, info, view, shader->srv_buffer[reg], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		} else if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.desc.SampleDesc.Count == 1) {
+			if (!copy_image(session, list, ShimViewOf(srv)->resource11, (DXGI_FORMAT)view.format, name))
+				remember(view.resource, hash, (DXGI_FORMAT)view.format, (name + L".dds").c_str());
+		} else
+			session.Missing(name, "unsupported SRV dimension or sample count");
 	}
 }
 
-void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool indexed, UINT count,
-		UINT instances, UINT start, INT base_vertex, UINT start_instance)
+void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, DrawCallInfo &call)
 {
-	std::wstring suffix;
-	DXGI_FORMAT format;
-	unsigned long slot;
-	UINT stage, stride, vbs;
-
-	if (!active)
-		begin();
-	draw_number++;
-	suffix = shader_suffix(pipeline);
-
-	if (log_file) {
-		if (indexed) {
-			fprintf(log_file, "%06u DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, "
-				"BaseVertexLocation:%d, StartInstanceLocation:%u) list=0x%p\n",
-				draw_number, count, instances, start, base_vertex, start_instance, list);
-		} else {
-			fprintf(log_file, "%06u DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, "
-				"StartInstanceLocation:%u) list=0x%p\n",
-				draw_number, count, instances, start, start_instance, list);
+	UINT64 hashes[DX12_STAGE_COUNT]{};
+	for (UINT stage = 0; stage < DX12_STAGE_COUNT; ++stage)
+		if (pipeline->shaders[stage])
+			hashes[stage] = pipeline->shaders[stage]->hash;
+	auto &session = FrameCapture::Begin("D3D12", list, call, hashes);
+	const auto &state = list->mState;
+	bool compute = pipeline->shaders[DX12_STAGE_CS] != nullptr;
+	if (!compute) {
+		std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
+		if (session.options & Options::DUMP_VB) {
+			for (const auto &e : pipeline->input_layout)
+				elements.push_back({e.semantic.c_str(), e.index, e.format, e.slot, e.offset,
+					e.per_instance ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA, e.step_rate});
 		}
-		fprintf(log_file, "       %S\n", suffix.empty() ? L"" : suffix.c_str() + 1);
-		if (indexed)
-			fprintf(log_file, "       ib=%08x\n", hash_of(Dx12ScopeIndexBuffer(&format)));
-		for (vbs = pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1)
-			fprintf(log_file, "       vb%lu=%08x\n", slot, hash_of(Dx12ScopeVertexBuffer(slot, &stride)));
+		session.Mesh(call, pipeline->vb_slots, D3D11_PRIMITIVE_TOPOLOGY(state.topology), elements,
+			[&](const CapturedBuffer &desc) {
+				if (desc.kind == Kind::Index) {
+					const auto &ib = state.index_buffer;
+					return copy_buffer(list, ib.BufferLocation, ib.SizeInBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+				}
+				const auto &vb = state.vertex_buffers[desc.slot];
+				return copy_buffer(list, vb.BufferLocation, vb.SizeInBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			});
 	}
+	const auto *signature = Dx12ListRootSignature(list, compute);
+	for (UINT i = 0; i < DX12_STAGE_COUNT; ++i) {
+		auto stage = Dx12ShaderStage(i);
+		const auto *shader = pipeline->shaders[stage];
+		if (!shader || !signature)
+			continue;
+		if (session.options & Options::DUMP_CB) {
+			for (auto slots = shader->cbv; slots; slots &= slots - 1) {
+				int slot = std::countr_zero(slots);
+				Dx12DescriptorSlot view{};
+				if (!Dx12ResolveRegister(&state, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view))
+					continue;
+				UINT bytes = slot < DX12_CB_SIZES ? shader->cb_bytes[slot] : 0;
+				if (!bytes || (view.size && view.size < bytes))
+					bytes = view.size;
+				wchar_t name[32];
+				swprintf_s(name, L"%S-cb%d", dx12_stage_names[stage], slot);
+				session.Buffer(session.Name(name), {Kind::Constant, slot},
+					copy_buffer(list, view.offset, bytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+			}
+		}
+		dump_textures(list, pipeline, stage, session);
+	}
+}
 
-	for (stage = 0; stage < DX12_STAGE_CS; stage++)
-		dump_textures(list, pipeline, (Dx12ShaderStage)stage, suffix);
+void Dx12FrameDumpOutputs(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline)
+{
+	auto *session = FrameCapture::Current();
+	if (!session)
+		return;
+	auto target = [&](ID3D11View *view, const std::wstring &binding) {
+		if (!view)
+			return;
+		auto *v = ShimViewOf(view);
+		auto name = session->Name(binding, hash_of(v->resource11));
+		if (!copy_image(*session, list, v->resource11, v->format, name))
+			session->Missing(name, "attachment state or layout unavailable");
+	};
+	bool compute = pipeline->shaders[DX12_STAGE_CS] != nullptr;
+	if (!compute && (session->options & Options::DUMP_DEPTH))
+		target(Dx12ScopeDepthStencil(), L"oD");
+	if (!(session->options & Options::DUMP_RT))
+		return;
+	if (!compute) {
+		for (UINT i = 0; i < list->mState.render_target_count; ++i)
+			target(Dx12ScopeRenderTarget(i), L"o" + std::to_wstring(i));
+	}
+	auto stage = compute ? DX12_STAGE_CS : DX12_STAGE_PS;
+	auto *shader = pipeline->shaders[stage];
+	auto *signature = Dx12ListRootSignature(list, compute);
+	if (!shader || !signature)
+		return;
+	for (auto slots = shader->uav; slots; slots &= slots - 1) {
+		int slot = std::countr_zero(slots);
+		auto name = (compute ? L"cs-u" : L"ps-u") + std::to_wstring(slot);
+		Dx12DescriptorSlot view{};
+		Dx12ResourceInfo info;
+		if (!Dx12ResolveRegister(&list->mState, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view)
+				|| !view.resource || !Dx12GetResourceInfo(view.resource, &info))
+			continue;
+		if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			if (session->options & Options::FMT_BUF_MASK)
+				capture_view(*session, list, session->Name(name), info, view, shader->uav_buffer[slot], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		} else
+			target(Dx12ScopeUnorderedAccess(stage, slot), name);
+	}
 }
 
 // What a copy of one plane of a depth stencil texture comes as
@@ -248,9 +520,7 @@ static UINT64 record_copy(size_t index, TextureCopy *copy)
 {
 	const DumpedTexture *texture = &textures[index];
 	D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
-	D3D12_HEAP_PROPERTIES heap = {};
 	D3D12_RESOURCE_BARRIER barrier = {};
-	D3D12_RESOURCE_DESC buffer = {};
 	Dx12ResourceInfo info;
 	UINT64 bytes = 0;
 
@@ -275,16 +545,7 @@ static UINT64 record_copy(size_t index, TextureCopy *copy)
 		return 0;
 	}
 
-	heap.Type = D3D12_HEAP_TYPE_READBACK;
-	buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	buffer.Width = bytes;
-	buffer.Height = 1;
-	buffer.DepthOrArraySize = 1;
-	buffer.MipLevels = 1;
-	buffer.SampleDesc.Count = 1;
-	buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-	if (FAILED(dx12_shim->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-			D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&copy->readback)))) {
+	if (!allocate_readback(bytes, &copy->readback)) {
 		note(texture, "no memory to copy it to");
 		return 0;
 	}
@@ -381,7 +642,7 @@ static void link_names(const DumpedTexture *texture, const std::wstring &base)
 	UINT copies = 0;
 
 	for (const std::wstring &name : texture->names) {
-		link = capture_path + L"\\" + name;
+		link = FrameCapture::Current()->path + L"\\" + name;
 		if (CreateHardLinkW(link.c_str(), target.c_str(), NULL))
 			continue;
 		// A file only takes so many names
@@ -400,9 +661,8 @@ static void link_names(const DumpedTexture *texture, const std::wstring &base)
 	}
 }
 
-static void write_batch(std::vector<TextureCopy> *batch, const wchar_t *directory)
+static void write_batch(std::vector<TextureCopy> *batch, const FrameCapture &session)
 {
-	wchar_t base[MAX_PATH];
 	UINT64 fence;
 	bool done;
 
@@ -422,12 +682,15 @@ static void write_batch(std::vector<TextureCopy> *batch, const wchar_t *director
 
 		// The textures a hash stands for are not always one: the ones
 		// the game fills in later are hashed by their description
-		swprintf_s(base, MAX_PATH, L"%ls\\%08x-%04Iu", directory, texture->hash, copy.texture);
-		if (write_dds((std::wstring(base) + L".dds").c_str(), &copy)) {
+		auto name = std::format(L"{:08x}-{:04}", texture->hash, copy.texture);
+		if (session.frame)
+			name = std::format(L"{}.{}", session.frame, name);
+		auto base = session.path + L"\\deduped\\" + name;
+		if (write_dds((base + L".dds").c_str(), &copy)) {
 			textures_written++;
 			if (log_file) {
-				fprintf(log_file, "%08x at 0x%p: deduped\\%08x-%04Iu.dds, %ux%u format=%u, read by %Iu draws\n",
-					texture->hash, texture->resource, texture->hash, copy.texture, copy.footprint.Footprint.Width,
+				fprintf(log_file, "%08x at 0x%p: deduped\\%S.dds, %ux%u format=%u, read by %Iu draws\n",
+					texture->hash, texture->resource, name.c_str(), copy.footprint.Footprint.Width,
 					copy.footprint.Footprint.Height, copy.format, texture->names.size());
 			}
 			if (!links_failed)
@@ -440,71 +703,21 @@ static void write_batch(std::vector<TextureCopy> *batch, const wchar_t *director
 	batch->clear();
 }
 
-static void write_status(const char *text)
+void Dx12FlushCapture(FrameCapture &session)
 {
-	wchar_t path[MAX_PATH];
-	FILE *status = NULL;
-
-	if (swprintf_s(path, L"%ls\\capture_status.txt", G->ANALYSIS_PATH) >= 0)
-		wfopen_ensuring_access(&status, path, L"w");
-	if (status) {
-		fputs(text, status);
-		fclose(status);
-	}
-}
-
-void Dx12FrameDumpAdvanceCaptureWindow()
-{
-	static std::wstring pending_path;
-	static unsigned idle_presents;
-	char text[128];
-
-	if (G->analyse_frame && !active) {
-		if (pending_path != G->ANALYSIS_PATH) {
-			pending_path = G->ANALYSIS_PATH;
-			idle_presents = 0;
-		}
-		if (++idle_presents < CAPTURE_WAIT_PRESENTS)
-			return;
-
-		sprintf_s(text, "No draw was recorded within %u presents after the analyse_frame key. Nothing was captured.\n",
-			CAPTURE_WAIT_PRESENTS);
-		write_status(text);
-		LogOverlay(LOG_NOTICE, "Frame analysis: no draw was recorded within %u presents\n", CAPTURE_WAIT_PRESENTS);
-	}
-	pending_path.clear();
-	idle_presents = 0;
-	G->analyse_frame = false;
-}
-
-void Dx12FrameDumpCancelPending()
-{
-	write_status("Frame analysis was aborted before a draw was recorded.\n");
-	G->analyse_frame = false;
-}
-
-void Dx12FrameDumpFramePresented()
-{
+	if (textures.empty())
+		return;
+	log_file = session.log;
+	textures_written = textures_failed = 0;
+	links_failed = false;
 	std::vector<TextureCopy> batch;
-	wchar_t directory[MAX_PATH];
 	TextureCopy copy;
 	UINT64 bytes, batched = 0;
 	size_t i;
 
-	// The key was pressed during this present: the frame is yet to come
-	if (!active) {
-		finish_log(true);
-		return;
-	}
-	if (G->analyse_frame && capture_path == G->ANALYSIS_PATH)
-		return;
-
-	if (!textures.empty()) {
-		swprintf_s(directory, MAX_PATH, L"%ls\\deduped", capture_path.c_str());
-		CreateDirectoryEnsuringAccess(directory);
-		if (log_file)
-			fprintf(log_file, "\nTextures, as they were when the frame was presented:\n");
-	}
+	CreateDirectoryEnsuringAccess((session.path + L"\\deduped").c_str());
+	if (log_file)
+		fprintf(log_file, "\nTextures available only at presentation:\n");
 
 	for (i = 0; i < textures.size(); i++) {
 		copy = {};
@@ -514,20 +727,18 @@ void Dx12FrameDumpFramePresented()
 		batch.push_back(copy);
 		batched += bytes;
 		if (batched >= BATCH_BYTES) {
-			write_batch(&batch, directory);
+			write_batch(&batch, session);
 			batched = 0;
 		}
 	}
-	write_batch(&batch, directory);
+	write_batch(&batch, session);
 
 	for (DumpedTexture &texture : textures)
 		texture.resource->Release();
 	textures.clear();
 	texture_index.clear();
 
-	finish_log(true);
-	active = false;
-
-	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls: %u draws, %u textures written, %u not\n",
-		capture_path.c_str(), draw_number, textures_written, textures_failed);
+	if (log_file)
+		fprintf(log_file, "%u textures written at presentation, %u unavailable\n", textures_written, textures_failed);
+	log_file = nullptr;
 }

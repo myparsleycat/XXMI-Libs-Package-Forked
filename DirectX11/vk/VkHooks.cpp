@@ -476,7 +476,21 @@ static void VKAPI_CALL Hooked_vkDestroyRenderPass(VkDevice device, VkRenderPass 
 static VkResult VKAPI_CALL Hooked_vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkBuffer *buffer)
 {
-	VkResult result = next_CreateBuffer(device)(device, info, allocator, buffer);
+	auto create = next_CreateBuffer(device);
+	VkBufferCreateInfo readable;
+	VkResult result;
+	if (draw_path(device) && G->hunting && !info->flags && !info->pNext && !(info->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+			&& (info->usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))) {
+		readable = *info;
+		readable.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		result = create(device, &readable, allocator, buffer);
+		if (result == VK_SUCCESS)
+			info = &readable;
+		else
+			result = create(device, info, allocator, buffer);
+	} else
+		result = create(device, info, allocator, buffer);
 
 	if (result == VK_SUCCESS && buffer && *buffer) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
@@ -697,7 +711,21 @@ static void VKAPI_CALL Hooked_vkCmdExecuteCommands(VkCommandBuffer cmd, uint32_t
 static VkResult VKAPI_CALL Hooked_vkCreateImage(VkDevice device, const VkImageCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkImage *image)
 {
-	VkResult result = next_CreateImage(device)(device, info, allocator, image);
+	auto create = next_CreateImage(device);
+	VkImageCreateInfo readable;
+	VkResult result;
+	if (draw_path(device) && G->hunting && !info->flags && !info->pNext && !(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+			&& info->samples == VK_SAMPLE_COUNT_1_BIT && info->imageType == VK_IMAGE_TYPE_2D
+			&& !(info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) {
+		readable = *info;
+		readable.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		result = create(device, &readable, allocator, image);
+		if (result == VK_SUCCESS)
+			info = &readable;
+		else
+			result = create(device, info, allocator, image);
+	} else
+		result = create(device, info, allocator, image);
 
 	if (result == VK_SUCCESS && image && *image && draw_path(device)) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
@@ -1211,6 +1239,9 @@ static void VKAPI_CALL Hooked_vkCmdBindDescriptorSets2KHR(VkCommandBuffer cmd, c
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
 
+		if (draw_path(cmd) && info && (info->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT))
+			VkModsBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, info->layout, info->firstSet,
+				info->descriptorSetCount, info->pDescriptorSets, info->dynamicOffsetCount, info->pDynamicOffsets);
 		if (draw_path(cmd) && info && (info->stageFlags & VK_MODS_GRAPHICS_STAGES)) {
 			VkModsBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, info->firstSet,
 				info->descriptorSetCount, info->pDescriptorSets, info->dynamicOffsetCount, info->pDynamicOffsets);
@@ -1304,7 +1335,7 @@ static void VKAPI_CALL Hooked_vkCmdDrawIndexed(VkCommandBuffer cmd, uint32_t ind
 static void VKAPI_CALL Hooked_vkCmdDrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
 {
 	if (draw_path(cmd) && draws)
-		VkModsRecordDraws(cmd, draws);
+		VkModsRecordDraws(cmd, draws, false);
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "indirect", 0, draws, 0, 0);
 	next_CmdDrawIndirect(cmd)(cmd, buffer, offset, draws, stride);
@@ -1313,7 +1344,7 @@ static void VKAPI_CALL Hooked_vkCmdDrawIndirect(VkCommandBuffer cmd, VkBuffer bu
 static void VKAPI_CALL Hooked_vkCmdDrawIndexedIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t draws, uint32_t stride)
 {
 	if (draw_path(cmd) && draws)
-		VkModsRecordDraws(cmd, draws);
+		VkModsRecordDraws(cmd, draws, true);
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "indexed_indirect", 0, draws, 0, 0);
 	next_CmdDrawIndexedIndirect(cmd)(cmd, buffer, offset, draws, stride);
@@ -1324,7 +1355,7 @@ static void VKAPI_CALL Hooked_vkCmdDrawIndirectCount(VkCommandBuffer cmd, VkBuff
 		VkBuffer count_buffer, VkDeviceSize count_offset, uint32_t max_draws, uint32_t stride)
 {
 	if (draw_path(cmd) && max_draws)
-		VkModsRecordDraws(cmd, max_draws);
+		VkModsRecordDraws(cmd, max_draws, false);
 	next_CmdDrawIndirectCount(cmd)(cmd, buffer, offset, count_buffer, count_offset, max_draws, stride);
 }
 
@@ -1332,7 +1363,7 @@ static void VKAPI_CALL Hooked_vkCmdDrawIndexedIndirectCount(VkCommandBuffer cmd,
 		VkBuffer count_buffer, VkDeviceSize count_offset, uint32_t max_draws, uint32_t stride)
 {
 	if (draw_path(cmd) && max_draws)
-		VkModsRecordDraws(cmd, max_draws);
+		VkModsRecordDraws(cmd, max_draws, true);
 	next_CmdDrawIndexedIndirectCount(cmd)(cmd, buffer, offset, count_buffer, count_offset, max_draws, stride);
 }
 
@@ -1340,21 +1371,33 @@ static void VKAPI_CALL Hooked_vkCmdDispatch(VkCommandBuffer cmd, uint32_t x, uin
 {
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "dispatch", x, y, z, 0);
-	if (!draw_path(cmd) || !VkSkipDispatch(cmd))
-		next_CmdDispatch(cmd)(cmd, x, y, z);
+	bool active = draw_path(cmd);
+	if (active && VkSkipDispatch(cmd))
+		return;
+	next_CmdDispatch(cmd)(cmd, x, y, z);
+	if (active && G->analyse_frame)
+		VkCaptureDispatch(cmd, x, y, z, false);
 }
 
 static void VKAPI_CALL Hooked_vkCmdDispatchBase(VkCommandBuffer cmd, uint32_t bx, uint32_t by, uint32_t bz,
 		uint32_t x, uint32_t y, uint32_t z)
 {
-	if (!draw_path(cmd) || !VkSkipDispatch(cmd))
-		next_CmdDispatchBase(cmd)(cmd, bx, by, bz, x, y, z);
+	bool active = draw_path(cmd);
+	if (active && VkSkipDispatch(cmd))
+		return;
+	next_CmdDispatchBase(cmd)(cmd, bx, by, bz, x, y, z);
+	if (active && G->analyse_frame)
+		VkCaptureDispatch(cmd, x, y, z, false);
 }
 
 static void VKAPI_CALL Hooked_vkCmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset)
 {
-	if (!draw_path(cmd) || !VkSkipDispatch(cmd))
-		next_CmdDispatchIndirect(cmd)(cmd, buffer, offset);
+	bool active = draw_path(cmd);
+	if (active && VkSkipDispatch(cmd))
+		return;
+	next_CmdDispatchIndirect(cmd)(cmd, buffer, offset);
+	if (active && G->analyse_frame)
+		VkCaptureDispatch(cmd, 0, 0, 0, true);
 }
 
 // Whether a submission can be given a fence of the D3D12 device to wait for:
@@ -1567,7 +1610,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateSwapchainKHR(VkDevice device, const Vk
 		const VkAllocationCallbacks *allocator, VkSwapchainKHR *out)
 {
 	auto next = next_CreateSwapchainKHR(device);
-	if (native_dispatch(device))
+	if (draw_path(device))
 		return VkShimCreateSwapchain(device, info, allocator, out, next);
 	return next(device, info, allocator, out);
 }
@@ -1575,14 +1618,14 @@ static VkResult VKAPI_CALL Hooked_vkCreateSwapchainKHR(VkDevice device, const Vk
 static VkResult VKAPI_CALL Hooked_vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR chain, uint32_t *count, VkImage *images)
 {
 	VkResult result = next_GetSwapchainImagesKHR(device)(device, chain, count, images);
-	if (native_dispatch(device) && images && (result == VK_SUCCESS || result == VK_INCOMPLETE))
+	if (draw_path(device) && images && (result == VK_SUCCESS || result == VK_INCOMPLETE))
 		VkShimSwapchainImages(device, chain, *count, images);
 	return result;
 }
 
 static void VKAPI_CALL Hooked_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR chain, const VkAllocationCallbacks *allocator)
 {
-	if (native_dispatch(device))
+	if (draw_path(device))
 		VkShimDestroySwapchain(device, chain);
 	next_DestroySwapchainKHR(device)(device, chain, allocator);
 }
@@ -2004,7 +2047,10 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.DestroyRenderPass = next.DestroyRenderPass;
 		api.CmdBeginRenderPass = next.CmdBeginRenderPass;
 		api.CmdEndRenderPass = next.CmdEndRenderPass;
-		api.CmdCopyBufferToImage = (PFN_vkCmdCopyBufferToImage)get(device, "vkCmdCopyBufferToImage");
+		api.CmdCopyBufferToImage = next.CmdCopyBufferToImage;
+		api.CmdCopyBuffer = next.CmdCopyBuffer;
+		api.CmdCopyImageToBuffer = (PFN_vkCmdCopyImageToBuffer)get(device, "vkCmdCopyImageToBuffer");
+		api.WaitForFences = (PFN_vkWaitForFences)get(device, "vkWaitForFences");
 		api.CmdFillBuffer = (PFN_vkCmdFillBuffer)get(device, "vkCmdFillBuffer");
 		api.QueueSubmit = next.QueueSubmit;
 		api.CreateSemaphore = (PFN_vkCreateSemaphore)get(device, "vkCreateSemaphore");

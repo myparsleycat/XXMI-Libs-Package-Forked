@@ -38,6 +38,7 @@
 #include "../globals.h"
 #include "../HackerContext.h"
 #include "../Hunting.h"
+#include "../FrameCapture.h"
 #include "../Overlay.h"
 #include "../profiling.h"
 #include "../ResourceHash.h"
@@ -1825,6 +1826,7 @@ struct SkinIndexDraw {
 };
 
 struct Dx12DrawScope {
+	MarkingMode marking;
 	Dx12GraphicsCommandList *list;
 	bool compute;
 	struct Targets {
@@ -2098,7 +2100,7 @@ static void log_once(bool *reported, const char *message)
 // What follows also answers for a draw of a Vulkan game (vk/VkDrawPath),
 // which has no scope here: the engine and the shim context do not know the
 // difference.
-Dx12GraphicsCommandList *Dx12DHashCommandList()
+Dx12GraphicsCommandList *Dx12ScopeCommandList()
 {
 	return scope ? scope->list : nullptr;
 }
@@ -2222,6 +2224,40 @@ static ID3D11Buffer *skin_blend_for_draw(UINT *stride);
 static UINT64 skin_output_bytes(UINT64 va);
 static void alias_skin_vertices(Published *vertices, const SkinDispatch *skin);
 
+bool Dx12ScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT bytes, uint32_t *hash)
+{
+	if (!scope)
+		return VkScopeRegionHash(buffer, offset, bytes, hash);
+	auto *binding = ShimResourceOf(buffer);
+	if (!binding->game_va)
+		return false;
+	ID3D12Resource *resource;
+	UINT64 start;
+	Dx12BufferHash upload;
+	bool own;
+	*hash = 0;
+	if (offset < binding->desc.Width && Dx12FindBuffer(binding->game_va + offset, &resource, &start)
+			&& Dx12FindListBufferHash(scope_writes(), resource, start, &upload, &own)
+			&& upload.bytes == min(UINT64(bytes), binding->desc.Width - offset))
+		*hash = upload.data_hash;
+	return true;
+}
+
+uint32_t ScopeMeshHash(ID3D11Buffer *buffer, DrawCallInfo &call, DXGI_FORMAT index_format, UINT stride)
+{
+	if (!buffer)
+		return 0;
+	if (G->track_region_hashes) {
+		bool indexed = index_format != DXGI_FORMAT_UNKNOWN;
+		UINT offset = indexed ? GetIndexBufferRegionOffset(index_format, &call, 0) : GetVertexBufferRegionOffset(stride, &call, 0);
+		UINT bytes = indexed ? GetIndexBufferRegionSize(index_format, &call) : GetVertexBufferRegionSize(stride, &call);
+		uint32_t hash;
+		if (bytes && Dx12ScopeRegionHash(buffer, offset, bytes, &hash) && hash)
+			return hash;
+	}
+	return GetResourceHash(buffer);
+}
+
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 {
 	const D3D12_VERTEX_BUFFER_VIEW *view;
@@ -2230,7 +2266,7 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 
 	*stride = 0;
 	if (!scope)
-		return NULL;
+		return VkScopeVertexBuffer(slot, stride);
 	if (scope->skin) {
 		const SkinDispatch *skin = scope->skin;
 
@@ -6760,8 +6796,29 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 			wanted.shaders[stage] = &scope->mod_shaders[stage];
 			stages |= 1u << stage;
 		}
-	} else if (replace_shaders) {
+	} else if (replace_shaders && scope->marking != MarkingMode::ORIGINAL) {
 		for (Dx12ShaderStage stage : graphics_stages) {
+			if (scope->marking == MarkingMode::PINK && stage == DX12_STAGE_PS && scope->pipeline->shaders[stage]) {
+				auto &pink = scope->mod_shaders[stage];
+				if (scope->pipeline->shaders[stage]->dxil) {
+					auto *code = HuntingPixelShader(false);
+					if (!code)
+						continue;
+					pink = {};
+					pink.stage = stage;
+					pink.dxil = pink.reflected = true;
+					pink.bytecode = static_cast<const BYTE*>(code->GetBufferPointer());
+					pink.size = (UINT)code->GetBufferSize();
+					pink.hash = fnv_64_buf(pink.bytecode, pink.size);
+					pink.targets = Dx12ReadPixelTargets(pink.bytecode, pink.size, pink.target_mask);
+				} else if (G->mPinkingShader) {
+					shader_info_of_mod(ShimShaderOf(G->mPinkingShader), &pink);
+				} else {
+					continue;
+				}
+				wanted.shaders[stage] = &pink;
+				continue;
+			}
 			const Dx12ShaderInfo *patched = patched_game_shader(mod, stage, scope->patched_srvs[stage]);
 
 			if (!patched)
@@ -6819,7 +6876,8 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 	wanted.quiet = !targets && (wanted.blend_override || wanted.depth_stencil_override)
 		&& (wanted.elements || variant_stages || wanted.removed_stages);
 	bool retry_patch = false;
-	if (wanted.targets || wanted.topology || wanted.elements || variant_stages || wanted.removed_stages || wanted.blend_override || wanted.depth_stencil_override)
+	if (wanted.targets || wanted.topology || wanted.elements || variant_stages || wanted.shaders[DX12_STAGE_PS]
+			|| wanted.removed_stages || wanted.blend_override || wanted.depth_stencil_override)
 		variant = Dx12PipelineVariant(scope->pipeline, dx12_shim->device, &wanted, &why, retry_patch);
 	if (!variant && wanted.quiet) {
 		wanted.blend_override = wanted.sample_mask_override = wanted.depth_stencil_override = false;
@@ -7631,6 +7689,13 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 		return false;
 	const auto &mod = *dx12_shim->shim_context->mState;
 	const bool game_target = !has_draw_targets(mod);
+	if (G->analyse_frame) {
+		UINT64 hashes[DX12_STAGE_COUNT]{};
+		for (auto stage : graphics_stages)
+			if (auto *shader = scope->pipeline->shaders[stage])
+				hashes[stage] = shader->hash;
+		FrameCapture::Begin("D3D12", scope->list, draw.call_info(indexed), hashes, true);
+	}
 	if (draw.count && draw.instances && game_target)
 		scope->mod_draw_submitted = true;
 	if (scope->list->mRays.TracksScene()) {
@@ -7774,6 +7839,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 {
 	opened->list = list;
 	opened->compute = compute;
+	opened->marking = MarkingMode::INVALID;
 	opened->confirm_skin = !compute && (pipeline->vb_slots & 1) && skin_noted.contains(list->mState.vertex_buffers[0].BufferLocation);
 	opened->rejected_skin_output = 0;
 	opened->skin_vb0_replaced = false;
@@ -8700,7 +8766,7 @@ static void prime_filter(const Dx12PipelineInfo *pipeline)
 // -----------------------------------------------------------------------------
 // The calls of the game
 
-void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes)
+void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes, bool hunting_only)
 {
 	// The draws that were not stopped for count as well
 	draw_number += InterlockedExchange(&fast_draws_pending, 0);
@@ -8713,13 +8779,23 @@ void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashe
 
 	// What the Set*Shader and IASet* methods do for hunting under D3D11
 	if (G->hunting == HUNTING_MODE_ENABLED) {
-		DXGI_FORMAT format;
-		UINT slot, stride;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		UINT slot, stride = 0;
 
-		// The hashes a TextureOverride section would match the buffers by
-		mCurrentIndexBuffer = data.call_info.IndexCount ? GetResourceHash(Dx12ScopeIndexBuffer(&format)) : 0;
-		for (slot = 0; slot < ARRAYSIZE(mCurrentVertexBuffers); slot++)
-			mCurrentVertexBuffers[slot] = GetResourceHash(Dx12ScopeVertexBuffer(slot, &stride));
+		mCurrentIndexBuffer = 0;
+		if (data.call_info.IndexCount) {
+			auto *buffer = Dx12ScopeIndexBuffer(&format);
+			mCurrentIndexBuffer = ScopeMeshHash(buffer, data.call_info, format, 0);
+		}
+		for (slot = 0; slot < ARRAYSIZE(mCurrentVertexBuffers); slot++) {
+			auto *buffer = Dx12ScopeVertexBuffer(slot, &stride);
+			mCurrentVertexBuffers[slot] = ScopeMeshHash(buffer, data.call_info, DXGI_FORMAT_UNKNOWN, stride);
+		}
+		mCurrentRenderTargets.clear();
+		for (slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot) {
+			if (auto *target = Dx12ScopeRenderTarget(slot))
+				RecordRenderTargetInfo(target, slot);
+		}
 
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 		RegisterVisitedIndexBufferNoLock(mCurrentIndexBuffer);
@@ -8738,7 +8814,7 @@ void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashe
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
-	BeforeDraw(data);
+	BeforeDraw(data, hunting_only);
 }
 
 void HackerContext::Dx12AfterDraw(DrawContext &data)
@@ -8876,11 +8952,12 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	if (count && instances && !skin_texcoord_outputs.empty())
 		observation = check_skin_texcoord(indexed);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, hashes);
+	scope->marking = c.marking;
 	std::optional<MaterialDrawCallbacks> callbacks;
 	if (!c.call_info.skip && !(indexed && dx12_shim->shim_context->mState->ib_unbound))
 		begin_material_callbacks(callbacks.emplace(), c.call_info);
 	if (G->analyse_frame)
-		Dx12FrameDumpDraw(list, pipeline, indexed, count, instances, start, base_vertex, start_instance);
+		Dx12FrameDumpDraw(list, pipeline, c.call_info);
 	if (timed)
 		times[2] = ticks();
 	stats.draws++;
@@ -8926,6 +9003,10 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		draw_game();
 		if (writes)
 			writes->CommitWrites();
+		if (G->analyse_frame) {
+			writes.reset();
+			Dx12FrameDumpOutputs(list, pipeline);
+		}
 		if (!deferred && scope->confirm_skin && count && instances)
 			note_skin_draw_bindings(indexed);
 	}
@@ -9048,18 +9129,30 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		scope_storage.skin_mesh.reset();
 		scope_storage.skin_texcoord.reset();
 
+		bool skip_dispatch = false;
+		if (G->hunting == HUNTING_MODE_ENABLED) {
+			CriticalSectionGuard(&G->mCriticalSection);
+			UINT64 hash = hashes[DX12_STAGE_VS];
+			G->mVisitedComputeShaders.insert(hash);
+			skip_dispatch = G->mSelectedComputeShader == hash && G->marking_mode == MarkingMode::SKIP;
+		}
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
 		stats.skin_dispatches++;
-		// Also where a mod skips it: the mod's vertices went to a
-		// buffer of ours, and whatever else the game does with its
-		// own is not to find it without any
+		if (G->analyse_frame)
+			Dx12FrameDumpDraw(list, pipeline, c.call_info);
+		// A mod's replacement vertices live in a separate buffer. The game's
+		// output is still needed unless hunting explicitly suppresses its CS.
 		restore_list();
-		if (list->mRays.TracksCommands())
-			list->mRays.Dispatch(list, x, y, z);
-		else
-			list->mOrig->Dispatch(x, y, z);
-		if (dx12_standins_live)
-			game_wrote_buffers(list, scope_serial);
+		if (!skip_dispatch) {
+			if (list->mRays.TracksCommands())
+				list->mRays.Dispatch(list, x, y, z);
+			else
+				list->mOrig->Dispatch(x, y, z);
+			if (G->analyse_frame)
+				Dx12FrameDumpOutputs(list, pipeline);
+			if (dx12_standins_live)
+				game_wrote_buffers(list, scope_serial);
+		}
 		// A mod that skinned its own vertices without skipping the
 		// game's still has them drawn on D3D11 while it leaves them
 		// bound: the game's draw that follows skins what is bound, to
@@ -9083,6 +9176,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	open_scope(&scope_storage, list, pipeline, true);
 
 	ran = dx12_shim->hacker_context->Dx12BeforeDispatch(&c, pipeline->shaders[DX12_STAGE_CS]->hash);
+	if (G->analyse_frame)
+		Dx12FrameDumpDraw(list, pipeline, c.call_info);
 	if (ran) {
 		std::optional<Dx12GameListResources> writes;
 		apply_overrides(false, writes);
@@ -9090,6 +9185,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 			list->mRays.Dispatch(list, x, y, z, scope->heaps_changed || scope->variant || !scope->parameters.empty());
 		else
 			list->mOrig->Dispatch(x, y, z);
+		if (G->analyse_frame)
+			Dx12FrameDumpOutputs(list, pipeline);
 	}
 	dx12_shim->hacker_context->Dx12AfterDispatch(&c);
 	if (ran && x && y && z && Dx12TrackGameWrites())

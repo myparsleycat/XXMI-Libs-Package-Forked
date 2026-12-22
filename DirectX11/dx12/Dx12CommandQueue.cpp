@@ -12,6 +12,7 @@
 
 #include "Bridge.h"
 #include "Dx12CommandList.h"
+#include "FrameDump.h"
 #include "Dx12Device.h"
 #include "Dx12GpuTiming.h"
 #include "ResourceTracker.h"
@@ -230,6 +231,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	// What the mods had done for the draws of these lists comes first, and
 	// was recorded with the states their resources had before them
 	Dx12ShimFlush();
+	std::vector<std::shared_ptr<Dx12CaptureFence>> captures;
 
 	for (i = 0; i < NumCommandLists; i++) {
 		lists[i] = Dx12Unwrap<Dx12GraphicsCommandList>(ppCommandLists[i]);
@@ -242,6 +244,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 		draws += proxy->mRecordedDraws;
 		skin_observations |= !proxy->mSkinObservations.empty();
+		if (proxy->mCaptureFence)
+			captures.push_back(proxy->mCaptureFence);
 		if (proxy->mRays.has_dxr)
 			Dx12RaySubmitted();
 		if (proxy->mRays.id || proxy->mRays.late_visibility || !proxy->mRays.geometry_changes.empty()) {
@@ -396,6 +400,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		if (dx12_sample_rays)
 			QueryPerformanceCounter(&submitted);
 		mOrig->ExecuteCommandLists(timed.count, timed.lists);
+		for (auto &capture : captures)
+			Dx12CaptureSubmitted(mOrig, *capture);
 	}
 	if (trace || skin_observations) {
 		for (i = 0; i < NumCommandLists; i++) {

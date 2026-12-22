@@ -154,7 +154,7 @@ bool Dx12GetTextureDHash(ID3D11Resource *resource, ID3D11View *view, UINT prefer
 	auto *texture = static_cast<ShimTexture2D*>(resource);
 	if (!texture->dhash_source)
 		return false;
-	auto *list = Dx12DHashCommandList();
+	auto *list = Dx12ScopeCommandList();
 	if (list && (texture->mDesc.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS)) &&
 	    std::ranges::any_of(list->mDHashWrites, [&](const auto &write) { return write.resource == texture->dhash_source; }))
 		return false;

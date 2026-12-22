@@ -252,6 +252,7 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 static bool lowmip_test, bc5_fixture, bc7_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
 static bool split_fixture, placed_fixture, alias_fixture;
 static bool clamp_fixture, streamed_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
+static bool animated_rt;
 static ID3D12Heap *fixture_heap;
 static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // decay: the vertex and index buffers of the meshes are left in COPY_DEST
@@ -1642,7 +1643,9 @@ static void create_scene(UINT mesh_count)
 		if (i == TEST_TEXTURE_B && (rt_fixture || uav_fixture))
 			desc.Flags = rt_fixture ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 		desc.DepthOrArraySize = 1;
-		desc.MipLevels = mip + 1;
+		// A multi-mip resource exercises the presentation-time capture path.
+		const bool animated = animated_rt && i == TEST_TEXTURE_B;
+		desc.MipLevels = animated ? 2 : mip + 1;
 		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
 		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
@@ -1674,7 +1677,7 @@ static void create_scene(UINT mesh_count)
 		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		view.Texture2D.MostDetailedMip = mip;
 		view.Texture2D.MipLevels = 1;
-		device->CreateShaderResourceView(textures[i], mip ? &view : nullptr, cpu);
+		device->CreateShaderResourceView(textures[i], mip || animated ? &view : nullptr, cpu);
 		cpu.ptr += view_size;
 	}
 
@@ -1899,6 +1902,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
+		if (!strcmp(argv[a], "animated-rt")) { rt_fixture = animated_rt = true; continue; }
 		if (!strcmp(argv[a], "dhash-uav")) { uav_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-uav-mip")) { uav_fixture = uav_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-between-draws")) { bc5_fixture = between_draws_fixture = true; continue; }
@@ -2618,9 +2622,9 @@ int main(int argc, char **argv)
 		};
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
-		if (rt_fixture && f == 100) {
+		if (rt_fixture && (animated_rt || f == 100)) {
 			auto *texture = textures[TEST_TEXTURE_B];
-			const float red[] = {1, 0, 0, 1};
+			const float red[] = {animated_rt ? float(f % 2) : 1.f, 0, 0, 1};
 			transition(lists[0], texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 			lists[0]->ClearRenderTargetView({rtv.ptr + (BACK_BUFFERS + 1) * rtv_size}, red, 0, nullptr);
 			transition(lists[0], texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);

@@ -1,4 +1,5 @@
 #include "VkTextureDHash.h"
+#include "../FrameCapture.h"
 #include "VkPipelineCache.h"
 #include "../TextureDHash.h"
 #include "../dx12/ShimObjects.h"
@@ -110,7 +111,30 @@ static void apply(const ImageWrite &write, Histories *projected, uint64_t versio
 	mips.update(write.mip, extent, write.dst, version, src, write.source_mip, write.copy ? &write.src : nullptr);
 }
 
+struct CaptureSlice final : CaptureReadback {
+	size_t offset, size;
+	std::vector<BYTE> bytes;
+	std::span<BYTE> Map() override;
+};
+
+struct HostBuffer {
+	VkBuffer buffer{};
+	VkDeviceMemory allocation{};
+	void *mapped{};
+	bool allocate(VkDeviceSize size, VkBufferUsageFlags usage);
+	void destroy();
+};
+
+struct CapturePage : HostBuffer {
+	VkDeviceSize used{}, capacity{};
+	std::vector<std::weak_ptr<CaptureSlice>> slices;
+	~CapturePage() { destroy(); }
+};
+
+using CapturePages = std::vector<std::shared_ptr<CapturePage>>;
+
 struct Commands {
+	CapturePages captures;
 	std::unordered_map<HashImage*, uint32_t> touched;
 	std::vector<ImageWrite> writes;
 	std::unordered_map<VkDHashView*, Use> uses;
@@ -130,6 +154,7 @@ struct Commands {
 		}
 	}
 	void merge(const Commands &other) {
+		captures.insert(captures.end(), other.captures.begin(), other.captures.end());
 		for (auto [key, mask] : other.touched)
 			invalidate(key, mask);
 		writes.insert(writes.end(), other.writes.begin(), other.writes.end());
@@ -145,20 +170,20 @@ struct Job {
 	VkImageLayout layout;
 	uint64_t upload_version;
 };
-struct Batch {
+struct Batch : HostBuffer {
+	CapturePages captures;
 	std::vector<Job> jobs;
 	VkFence fence{};
 	VkQueue retry_fence_on{}, writer_queue{};
+	bool waited = false;
 	uint64_t last_write = 0;
 	VkCommandPool pool{};
 	VkCommandBuffer cmd{};
 	VkDescriptorPool descriptors{};
-	VkBuffer buffer{};
-	VkDeviceMemory memory{};
-	void *mapped{};
 	VkDeviceSize stride{};
 };
 struct Submission {
+	CapturePages captures;
 	std::vector<ImageWrite> writes;
 	Histories projected;
 
@@ -200,6 +225,7 @@ uint64_t next_generation;
 
 void Submission::project(const Commands &batch, VkQueue queue)
 {
+	captures.insert(captures.end(), batch.captures.begin(), batch.captures.end());
 	for (const auto &change : batch.writes) {
 		auto &write = writes.emplace_back(change);
 		write.version = ++next_generation;
@@ -263,13 +289,18 @@ bool ready()
 	return result == VK_SUCCESS;
 }
 
+void HostBuffer::destroy()
+{
+	if (mapped) api.UnmapMemory(device, allocation);
+	if (buffer) api.DestroyBuffer(device, buffer, nullptr);
+	if (allocation) api.FreeMemory(device, allocation, nullptr);
+}
+
 void release(Batch &b)
 {
 	if (b.pool) api.DestroyCommandPool(device, b.pool, nullptr);
 	if (b.descriptors) api.DestroyDescriptorPool(device, b.descriptors, nullptr);
-	if (b.mapped) api.UnmapMemory(device, b.memory);
-	if (b.buffer) api.DestroyBuffer(device, b.buffer, nullptr);
-	if (b.memory) api.FreeMemory(device, b.memory, nullptr);
+	b.destroy();
 	if (b.fence) api.DestroyFence(device, b.fence, nullptr);
 	for (auto &job : b.jobs)
 		if (job.view->requested == job.generation)
@@ -314,22 +345,43 @@ void collect(VkQueue queue, bool idle = false)
 				job.view->completed_mip = mip;
 			}
 		}
+		for (auto &page : b.captures) {
+			for (auto &weak : page->slices) {
+				if (auto slice = weak.lock()) {
+					auto *data = static_cast<BYTE*>(page->mapped) + slice->offset;
+					slice->bytes.assign(data, data + slice->size);
+				}
+			}
+			page->slices.clear();
+		}
 		release(b);
 		it = inflight.erase(it);
 	}
 }
 
-bool record(Batch &b, uint32_t family)
+std::span<BYTE> CaptureSlice::Map()
 {
-	uint32_t count = static_cast<uint32_t>(b.jobs.size());
-	b.stride = (std::max)(VkDeviceSize(8), alignment);
+	std::lock_guard guard(dhash_mutex);
+	if (bytes.empty()) {
+		for (auto &batch : inflight)
+			if (!batch->captures.empty() && batch->fence && !batch->retry_fence_on && !batch->waited) {
+				batch->waited = true;
+				api.WaitForFences(device, 1, &batch->fence, VK_TRUE, 5000000000ull);
+			}
+		collect(VK_NULL_HANDLE);
+	}
+	return bytes;
+}
+
+bool HostBuffer::allocate(VkDeviceSize size, VkBufferUsageFlags usage)
+{
 	VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-	bi.size = b.stride * count;
-	bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-	if (api.CreateBuffer(device, &bi, nullptr, &b.buffer) != VK_SUCCESS)
+	bi.size = size;
+	bi.usage = usage;
+	if (api.CreateBuffer(device, &bi, nullptr, &buffer) != VK_SUCCESS)
 		return false;
 	VkMemoryRequirements req;
-	api.GetBufferMemoryRequirements(device, b.buffer, &req);
+	api.GetBufferMemoryRequirements(device, buffer, &req);
 	VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 	alloc.allocationSize = req.size;
 	const auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -339,9 +391,18 @@ bool record(Batch &b, uint32_t family)
 			break;
 		++alloc.memoryTypeIndex;
 	}
-	if (alloc.memoryTypeIndex == memory.memoryTypeCount || api.AllocateMemory(device, &alloc, nullptr, &b.memory) != VK_SUCCESS
-	    || api.BindBufferMemory(device, b.buffer, b.memory, 0) != VK_SUCCESS
-	    || api.MapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped) != VK_SUCCESS)
+	if (alloc.memoryTypeIndex == memory.memoryTypeCount || api.AllocateMemory(device, &alloc, nullptr, &allocation) != VK_SUCCESS
+	    || api.BindBufferMemory(device, buffer, allocation, 0) != VK_SUCCESS
+	    || api.MapMemory(device, allocation, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+		return false;
+	return true;
+}
+
+bool record(Batch &b, uint32_t family)
+{
+	uint32_t count = static_cast<uint32_t>(b.jobs.size());
+	b.stride = (std::max)(VkDeviceSize(8), alignment);
+	if (!b.allocate(b.stride * count, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
 		return false;
 	VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,count}, {VK_DESCRIPTOR_TYPE_SAMPLER,count},
 		{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,count}};
@@ -459,6 +520,30 @@ void merge(VkCommandBuffer cmd, Commands &batch)
 	if (it != recordings.end())
 		batch.merge(it->second);
 }
+}
+
+std::shared_ptr<CaptureReadback> VkCaptureStorage(VkCommandBuffer cmd, VkDeviceSize size,
+	VkBuffer &buffer, VkDeviceSize &offset)
+{
+	std::lock_guard guard(dhash_mutex);
+	if (!device || !size || size > UINT_MAX)
+		return {};
+	auto &pages = recordings[cmd].captures;
+	if (pages.empty() || size > pages.back()->capacity - pages.back()->used) {
+		auto page = std::make_shared<CapturePage>();
+		page->capacity = (std::max)((size + 15) & ~VkDeviceSize(15), VkDeviceSize(1 << 20));
+		if (!FrameCapture::Current()->Reserve(page->capacity) || !page->allocate(page->capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+			return {};
+		pages.push_back(std::move(page));
+	}
+	auto &page = *pages.back();
+	auto slice = std::make_shared<CaptureSlice>();
+	buffer = page.buffer;
+	offset = slice->offset = page.used;
+	slice->size = size;
+	page.used += ((size + 15) & ~VkDeviceSize(15));
+	page.slices.push_back(slice);
+	return slice;
 }
 
 void VkDHashDevice(VkDevice d, VkPhysicalDevice physical, const VkModsApi &methods,
@@ -801,23 +886,26 @@ const VkSubmitInfo2 *VkDHashSubmit2(VkQueue queue, uint32_t count, const VkSubmi
 void VkDHashSubmitted(VkQueue queue, VkResult result)
 {
 	Submission &pending = submitting();
-	if (pending.writes.empty() && pending.batches.empty())
+	if (pending.writes.empty() && pending.batches.empty() && pending.captures.empty())
 		return;
 	std::lock_guard guard(dhash_mutex);
 	if (result == VK_SUCCESS) {
 		for (const auto &change : pending.writes)
 			apply(change, nullptr, change.version, queue);
 	}
+	if (result == VK_SUCCESS && pending.batches.empty()) {
+		auto marker = std::make_unique<Batch>();
+		VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		if (api.CreateFence(device, &ci, nullptr, &marker->fence) != VK_SUCCESS)
+			marker->fence = VK_NULL_HANDLE;
+		pending.batches.push_back(std::move(marker));
+	}
+	if (result == VK_SUCCESS)
+		pending.batches.back()->captures.swap(pending.captures);
+	pending.captures.clear();
 	if (!pending.writes.empty()) {
 		auto last_write = pending.writes.back().version;
 		if (result == VK_SUCCESS) {
-			if (pending.batches.empty()) {
-				auto marker = std::make_unique<Batch>();
-				VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-				if (api.CreateFence(device, &ci, nullptr, &marker->fence) != VK_SUCCESS)
-					marker->fence = VK_NULL_HANDLE;
-				pending.batches.push_back(std::move(marker));
-			}
 			auto &marker = *pending.batches.back();
 			marker.writer_queue = queue;
 			marker.last_write = last_write;

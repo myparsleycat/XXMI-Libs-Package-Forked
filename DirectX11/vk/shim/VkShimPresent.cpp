@@ -157,13 +157,9 @@ VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *
 {
 	Dx12ShimLock();
 	auto *r = VkShimFindRuntime(device);
-	if (!r) {
-		Dx12ShimUnlock();
-		return next(device, info, allocator, out);
-	}
 	auto ci = *info;
 	VkSurfaceCapabilitiesKHR caps;
-	if (r->api.GetPhysicalDeviceSurfaceCapabilitiesKHR &&
+	if (r && r->api.GetPhysicalDeviceSurfaceCapabilitiesKHR &&
 			r->api.GetPhysicalDeviceSurfaceCapabilitiesKHR(r->physical, ci.surface, &caps) == VK_SUCCESS)
 		ci.imageUsage |= caps.supportedUsageFlags & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
 			VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -182,10 +178,10 @@ VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *
 	p.format = ci.imageFormat;
 	p.dxgi = dxgi_format(ci.imageFormat);
 	p.usage = ci.imageUsage;
-	VkLogInfo("Native swapchain %p: %ux%u format %d usage 0x%x\n", *out, p.extent.width, p.extent.height, p.format, p.usage);
+	VkLogInfo("Vulkan swapchain %p: %ux%u format %d usage 0x%x\n", *out, p.extent.width, p.extent.height, p.format, p.usage);
 	if (p.dxgi == DXGI_FORMAT_UNKNOWN)
 		VkLogInfo("*** Native swapchain format %d has no back buffer wrapper\n", p.format);
-	if (active && active->runtime == r && active->chain == ci.oldSwapchain) {
+	if (r && active && active->runtime == r && active->chain == ci.oldSwapchain) {
 		FramePresenterReplaced(active, &p);
 		active = &p;
 	}
@@ -235,7 +231,7 @@ void VkShimDestroySwapchain(VkDevice device, VkSwapchainKHR chain)
 		for (auto &slot : p.images)
 			if (slot.image)
 				VkModsForgetImage(slot.image);
-		if (p.runtime == vkshim) {
+		if (p.runtime && p.runtime == vkshim) {
 			// Only the present phase can record uses of these images. Post may
 			// have queued unrelated work, with no queue owned by this thread.
 			VkShimSubmitAndWait(true);

@@ -280,6 +280,29 @@ bool VkShimCopyOut(ShimResource *src, UINT64 offset, UINT64 bytes, VkBuffer dst,
 	return VkShimEnqueue({{src->vk, false}}, VkShimBufferCopy{src->vk->buffer, dst, copy});
 }
 
+bool VkShimReadPresentImage(ShimResource *r, BYTE *pixels, size_t bytes)
+{
+	if (!vkshim_present_phase || !VkShimAccessible(r, false) || !(r->vk->swapchain_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+		return false;
+	auto *dst = new VkShimResourceState();
+	bool ok = VkShimHostBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+		&dst->buffer, &dst->host_memory, &dst->mapped, &dst->coherent);
+	if (ok) {
+		VkBufferImageCopy copy{};
+		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		copy.imageExtent = {UINT(r->desc.Width), r->desc.Height, 1};
+		ok = VkShimEnqueue({{r->vk, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}, {dst, true}},
+			[image = r->vk->image, buffer = dst->buffer, copy](const VkShimApi &api, VkCommandBuffer cmd) {
+				api.CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+			}) && SUCCEEDED(VkShimSubmitAndWait());
+		if (ok)
+			memcpy(pixels, dst->mapped, bytes);
+	}
+	VkShimRetire(dst);
+	return ok;
+}
+
 bool VkShimCopyImageOut(ShimResource *src, VkImage dst, bool filled)
 {
 	if (!src->vk || !src->vk->image || src->vk->present_only || src->vk->aspects != VK_IMAGE_ASPECT_COLOR_BIT

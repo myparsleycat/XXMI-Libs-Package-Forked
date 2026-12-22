@@ -7,6 +7,9 @@
 
 struct ID3D11ShaderResourceView;
 struct VkDHashView;
+class CaptureReadback;
+std::shared_ptr<CaptureReadback> VkCaptureStorage(VkCommandBuffer cmd, VkDeviceSize size,
+	VkBuffer &buffer, VkDeviceSize &offset);
 void VkDHashDevice(VkDevice device, VkPhysicalDevice physical, const VkModsApi &api,
 	PFN_vkGetPhysicalDeviceQueueFamilyProperties families, PFN_vkGetPhysicalDeviceFormatProperties formats,
 	PFN_vkCreateComputePipelines compute,

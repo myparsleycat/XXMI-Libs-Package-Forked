@@ -327,14 +327,9 @@ void HackerDevice::CreatePinkHuntingResources()
 	// Only create special pink mode PixelShader when requested.
 	if (G->hunting && (G->marking_mode == MarkingMode::PINK || G->config_reloadable))
 	{
-		const char* hlsl =
-			"float4 pshader() : SV_Target0"
-			"{"
-			"	return float4(1,0,1,1);"
-			"}";
-
-		ID3D10Blob* blob = NULL;
-		HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "JustPink", NULL, NULL, "pshader", "ps_4_0", 0, 0, &blob, NULL);
+		ID3D10Blob *blob = NULL;
+		HRESULT hr = D3DCompile(hunting_pixel_shader, sizeof(hunting_pixel_shader) - 1, "JustPink", nullptr, nullptr,
+			"main", "ps_4_0", 0, 0, &blob, nullptr);
 		LogInfo("  Created pink mode pixel shader: %d\n", hr);
 		if (SUCCEEDED(hr))
 		{

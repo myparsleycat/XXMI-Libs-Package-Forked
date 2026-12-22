@@ -124,6 +124,9 @@ struct VkModsApi {
 	PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
 	PFN_vkCmdEndRenderPass CmdEndRenderPass;
 	PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
+	PFN_vkCmdCopyBuffer CmdCopyBuffer;
+	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
+	PFN_vkWaitForFences WaitForFences;
 	PFN_vkCmdFillBuffer CmdFillBuffer;
 	PFN_vkQueueSubmit QueueSubmit;
 	PFN_vkCreateSemaphore CreateSemaphore;
@@ -213,6 +216,7 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
 void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4]);
 bool VkSkipDispatch(VkCommandBuffer cmd);
+void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
 void VkModsSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo *info);
@@ -255,7 +259,7 @@ VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 
 
 // Draws recorded to the command buffer that VkModsDraw does not see: the
 // indirect ones, at most as many as the call may make
-void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws);
+void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed);
 // How many draws of the command buffer the engine was shown. render_draws is
 // given all draws recorded to it, shim_fence the highest required native
 // submission or D3D12 copy fence.
