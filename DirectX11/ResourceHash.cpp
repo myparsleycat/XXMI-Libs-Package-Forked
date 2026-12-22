@@ -1,4 +1,5 @@
 #include "ResourceHash.h"
+#include "TextureDHash.h"
 
 #include <bit>
 #include <type_traits>
@@ -3165,6 +3166,7 @@ void ResourceHandleInfo::InitializeSubresourceTracking(UINT mipLevels, UINT arra
 	array_size = arraySize;
 
 	resource_generation = 0;
+	dhashes.clear();
 
 	const UINT subresource_count = mipLevels * arraySize;
 
@@ -3293,11 +3295,6 @@ bool ResourceHandleInfo::IsSubresourceUploaded(UINT subresource) const
 	return subresource < subresource_generations.size() && subresource_generations[subresource];
 }
 
-uint64_t ResourceHandleInfo::GetSubresourceGeneration(UINT subresource) const
-{
-	return subresource < subresource_generations.size() ? subresource_generations[subresource] : 0;
-}
-
 UINT ResourceHandleInfo::GetSubresourceIndex(UINT mip, UINT arraySlice) const
 {
 	if (mip >= mip_levels || arraySlice >= array_size)
@@ -3306,38 +3303,13 @@ UINT ResourceHandleInfo::GetSubresourceIndex(UINT mip, UINT arraySlice) const
 	return D3D11CalcSubresource(mip, arraySlice, mip_levels);
 }
 
-UINT ResourceHandleInfo::FindOptimalMip(const D3D11_TEXTURE2D_DESC& desc, UINT min_mip_size, uint64_t min_generation)
+DHashEntry& ResourceHandleInfo::GetDHashEntry(const DHashView& view)
 {
-	if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || desc.MipLevels == 0)
-		return UINT_MAX;
+	auto it = std::ranges::find(dhashes, view, &DHashEntry::view);
+	if (it != dhashes.end())
+		return *it;
 
-	for (UINT i = 0; i < desc.MipLevels; ++i)
-	{
-		// Search from smallest to largest, or largest to smallest.
-		const UINT mip = min_mip_size ? desc.MipLevels - 1 - i : i;
-
-		// Enforce minimum side length only when preferring smaller mips.
-		// Mip 0 is always eligible as a fallback.
-		if (min_mip_size && mip != 0)
-		{
-			const UINT width = (std::max)(1u, desc.Width >> mip);
-			const UINT height = (std::max)(1u, desc.Height >> mip);
-
-			if ((std::min)(width, height) < min_mip_size)
-				continue;
-		}
-
-		const UINT subresource = D3D11CalcSubresource(mip, 0, desc.MipLevels);
-		const uint64_t generation = GetSubresourceGeneration(subresource);
-
-		// Skip mip without uploaded data or below required generation.
-		if (!generation || (min_generation && generation < min_generation))
-			continue;
-
-		return mip;
-	}
-
-	return UINT_MAX;
+	return dhashes.emplace_back(view);
 }
 
 // Helper function that clears region hash cache for a specific D3D resource.
@@ -3784,15 +3756,7 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 	return hash;
 }
 
-// Returns a 64-bit difference hash (dHash) for a Texture2D resource.
-// The hash is cached per resource and generation to avoid redundant GPU computations.
-// Selects an appropriate mip level based on the preferred size and available texture data.
-// - When `rehash_updated_mip` is enabled, the hash is recalculated using the latest updated mip.
-// - When `view` is supplied, its format is used for shader resource sampling.
-// Returns false when the texture has no dHash: no uploaded mip, an unsupported
-// layout, a context that cannot read it back, or a failed computation. Once a
-// dHash was computed, a rehash that fails or finds no fitting mip returns true
-// with that earlier dHash.
+// A failed refresh can still serve the last successful hash of the same view.
 bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view, bool *pending)
 {
 	out_hash = 0;
@@ -3820,83 +3784,77 @@ bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_
 	D3D11_TEXTURE2D_DESC desc{};
 	texture->GetDesc(&desc);
 
-	UINT mip_level = UINT_MAX;
-	uint64_t generation = 0;
-	bool has_cached_dhash = false;
-
-	// The generations are written under mResourcesLock by the upload hooks.
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
-
-		auto it = lookup_resource_handle_info(resource);
-		if (it == G->mResources.end())
-			return false;
-
-		ResourceHandleInfo* info = &it->second;
-		generation = info->resource_generation;
-		has_cached_dhash = info->dhash_generation != 0;
-
-		if (has_cached_dhash)
-		{
-			out_hash = info->dhash;
-
-			// Uploads since the last calculation only count when rehashing is enabled.
-			if (info->dhash_generation == generation || !rehash_updated_mip)
-				return true;
-		}
-
-		if (info->dhash_failed_generation == generation)
-			return has_cached_dhash;
-
-		// A rehash wants the mip written by the latest upload.
-		mip_level = info->FindOptimalMip(desc, prefer_mip_size, has_cached_dhash ? generation : 0);
-		if (mip_level == UINT_MAX) {
-			info->dhash_failed_generation = generation;
-			return has_cached_dhash;
-		}
-	}
-
-	// Prefer the format of the actual SRV (may be required for typeless resources and sRGB views).
-	// Frame analysis and ->HammingDistance can pass other view types.
-	DXGI_FORMAT format = desc.Format;
-	ID3D11ShaderResourceView* srv = nullptr;
-	if (view && SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv))))
-	{
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
-		srv->GetDesc(&srvDesc);
-		format = srvDesc.Format;
-		srv->Release();
-	}
-
-	// Compute outside the lock: this dispatches and reads back on the GPU.
-	uint64_t computed = 0;
-	HRESULT hr = context->ComputeDHash(texture, mip_level, format, computed);
-
-	CriticalSectionGuard(&G->mResourcesLock);
-
-	auto it = lookup_resource_handle_info(resource);
-	if (it == G->mResources.end())
+	if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
 		return false;
 
-	ResourceHandleInfo* info = &it->second;
-
-	if (FAILED(hr))
-	{
-		// The immediate context may still compute the hash, or a conflicting
-		// output may be unbound without changing the texture's generation.
-		if (hr != E_NOTIMPL && hr != E_PENDING) {
-			LogInfo("DHash calculation failed: resource=%p mip=%u format=%u hr=0x%08X\n", resource, mip_level, (UINT)format, (UINT)hr);
-			info->dhash_failed_generation = generation;
+	DHashView key{desc.Format, 0, desc.MipLevels, prefer_mip_size};
+	// Frame analysis and ->HammingDistance can also pass non-SRV views.
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+	if (view && SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv)))) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+		srv->GetDesc(&srv_desc);
+		key.format = srv_desc.Format;
+		if (srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+			key.first_mip = srv_desc.Texture2D.MostDetailedMip;
+			key.mip_count = srv_desc.Texture2D.MipLevels;
+		} else if (srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+			key.first_mip = srv_desc.Texture2DArray.MostDetailedMip;
+			key.mip_count = srv_desc.Texture2DArray.MipLevels;
+		} else {
+			return false;
 		}
-		return has_cached_dhash;
+		if (key.first_mip >= desc.MipLevels)
+			return false;
+		key.mip_count = (std::min)(key.mip_count, desc.MipLevels - key.first_mip);
 	}
 
-	info->dhash = computed;
-	info->dhash_generation = generation;
-	info->dhash_mip_level = mip_level;
-	out_hash = computed;
+	int mip;
+	uint64_t generation;
+	{
+		CriticalSectionGuard(&G->mResourcesLock);
+		auto *info = FindTrackedTexture2DNoLock(resource);
+		if (!info)
+			return false;
 
-	return true;
+		auto &entry = info->GetDHashEntry(key);
+		generation = info->resource_generation;
+		out_hash = entry.hash;
+		if (entry.generation && (entry.generation == generation || !rehash_updated_mip))
+			return true;
+		if (entry.failed_generation == generation)
+			return entry.generation != 0;
+
+		mip = SelectDHashMip(info->subresource_generations, desc.Width, desc.Height,
+			key.preferred_size, entry.generation, key.first_mip, key.mip_count);
+		if (mip < 0) {
+			entry.failed_generation = generation;
+			return entry.generation != 0;
+		}
+	}
+
+	// Dispatch and readback must run outside the resource lock.
+	uint64_t computed = 0;
+	HRESULT hr = context->ComputeDHash(texture, mip, key.format, computed);
+
+	CriticalSectionGuard(&G->mResourcesLock);
+	auto *info = FindTrackedTexture2DNoLock(resource);
+	if (!info)
+		return false;
+
+	auto &entry = info->GetDHashEntry(key);
+	if (generation == info->resource_generation) {
+		if (SUCCEEDED(hr)) {
+			entry.hash = computed;
+			entry.generation = generation;
+		} else if (hr != E_NOTIMPL && hr != E_PENDING) {
+			// Deferred contexts and conflicting output bindings can fail transiently.
+			LogInfo("DHash calculation failed: resource=%p mip=%d format=%u hr=0x%08X\n", resource, mip, (UINT)key.format, (UINT)hr);
+			entry.failed_generation = generation;
+		}
+	}
+
+	out_hash = entry.hash;
+	return entry.generation != 0;
 }
 
 unsigned HammingDistance(uint64_t a, uint64_t b)

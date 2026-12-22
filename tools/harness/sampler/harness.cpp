@@ -674,6 +674,28 @@ int main(int argc, char **argv)
 	CHECK(dev->CreateShaderResourceView(tex_b, NULL, &filter_srvs[1]));
 	ID3D11PixelShader *filter_game = filter_game_shader();
 
+	td.Width = td.Height = 2;
+	td.MipLevels = 2;
+	td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+	const UINT grey[] = { 0xff808080, 0xff808080, 0xff808080, 0xff808080 }, black = 0xff000000;
+	D3D11_SUBRESOURCE_DATA mips[] = { { grey, 8, 0 }, { &black, 4, 0 } };
+	ID3D11Texture2D *mip_texture;
+	CHECK(dev->CreateTexture2D(&td, mips, &mip_texture));
+	ID3D11ShaderResourceView *mip_views[4];
+	D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
+	view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.Texture2D = { 0, 1 };
+	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &mip_views[0]));
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &mip_views[1]));
+	view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	view.Texture2D = { 1, 1 };
+	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &mip_views[2]));
+	view.Texture2D = { 0, UINT_MAX };
+	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &mip_views[3]));
+	mip_texture->Release();
+
 	for (int frame = 0; frame < frames; frame++) {
 		ID3D11SamplerState *games[16];
 		for (int i = 0; i < 16; i++)
@@ -692,6 +714,7 @@ int main(int argc, char **argv)
 		ctx->PSSetShaderResources(2, 2, filter_srvs);
 		ctx->PSSetShader(filter_game, NULL, 0);
 		ctx->CSSetShaderResources(0, 1, &srv);
+		ctx->CSSetShaderResources(8, ARRAYSIZE(mip_views), mip_views);
 		ctx->CSSetShaderResources(13, 2, filter_srvs);
 		ID3D11ShaderResourceView *empty[3] = {};
 		ctx->CSSetShaderResources(20, 3, empty);
@@ -773,6 +796,11 @@ int main(int argc, char **argv)
 			expect("@FilterA is not 0 and @FilterEmpty is", cs[8][2] != 0 && cs[8][3] == 0);
 			expect("FilterProxy = ref FilterB matches ps-t3", cs[9][0] == 0);
 			expect("FilterProxy = null uses its own match_dhash again", cs[9][1] == (float)distance_ab);
+			// The flat-color fallback encodes 8, 3 and 0 bits per RGB channel for linear grey, sRGB grey and black.
+			expect("dHash of mip 0 through UNORM", cs[13][0] == 24);
+			expect("dHash of mip 0 through sRGB", cs[13][1] == 39);
+			expect("dHash of a view starting at mip 1", cs[13][2] == 48);
+			expect("dHash prefers the 1x1 mip when both mips are visible", cs[13][3] == 48);
 			// Only meaningful when the filter lines ran, as the replacement of ps-t3 shows
 			expect("ps-t2 is kept: FilterFar is over its confidence, FilterWrongFormat has another format",
 				close_to(cs[10][1], 1.0f) && close_to(cs[10][0], 68 / 255.0f));
@@ -803,6 +831,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	for (auto *mip_view : mip_views)
+		mip_view->Release();
 	printf(failures ? "%d FAILED\n" : "done\n", failures);
 	return failures ? 2 : 0;
 }

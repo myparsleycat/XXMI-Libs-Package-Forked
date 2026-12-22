@@ -401,6 +401,20 @@ struct BufferMapShadow {
 	std::shared_ptr<uint8_t[]> original;
 };
 
+struct DHashView {
+	DXGI_FORMAT format;
+	UINT first_mip, mip_count, preferred_size;
+
+	bool operator==(const DHashView&) const = default;
+};
+
+struct DHashEntry {
+	DHashView view;
+	uint64_t hash = 0;
+	uint64_t generation = 0;
+	uint64_t failed_generation = UINT64_MAX;
+};
+
 // Tracks info about specific resource instances:
 struct ResourceHandleInfo
 {
@@ -409,12 +423,7 @@ struct ResourceHandleInfo
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0;	// Original hash at the time of creation
 	uint32_t data_hash = 0;	// Just the data hash for track_texture_updates
-	uint64_t dhash = 0;
-	uint64_t dhash_generation = 0;
-	uint64_t dhash_mip_level = (uint64_t)-1;
-	// resource_generation at which no dhash could be computed (no fitting mip
-	// or a failed computation), so it is not tried again until new data arrives
-	uint64_t dhash_failed_generation = (uint64_t)-1;
+	std::vector<DHashEntry> dhashes;
 
 	// Writes of subresource 0 for track_texture_updates, see note_top_update()
 	bool top_updated = false;
@@ -496,10 +505,9 @@ struct ResourceHandleInfo
 	void ProcessGenerateMips(UINT mostDetailedMip, UINT viewMipLevels, UINT firstArraySlice, UINT viewArraySize);
 	
 	bool IsSubresourceUploaded(UINT subresource) const;
-	uint64_t GetSubresourceGeneration(UINT subresource) const;
 	UINT GetSubresourceIndex(UINT mip, UINT arraySlice = 0) const;
 
-	UINT FindOptimalMip(const D3D11_TEXTURE2D_DESC& desc, UINT min_mip_size, uint64_t min_generation);
+	DHashEntry& GetDHashEntry(const DHashView& view);
 };
 
 struct CopySubresourceRegionContamination

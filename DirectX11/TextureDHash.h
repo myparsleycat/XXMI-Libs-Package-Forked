@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include <map>
+#include <span>
 #include <vector>
 
 #include "DHashRect.h"
@@ -24,6 +25,25 @@ inline void DHashRect::subtract(DHashRect cut, std::vector<DHashRect> &out) cons
 	if (cut.bottom < bottom) out.push_back({left, cut.bottom, right, bottom});
 	if (left < cut.left) out.push_back({left, cut.top, cut.left, cut.bottom});
 	if (cut.right < right) out.push_back({cut.right, cut.top, right, cut.bottom});
+}
+
+inline int SelectDHashMip(std::span<const uint64_t> written, unsigned width, unsigned height,
+	unsigned preferred, uint64_t after, unsigned first, unsigned count)
+{
+	if (first >= written.size())
+		return -1;
+	const unsigned end = first + (std::min)(static_cast<unsigned>(written.size()) - first, count);
+	int selected = -1;
+	for (unsigned i = first; i < end; ++i) {
+		unsigned mip = preferred ? end - 1 - (i - first) : i;
+		if (mip != first && preferred && (std::max)(1u, (std::min)(width, height) >> mip) < preferred)
+			continue;
+		if (written[mip] > after && (selected < 0 || written[mip] > written[selected])) {
+			selected = static_cast<int>(mip);
+			if (!after) break;
+		}
+	}
+	return selected;
 }
 
 struct DHashMipHistory {
@@ -87,19 +107,6 @@ struct DHashMipHistory {
 	int select(unsigned width, unsigned height, unsigned levels, unsigned preferred, uint64_t after,
 		unsigned first = 0, unsigned count = ~0u) const {
 		levels = (std::min)(levels, static_cast<unsigned>(written.size()));
-		if (first >= levels)
-			return -1;
-		levels = first + (std::min)(levels - first, count);
-		int selected = -1;
-		for (unsigned i = first; i < levels; ++i) {
-			unsigned mip = preferred ? levels - 1 - (i - first) : i;
-			if (mip != first && preferred && (std::max)(1u, (std::min)(width, height) >> mip) < preferred)
-				continue;
-			if (written[mip] > after && (selected < 0 || written[mip] > written[selected])) {
-				selected = static_cast<int>(mip);
-				if (!after) break;
-			}
-		}
-		return selected;
+		return SelectDHashMip(std::span(written).first(levels), width, height, preferred, after, first, count);
 	}
 };
