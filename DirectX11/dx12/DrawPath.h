@@ -104,11 +104,13 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z);
 // when the list is closed
 void Dx12FlushFastDraws(Dx12GraphicsCommandList *list);
 
-// Whether mods have written buffers of ours in place of buffers of the game,
-// which a dispatch of the game that Dx12Dispatch did not deal with then has
-// to be told of once it is on the list: it may write the game's again
 extern volatile UINT dx12_standins_live;
-void Dx12GameBufferWritten(ID3D12Resource *resource, UINT64 offset = 0, UINT64 bytes = 0);
+extern volatile LONG dx12_skin_texcoords_live;
+inline bool Dx12TrackGameWrites()
+{
+	return dx12_standins_live || dx12_skin_texcoords_live;
+}
+void Dx12GameBufferWritten(Dx12GraphicsCommandList *list, ID3D12Resource *resource, UINT64 offset = 0, UINT64 bytes = 0);
 void Dx12GameBufferCleared(Dx12GraphicsCommandList *list, ID3D12Resource *resource, const Dx12DescriptorSlot &view);
 void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes = false);
 // A bundle's dispatches write when it is executed. Dx12BundleDispatched after
@@ -117,7 +119,7 @@ void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes = fal
 // ours that stood in for those, or for all where that was not known, stand
 // in no longer.
 void Dx12BundleDispatched(Dx12GraphicsCommandList *bundle);
-void Dx12BundleExecuted(Dx12GraphicsCommandList *bundle);
+void Dx12BundleExecuted(Dx12GraphicsCommandList *list, Dx12GraphicsCommandList *bundle);
 
 // Once per frame of the game (dx12/PresentPass.cpp), with the lock of Bridge.h
 // held

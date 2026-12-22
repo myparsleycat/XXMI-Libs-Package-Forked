@@ -16,25 +16,31 @@ void SkinMeshTracker::Reset(UINT64 config)
 void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D12CommandQueue *queue, UINT64 order, UINT frame)
 {
 	std::lock_guard lock(mutex);
-	// A truncated recording can hide an overwrite or a conflicting UV stream.
-	if (observations.size() > limit) {
-		producers.clear();
-		associations.clear();
-		return;
-	}
 	for (const auto &event : observations) {
 		if (event.generation != generation)
 			continue;
-		auto producer = producers.find(event.output_va);
+		// A truncated recording can hide an overwrite or a conflicting UV stream.
+		if (observations.size() > limit) {
+			producers.clear();
+			associations.clear();
+			return;
+		}
 		if (const auto *write = std::get_if<std::optional<SkinMesh>>(&event.binding)) {
-			if (!*write || !event.output_serial) {
-				if (producer != producers.end())
-					producers.erase(producer);
-			} else if (producer != producers.end() || producers.size() < limit) {
-				producers.insert_or_assign(event.output_va, Producer{**write, event.output_serial, queue, order, frame});
+			// Producers are disjoint. Only the preceding range can straddle the start.
+			auto it = producers.lower_bound(event.output_va);
+			if (it != producers.begin()) {
+				auto prev = std::prev(it);
+				const auto &mesh = prev->second.mesh;
+				if (event.output_va - prev->first < UINT64(mesh.count) * mesh.stride)
+					producers.erase(prev);
 			}
+			while (it != producers.end() && it->first - event.output_va < event.bytes)
+				it = producers.erase(it);
+			if (*write && event.output_serial && producers.size() < limit)
+				producers.emplace_hint(it, event.output_va, Producer{**write, event.output_serial, queue, order, frame});
 			continue;
 		}
+		auto producer = producers.find(event.output_va);
 		if (producer == producers.end())
 			continue;
 		const auto &source = producer->second;

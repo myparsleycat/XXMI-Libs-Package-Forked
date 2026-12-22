@@ -7,7 +7,7 @@ set "dxc=%WindowsSdkVerBinPath%x64\dxc.exe"
 if not exist "%dxc%" goto no_dxc
 "%dxc%" -nologo -T cs_6_6 -Fh bin\query_bindings.h -Vn query_bindings query_bindings.hlsl || exit /b 1
 "%dxc%" -nologo -T lib_6_6 -Fh bin\hit_bindings.h -Vn hit_bindings hit_bindings.hlsl || exit /b 1
-cl /nologo /std:c++23 /I..\..\.. /Ibin /DNOMINMAX /EHsc /Fe:bin\ray_mesh.exe /Fo:bin\ ray_mesh.cpp %dx12%\RayMesh.cpp %dx12%\RayGeometry.cpp %dx12%\DxilMetadata.cpp dxcompiler.lib || exit /b 1
+cl /nologo /std:c++23 /I..\..\.. /Ibin /DNOMINMAX /EHsc /Fe:bin\ray_mesh.exe /Fo:bin\ ray_mesh.cpp %dx12%\RayMesh.cpp %dx12%\RayGeometry.cpp %dx12%\DxilMetadata.cpp %dx12%\SkinMeshTracker.cpp dxcompiler.lib || exit /b 1
 set "PATH=%WindowsSdkVerBinPath%x64;%PATH%"
 bin\ray_mesh.exe || exit /b 1
 "%dxc%" -nologo -T lib_6_5 -D TRACE_PARTS -Fo bin\parts.cso rays.hlsl || exit /b 1

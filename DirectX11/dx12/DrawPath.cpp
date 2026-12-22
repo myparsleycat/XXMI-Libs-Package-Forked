@@ -248,6 +248,8 @@ static void set_resource_hash(ID3D11Resource *resource, D3D11_RESOURCE_DIMENSION
 }
 
 volatile UINT dx12_standins_live;
+volatile LONG dx12_skin_texcoords_live;
+static uint64_t skin_config_generation;
 
 static void release_standin(Published *entry)
 {
@@ -2133,12 +2135,13 @@ struct WrittenView {
 	UINT64 offset = 0;
 	UINT bytes = 0;
 
-	static WrittenView From(const Dx12DescriptorSlot &view)
+	static WrittenView From(const Dx12DescriptorSlot &view, UINT stride = 0)
 	{
 		if (!view.resource || view.kind != DX12_VIEW_UAV || view.dimension != D3D12_UAV_DIMENSION_BUFFER ||
-				!view.size || view.format == DXGI_FORMAT_R32_TYPELESS)
+				!view.size || (!stride && view.format == DXGI_FORMAT_R32_TYPELESS))
 			return {};
-		const UINT stride = dxgi_format_size((DXGI_FORMAT)view.format);
+		if (!stride)
+			stride = dxgi_format_size((DXGI_FORMAT)view.format);
 		if (!stride || view.size > UINT_MAX / stride || view.offset > UINT64_MAX / stride - view.size)
 			return {};
 		return {view.offset * stride, view.size * stride};
@@ -2990,8 +2993,28 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 	return entry->standin_uav;
 }
 
-static void forget_standins(UINT64 written_scope)
+static void record_skin_observation(Dx12GraphicsCommandList *list, const SkinObservation &event)
 {
+	auto &events = list->mSkinObservations;
+	if (!events.empty() && events.back().generation != event.generation)
+		events.clear();
+	if (events.size() <= SkinMeshTracker::limit)
+		events.push_back(event);
+}
+
+static bool va_filter_has(const volatile LONG64 *filter, UINT64 va)
+{
+	UINT bit = skin_filter_bit(va);
+
+	return (filter[bit >> 6] >> (bit & 63)) & 1;
+}
+
+static void forget_game_writes(Dx12GraphicsCommandList *list, UINT64 written_scope)
+{
+	if (dx12_skin_texcoords_live)
+		record_skin_observation(list, {skin_config_generation, 0, 0, UINT64_MAX, 0, std::nullopt});
+	if (!dx12_standins_live)
+		return;
 	for (auto &entry : published) {
 		if (entry.second.standin_scope != written_scope)
 			entry.second.standin_valid = false;
@@ -3002,8 +3025,20 @@ static void forget_standins(UINT64 written_scope)
 	}
 }
 
-static void forget_standin(ID3D12Resource *resource, UINT64 written_scope, WrittenView view = {})
+static void game_buffer_written(Dx12GraphicsCommandList *list, ID3D12Resource *resource, UINT64 written_scope,
+		UINT64 offset = 0, UINT64 bytes = 0)
 {
+	if (dx12_skin_texcoords_live && (!written_scope || !scope->skin)) {
+		Dx12ResourceInfo info;
+		if (Dx12GetResourceInfo(resource, &info) && info.va)
+			record_skin_observation(list, {skin_config_generation, info.va + offset, info.serial,
+				bytes ? bytes : info.desc.Width, 0, std::nullopt});
+	}
+	if (!dx12_standins_live)
+		return;
+	WrittenView view;
+	if (bytes && bytes <= UINT_MAX && offset <= UINT64_MAX - bytes)
+		view = {offset, UINT(bytes)};
 	invalidate_ranges(resource, view, written_scope);
 	auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
 	if (found != published.end() && found->second.standin && found->second.standin_scope != written_scope)
@@ -3033,12 +3068,13 @@ static bool dispatch_writes(Dx12GraphicsCommandList *list, bool own_state, Writt
 		if (own_state && Dx12LocateRegister(signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &location)
 		    && !(list->mState.compute.set & (1ull << location.parameter)))
 			return false;
-		if (!Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view))
+		UINT16 stride;
+		if (!Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view, &stride))
 			continue;
 		resource = view.resource;
 		if (!resource && (!view.offset || !Dx12FindBuffer(view.offset, &resource, &offset)))
 			continue;
-		written(resource, view);
+		written(resource, WrittenView::From(view, view.format == DXGI_FORMAT_R32_TYPELESS ? 4 : stride));
 	}
 	return true;
 }
@@ -3049,10 +3085,11 @@ static bool dispatch_writes(Dx12GraphicsCommandList *list, bool own_state, Writt
 // buffer.
 static void game_wrote_buffers(Dx12GraphicsCommandList *list, UINT64 written_scope)
 {
-	if (!dispatch_writes(list, false, [&](ID3D12Resource *resource, const Dx12DescriptorSlot &view) {
-			forget_standin(resource, written_scope, WrittenView::From(view));
+	if (!dispatch_writes(list, false, [&](ID3D12Resource *resource, WrittenView range) {
+			if (va_filter_has(written_filter, UINT64(resource)))
+				game_buffer_written(list, resource, written_scope, range.offset, range.bytes);
 		}))
-		forget_standins(written_scope);
+		forget_game_writes(list, written_scope);
 }
 
 void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes)
@@ -3062,34 +3099,34 @@ void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes)
 	Dx12ShimLock();
 	// No scope of this dispatch has a number: 0 is none
 	if (unknown_writes)
-		forget_standins(0);
-	else if (dx12_standins_live)
+		forget_game_writes(list, 0);
+	else if (Dx12TrackGameWrites())
 		game_wrote_buffers(list, 0);
 	Dx12ShimUnlock();
 }
 
 void Dx12BundleDispatched(Dx12GraphicsCommandList *bundle)
 {
-	// Only worked out while mods write buffers of the game's. If they
-	// start before the bundle is executed, it forgets them all.
-	if (!dx12_standins_live) {
+	if (!Dx12TrackGameWrites()) {
 		bundle->mBundleWritesUnknown = true;
 		return;
 	}
 	Dx12ShimLock();
-	if (!dispatch_writes(bundle, true, [&](ID3D12Resource *resource, const Dx12DescriptorSlot &) { bundle->mBundleWrites.push_back(resource); }))
+	if (!dispatch_writes(bundle, true, [&](ID3D12Resource *resource, WrittenView) { bundle->mBundleWrites.push_back(resource); }))
 		bundle->mBundleWritesUnknown = true;
 	Dx12ShimUnlock();
 }
 
-void Dx12BundleExecuted(Dx12GraphicsCommandList *bundle)
+void Dx12BundleExecuted(Dx12GraphicsCommandList *list, Dx12GraphicsCommandList *bundle)
 {
 	Dx12ShimLock();
-	if (dx12_standins_live && bundle->mBundleWritesUnknown) {
-		forget_standins(0);
-	} else if (dx12_standins_live) {
-		for (ID3D12Resource *resource : bundle->mBundleWrites)
-			forget_standin(resource, 0);
+	if (bundle->mBundleWritesUnknown) {
+		forget_game_writes(list, 0);
+	} else {
+		for (ID3D12Resource *resource : bundle->mBundleWrites) {
+			if (va_filter_has(written_filter, UINT64(resource)))
+				game_buffer_written(list, resource, 0);
+		}
 	}
 	Dx12ShimUnlock();
 }
@@ -4647,7 +4684,6 @@ struct SkinAlias {
 	uint32_t position, output;
 };
 static std::unordered_multimap<uint32_t, SkinAlias> skin_aliases;
-static uint64_t skin_config_generation;
 
 // By the hash of the buffer skinned to
 static std::unordered_map<uint32_t, std::vector<Dx12SkinCandidate>> explicit_skin_candidates;
@@ -4701,30 +4737,20 @@ static std::map<std::tuple<uint32_t, uint32_t, UINT64, UINT64>, uint32_t> skin_l
 static volatile LONG64 skin_learned_filter[64];
 static volatile LONG skin_learned_live;
 
-static bool va_filter_has(const volatile LONG64 *filter, UINT64 va)
-{
-	UINT bit = skin_filter_bit(va);
-
-	return (filter[bit >> 6] >> (bit & 63)) & 1;
-}
-
-void Dx12GameBufferWritten(ID3D12Resource *resource, UINT64 offset, UINT64 bytes)
+void Dx12GameBufferWritten(Dx12GraphicsCommandList *list, ID3D12Resource *resource, UINT64 offset, UINT64 bytes)
 {
 	if (!va_filter_has(written_filter, UINT64(resource)))
 		return;
-	WrittenView view;
-	if (bytes && bytes <= UINT_MAX && offset <= UINT64_MAX - bytes)
-		view = {offset, UINT(bytes)};
 	Dx12ShimLock();
-	forget_standin(resource, 0, view);
+	game_buffer_written(list, resource, 0, offset, bytes);
 	Dx12ShimUnlock();
 }
 
 void Dx12GameBufferCleared(Dx12GraphicsCommandList *list, ID3D12Resource *resource, const Dx12DescriptorSlot &view)
 {
-	auto range = resource == view.resource ? WrittenView::From(view) : WrittenView{};
-	if (dx12_standins_live)
-		Dx12GameBufferWritten(resource, range.offset, range.bytes);
+	auto range = resource == view.resource ? WrittenView::From(view, view.format == DXGI_FORMAT_R32_TYPELESS ? 4 : 0) : WrittenView{};
+	if (Dx12TrackGameWrites())
+		Dx12GameBufferWritten(list, resource, range.offset, range.bytes);
 	if (list->mRays.TracksCommands())
 		list->mRays.Clear(list, resource, range.offset, range.bytes);
 }
@@ -4755,6 +4781,7 @@ static void rebuild_noted_filter()
 			InterlockedExchange64(&skin_noted_filter[i], filter[i]);
 	}
 	InterlockedExchange(&skin_noted_live, !skin_noted.empty() || !skin_texcoord_outputs.empty());
+	InterlockedExchange(&dx12_skin_texcoords_live, !skin_texcoord_outputs.empty());
 }
 
 static void collect_skin_aliases()
@@ -4891,42 +4918,41 @@ const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override)
 static void record_skin_producer(const SkinDispatch &skin)
 {
 	if (scope->skin_mesh) {
+		if (!dx12_skin_texcoords_live || !va_filter_has(written_filter, UINT64(skin.output)))
+			va_filter_add(written_filter, &dx12_skin_texcoords_live, UINT64(skin.output));
 		if (skin_texcoord_outputs.insert_or_assign(skin.output_va, G->frame_no.load()).second)
 			va_filter_add(skin_noted_filter, &skin_noted_live, skin.output_va);
-	} else if (!skin_texcoord_outputs.contains(skin.output_va)) {
+	} else if (!va_filter_has(written_filter, UINT64(skin.output))) {
 		return;
 	}
-	auto &events = scope->list->mSkinObservations;
-	if (events.size() <= SkinMeshTracker::limit)
-		events.push_back({skin_config_generation, skin.output_va, Dx12BufferSerial(skin.output_va),
-			UINT64(skin.count) * skin.stride, skin.stride, scope->skin_mesh});
+	record_skin_observation(scope->list, {skin_config_generation, skin.output_va, Dx12BufferSerial(skin.output_va),
+		UINT64(skin.count) * skin.stride, skin.stride, scope->skin_mesh});
 }
 
-static void check_skin_texcoord(bool indexed)
+static std::optional<SkinObservation> check_skin_texcoord(bool indexed)
 {
 	const auto &pipeline = *scope->pipeline;
 	const auto &game = scope->list->mState;
 	const auto &position = game.vertex_buffers[0];
 	const auto &view = game.vertex_buffers[1];
 	if (!(pipeline.vb_slots & 1) || !skin_texcoord_outputs.contains(position.BufferLocation))
-		return;
+		return std::nullopt;
 
 	std::optional<SkinTexcoord> observed;
-	if (indexed && pipeline.reads_skin_texcoord && view.BufferLocation && view.StrideInBytes) {
+	if (indexed && pipeline.reads_skin_texcoord && view.BufferLocation && view.StrideInBytes)
 		observed = skin_texcoord_view(view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
-		auto &events = scope->list->mSkinObservations;
-		if (events.size() <= SkinMeshTracker::limit)
-			events.push_back({skin_config_generation, position.BufferLocation, Dx12BufferSerial(position.BufferLocation),
-				position.SizeInBytes, position.StrideInBytes, *observed});
-	}
 
 	// A recorded mismatch affects only this draw until the list is submitted.
 	auto *output = find_skin_output(position.BufferLocation);
-	if (!output || !output->texcoord_mesh)
-		return;
-	const auto expected = dx12_skin_meshes.Lookup(*output->texcoord_mesh, G->frame_no);
-	if (!expected || (observed && !expected->SameView(*observed)))
-		scope->rejected_skin_output = position.BufferLocation;
+	if (output && output->texcoord_mesh) {
+		const auto expected = dx12_skin_meshes.Lookup(*output->texcoord_mesh, G->frame_no);
+		if (!expected || (observed && !expected->SameView(*observed)))
+			scope->rejected_skin_output = position.BufferLocation;
+	}
+	if (!observed)
+		return std::nullopt;
+	return SkinObservation{skin_config_generation, position.BufferLocation, Dx12BufferSerial(position.BufferLocation),
+		position.SizeInBytes, position.StrideInBytes, *observed};
 }
 
 static uint32_t skin_output_hash(const SkinDispatch *skin)
@@ -8846,8 +8872,9 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 
 	open_scope(&scope_storage, list, pipeline, false);
 
+	std::optional<SkinObservation> observation;
 	if (count && instances && !skin_texcoord_outputs.empty())
-		check_skin_texcoord(indexed);
+		observation = check_skin_texcoord(indexed);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, hashes);
 	std::optional<MaterialDrawCallbacks> callbacks;
 	if (!c.call_info.skip && !(indexed && dx12_shim->shim_context->mState->ib_unbound))
@@ -8874,6 +8901,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 				list->mRays.DrawRaster(list, count, start, {scope->variant, scope->shaders[DX12_STAGE_PS]});
 			if (!raster)
 				list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+			if (observation)
+				record_skin_observation(list, *observation);
 			if (list->mRays.TracksScene() || list->mRays.pending_unmatched)
 				list->mRays.Draw(list, Dx12RayRecording::DrawKind::ProcessedNative, count, instances, start, base_vertex, start_instance);
 		} else
@@ -9063,7 +9092,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 			list->mOrig->Dispatch(x, y, z);
 	}
 	dx12_shim->hacker_context->Dx12AfterDispatch(&c);
-	if (ran && dx12_standins_live)
+	if (ran && x && y && z && Dx12TrackGameWrites())
 		game_wrote_buffers(list, scope_serial);
 
 	close_scope();

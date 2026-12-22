@@ -90,6 +90,7 @@ cases="0||bar low
 81|uv|square||1
 81|uv splitskin sharedweights|low second||8
 81|uv rotate|low||3
+81|uv rotate|low||4
 81|uv drawfirst|low||8
 81|uv place|square||8
 81|unuseduv|square||3

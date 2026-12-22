@@ -950,7 +950,7 @@ int main(int argc, char **argv)
 		write_table(4, vertex_buffer, weight_buffer, GAME_VERTICES, skinned2.front());
 	if (skin_motion || rotate)
 		write_table(motion_table, vertex_buffer, weight_buffer, GAME_VERTICES, previous_skin ? previous_skin : skinned,
-			skin_motion ? moved_bone : bone_buffer);
+			skin_motion ? moved_bone : nullptr);
 	// replace_at: the mesh of 320 vertices, the heap the two placed buffers
 	// share their address in and the second mesh's buffer of its own
 	const UINT REPLACE_VERTICES = 320;

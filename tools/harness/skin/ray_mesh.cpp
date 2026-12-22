@@ -1,4 +1,5 @@
 #include "../../../DirectX11/dx12/RayMesh.h"
+#include "../../../DirectX11/dx12/SkinMeshTracker.h"
 #include "../../../DirectX11/dx12/DxilMetadata.h"
 #include "query_bindings.h"
 #include "hit_bindings.h"
@@ -20,6 +21,31 @@ bool Dx12QueueAfter(ID3D12CommandQueue *queue, ID3D12CommandQueue *writer, UINT6
 
 int main()
 {
+	{
+		SkinMeshTracker tracker;
+		tracker.Reset(2);
+		const SkinMesh mesh{100, 1, 200, 2, 3, 12, 4, 42};
+		const SkinObservation write{2, 1024, 3, 36, 12, mesh};
+		const SkinObservation fetch{2, 1024, 3, 36, 12, SkinTexcoord{300, 4, 12, 4, 17, 18}};
+		const SkinObservation adjacent{2, 1060, 3, 4, 0, std::nullopt};
+		const SkinObservation partial{2, 1056, 3, 4, 0, std::nullopt};
+		const SkinObservation overwritten[] = {write, partial, fetch};
+		tracker.Submit(overwritten, producer, 1, 1);
+		assert(!tracker.Lookup(mesh, 1));
+		const SkinObservation restored[] = {partial, write, adjacent, fetch};
+		tracker.Submit(restored, producer, 1, 1);
+		assert(tracker.Lookup(mesh, 1));
+
+		auto stale = write;
+		stale.generation = 1;
+		std::vector<SkinObservation> overflow(SkinMeshTracker::limit + 1, stale);
+		tracker.Submit(overflow, producer, 2, 1);
+		assert(tracker.Lookup(mesh, 1));
+		overflow.assign(overflow.size(), write);
+		tracker.Submit(overflow, producer, 3, 1);
+		assert(!tracker.Lookup(mesh, 1));
+	}
+
 	GeometryHistory layouts;
 	using Change = GeometryHistory::Change;
 	const Change earlier[] = {{{12, 65536}, {}, 4}, {{13, 131072}, {12, 65536}}};

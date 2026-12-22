@@ -2,6 +2,7 @@
 
 #include <d3d12.h>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -31,7 +32,7 @@ struct SkinObservation {
 	UINT64 generation, output_va, output_serial;
 	UINT64 bytes;
 	UINT stride;
-	// A dispatch without a mesh supersedes an earlier writer to the same output.
+	// A write without a mesh invalidates overlapping producers.
 	std::variant<std::optional<SkinMesh>, SkinTexcoord> binding;
 };
 
@@ -57,7 +58,7 @@ class SkinMeshTracker {
 	};
 
 	std::mutex mutex;
-	std::unordered_map<UINT64, Producer> producers;
+	std::map<UINT64, Producer> producers;
 	std::unordered_map<SkinMesh, Association, Hash> associations;
 	UINT64 generation = 0;
 public:
