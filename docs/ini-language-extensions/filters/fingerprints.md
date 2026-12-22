@@ -9,7 +9,7 @@ Use a v1 fingerprint when textures with the same layout differ in color, alpha, 
 3. Find the texture binding in `FrameAnalysis-*/log.txt`. Copy the entire `v1:` token after `fingerprint=`. Use the SRV format (`fp_format` on Direct3D 11, `format` on Direct3D 12 and Vulkan). Values are numeric DXGI format codes. `fp_mip` is the absolute, zero-based mip index in decimal. A blank field or absent token means no result. Preserve the existing `dhash=` token separately where available.
 4. Put the assignment inside the command list for the intended draw, between the snapshot and the draw that consumes the replacement. Reuse the importer's existing snapshot and restoration when provided. F10 reloads the filter settings with the default configuration. When enabling tracking for the first time, reload the game texture if its upload was missed.
 
-This complete filter uses the BC5 view in the GPU test fixtures. Its second mip has red values that decrease across each row and a constant green channel. Supply a replacement DDS and call the command list from the draw override.
+This complete filter uses the BC5 view in the GPU test fixtures. Its second mip has red values that decrease across each row and a constant green channel. Supply a replacement DDS. In the same draw override, call `CommandListBindNormal` before the replacement draw and `CommandListRestoreNormal` immediately afterward to restore the original texture bindings.
 
 ```ini
 [FilterNormal]

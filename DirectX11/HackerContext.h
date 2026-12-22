@@ -206,6 +206,7 @@ private:
 	void TrackTextureWrite(ID3D11Resource *destination, ID3D11Resource *source, Action action);
 	void TrackTextureUpload(ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box, bool discard);
 	void DiscardTexture(ID3D11Resource *resource);
+	void DiscardTextureView(ID3D11Resource *resource, ID3D11View *view);
 	void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource);
 	void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView);
 	void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource);

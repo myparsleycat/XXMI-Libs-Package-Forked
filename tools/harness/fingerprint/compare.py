@@ -11,6 +11,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 SIZES = (256, 128, 64)
 GRIDS = (8, 16, 32)
+DDSD_DEPTH = 0x800000
+DDSCAPS2_CUBEMAP_MASK = 0xfe00
+DDSCAPS2_VOLUME = 0x200000
 SAMPLE = np.dtype([("dhash", "<u8"), ("v1", "u1", 64), ("grid", "<f4", (sum(s*s for s in GRIDS), 4))])
 
 
@@ -29,11 +32,13 @@ def corpus(directory):
                 header = file.read(148)
                 if len(header) < 128 or header[:4] != b"DDS ":
                     continue
-                height, width, _, _, levels = struct.unpack_from("<5I", header, 12)
+                flags, height, width, _, depth, levels = struct.unpack_from("<6I", header, 8)
+                caps2, = struct.unpack_from("<I", header, 112)
                 totals["DDS"] += 1
                 totals["single"] += levels <= 1
                 if (height != width or width < 256 or width & (width - 1)
-                        or levels < width.bit_length() - 4 or struct.unpack_from("<I", header, 112)[0] & 0xfe00):
+                        or levels < width.bit_length() - 4 or depth > 1 or flags & DDSD_DEPTH
+                        or caps2 & (DDSCAPS2_CUBEMAP_MASK | DDSCAPS2_VOLUME)):
                     continue
                 fourcc = header[84:88]
                 if fourcc == b"DX10" and len(header) == 148:

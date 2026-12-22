@@ -734,6 +734,11 @@ int main(int argc, char **argv)
 	for (int frame = 0; frame < frames; frame++) {
 		const bool clamped = frame == 5 && frame + 1 < frames;
 		ctx->SetResourceMinLOD(streamed.Get(), clamped ? 1.0f : 0.0f);
+		const bool discard_view = (frame == 1 || frame == 2) && frame + 1 < frames;
+		if (discard_view && frame == 1)
+			context1->DiscardView(mip_views[2]);
+		else if (discard_view)
+			context1->DiscardView1(mip_views[2], nullptr, 0);
 		if (frame == 1) {
 			context1->DiscardResource(updated);
 		} else if (frame == 2) {
@@ -805,6 +810,11 @@ int main(int argc, char **argv)
 
 		printf("  tracked: %g %g %g %g\n", cs[16][0], cs[16][1], cs[16][2], cs[16][3]);
 		expect("the first mip is unavailable only while clamped", cs[14][0] == (clamped ? -1 : 6144));
+		if (discard_view) {
+			expect("discarding mip 1 leaves mip 0 available to the full view", cs[14][2] == -1 && cs[14][3] == 6144);
+			ctx->UpdateSubresource(streamed.Get(), 0, nullptr, grey, 8, 0);
+			ctx->UpdateSubresource(streamed.Get(), 1, nullptr, &black, 4, 0);
+		}
 		if (frame < 4)
 			expect("discard and partial upload stay unknown until the full copy, before deferred execution",
 				cs[16][0] == (frame == 0 ? 0 : frame < 3 ? -1 : 6144));
@@ -871,7 +881,7 @@ int main(int argc, char **argv)
 				cs[15][0], cs[15][1], cs[15][2], cs[15][3]);
 			expect("RGBA distance uses the SRV transfer function", cs[14][0] == 6144 && cs[14][1] == 2640);
 			expect("RGBA distance respects the view and preferred mip", cs[14][2] == 0 && cs[14][3] == 0);
-			expect("distance one exceeds zero", cs[15][0] == 2);
+			expect("rejected filters and a failed SRV preserve the original and allow dHash", cs[15][0] == 29);
 			expect("distance one accepts both bindings of the same view", cs[15][1] == 9 && cs[15][2] == 9);
 			expect("distinct exact matches stay bound and restore resets the winner", cs[15][3] == 222);
 			// Only meaningful when the filter lines ran, as the replacement of ps-t3 shows

@@ -1172,6 +1172,71 @@ bool GetTexture2DViewRange(const D3D11_SHADER_RESOURCE_VIEW_DESC& desc, Texture2
 	}
 }
 
+static Texture2DViewRange GetTexture2DViewRange(ID3D11View *view)
+{
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+	Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+	Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv)))) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+		srv->GetDesc(&desc);
+		Texture2DViewRange range;
+		GetTexture2DViewRange(desc, range);
+		return range;
+	}
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&rtv)))) {
+		D3D11_RENDER_TARGET_VIEW_DESC desc;
+		rtv->GetDesc(&desc);
+		switch (desc.ViewDimension) {
+		case D3D11_RTV_DIMENSION_TEXTURE2D: return {desc.Texture2D.MipSlice, 1, 0, 1};
+		case D3D11_RTV_DIMENSION_TEXTURE2DARRAY: return {desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize};
+		case D3D11_RTV_DIMENSION_TEXTURE2DMS: return {0, 1, 0, 1};
+		case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY: return {0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize};
+		default: return {};
+		}
+	}
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&dsv)))) {
+		D3D11_DEPTH_STENCIL_VIEW_DESC desc;
+		dsv->GetDesc(&desc);
+		switch (desc.ViewDimension) {
+		case D3D11_DSV_DIMENSION_TEXTURE2D: return {desc.Texture2D.MipSlice, 1, 0, 1};
+		case D3D11_DSV_DIMENSION_TEXTURE2DARRAY: return {desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize};
+		case D3D11_DSV_DIMENSION_TEXTURE2DMS: return {0, 1, 0, 1};
+		case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY: return {0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize};
+		default: return {};
+		}
+	}
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&uav)))) {
+		D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
+		uav->GetDesc(&desc);
+		if (desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D)
+			return {desc.Texture2D.MipSlice, 1, 0, 1};
+		if (desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY)
+			return {desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize};
+	}
+	return {};
+}
+
+void HackerContext::DiscardTextureView(ID3D11Resource *resource, ID3D11View *view)
+{
+	const auto range = GetTexture2DViewRange(view);
+	if (!range.mipLevels || !range.arraySize)
+		return;
+
+	TrackTextureWrite(resource, nullptr, [range](ResourceHandleInfo &dst, const ResourceHandleInfo*) {
+		if (range.mostDetailedMip >= dst.mip_levels || range.firstArraySlice >= dst.array_size)
+			return;
+		const UINT mips = (std::min)(range.mipLevels, dst.mip_levels - range.mostDetailedMip);
+		const UINT slices = (std::min)(range.arraySize, dst.array_size - range.firstArraySlice);
+		++dst.resource_generation;
+		for (UINT i = 0; i < slices; ++i) {
+			const UINT first = D3D11CalcSubresource(range.mostDetailedMip, range.firstArraySlice + i, dst.mip_levels);
+			std::fill_n(dst.subresource_generations.begin() + first, mips, 0);
+		}
+	});
+}
+
 void HackerContext::UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView)
 {
 	if (!G->track_texture_subresources)

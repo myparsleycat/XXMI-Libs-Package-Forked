@@ -12050,8 +12050,8 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 		if (distances[slot] != best || (previous.fingerprint == fingerprint ? best > previous.distance : previous.fingerprint))
 			continue;
 		dst.slot = slot;
-		CopyResourceToResource(state, source_info);
-		previous = {best, fingerprint};
+		if (CopyResourceToResource(state, source_info))
+			previous = {best, fingerprint};
 	}
 }
 
@@ -16170,12 +16170,12 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 // the cache's by this operation, or by the custom resource being copied to.
 // Nothing in between takes one of its own:
 // SetResource() and the batches AddRef() what they are handed.
-void ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
 {
-	CopyResourceToTarget(state, dst, src_info, deferred);
+	return CopyResourceToTarget(state, dst, src_info, deferred);
 }
 
-void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
 {
 	if (!src_info.resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
@@ -16186,13 +16186,14 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
 			SetOrDeferResource(state, dst_target, ResourceCopyInfo(), deferred);
+			return true;
 		}
-		return;
+		return false;
 	}
 
 	ResourceCopyCache cache;
 	if (!PrepareDestination(state, dst_target, &src_info, &cache))
-		return;
+		return false;
 
 	cache.source_dimension = FillInMissingInfo(src.type, src_info.resource, &src_info, &cache.view_byte_count);
 
@@ -16231,7 +16232,7 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 
 	if (have_destination) {
 		dst_info.TakeLayoutFrom(src_info);
-		BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
+		have_destination = BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
 	}
 
 	// A cached view holds a reference on its resource until the next run.
@@ -16242,6 +16243,7 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 		(*cache.view)->Release();
 		*cache.view = NULL;
 	}
+	return have_destination;
 }
 
 // Settles where this copy caches what it creates,
@@ -16451,7 +16453,7 @@ void ResourceCopyOperation::ReferenceSource(CommandListState* state, ResourceCop
 	}
 }
 
-void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
 {
 	if (cache.video_destination && !dst_info->view) {
 		auto video_lock = cache.custom_resource->LockVideo();
@@ -16489,9 +16491,9 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 						dst_info->stride, dst_info->offset, dst_info->format, src_info.size, options);
 			}
 		}
-		// Not checking for NULL return as view's are not applicable to
-		// all types. Legitimate failures are logged.
 		*cache.view = dst_info->view;
+		if (!dst_info->view && dst_target.slot_filter)
+			return false;
 	}
 
 	// SetResource supports branching to SetConstantBuffers1 when a buffer range is specified.
@@ -16514,6 +16516,7 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 		SetOrDeferResource(state, dst_target, *dst_info, deferred);
 	if ((options & ResourceCopyOptions::SET_VIEWPORT) && dst_info->resource)
 		SetViewportFromResource(state, dst_info->resource);
+	return true;
 }
 
 void ResourceCopyOperation::CopyResourceToPool(

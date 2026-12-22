@@ -4187,8 +4187,8 @@ void HackerContext::InvalidateViewWrite(ID3D11View *view, bool discard)
 	view->GetResource(&resource);
 	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
 		InvalidateBufferWrite(resource.Get());
-	if (discard)
-		DiscardTexture(resource.Get());
+	if (discard && G->track_texture_subresources)
+		DiscardTextureView(resource.Get(), view);
 }
 
 void STDMETHODCALLTYPE HackerContext::DiscardView(
