@@ -270,6 +270,12 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset)
 {
+	if (const Dx12PipelineInfo *pipeline = Dx12ListPipeline(this)) {
+		const UINT64 now_ms = GetTickCount64();
+		Dx12NoteShaderSeen(pipeline->shaders[DX12_STAGE_VS], now_ms);
+		Dx12NoteShaderSeen(pipeline->shaders[DX12_STAGE_PS], now_ms);
+		Dx12NoteShaderSeen(pipeline->shaders[DX12_STAGE_CS], now_ms);
+	}
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indirect", MaxCommandCount, 0, 0, 0);
 	mDraws++;
