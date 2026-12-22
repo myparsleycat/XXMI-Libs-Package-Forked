@@ -215,6 +215,16 @@ match_dhash = 56577a2d6a2759a8
 - Larger values indicate greater differences.
 - `64` represents the maximum possible Hamming distance.
 
+### `FingerprintDistance(FilterReferenceTexture)`
+
+Returns the sum of absolute differences between the target texture and a [v1 RGBA reference](../filters/fingerprints.md). Results range from `0` to `16320`. A query returns `-1` for an unavailable fingerprint or incompatible filter. A missing resource retains the ordinary resource-property error code. Check for a nonnegative value before testing a limit.
+
+```ini
+$distance = ps-t0->FingerprintDistance(FilterDiffuse)
+```
+
+The expression measures one view. It does not rank other slots or apply the filter threshold. Both distance expressions may trigger GPU work on a cache miss.
+
 ### Performance
 
 Accessing `->` attributes from custom resources is extremely inexpensive, as the metadata is stored directly with the custom resource.

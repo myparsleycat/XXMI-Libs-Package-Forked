@@ -1,6 +1,6 @@
 # Texture Filtering
 
-Filter usage allows to replace textures in pixel-shader resource slots (`ps-t`) based on visual similarity. Instead of relying on a fixed slot index or resource hash, a **Filter** identifies a texture by its dHash, a compact visual fingerprint.
+A filter identifies a texture in a pixel-shader resource slot (`ps-t`) by a [v1 RGBA fingerprint](fingerprints.md) or a dHash. The following examples use dHash.
 
 This is useful when the same texture can appear in different `ps-t` slots, or when its CRC32 hash changes between mip levels or game resource quality tiers.
 
@@ -29,7 +29,7 @@ This searches the eligible `ps-t` slots declared by the currently bound pixel sh
 
 > Filter-based slot matching currently supports pixel-shader resource slots (`ps-t`) only.
 
-> dHashes are computed in Direct3D 11 games only. See [Direct3D 12 and Vulkan](#direct3d-12-and-vulkan).
+> Direct3D 11 can resolve the first request synchronously. For asynchronous requests, see [Direct3D 12 and Vulkan](#direct3d-12-and-vulkan).
 
 For the underlying dHash comparison, Hamming-distance calculation, and confidence-to-distance conversion, see [Texture Filtering - Advanced](texture-filtering-advanced.md).
 

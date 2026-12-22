@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../TextureFingerprint.h"
 #include <d3d11.h>
 #include <cstdint>
 #include <memory>
@@ -8,9 +9,8 @@
 #include <wrl/client.h>
 
 struct Dx12DHashResult;
-bool Dx12GetTextureDHash(ID3D11Resource *resource, ID3D11View *view, UINT preferred, bool rehash,
-	uint64_t &hash, bool &pending, std::shared_ptr<Dx12DHashResult> *capture = nullptr);
-bool Dx12ReadTextureDHash(Dx12DHashResult &result, uint64_t &hash, bool &pending);
+bool Dx12GetTextureDHash(TextureHashQuery &query, UINT preferred, bool rehash, std::shared_ptr<Dx12DHashResult> *capture = nullptr);
+bool Dx12ReadTextureDHash(Dx12DHashResult &result, TextureHash &hash, bool &pending, UINT &mip);
 
 struct Dx12DHashRequest {
 	std::weak_ptr<Dx12DHashResult> result;
@@ -18,7 +18,7 @@ struct Dx12DHashRequest {
 	UINT64 serial;
 	DXGI_FORMAT format;
 	UINT first, count, preferred, mapping;
-	bool rehash, placed;
+	bool rehash, placed, fingerprint;
 	std::weak_ptr<Dx12DHashResult> capture;
 
 	bool overlaps(ID3D12Resource *resource, UINT mip) const {

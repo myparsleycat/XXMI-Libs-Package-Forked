@@ -1,5 +1,7 @@
 #pragma once
 
+struct TextureHashQuery;
+
 #include "VkDrawPath.h"
 #include "../DHashRect.h"
 #include <memory>
@@ -8,6 +10,7 @@
 struct ID3D11ShaderResourceView;
 struct VkDHashView;
 class CaptureReadback;
+class FingerprintReadback;
 std::shared_ptr<CaptureReadback> VkCaptureStorage(VkCommandBuffer cmd, VkDeviceSize size,
 	VkBuffer &buffer, VkDeviceSize &offset);
 void VkDHashDevice(VkDevice device, VkPhysicalDevice physical, const VkModsApi &api,
@@ -24,7 +27,9 @@ void VkDHashForgetView(VkImageView view);
 void VkDHashPublishViews(uint32_t slots, const VkImageView *native, ID3D11ShaderResourceView **srvs);
 bool VkDHashBindingMatches(VkDescriptorSet set, UINT binding, VkImageView view, VkImageLayout *layout);
 bool VkDHashQuery(const std::shared_ptr<VkDHashView> &view, VkCommandBuffer cmd, VkDescriptorSet set,
-	UINT binding, UINT preferred, bool rehash, uint64_t &hash, bool &pending);
+	UINT binding, UINT preferred, bool rehash, TextureHashQuery &query);
+std::shared_ptr<FingerprintReadback> VkCaptureFingerprint(VkCommandBuffer cmd, VkDescriptorSet set, UINT binding,
+	VkImageView view, UINT preferred, DXGI_FORMAT &format);
 void VkDHashAllocated(VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds);
 void VkDHashFree(VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds);
 void VkDHashResetPool(VkCommandPool pool, bool destroy);

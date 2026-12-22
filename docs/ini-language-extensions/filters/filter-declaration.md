@@ -13,9 +13,13 @@ match_confidence = 0.75
 
 | Option | Default | Description |
 | ------ | -------- | ----------- |
+| `match_fingerprint` | — | [Versioned RGBA reference](fingerprints.md) with 128 hexadecimal digits after `v1:`. |
+| `match_distance` | 64 or 0 | Inclusive integer limit for v1. Low-contrast references default to exact matching. |
 | `match_dhash` | — | Reference texture dHash. |
 | `match_format` | — | Restricts matching to slots whose texture SRV format matches the specified `DXGI_FORMAT`. |
 | `match_confidence` | `0.75` | Minimum required dHash similarity, from `0.0` to `1.0`. |
+
+Choose one reference per filter. `match_distance` requires `match_fingerprint`. Combining either v1 key with `match_dhash` or `match_confidence` disables matching for that section. `match_format` applies to both algorithms.
 
 ## Difference Hash (DHash)
 

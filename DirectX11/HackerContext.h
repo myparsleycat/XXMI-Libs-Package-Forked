@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -146,6 +147,11 @@ struct CheckTextureOverrideResult {
 	TextureOverride *matches[MAX_MATCHES];
 };
 
+struct DeferredTextureWrite {
+	Microsoft::WRL::ComPtr<ID3D11Resource> destination, source;
+	std::function<void(ResourceHandleInfo&, const ResourceHandleInfo*)> apply;
+};
+
 // Hierarchy:
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
@@ -194,8 +200,27 @@ private:
 	std::vector<NoOverwriteMapping> mNoOverwriteMaps;
 	bool FinishNoOverwrite(ID3D11Resource *resource);
 	bool mImmediateContext;
+	std::vector<DeferredTextureWrite> mDeferredTextureWrites;
+	void ApplyTextureWrites(std::span<const DeferredTextureWrite> writes);
+	template<typename Action>
+	void TrackTextureWrite(ID3D11Resource *destination, ID3D11Resource *source, Action action);
+	void TrackTextureUpload(ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box, bool discard);
+	void DiscardTexture(ID3D11Resource *resource);
+	void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource);
+	void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView);
+	void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource);
+	void UpdateTextureSubresourceStateFromCopy(
+		ID3D11Resource* pDstResource,
+		UINT DstSubresource,
+		UINT DstX,
+		UINT DstY,
+		UINT DstZ,
+		ID3D11Resource* pSrcResource,
+		UINT SrcSubresource,
+		const D3D11_BOX* pSrcBox,
+		UINT CopyFlags = 0);
 	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> mDeferredBufferWrites;
-	std::unordered_set<ID3D11Resource*> mDeferredBufferWriteSet;
+	std::unordered_set<ID3D11Resource*> mDeferredWriteSet;
 	struct DeferredBufferData {
 		std::unique_ptr<ResourceHandleInfo> info;
 		bool valid = false;
@@ -234,7 +259,6 @@ private:
 	void* AllocDiverted(size_t size);
 	void FreeDiverted(void *data, size_t size);
 	DHash64Gpu mDHasher;
-	bool mDHashUnavailable = false;
 
 	unsigned draw_number;
 	unsigned dispatch_number;
@@ -691,8 +715,8 @@ public:
 	}
 	void RecordCommandListBufferWrite(ID3D11Resource *resource);
 	ResourceHandleInfo *GetDeferredBufferData(ID3D11Resource *resource) const;
-	bool DeferredBufferWritten(ID3D11Resource *resource) const;
-	void InvalidateViewBuffer(ID3D11View *view);
+	bool DeferredResourceWritten(ID3D11Resource *resource) const;
+	void InvalidateViewWrite(ID3D11View *view, bool discard = false);
 	void ApplyCommandListWrites(ID3D11CommandList *list);
 	bool IsImmediateContext() const { return mImmediateContext; }
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
@@ -701,7 +725,7 @@ public:
 	// Public to allow CommandList access:
 	SlotCache mSlotCache;
 
-	HRESULT ComputeDHash(ID3D11Texture2D* texture, UINT mipLevel, DXGI_FORMAT srvFormat, uint64_t& outHash);
+	HRESULT ComputeTextureHashes(std::span<DHash64Gpu::Job> jobs);
 
 	// These are the shaders the game has set, which may be different from
 	// the ones we have bound to the pipeline:

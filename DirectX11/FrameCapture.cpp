@@ -264,8 +264,30 @@ static bool write_buffer(const std::wstring &stem, const CapturedBuffer &desc, O
 
 static bool save_jpeg(const DirectX::Image &image, const wchar_t *filename);
 
+void FrameCapture::Fingerprint(std::shared_ptr<FingerprintReadback> data)
+{
+	fpos_t pos;
+	if (fgetpos(log, &pos) == 0) {
+		fingerprints.emplace_back(pos, std::move(data));
+		fprintf(log, "%*s", TextureHash::fingerprint_field_size, "");
+	}
+}
+
 void FrameCapture::Flush()
 {
+	if (!fingerprints.empty()) {
+		fpos_t end;
+		if (fgetpos(log, &end) == 0) {
+			for (auto &[pos, readback] : fingerprints) {
+				auto field = readback->LogField();
+				if (!field.empty() && fsetpos(log, &pos) == 0)
+					fputs(field.c_str(), log);
+			}
+			fsetpos(log, &end);
+		}
+		fingerprints.clear();
+	}
+
 	std::unordered_multimap<size_t, Output*> written;
 	for (auto &out : outputs) {
 		auto data = out.readback->Map();

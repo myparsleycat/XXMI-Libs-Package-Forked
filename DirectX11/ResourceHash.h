@@ -14,6 +14,8 @@
 
 #include "util.h"
 #include "DrawCallInfo.h"
+#include "TextureFingerprint.h"
+#include <span>
 
 // A cache-friendly hash table implementation using:
 // - Contiguous storage(std::vector)
@@ -404,13 +406,15 @@ struct BufferMapShadow {
 struct DHashView {
 	DXGI_FORMAT format;
 	UINT first_mip, mip_count, preferred_size;
+	bool fingerprint;
 
 	bool operator==(const DHashView&) const = default;
 };
 
 struct DHashEntry {
 	DHashView view;
-	uint64_t hash = 0;
+	TextureHash hash;
+	UINT mip = 0;
 	uint64_t generation = 0;
 	uint64_t failed_generation = UINT64_MAX;
 };
@@ -686,21 +690,6 @@ UINT GetIndexBufferRegionOffset(DXGI_FORMAT format, DrawCallInfo* call_info, UIN
 UINT GetIndexBufferRegionSize(DXGI_FORMAT format, DrawCallInfo* call_info);
 UINT GetVertexBufferRegionSize(UINT stride, DrawCallInfo* call_info);
 
-void UpdateTextureSubresourceState(ID3D11Resource* resource, UINT subresource, bool fullSubresource, bool discard);
-void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource);
-void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView);
-void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource);
-void UpdateTextureSubresourceStateFromCopy(
-	ID3D11Resource* pDstResource,
-	UINT DstSubresource,
-	UINT DstX,
-	UINT DstY,
-	UINT DstZ,
-	ID3D11Resource* pSrcResource,
-	UINT SrcSubresource,
-	const D3D11_BOX* pSrcBox,
-	UINT CopyFlags = 0);
-
 float BitCastToFloat(uint32_t bits);
 uint32_t BitCastToUint(float bits);
 uint64_t HashPointer(const void* p);
@@ -718,7 +707,7 @@ uint32_t SpatialDistanceChebyshev(const GridPos& a, const GridPos& b);
 
 uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset, UINT size, CustomResource* custom_resource = nullptr);
 uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset_x, UINT offset_y, UINT offset_z, float cell_size = 0.125f, CustomResource* custom_resource = nullptr);
-bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view = nullptr, bool *pending = nullptr);
+void GetTextureHashes(HackerContext *context, std::span<TextureHashQuery*> queries);
 unsigned HammingDistance(uint64_t a, uint64_t b);
 
 void MarkResourceHashContaminated(ID3D11Resource *dest, UINT DstSubresource,

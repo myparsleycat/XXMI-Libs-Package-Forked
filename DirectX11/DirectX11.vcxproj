@@ -37,6 +37,15 @@
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
+    <ClCompile Include="TextureFingerprint.cpp" />
+    <ClInclude Include="TextureFingerprint.h" />
+    <FxCompile Include="Fingerprint.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)FingerprintDx11.h</HeaderFileOutput>
+      <VariableName>fingerprint_dx11</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
     <ClCompile Include="DHash64Gpu.cpp">
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
@@ -543,11 +552,12 @@
   </ItemDefinitionGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
   <Import Project="..\tools\msbuild\SafetyHook.targets" />
-  <Target Name="CompileTextureDHashSpirv" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)vk\DHash64.spv;$(ProjectDir)..\tools\build-dhash-spirv.py" Outputs="$(IntDir)DHash64Spv.h">
+  <Target Name="CompileTextureDHashSpirv" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)vk\DHash64.spv;$(ProjectDir)Fingerprint.hlsl;$(ProjectDir)vk\Fingerprint.spv;$(ProjectDir)..\tools\build-dhash-spirv.py" Outputs="$(IntDir)DHash64Spv.h">
     <Exec Command="python &quot;$(ProjectDir)..\tools\build-dhash-spirv.py&quot; &quot;$(IntDir)DHash64Spv.h&quot;" />
   </Target>
-  <Target Name="CompileTextureDHashDxil" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl" Outputs="$(IntDir)DHash64Dx12.h">
+  <Target Name="CompileTextureDHashDxil" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)Fingerprint.hlsl" Outputs="$(IntDir)DHash64Dx12.h;$(IntDir)FingerprintDx12.h">
     <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)DHash64Dx12.h&quot; -Vn dhash_dx12 &quot;$(ProjectDir)DHash64.hlsl&quot;" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)FingerprintDx12.h&quot; -Vn fingerprint_dx12 &quot;$(ProjectDir)Fingerprint.hlsl&quot;" />
   </Target>
   <Target Name="CompileRayMaterial" BeforeTargets="ClCompile" Inputs="$(ProjectDir)dx12\RayMaterial.hlsl;$(ProjectDir)dx12\RaySurface.hlsli" Outputs="$(IntDir)RayMaterialShader.h;$(IntDir)RayMaterialUintShader.h">
     <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_5 -Gis -Fh &quot;$(IntDir)RayMaterialShader.h&quot; -Vn ray_material_shader &quot;$(ProjectDir)dx12\RayMaterial.hlsl&quot;" />

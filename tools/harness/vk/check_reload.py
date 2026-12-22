@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 from threading import Timer
+import tempfile
 import time
 
 
@@ -149,5 +150,24 @@ $observed = $choice
             f"meshes_copied={meshes_copied} (want 2)"
         )
     print(f"PASS: texture and mesh reloads released prior Vulkan resources ({textures_held} texture, {texture_blocks} mirror blocks, {meshes_copied} meshes)")
+
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        cases = []
+        template = (here / "case/tests/filter_leak.ini").read_text()
+        for label, cell, baseline in (("white", "ffffffff", "filter_leak"), ("black", "000000ff", "filter_base")):
+            case = Path(scratch) / f"{label}.ini"
+            case.write_text(template.replace("match_dhash = 1042084108210420", f"match_fingerprint = v1:{cell*16}")
+                            .replace("ps-t0 = ResourceTex", "ps-t[FilterTest] = ref ResourceTex"))
+            shutil.copyfile(here / f"case/tests/{baseline}.ini", mod)
+            run = subprocess.run([folder / "harness.exe", "--pool", "--frames", "60", "--min-seconds", "0.5"],
+                                 cwd=folder, capture_output=True, text=True, check=True)
+            cases.append((case, picture_lines(run.stdout)))
+        if cases[0][1] == cases[1][1] or any(len(lines) != 3 for _, lines in cases):
+            raise AssertionError("Indistinguishable fingerprint baselines")
+        for i, (case, expected) in enumerate(cases):
+            output = run_with_reloads(cases[1-i][0], [(case, 0.6)], frames=160, min_seconds=3)
+            if picture_lines(output) != expected:
+                raise AssertionError(f"Unexpected picture after reload to {case.name}.\n{output}")
+        print("PASS: fingerprint match and miss after live reload")
 finally:
     mod.write_bytes(original)

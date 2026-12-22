@@ -40,6 +40,12 @@ public:
 	virtual std::span<BYTE> Map() = 0;
 };
 
+class FingerprintReadback {
+public:
+	virtual ~FingerprintReadback() = default;
+	virtual std::string LogField() = 0;
+};
+
 class FrameCapture {
 public:
 	static void Snapshot(const wchar_t *filename);
@@ -63,6 +69,7 @@ public:
 	UINT number = 0;
 	std::wstring Name(const std::wstring &binding, uint32_t hash = 0) const;
 	void Buffer(const std::wstring &name, CapturedBuffer desc, std::shared_ptr<CaptureReadback> data);
+	void Fingerprint(std::shared_ptr<FingerprintReadback> data);
 	void Image(const std::wstring &name, CapturedImage desc, std::shared_ptr<CaptureReadback> data);
 	bool Reserve(UINT64 bytes);
 	void Missing(const std::wstring &name, const char *why);
@@ -79,6 +86,7 @@ private:
 		std::shared_ptr<CaptureReadback> readback;
 	};
 	std::vector<Output> outputs;
+	std::vector<std::pair<fpos_t, std::shared_ptr<FingerprintReadback>>> fingerprints;
 	void Flush();
 };
 

@@ -5,6 +5,7 @@
 #include "ShimObjects.h"
 #include "ResourceTracker.h"
 #include "DHash64Dx12.h"
+#include "FingerprintDx12.h"
 
 #include <algorithm>
 #include <map>
@@ -23,7 +24,7 @@ struct Dx12DHashResult {
 	UINT64 requested = 0;
 	UINT64 completed = 0;
 	UINT64 requested_upload = 0, completed_upload = 0;
-	UINT64 value = 0;
+	TextureHash value;
 	UINT sampled_mip = 0, completed_mip = 0;
 	bool supported = false;
 
@@ -37,7 +38,7 @@ struct Dx12DHashResult {
 };
 
 struct Dx12TextureDHashCache {
-	std::map<std::tuple<DXGI_FORMAT, UINT, UINT, UINT, UINT>, std::shared_ptr<Dx12DHashResult>> views;
+	std::map<std::tuple<DXGI_FORMAT, UINT, UINT, UINT, UINT, bool>, std::shared_ptr<Dx12DHashResult>> views;
 };
 
 namespace {
@@ -46,17 +47,19 @@ struct Pipeline {
 	ComPtr<ID3D12PipelineState> state;
 	ID3D12Device *owner = nullptr;
 
-	bool ready(ID3D12Device *device) {
+	bool ready(ID3D12Device *device, bool fingerprint) {
 		if (owner == device)
 			return state != nullptr;
 		root.Reset();
 		state.Reset();
 		owner = device;
-		if (FAILED(device->CreateRootSignature(0, dhash_dx12, sizeof(dhash_dx12), IID_PPV_ARGS(&root))))
+		const auto *code = fingerprint ? fingerprint_dx12 : dhash_dx12;
+		size_t size = fingerprint ? sizeof(fingerprint_dx12) : sizeof(dhash_dx12);
+		if (FAILED(device->CreateRootSignature(0, code, size, IID_PPV_ARGS(&root))))
 			return false;
 		D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
 		desc.pRootSignature = root.Get();
-		desc.CS = { dhash_dx12, sizeof(dhash_dx12) };
+		desc.CS = { code, size };
 		return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&state)));
 	}
 };
@@ -79,7 +82,9 @@ bool buffer(ID3D12Device *device, UINT64 bytes, bool output, ComPtr<ID3D12Resour
 struct DHashBatch {
 	ComPtr<ID3D12Resource> output, readback;
 	SIZE_T bytes = 0;
-	static constexpr SIZE_T stride = D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT;
+	static constexpr SIZE_T stride(bool fingerprint) {
+		return fingerprint ? sizeof(TextureFingerprint) : D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT;
+	}
 
 	bool record(Dx12DHashResult &result, const Dx12DHashRequest &request, UINT mip, D3D12_RESOURCE_STATES before);
 	void submit();
@@ -87,10 +92,11 @@ struct DHashBatch {
 
 bool DHashBatch::record(Dx12DHashResult &result, const Dx12DHashRequest &request, UINT mip, D3D12_RESOURCE_STATES before)
 {
-	static Pipeline pipeline;
+	static Pipeline pipelines[2];
+	auto &pipeline = pipelines[request.fingerprint];
 	auto *device = dx12_shim->device;
 	auto *source = request.source.Get();
-	if (!pipeline.ready(device) || !Dx12ShimReadGameResource(source))
+	if (!pipeline.ready(device, request.fingerprint) || !Dx12ShimReadGameResource(source))
 		return false;
 
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
@@ -126,7 +132,7 @@ bool DHashBatch::record(Dx12DHashResult &result, const Dx12DHashRequest &request
 	result.readback = readback;
 	result.offset = bytes;
 	result.fence = Dx12ShimPendingFence();
-	bytes += stride;
+	bytes += stride(request.fingerprint);
 	return true;
 }
 
@@ -144,9 +150,11 @@ void DHashBatch::submit()
 }
 }
 
-bool Dx12GetTextureDHash(ID3D11Resource *resource, ID3D11View *view, UINT preferred, bool rehash,
-	uint64_t &hash, bool &pending, std::shared_ptr<Dx12DHashResult> *capture)
+bool Dx12GetTextureDHash(TextureHashQuery &query, UINT preferred, bool rehash, std::shared_ptr<Dx12DHashResult> *capture)
 {
+	auto *resource = query.resource;
+	auto *view = query.view;
+	const bool fingerprint = query.hash.is_fingerprint();
 	D3D11_RESOURCE_DIMENSION dimension;
 	resource->GetType(&dimension);
 	if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || !dx12_shim)
@@ -181,14 +189,16 @@ bool Dx12GetTextureDHash(ID3D11Resource *resource, ID3D11View *view, UINT prefer
 	}
 	if (!texture->dhash_cache)
 		texture->dhash_cache = std::make_shared<Dx12TextureDHashCache>();
-	auto &entry = texture->dhash_cache->views[{format, first, count, mapping, preferred}];
+	auto &entry = texture->dhash_cache->views[{format, first, count, mapping, preferred, fingerprint}];
 	if (!entry) {
 		entry = std::make_shared<Dx12DHashResult>();
 		entry->source = texture->dhash_source;
+		entry->value = query.hash;
 		entry->serial = texture->dhash_serial;
 		auto type = DirectX::FormatDataType(format);
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
-		entry->supported = mapping && (type == DirectX::FORMAT_TYPE_UNORM || type == DirectX::FORMAT_TYPE_SNORM || type == DirectX::FORMAT_TYPE_FLOAT)
+		entry->supported = mapping && (type == DirectX::FORMAT_TYPE_UNORM ||
+			(!fingerprint && (type == DirectX::FORMAT_TYPE_SNORM || type == DirectX::FORMAT_TYPE_FLOAT)))
 			&& !DirectX::IsDepthStencil(format) && !DirectX::IsPlanar(format, true)
 			&& SUCCEEDED(dx12_shim->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
 			&& (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE);
@@ -200,20 +210,37 @@ bool Dx12GetTextureDHash(ID3D11Resource *resource, ID3D11View *view, UINT prefer
 	// only after submission has removed requests invalidated by later writes.
 	bool known = false;
 	if (!capture || !list) {
-		known = Dx12ReadTextureDHash(result, hash, pending);
-		if (!list || result.fence || (known && !rehash))
+		known = Dx12ReadTextureDHash(result, query.hash, query.pending, query.sample.mip);
+		if (!list && fingerprint)
+			return false;
+		if (!list || result.fence || (!fingerprint && known && !rehash))
 			return known;
 		UINT mip;
 		UINT64 generation;
 		LONG state;
-		if (!Dx12DHashMip(result.source, result.serial, preferred, result.completed_upload,
+		if (fingerprint) {
+			bool written = std::ranges::any_of(list->mDHashWrites, [&](const auto &w) {
+				return w.resource == result.source && (w.mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+					(w.mip >= first && w.mip - first < count));
+			});
+			if (!written) {
+				if (!Dx12DHashMip(result.source, result.serial, preferred, 0, first, count, &mip, &generation, &state))
+					return false;
+				if (known && mip == result.completed_mip && generation == result.completed) {
+					query.sample = {result.source, mip, mapping, format};
+					return true;
+				}
+			}
+			query.pending = true;
+			known = false;
+		} else if (!Dx12DHashMip(result.source, result.serial, preferred, result.completed_upload,
 			first, count, &mip, &generation, &state) || generation == result.completed || state == DX12_STATE_UNKNOWN)
 			return known;
 	}
 	auto &requests = list->mDHashRequests;
 	if (result.request_index >= requests.size() || requests[result.request_index].result.lock() != entry) {
 		result.request_index = requests.size();
-		requests.push_back({entry, result.source, result.serial, format, first, count, preferred, mapping, rehash, texture->dhash_placed});
+		requests.push_back({entry, result.source, result.serial, format, first, count, preferred, mapping, rehash, texture->dhash_placed, fingerprint});
 	}
 	if (capture) {
 		auto &request = requests[result.request_index];
@@ -222,24 +249,25 @@ bool Dx12GetTextureDHash(ID3D11Resource *resource, ID3D11View *view, UINT prefer
 			*capture = std::make_shared<Dx12DHashResult>();
 			(*capture)->source = result.source;
 			(*capture)->serial = result.serial;
+			(*capture)->value = query.hash;
 			request.capture = *capture;
 		}
 	}
 	return known;
 }
 
-bool Dx12ReadTextureDHash(Dx12DHashResult &result, uint64_t &hash, bool &pending)
+bool Dx12ReadTextureDHash(Dx12DHashResult &result, TextureHash &hash, bool &pending, UINT &sampled_mip)
 {
 	if (result.fence && Dx12ShimFenceReached(result.fence)) {
 		void *mapped;
-		D3D12_RANGE range{result.offset, result.offset + sizeof(hash)};
+		D3D12_RANGE range{result.offset, result.offset + result.value.size()};
 		UINT mip;
 		UINT64 generation;
 		LONG state;
 		if (!Dx12ShimSubmissionDiscarded(result.fence) && Dx12ShimFence(nullptr)->GetCompletedValue() != UINT64_MAX
 		    && Dx12DHashMip(result.source, result.serial, 0, 0, result.sampled_mip, 1, &mip, &generation, &state)
 		    && generation == result.requested && SUCCEEDED(result.readback->Map(0, &range, &mapped))) {
-			memcpy(&result.value, static_cast<const BYTE*>(mapped) + result.offset, sizeof(hash));
+			result.value.read(static_cast<const BYTE*>(mapped) + result.offset);
 			D3D12_RANGE no_writes{};
 			result.readback->Unmap(0, &no_writes);
 			result.completed = result.requested;
@@ -254,12 +282,15 @@ bool Dx12ReadTextureDHash(Dx12DHashResult &result, uint64_t &hash, bool &pending
 		UINT64 generation, invalidated;
 		LONG state;
 		if (!Dx12DHashMip(result.source, result.serial, 0, 0, result.completed_mip, 1,
-			&mip, &generation, &state, &invalidated) || invalidated > result.completed) {
+			&mip, &generation, &state, &invalidated) || invalidated > result.completed ||
+		    (result.value.is_fingerprint() && generation != result.completed)) {
 			result.completed = result.completed_upload = 0;
-			result.value = 0;
 		}
 	}
-	hash = result.value;
+	if (result.completed) {
+		hash = result.value;
+		sampled_mip = result.completed_mip;
+	}
 	pending = !result.completed && result.fence;
 	return result.completed != 0;
 }
@@ -271,13 +302,13 @@ void Dx12SubmitTextureDHashes(ID3D12CommandQueue *queue, const std::vector<Dx12D
 	for (const auto &r : requests) {
 		auto result = r.result.lock();
 		auto capture = r.capture.lock();
-		const bool update_cache = result && !result->fence && (!result->completed || r.rehash);
+		const bool update_cache = result && !result->fence && (!result->completed || r.rehash || r.fingerprint);
 		if (!capture && !update_cache)
 			continue;
 		UINT mip;
 		UINT64 generation, upload_version;
 		LONG state;
-		if (!Dx12DHashMip(r.source.Get(), r.serial, r.preferred, capture ? 0 : result->completed_upload, r.first, r.count,
+		if (!Dx12DHashMip(r.source.Get(), r.serial, r.preferred, capture || r.fingerprint ? 0 : result->completed_upload, r.first, r.count,
 			&mip, &generation, &state, nullptr, &upload_version) || state == DX12_STATE_UNKNOWN)
 			continue;
 		if (capture) {
@@ -288,7 +319,7 @@ void Dx12SubmitTextureDHashes(ID3D12CommandQueue *queue, const std::vector<Dx12D
 			}
 			if (!update_cache)
 				result = capture;
-		} else if (generation == result->completed)
+		} else if (generation == result->completed && (!r.fingerprint || mip == result->completed_mip))
 			continue;
 		if (queue != dx12_shim->queue) {
 			// The submission lock keeps the game's next signal or wait behind this read.
@@ -302,11 +333,15 @@ void Dx12SubmitTextureDHashes(ID3D12CommandQueue *queue, const std::vector<Dx12D
 				return;
 		}
 		if (!batch.output) {
-			const UINT64 bytes = requests.size() * DHashBatch::stride;
+			UINT64 bytes = 0;
+			for (const auto &request : requests)
+				bytes += DHashBatch::stride(request.fingerprint);
 			if (!buffer(dx12_shim->device, bytes, true, batch.output) || !buffer(dx12_shim->device, bytes, false, batch.readback))
 				break;
 		}
 		if (batch.record(*result, r, mip, static_cast<D3D12_RESOURCE_STATES>(state))) {
+			if (r.fingerprint)
+				result->completed = 0;
 			result->requested = generation;
 			result->requested_upload = upload_version;
 			result->sampled_mip = mip;

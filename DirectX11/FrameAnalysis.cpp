@@ -237,10 +237,15 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	if (!G->analyse_frame || !frame_analysis_log || !resource)
 		return;
 
-	// GetDhash may dispatch and read back on the GPU, which must not
-	// happen under the locks below
-	uint64_t dhash = 0;
-	bool has_dhash = GetDhash(this, resource, G->dhash_mip_size, G->dhash_allow_rehash, dhash, view);
+	// GPU readback must finish outside the resource locks.
+	TextureHashQuery dhash{resource, view}, fingerprint{resource, view};
+	auto *request = &dhash;
+	GetTextureHashes(this, {&request, 1});
+	if (G->analyse_fingerprints) {
+		fingerprint.hash.value = TextureFingerprint{};
+		request = &fingerprint;
+		GetTextureHashes(this, {&request, 1});
+	}
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	EnterCriticalSectionPretty(&G->mResourcesLock);
@@ -274,8 +279,11 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	} catch (std::out_of_range) {
 	}
 
-	if (has_dhash)
-		fprintf(frame_analysis_log, " dhash=%016llx", dhash);
+	if (dhash.known)
+		fputs(dhash.hash.log_field(dhash.sample.mip).c_str(), frame_analysis_log);
+	if (fingerprint.known)
+		fprintf(frame_analysis_log, "%s fp_format=%u", fingerprint.hash.log_field(fingerprint.sample.mip).c_str(),
+			fingerprint.sample.format);
 
 	LeaveCriticalSection(&G->mResourcesLock);
 	LeaveCriticalSection(&G->mCriticalSection);

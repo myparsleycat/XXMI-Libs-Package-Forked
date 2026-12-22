@@ -592,6 +592,7 @@ struct Globals
 	int texture_hash_version;
 	int dhash_mip_size = 0;
 	bool dhash_allow_rehash = false;
+	bool analyse_fingerprints = false;
 	// Which mips of each Texture2D hold uploaded data, for picking the mip
 	// a dhash is computed from: needed by ps-t[Filter] lines, by
 	// ->HammingDistance and by the dhash written in frame analysis logs.
