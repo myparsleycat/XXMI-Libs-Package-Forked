@@ -5611,6 +5611,8 @@ void FlagConfigReload(HackerDevice *device, void *private_data)
 void ToggleInput(HackerDevice *device, void *private_data)
 {
 	G->disable_input = !G->disable_input;
+	if (G->disable_input)
+		ClearMouseRegions();
 	LogOverlayW(LOG_INFO, L"> %ls %ls key bindings\n", G->disable_input ? L"Disabled" : L"Enabled", lookup_enum_name(InputDisableScopeNames, G->input_disable_scope));
 }
 

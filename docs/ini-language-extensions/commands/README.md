@@ -26,6 +26,24 @@ It also resets per-slot best-match distances, allowing subsequent [textures filt
 
 It is generally recommended to restore the initial textures after the draw call that uses the replacements.
 
+## `capture_mouse`
+
+Use `capture_mouse` in `[Present]` or a command list it runs to reserve a rectangular area for a mod menu. The game window does not receive the selected button's press or release when the press starts inside the area. Existing `[Key]` bindings continue to read the button.
+
+```ini
+[Present]
+if $menu_open && cursor_showing
+    capture_mouse = VK_LBUTTON, $x, $y, $width, $height
+    run = CustomShaderMenu
+endif
+```
+
+The first argument selects one of `VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`, `VK_XBUTTON1` or `VK_XBUTTON2`. The four expressions give the left edge, top edge, width and height in the normalized client coordinates used by `cursor_x` and `cursor_y`. The origin is the upper left. Both dimensions must be positive.
+
+Each execution adds a region for the displayed frame. Repeat the command for additional regions or buttons. Run it only while drawing the menu. A press stays with its original recipient through release, even if the pointer crosses the boundary or the menu closes. A press outside the region reaches the game as usual.
+
+This filters button messages and foreground raw mouse input delivered to the game's window. A raw packet containing other button or wheel events passes through intact. Games that poll physical button state directly or read input through another window may still respond. The command does not require a Desktop connection.
+
 ## `store`
 
 Reads a 32-bit floating-point value from a GPU resource and stores it in an INI runtime variable or a [pool variable](../pools/variables.md).

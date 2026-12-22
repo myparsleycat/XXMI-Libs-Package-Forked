@@ -58,6 +58,8 @@ bool Dx12ShimPresentBufferUsable(const ShimResource *resource)
 
 void FramePresenterResized()
 {
+	if (presenting)
+		presenting->window.clear();
 	resolution_known = false;
 	pending_present = 0;
 	invalidate_replay();
@@ -299,7 +301,7 @@ static void boundary_pass(uint64_t ticks)
 		pool_undo_epoch++;
 		pool_undo_log = &snapshot.pools;
 		custom_resource_undo_log = &snapshot.resources;
-		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
+		RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
 			&snapshot.pre, CommandListPass::BOUNDARY);
 		if (!by_submission)
 			G->frame_no.fetch_add(1, std::memory_order_relaxed);
@@ -376,7 +378,7 @@ static void run_present_list_for_frame()
 	pre_frame = command_list_frame();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, nullptr, pending_pass);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, nullptr, pending_pass);
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
 	present_seen_valid = true;
@@ -433,7 +435,7 @@ static void repeat_present_list()
 	// Post right away too: the draws of the game must not see the
 	// variables of the repeat, and the lock is let go of for the present.
 	// What it sets free of resources, such as references, is kept.
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, &pre);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, &pre);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post);
 
@@ -507,7 +509,7 @@ static void presentation_pass()
 	pre.limit_frame = post.limit_frame = presentation_serial;
 	variable_keep_log = first ? &keep : NULL;
 	custom_resource_keep_log = first ? &keep_resources : NULL;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
 		&pre, CommandListPass::PRESENTATION);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
@@ -654,6 +656,8 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 			presenting->prepare_pipelines();
 			frame_actions(by_submission, external, ticks);
 		}
+		if (dx12_mods_disabled)
+			presenting->window.clear();
 		if (!state_only && external) {
 			presentation_pass();
 		} else if (!state_only && !new_frame && !dx12_mods_disabled && present_seen_valid && params_seen.size() == G->iniParams.size()) {

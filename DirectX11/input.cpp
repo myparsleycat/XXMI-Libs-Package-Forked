@@ -606,6 +606,7 @@ wstring user_friendly_ini_key_binding(LPCWSTR app, LPCWSTR iniKey)
 
 void ClearKeyBindings()
 {
+	ClearMouseRegions();
 	std::vector<class InputAction *>::iterator i;
 
 	for (i = actions.begin(); i != actions.end(); i++)

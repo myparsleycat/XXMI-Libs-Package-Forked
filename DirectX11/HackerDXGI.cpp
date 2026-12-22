@@ -190,6 +190,9 @@ bool HackerSwapChain::RefuseD3D12Interface(REFIID riid, void **ppvObject)
 HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDevice, HackerContext *pContext)
 {
 	mOrigSwapChain1 = pSwapChain;
+	DXGI_SWAP_CHAIN_DESC desc;
+	if (SUCCEEDED(pSwapChain->GetDesc(&desc)))
+		mPresentWindow.hwnd = desc.OutputWindow;
 
 	mHackerDevice = pDevice;
 	mHackerContext = pContext;
@@ -275,7 +278,7 @@ void HackerSwapChain::RunFrameActions()
 	// a pre-present command list. We have a separate post-present command
 	// list after the present call in case we need to restore state or
 	// affect something at the start of the frame.
-	RunCommandList(mHackerDevice, mHackerContext, &G->present_command_list, NULL, false);
+	RunPresentCommandList(mHackerDevice, mHackerContext, mPresentWindow);
 	VideoFrameEnd(mHackerContext->GetPassThroughOrigContext1());
 
 	if (G->analyse_frame) {
@@ -478,6 +481,7 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 	{
 		if (desktop_channel_enabled)
 			DesktopChannelSwapChainReleased(this);
+		mPresentWindow.clear();
 		if (mHackerDevice) {
 			if (mHackerDevice->GetHackerSwapChain() == this) {
 				LogInfo("  Clearing mHackerDevice->mHackerSwapChain\n");

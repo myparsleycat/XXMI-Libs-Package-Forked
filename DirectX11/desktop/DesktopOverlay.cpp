@@ -28,13 +28,6 @@ namespace {
 // ShowCursor(TRUE) calls a capture makes at most against a game that hid the
 // cursor with ShowCursor(FALSE)
 const int MAX_SHOW_CURSOR = 64;
-// The window procedure the subclass forwards to, set on every install and
-// never removed, so that a message already inside overlay_proc while the
-// subclass is removed still reaches the game
-const wchar_t PROP_ORIGINAL[] = L"NahidaOverlayOriginalProc";
-// Present while overlay_proc is in the window's chain of procedures
-const wchar_t PROP_HOOKED[] = L"NahidaOverlayHooked";
-
 struct Texture {
 	uint8_t kind;
 	uint32_t width, height;
@@ -78,11 +71,10 @@ OverlaySurface surface;
 bool surface_valid;
 
 // Render thread and the window's thread
-UINT cursor_message;
+std::atomic<UINT> cursor_message;
 // Posted while the window procedure handles a press of a key the desktop
 // received, behind the characters TranslateMessage queued for that press
-UINT chars_done_message;
-std::atomic<HWND> hooked_window;
+std::atomic<UINT> chars_done_message;
 std::atomic<uint32_t> capture_connection;
 // Held by the window's thread from ending the capture until its capture ended
 // is queued, and by the render thread while it starts one. The connection id
@@ -101,9 +93,6 @@ std::atomic<bool> mouse_captured;
 // The window's thread set the overlay's cursor, which a game that hides it
 // with a transparent cursor keeps until CursorRestoreGame
 std::atomic<bool> cursor_set;
-// Counts the times overlay_proc started to see the window's messages, so that
-// the window's thread forgets what it recorded while it saw none
-std::atomic<uint32_t> hook_generation;
 // A key or button whose press went to the desktop is held or a character of
 // such a key may still be queued, and the subclass stays to keep them from
 // the game
@@ -492,7 +481,7 @@ void set_cursor()
 // for a game that hides the cursor is the thread of its window.
 void show_cursor()
 {
-	// Before ShowCursor, so that try_unhook waits for unshow_cursor
+	// Before ShowCursor, so that TryUnhookInputWindow waits for unshow_cursor
 	cursor_set = true;
 	CURSORINFO info = { sizeof(info) };
 	if (GetCursorInfo(&info) && !(info.flags & CURSOR_SHOWING)) {
@@ -742,9 +731,8 @@ void sync_nolegacy(bool capturing)
 		restore_nolegacy();
 }
 
-void sync_hook_generation()
+void sync_hook_generation(uint32_t generation)
 {
-	uint32_t generation = hook_generation.load();
 	if (held_generation == generation)
 		return;
 	held_generation = generation;
@@ -777,7 +765,7 @@ void restore_clip()
 // Has the window's thread show or restore the cursor as the capture state says
 void post_cursor()
 {
-	HWND hwnd = hooked_window.load();
+	HWND hwnd = InputWindow();
 	if (hwnd && cursor_message && !cursor_posted.exchange(true) && !PostMessageW(hwnd, cursor_message, 0, 0))
 		cursor_posted = false;
 }
@@ -836,23 +824,6 @@ void end_capture_from_window(uint32_t connection)
 	release_mouse();
 }
 
-bool mouse_button(UINT msg, WPARAM wp, uint8_t *button, bool *down)
-{
-	switch (msg) {
-	case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: *button = BUTTON_LEFT; *down = true; return true;
-	case WM_LBUTTONUP: *button = BUTTON_LEFT; *down = false; return true;
-	case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: *button = BUTTON_RIGHT; *down = true; return true;
-	case WM_RBUTTONUP: *button = BUTTON_RIGHT; *down = false; return true;
-	case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: *button = BUTTON_MIDDLE; *down = true; return true;
-	case WM_MBUTTONUP: *button = BUTTON_MIDDLE; *down = false; return true;
-	case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: case WM_XBUTTONUP:
-		*button = GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? BUTTON_BACK : BUTTON_FORWARD;
-		*down = msg != WM_XBUTTONUP;
-		return true;
-	}
-	return false;
-}
-
 // True when the message is kept from the game, with its result
 bool capture_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, uint32_t connection, LRESULT *result)
 {
@@ -860,7 +831,7 @@ bool capture_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, uint32_t connect
 	*result = 0;
 	unsigned scan = (lp >> 16) & 0x1ff;
 
-	if (mouse_button(msg, wp, &input.button, &input.down)) {
+	if (MouseButtonMessage(msg, wp, &input.button, &input.down)) {
 		// The game keeps the release of a button it saw pressed
 		if (!input.down && !desktop_buttons[input.button])
 			return false;
@@ -1008,7 +979,7 @@ bool keep_desktop_release(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *re
 	unsigned scan = (lp >> 16) & 0x1ff;
 	uint8_t button;
 	bool down;
-	if (mouse_button(msg, wp, &button, &down)) {
+	if (MouseButtonMessage(msg, wp, &button, &down)) {
 		if (!desktop_buttons[button])
 			return false;
 		desktop_buttons[button] = false;
@@ -1068,132 +1039,6 @@ bool keep_desktop_release(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *re
 	return false;
 }
 
-LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-	WNDPROC original = (WNDPROC)GetPropW(hwnd, PROP_ORIGINAL);
-
-	if (hwnd == hooked_window.load()) {
-		sync_hook_generation();
-		uint32_t connection = capture_connection.load();
-		sync_nolegacy(connection && connection == DesktopChannelConnection());
-	}
-
-	if (cursor_message && msg == cursor_message) {
-		cursor_posted = false;
-		if (capture_connection.load()) {
-			show_cursor();
-		} else {
-			unshow_cursor();
-			// The release of a button the desktop received reaches the
-			// window even outside it
-			if (!desktop_button_held())
-				release_mouse();
-		}
-		return 0;
-	}
-	if (chars_done_message && msg == chars_done_message) {
-		if (hwnd == hooked_window.load()) {
-			sync_hook_generation();
-			chars_done(wp, lp);
-		}
-		return 0;
-	}
-
-	if (hwnd == hooked_window.load()) {
-		sync_hook_generation();
-		LRESULT result;
-		uint32_t connection = capture_connection.load();
-		if (connection && connection == DesktopChannelConnection()) {
-			if (capture_message(hwnd, msg, wp, lp, connection, &result))
-				return result;
-		} else if (keep_desktop_release(hwnd, msg, wp, lp, &result)) {
-			return result;
-		}
-	}
-	return original ? CallWindowProcW(original, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void try_unhook();
-
-bool hook_window()
-{
-	if (!window || !IsWindow(window))
-		return false;
-	HWND previous_window = hooked_window.load();
-	if (previous_window == window)
-		return true;
-	// The cursor, the mouse capture and the held keys are recorded for one
-	// window's thread only: the previous window has to give them back first
-	if (previous_window) {
-		try_unhook();
-		if (hooked_window.load()) {
-			LogInfo("Desktop overlay: window %p still restores its input, capture of %p refused\n",
-				previous_window, window);
-			return false;
-		}
-	}
-	if (!cursor_message)
-		cursor_message = RegisterWindowMessageW(L"NahidaOverlayCursor");
-	if (!chars_done_message)
-		chars_done_message = RegisterWindowMessageW(L"NahidaOverlayCharsDone");
-
-	// Still in the chain from an earlier capture, under a subclass made after
-	// ours: installing again would make the chain call itself
-	if (!GetPropW(window, PROP_HOOKED)) {
-		LONG_PTR current = GetWindowLongPtrW(window, GWLP_WNDPROC);
-		if (!current || !SetPropW(window, PROP_ORIGINAL, (HANDLE)current) || !SetPropW(window, PROP_HOOKED, (HANDLE)1)) {
-			LogInfo("Desktop overlay: cannot subclass window %p: %lu\n", window, GetLastError());
-			return false;
-		}
-		SetLastError(0);
-		LONG_PTR previous = SetWindowLongPtrW(window, GWLP_WNDPROC, (LONG_PTR)overlay_proc);
-		if (!previous && GetLastError()) {
-			LogInfo("Desktop overlay: cannot subclass window %p: %lu\n", window, GetLastError());
-			RemovePropW(window, PROP_HOOKED);
-			return false;
-		}
-		if (previous != current)
-			SetPropW(window, PROP_ORIGINAL, (HANDLE)previous);
-	}
-	// Before hooked_window, which the window's thread reads first
-	hook_generation++;
-	hooked_window = window;
-	return true;
-}
-
-void unhook_window()
-{
-	HWND hwnd = hooked_window.load();
-	hooked_window = NULL;
-	// A cursor message still queued now reaches the game's procedure instead
-	cursor_posted = false;
-	if (!hwnd || !IsWindow(hwnd))
-		return;
-	// Under a subclass made after ours, overlay_proc stays in the chain and
-	// passes everything on
-	if (GetWindowLongPtrW(hwnd, GWLP_WNDPROC) != (LONG_PTR)overlay_proc)
-		return;
-	SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)GetPropW(hwnd, PROP_ORIGINAL));
-	RemovePropW(hwnd, PROP_HOOKED);
-}
-
-// Removes the subclass once the capture ended, the window's thread gave back
-// the cursor, the mouse capture and the raw input registrations, and the keys
-// and buttons the desktop received were released
-void try_unhook()
-{
-	HWND hwnd = hooked_window.load();
-	if (IsWindow(hwnd)) {
-		if (cursor_set.load() || mouse_captured.load() || raw_lifted.load()) {
-			post_cursor();
-			return;
-		}
-		if (desktop_held.load())
-			return;
-	}
-	unhook_window();
-}
-
 // False if no capture was active
 bool end_capture(bool notify, uint32_t connection)
 {
@@ -1212,6 +1057,49 @@ bool end_capture(bool notify, uint32_t connection)
 }
 
 } // namespace
+
+bool DesktopOverlayInput(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, uint32_t generation, LRESULT *result)
+{
+	sync_hook_generation(generation);
+	uint32_t connection = capture_connection.load();
+	bool active = connection && connection == DesktopChannelConnection();
+	sync_nolegacy(active);
+	*result = 0;
+	if (cursor_message && msg == cursor_message) {
+		cursor_posted = false;
+		if (active) {
+			show_cursor();
+		} else {
+			unshow_cursor();
+			if (!desktop_button_held())
+				release_mouse();
+		}
+		return true;
+	}
+	if (chars_done_message && msg == chars_done_message) {
+		chars_done(wp, lp);
+		return true;
+	}
+	if (active)
+		return capture_message(hwnd, msg, wp, lp, connection, result);
+	return desktop_held.load() && keep_desktop_release(hwnd, msg, wp, lp, result);
+}
+
+bool DesktopOverlayNeedsWindow()
+{
+	if (capture_connection.load())
+		return true;
+	if (cursor_set.load() || mouse_captured.load() || raw_lifted.load()) {
+		post_cursor();
+		return true;
+	}
+	return desktop_held.load();
+}
+
+void DesktopOverlayWindowDetached()
+{
+	cursor_posted = false;
+}
 
 void DesktopOverlayNoteFrame(uint64_t seq)
 {
@@ -1293,7 +1181,11 @@ void DesktopOverlayCapture(const OverlayCapture &request, uint32_t request_id, u
 	}
 
 	capture_cursor = request.cursor;
-	bool hooked = hook_window();
+	if (!cursor_message)
+		cursor_message = RegisterWindowMessageW(L"NahidaOverlayCursor");
+	if (!chars_done_message)
+		chars_done_message = RegisterWindowMessageW(L"NahidaOverlayCharsDone");
+	auto hooked = HookDesktopInputWindow(window);
 	if (!hooked) {
 		// A capture still running on the previous window ends with this one
 		if (end_capture(false, connection))
@@ -1328,8 +1220,8 @@ void DesktopOverlayEnd(HackerSwapChain *swap_chain)
 		if (CursorBypass_GetCursorInfo(&info) && (!(info.flags & CURSOR_SHOWING) || CursorIsHidden(info.hCursor)
 				|| (cursor_in_client.load() && info.hCursor != cursor_handle())))
 			post_cursor();
-	} else if (hooked_window.load()) {
-		try_unhook();
+	} else if (InputWindow()) {
+		TryUnhookInputWindow();
 	}
 
 	if (!texture.srv)
@@ -1346,7 +1238,7 @@ void DesktopOverlaySwapChainReleased(uint32_t connection)
 	release_texture();
 	// The window may outlive its swap chain: the subclass stays until the
 	// window's thread gave back the cursor
-	try_unhook();
+	TryUnhookInputWindow();
 	window = NULL;
 	device = NULL;
 	context = NULL;

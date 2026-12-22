@@ -6,17 +6,25 @@
 // at Present, before 3DMigoto's own overlay. While the desktop captures input,
 // a subclass of the swap chain's window forwards the window's mouse and
 // keyboard messages to the desktop instead of passing them to the game.
-//
-// Everything but DesktopOverlayNoteFrame() and DesktopOverlaySurface() runs
-// under the channel's frame lock, on the thread presenting the driving swap
-// chain or releasing it.
 
+#include <mutex>
 #include <stdint.h>
+#include <windows.h>
 #include "Protocol.h"
 
 class HackerDevice;
 class HackerContext;
 class HackerSwapChain;
+
+// Keep the subclass installed until capture_connection is published.
+std::unique_lock<std::mutex> HookDesktopInputWindow(HWND window);
+void TryUnhookInputWindow();
+HWND InputWindow();
+bool MouseButtonMessage(UINT msg, WPARAM wp, uint8_t *button, bool *down);
+
+bool DesktopOverlayInput(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, uint32_t generation, LRESULT *result);
+bool DesktopOverlayNeedsWindow();
+void DesktopOverlayWindowDetached();
 
 // From the pipe thread, for OverlayFrame
 void DesktopOverlayNoteFrame(uint64_t seq);

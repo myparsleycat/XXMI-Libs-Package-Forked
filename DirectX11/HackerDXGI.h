@@ -5,6 +5,7 @@
 #include "HackerDevice.h"
 #include "HackerContext.h"
 #include "Overlay.h"
+#include "WindowInput.h"
 
 
 // Forward references required because of circular references from the
@@ -28,6 +29,7 @@ protected:
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 	bool mIsD3D12SwapChain;
+	PresentWindow mPresentWindow;
 
 	bool RefuseD3D12Interface(REFIID riid, void **ppvObject);
 

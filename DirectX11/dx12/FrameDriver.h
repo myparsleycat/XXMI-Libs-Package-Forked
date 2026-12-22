@@ -1,13 +1,15 @@
 #pragma once
 
 #include "PresentPass.h"
+#include "../WindowInput.h"
 
 class FramePresenter {
 public:
+	PresentWindow window;
 	UINT phase_buffer = UINT_MAX;
 	virtual bool usable() const = 0;
 	virtual bool select_buffer(bool post) = 0;
-	virtual bool resolution(UINT &width, UINT &height) const = 0;
+	virtual bool resolution(UINT &width, UINT &height) = 0;
 	virtual uint64_t submitted_draws() = 0;
 	virtual ID3D11Resource *back_buffer() = 0;
 	virtual bool buffer_usable(const ShimResource *resource) const = 0;
