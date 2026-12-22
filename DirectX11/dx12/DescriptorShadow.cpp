@@ -126,17 +126,18 @@ void Dx12ShadowShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_R
 void Dx12ShadowUnorderedAccessView(ID3D12Resource *resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
 	UINT64 offset = 0;
-	UINT size = 0;
+	UINT size = 0, stride = 0;
 
 	if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
 		offset = desc->Buffer.FirstElement;
 		size = desc->Buffer.NumElements;
+		stride = desc->Buffer.StructureByteStride;
 	}
 
 	if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
 		offset = std::bit_cast<UINT64>(decltype(Dx12DescriptorSlot::target){UINT16(desc->Texture2D.MipSlice), 0, 1, UINT16(desc->Texture2D.PlaneSlice)});
 	write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
-		desc ? desc->ViewDimension : 0, offset, size);
+		desc ? desc->ViewDimension : 0, offset, size, stride);
 }
 
 void Dx12ShadowRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
