@@ -26,7 +26,7 @@ public:
 	Dx12SwapChain *chain{};
 	bool usable() const override { return !chain->Resizing(); }
 	bool select_buffer(bool post) override;
-	bool resolution(UINT &width, UINT &height) const override;
+	bool resolution(UINT &width, UINT &height) override;
 	uint64_t submitted_draws() override { return chain->mQueue->mDevice->mSubmittedDraws.load(std::memory_order_relaxed); }
 	ID3D11Resource *back_buffer() override;
 	bool buffer_usable(const ShimResource *resource) const override;
@@ -174,6 +174,7 @@ void Dx12SwapChainBuffersReleased(Dx12SwapChain *swap_chain)
 		discard_back_buffers(swap_chain, false);
 		FramePresenterReleased(&presenter);
 		presenter.chain = nullptr;
+		presenter.window.hwnd = nullptr;
 	}
 	Dx12ShimUnlock();
 }
@@ -197,11 +198,12 @@ bool Dx12Presenter::select_buffer(bool post)
 	return true;
 }
 
-bool Dx12Presenter::resolution(UINT &width, UINT &height) const
+bool Dx12Presenter::resolution(UINT &width, UINT &height)
 {
 	DXGI_SWAP_CHAIN_DESC desc;
 	if (FAILED(chain->mOrig->GetDesc(&desc)))
 		return false;
+	window.hwnd = desc.OutputWindow;
 	width = desc.BufferDesc.Width;
 	height = desc.BufferDesc.Height;
 	return true;

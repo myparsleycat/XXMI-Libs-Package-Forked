@@ -33,6 +33,7 @@
 #include "GpuWatch.h"
 #include "ByteCodeReader.h"
 #include "cursor.h"
+#include "vkeys.h"
 #include "dx12/Bridge.h"
 #include "dx12/DrawPath.h"
 #include "dx12/PipelineRegistry.h"
@@ -939,6 +940,13 @@ static bool direct_shim_commands()
 	return ShimNative() || !VkModsHaveDevice();
 }
 
+static HWND CommandListWindow(const CommandListState *state)
+{
+	if (state->present)
+		return state->present->hwnd;
+	return ShimNative() ? VkShimPresentWindow() : G->hWnd;
+}
+
 static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -946,14 +954,17 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		ID3D11Resource **resource,
 		ID3D11View *view,
 		bool post, const CommandListFrame *frame = nullptr,
-		CommandListPass pass = CommandListPass::NORMAL)
+		CommandListPass pass = CommandListPass::NORMAL, const PresentWindow *present = nullptr)
 {
 	// Empty command lists are common (the built-in Clear* lists and shader
 	// overrides that only use the old style filters are empty unless the
 	// user defines them) and _RunCommandList() would return immediately for
 	// them anyway, so bail out before constructing the state:
-	if (command_list->ResolveCommandList()->commands.empty())
+	if (command_list->ResolveCommandList()->commands.empty()) {
+		if (present && pass != CommandListPass::BOUNDARY)
+			present->clear();
 		return;
+	}
 	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, command_list->ini_section.c_str());
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_OTHER, true);
 
@@ -975,7 +986,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.post = post;
 	state.frame = frame;
 	state.pass = pass;
-	state.present = command_list == &G->present_command_list;
+	state.present = present;
 
 	// Every resource this run reads is resolved once,
 	// however many conditions and properties ask for it, until something binds:
@@ -985,6 +996,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
 
 	_RunCommandList(command_list, &state);
+	if (present && pass != CommandListPass::BOUNDARY)
+		present->publish(state.mouse_regions);
 	CommandListFlushState(&state);
 }
 
@@ -1017,6 +1030,14 @@ void RunCommandListInScope(HackerDevice *mHackerDevice,
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 		call_info, resource, NULL, post, frame, pass);
+}
+
+void RunPresentCommandList(HackerDevice *device, HackerContext *context,
+		const PresentWindow &window, const CommandListFrame *frame, CommandListPass pass)
+{
+	RunCommandListComplete(device, context, &G->present_command_list, nullptr, nullptr, nullptr,
+		false, frame, pass, &window);
+	EndSlotCacheScope(context);
 }
 
 void RunCommandList(HackerDevice *mHackerDevice,
@@ -1890,12 +1911,51 @@ bool ParseStoreCommand(const wchar_t* section,
 	return AddCommandToList(operation.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 }
 
+class CaptureMouseCommand : public CommandListCommand {
+public:
+	int button;
+	std::unique_ptr<CommandListExpression> bounds[4];
+
+	void run(CommandListState *state) override
+	{
+		if (!state->present || G->disable_input)
+			return;
+		float x = bounds[0]->evaluate(state);
+		float y = bounds[1]->evaluate(state);
+		float right = x + bounds[2]->evaluate(state);
+		float bottom = y + bounds[3]->evaluate(state);
+		if (std::isfinite(x) && std::isfinite(y) && std::isfinite(right) && std::isfinite(bottom)
+				&& right > x && bottom > y)
+			state->mouse_regions.push_back({button, x, y, right, bottom});
+	}
+};
+
 bool ParseCommandListGeneralCommands(const wchar_t *section,
 		const wchar_t *key, wstring *val,
 		CommandList *explicit_command_list,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
+	if (!wcscmp(key, L"capture_mouse")) {
+		CommandArgumentReader args(key, *val, section, ini_namespace, pre_command_list->scope);
+		wstring name;
+		if (!args.GetToken(&name))
+			return args.Fail();
+		auto command = std::make_unique<CaptureMouseCommand>();
+		command->button = ParseVKey(name.c_str());
+		if (command->button != VK_LBUTTON && command->button != VK_RBUTTON && command->button != VK_MBUTTON
+				&& command->button != VK_XBUTTON1 && command->button != VK_XBUTTON2)
+			return false;
+		for (auto &bound : command->bounds) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&bound))
+				return args.Fail();
+		}
+		if (!args.Finished())
+			return args.Fail();
+		command->leaves_bindings_alone = true;
+		return AddCommandToList(command.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
+	}
+
 	if (!wcscmp(key, L"material") || !wcscmp(key, L"material_textures") || !wcscmp(key, L"material_effects") || !wcscmp(key, L"material_color") ||
 	    !wcscmp(key, L"capture_emission") || !wcscmp(key, L"clear_emission") || !wcscmp(key, L"expire_emission")) {
 		auto *command = ParseMaterialCommand(key, *val, ini_namespace);
@@ -5021,17 +5081,12 @@ CommandListState::~CommandListState()
 
 #pragma region WindowCursorHelpers
 
-static HWND CommandListWindow()
-{
-	return ShimNative() ? VkShimPresentWindow() : G->hWnd;
-}
-
 static void UpdateWindowInfo(CommandListState *state)
 {
 	if (state->window_rect.right)
 		return;
 
-	if (HWND window = CommandListWindow())
+	if (HWND window = CommandListWindow(state))
 		CursorUpscalingBypass_GetClientRect(window, &state->window_rect);
 	else
 		LogDebug("UpdateWindowInfo: No hWnd\n");
@@ -5047,7 +5102,7 @@ static void UpdateCursorInfo(CommandListState *state)
 	CursorUpscalingBypass_GetCursorInfo(&state->cursor_info);
 	state->cursor_window_coords = state->cursor_info.ptScreenPos;
 
-	if (HWND window = CommandListWindow())
+	if (HWND window = CommandListWindow(state))
 		CursorUpscalingBypass_ScreenToClient(window, &state->cursor_window_coords);
 	else
 		LogDebug("UpdateCursorInfo: No hWnd\n");

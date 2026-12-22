@@ -19,6 +19,7 @@
 #include "ResourceHash.h"
 #include "HackerInputLayout.h"
 #include "VideoTexture.h"
+#include "WindowInput.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -117,7 +118,8 @@ public:
 	bool post;
 	const CommandListFrame *frame = nullptr;
 	CommandListPass pass = CommandListPass::NORMAL;
-	bool present = false;
+	const PresentWindow *present = nullptr;
+	std::vector<MouseRegion> mouse_regions;
 	bool aborted;
 
 	bool scissor_valid;
@@ -2862,6 +2864,9 @@ void RunCommandListInScope(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,
 		bool post, const CommandListFrame *frame = nullptr,
+		CommandListPass pass = CommandListPass::NORMAL);
+void RunPresentCommandList(HackerDevice *device, HackerContext *context,
+		const PresentWindow &window, const CommandListFrame *frame = nullptr,
 		CommandListPass pass = CommandListPass::NORMAL);
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,

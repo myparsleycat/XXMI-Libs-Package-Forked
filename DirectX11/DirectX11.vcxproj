@@ -33,6 +33,7 @@
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
+    <ClCompile Include="WindowInput.cpp" />
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
@@ -215,6 +216,7 @@
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
+    <ClInclude Include="WindowInput.h" />
     <ClInclude Include="cursor.h" />
     <ClInclude Include="VideoTexture.h" />
     <ClInclude Include="D3D11Wrapper.h" />

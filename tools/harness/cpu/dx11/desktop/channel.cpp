@@ -48,6 +48,8 @@ typedef HRESULT (WINAPI *CreateFn)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT
 static const UINT WIDTH = 320, HEIGHT = 180;
 static const char *TEST_VARIABLE = "$\\Mods\\channel\\mod.ini\\test";
 static volatile LONG failures;
+static bool mouse_test;
+static constexpr LRESULT GAME_MOUSE = 0x10000;
 static volatile bool client_done;
 static std::string run_folder;
 // config_initialization_delay of the run folder's d3dx.ini
@@ -451,6 +453,13 @@ static void check_reload_order(HANDLE h)
 
 static LRESULT CALLBACK harness_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+	if (mouse_test && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+		if (msg == WM_RBUTTONDOWN)
+			SetCapture(hwnd);
+		else if (msg == WM_RBUTTONUP)
+			ReleaseCapture();
+		return GAME_MOUSE | LOWORD(wp);
+	}
 	if (msg == WM_IME_CHAR) {
 		InterlockedIncrement(&game_ime_chars);
 		return 0;
@@ -1152,6 +1161,73 @@ static DWORD WINAPI client(LPVOID)
 	return 0;
 }
 
+static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
+{
+	HWND other = CreateWindowW(L"channel-harness", L"secondary", WS_OVERLAPPEDWINDOW, 40, 40,
+		WIDTH, HEIGHT, NULL, NULL, GetModuleHandleW(NULL), NULL);
+	DXGI_SWAP_CHAIN_DESC desc;
+	CHECK(swap->GetDesc(&desc));
+	desc.OutputWindow = other;
+	IDXGISwapChain *secondary;
+	ID3D11Device *device;
+	CHECK(create(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+		&desc, &secondary, &device, NULL, NULL));
+
+	RECT rect;
+	GetClientRect(window, &rect);
+	LPARAM inside = MAKELPARAM(rect.right / 2, rect.bottom / 2);
+	LPARAM outside = MAKELPARAM(1, 1);
+	CHECK(swap->Present(0, 0));
+	expect("the last created window does not capture another window's menu",
+		SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(other, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+	CHECK(secondary->Present(0, 0));
+	expect("the secondary window captures its own panel",
+		SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(other, WM_LBUTTONUP, 0, inside) == 0);
+	expect("a secondary Present preserves the primary panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == 0);
+
+	CHECK(swap->Present(0, 0));
+	SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside);
+	expect("the secondary window takes capture from the mod drag", SetCapture(other) == window);
+	SendMessageW(other, WM_LBUTTONUP, 0, outside);
+	ReleaseCapture();
+	SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, outside);
+	SendMessageW(window, WM_RBUTTONUP, 0, outside);
+	expect("a release in another window does not restart the mod drag", !GetCapture());
+	secondary->Release();
+	device->Release();
+	DestroyWindow(other);
+
+	expect("the game keeps a drag starting outside the panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, outside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+	expect("a second region captures only its selected button",
+		SendMessageW(window, WM_MBUTTONDBLCLK, MK_MBUTTON, outside) == 0
+		&& SendMessageW(window, WM_MBUTTONUP, 0, inside) == 0);
+	expect("the mod keeps capture when the game's drag ends first",
+		SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, outside) == (GAME_MOUSE | MK_RBUTTON)
+		&& SendMessageW(window, WM_LBUTTONDOWN, MK_RBUTTON | MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_RBUTTONUP, MK_LBUTTON, outside) == GAME_MOUSE
+		&& GetCapture() == window);
+	expect("the mod releases capture at the end of its drag",
+		SendMessageW(window, WM_LBUTTONUP, 0, outside) == 0 && !GetCapture());
+	expect("the panel captures the press and hides its held state from moves",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON | MK_SHIFT, outside) == (GAME_MOUSE | MK_SHIFT));
+	expect("other buttons still reach the game",
+		SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON | MK_LBUTTON, inside) == (GAME_MOUSE | MK_RBUTTON)
+		&& SendMessageW(window, WM_RBUTTONUP, MK_LBUTTON, inside) == GAME_MOUSE);
+	CHECK(swap->Present(0, 0));
+	expect("a closed panel keeps the release of its drag outside",
+		SendMessageW(window, WM_LBUTTONUP, 0, outside) == 0);
+	expect("the next click at the former panel reaches the game",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+}
+
 static void write_mod_ini(const std::string &folder)
 {
 	std::string dir = folder + "\\Mods\\channel";
@@ -1162,6 +1238,14 @@ static void write_mod_ini(const std::string &folder)
 		printf("cannot write %s\\mod.ini\n", dir.c_str());
 		exit(1);
 	}
+	if (mouse_test) {
+		fprintf(f, "[Constants]\nglobal $frames = 3\nglobal $x = 0.25\n"
+			"[Present]\nif $frames\nrun = CommandListPanel\n$frames = $frames - 1\nendif\n"
+			"[CommandListPanel]\ncapture_mouse = VK_LBUTTON, $x, 0.25, 1 - 2 * $x, 0.5\n"
+			"capture_mouse = VK_MBUTTON, 0, 0, $x, $x\n");
+		fclose(f);
+		return;
+	}
 	fprintf(f, "[Constants]\nglobal $test = 2\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
@@ -1171,7 +1255,7 @@ static void write_mod_ini(const std::string &folder)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("channel.exe <run folder> [idle <seconds> | srgb]\n");
+		printf("channel.exe <run folder> [idle <seconds> | srgb | mouse]\n");
 		return 1;
 	}
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1182,6 +1266,7 @@ int main(int argc, char **argv)
 		run_folder.pop_back();
 	DWORD idle_ms = argc > 3 && !strcmp(argv[2], "idle") ? (DWORD)(atof(argv[3]) * 1000) : 0;
 	srgb_back_buffer = argc > 2 && !strcmp(argv[2], "srgb");
+	mouse_test = argc > 2 && !strcmp(argv[2], "mouse");
 	write_mod_ini(run_folder);
 	reload_delay_ms = GetPrivateProfileIntA("System", "config_initialization_delay", 0,
 			(run_folder + "\\d3dx.ini").c_str()) * 1000;
@@ -1243,7 +1328,10 @@ int main(int argc, char **argv)
 		blob->Release();
 	}
 
-	if (!idle_ms)
+	if (mouse_test) {
+		check_mouse_regions(window, swap, create);
+		client_done = true;
+	} else if (!idle_ms)
 		CloseHandle(CreateThread(NULL, 0, client, NULL, 0, NULL));
 	DWORD start = GetTickCount();
 	const float color[4] = { 0.1f, 0.2f, 0.3f, 1 };

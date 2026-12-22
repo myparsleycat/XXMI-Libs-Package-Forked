@@ -19,7 +19,6 @@ struct Image {
 struct Presenter final : FramePresenter {
 	VkShimRuntime *runtime{};
 	VkSwapchainKHR chain{};
-	HWND window{};
 	VkExtent2D extent{};
 	uint32_t layers{};
 	VkFormat format{};
@@ -35,7 +34,7 @@ struct Presenter final : FramePresenter {
 		runtime->present_image_used = false;
 		return true;
 	}
-	bool resolution(UINT &width, UINT &height) const override {
+	bool resolution(UINT &width, UINT &height) override {
 		width = extent.width;
 		height = extent.height;
 		return true;
@@ -148,7 +147,7 @@ void VkShimSurfaceWindow(VkSurfaceKHR surface, HWND window)
 HWND VkShimPresentWindow()
 {
 	Dx12ShimLock();
-	HWND window = active ? active->window : nullptr;
+	HWND window = active ? active->window.hwnd : nullptr;
 	Dx12ShimUnlock();
 	return window;
 }
@@ -177,7 +176,7 @@ VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *
 	p.runtime = r;
 	p.chain = *out;
 	if (auto it = windows.find(ci.surface); it != windows.end())
-		p.window = it->second;
+		p.window.hwnd = it->second;
 	p.extent = ci.imageExtent;
 	p.layers = ci.imageArrayLayers;
 	p.format = ci.imageFormat;

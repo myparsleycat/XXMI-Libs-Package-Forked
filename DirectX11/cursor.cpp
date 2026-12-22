@@ -179,6 +179,12 @@ static BOOL WINAPI Hooked_GetClientRect(_In_ HWND hWnd, _Out_ LPRECT lpRect)
 	return rc;
 }
 
+// Mouse messages use actual client pixels even when the game sees an upscaled rectangle.
+BOOL CursorBypass_GetClientRect(HWND window, LPRECT rect)
+{
+	return trampoline_GetClientRect(window, rect);
+}
+
 BOOL WINAPI CursorUpscalingBypass_GetClientRect(_In_ HWND hWnd, _Out_ LPRECT lpRect)
 {
 	if (G->cursor_upscaling_bypass)

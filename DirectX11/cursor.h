@@ -13,6 +13,7 @@ void InstallMouseHooks(bool hide);
 // stays what the hooks report to the game.
 HCURSOR CursorBypass_SetCursor(HCURSOR cursor);
 BOOL CursorBypass_GetCursorInfo(PCURSORINFO pci);
+BOOL CursorBypass_GetClientRect(HWND window, LPRECT rect);
 // NULL or the cursor hide_cursor shows in place of the game's
 bool CursorIsHidden(HCURSOR cursor);
 // Sets the cursor the game set last, under hide_cursor, after
