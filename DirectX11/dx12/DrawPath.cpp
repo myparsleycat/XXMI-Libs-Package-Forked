@@ -9622,6 +9622,9 @@ void Dx12DrawPathFrameEnded()
 		seen_override_generation = G->shader_override_generation;
 
 		hashes = new HashSet(patches_without_callbacks);
+		if (ShaderRecords::fixes)
+			for (auto hash : ShaderRecords::FixHashes())
+				hashes->insert(hash);
 		for (const auto &entry : G->mShaderOverrideMap)
 			hashes->insert(entry.first);
 

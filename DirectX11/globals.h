@@ -134,6 +134,8 @@ struct OriginalShaderInfo
 	// shader_regex_hash of the sections it was patched under, so that a
 	// config reload that leaves those sections alone can keep it:
 	bool replacement_from_regex = false;
+	bool replacement_from_fingerprint = false;
+	bool restore_original = false;
 	uint32_t replacement_regex_hash = 0;
 	std::wstring infoText;
 };

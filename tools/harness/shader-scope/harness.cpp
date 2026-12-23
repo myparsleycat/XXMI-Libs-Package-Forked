@@ -230,7 +230,7 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, boo
     void *mapped; D3D12_RANGE range = {0, (SIZE_T)bytes}; check(rb->Map(0, &range, &mapped)); Pixels result = pixels((unsigned char *)mapped + foot.Offset, foot.Footprint.RowPitch); D3D12_RANGE empty = {}; rb->Unmap(0, &empty);
     check(swap->Present(0, 0)); wait(q.Get(), fence.Get(), ++tick, event.get()); return result;
 }
-static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bool signal, bool sync, bool music) {
+static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bool signal, bool sync, bool music, bool reload) {
     const bool mrt = secondary_format != DXGI_FORMAT_UNKNOWN;
     DXGI_SWAP_CHAIN_DESC sd = {}; sd.BufferDesc.Width = sd.BufferDesc.Height = 32; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.OutputWindow = w; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     ComPtr<IDXGISwapChain> swap; ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> c;
@@ -292,6 +292,23 @@ static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bo
         ComPtr<ID3D11SamplerState> sampler;
         check(d->CreateSamplerState(&sampling, &sampler));
         c->PSSetSamplers(2, 1, sampler.GetAddressOf());
+    }
+    if (reload) {
+        c->DrawIndexedInstanced(3, 1, 3, 0, 0);
+        c->CopyResource(rb.Get(), target.Get());
+        D3D11_MAPPED_SUBRESOURCE initial_image{};
+        check(c->Map(rb.Get(), 0, D3D11_MAP_READ, 0, &initial_image));
+        auto before = pixels(static_cast<unsigned char *>(initial_image.pData), initial_image.RowPitch);
+        c->Unmap(rb.Get(), 0);
+        if (before.other != 256) throw std::runtime_error("initial fix not applied");
+        const auto file = fs::path("Mods") / "replace.dxbc";
+        if (fs::exists("Mods/next.dxbc"))
+            fs::copy_file("Mods/next.dxbc", file, fs::copy_options::overwrite_existing);
+        else
+            fs::remove(file);
+        for (int frame = 0; frame < 5; ++frame)
+            check(swap->Present(0, 0));
+        c->ClearRenderTargetView(rtv.Get(), clear);
     }
     if (signal) {
         const float values[] = {0, 0, 0, 0, 1, 1, 1, 1};
@@ -480,13 +497,14 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
     const bool slices = indirect || !wcscmp(argv[1], L"dx12-slices");
     const bool constants = slices || !wcscmp(argv[1], L"dx12-cb");
     const bool signal = !wcscmp(argv[1], L"dx11-signal");
+    const bool reload = !wcscmp(argv[1], L"dx11-reload");
     const bool music = !wcscmp(argv[1], L"dx11-music");
     const bool sync = !wcscmp(argv[1], L"dx11-sync");
     DXGI_FORMAT secondary = DXGI_FORMAT_UNKNOWN;
     if (signal || !wcscmp(argv[1], L"dx11-mrt")) secondary = DXGI_FORMAT_R8G8B8A8_UNORM;
     else if (!wcscmp(argv[1], L"dx11-mrt-uint")) secondary = DXGI_FORMAT_R8G8B8A8_UINT;
-    else if (!music && !warm && !constants && !sync && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
+    else if (!reload && !music && !warm && !constants && !sync && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
-    HWND w = window(); Pixels p = warm || constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants, slices, indirect, warm) : dx11(w, argv[3], secondary, signal, sync, music); DestroyWindow(w);
+    HWND w = window(); Pixels p = warm || constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants, slices, indirect, warm) : dx11(w, argv[3], secondary, signal, sync, music, reload); DestroyWindow(w);
     std::cout << "{\"red\":" << p.red << ",\"green\":" << p.green << ",\"black\":" << p.black << ",\"other\":" << p.other << "}\n"; return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; } }

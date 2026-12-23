@@ -34,9 +34,16 @@ handling = skip
 [FingerprintRegexSkip.SpirvPattern]
 OpStore
 """
+        for name, define in [("night", "NIGHT"), ("partial", "PARTIAL")]:
+            subprocess.run(["dxc", "-spirv", "-fspv-entrypoint-name=main", f"-D{define}", "-O3", "-T", "ps_6_0",
+                            "-E", "mapPS", "-Fo", root / f"{name}.spv", Path(__file__).with_name("fingerprint.hlsl")], check=True)
+        fix = f"[FingerprintFixMap]\nmatch_mode = family\nmatch_fingerprint = {token}\nreplace_spirv = night.spv\n"
         results = []
         for before, after in [(original, original), (exact, exact), (strict, family), (family, strict),
-                              (regex, regex), (regex, regex.replace("OpStore", "OpKill")), (regex, regex.replace("family", "strict"))]:
+                              (regex, regex), (regex, regex.replace("OpStore", "OpKill")), (regex, regex.replace("family", "strict")),
+                              (fix, fix), (fix, original), (fix, fix.replace("night", "partial")), (original, original)]:
+            if len(results) == 10:
+                shutil.copyfile(root / "night.spv", root / "ps.spv")
             for path, rule in [("d3dx.ini", before), ("next.ini", after)]:
                 ini = root / path
                 subprocess.run([sys.executable, harness / "common/make_ini.py", ini, "Loader.target=harness.exe",
@@ -48,7 +55,8 @@ OpStore
             result = execute(root / "harness.exe", ["--pool", "--frames", "16", "--min-seconds", "0.2", "--switch-ini"], root)
             results.append(next(line for line in result.splitlines() if line.startswith(b"picture checksum")))
         print(results)
-        assert results[4:] == [results[1], results[0], results[0]]
+        assert results[4:7] == [results[1], results[0], results[0]]
+        assert results[10] not in results[:2] and results[7:10] == [results[10], results[0], results[0]]
         assert results[0] != results[1] and results[2] == results[1] and results[3] == results[0]
 
 

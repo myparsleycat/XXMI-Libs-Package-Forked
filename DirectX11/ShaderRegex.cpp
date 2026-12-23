@@ -2135,9 +2135,22 @@ bool apply_shader_regex_to_shader(ID3D11Device *device, OriginalShaderInfo *orig
 
 	*pending = false;
 
-	result = resolve_shader_regex(device, orig_info, background, pending);
+	result = shader_regex_d3d_groups ? resolve_shader_regex(device, orig_info, background, pending) : nullptr;
+	if (!*pending && !orig_info->linkage && (!result || !result->patched) && ShaderRecords::fixes) {
+		if (auto binary = ShaderRecords::LookupFix(orig_info->hash)) {
+			// D3D11 may return a live game shader for identical code. Its
+			// original registration must survive even when it is our fix.
+			if (auto shader = create_patched_shader(device, orig_info->shaderType, nullptr, binary->code)) {
+				if (orig_info->replacement)
+					orig_info->replacement->Release();
+				orig_info->replacement = shader;
+				orig_info->replacement_from_fingerprint = true;
+				replaced = true;
+			}
+		}
+	}
 	if (!result)
-		return false;
+		return replaced;
 
 	orig_info->shaderModel = result->model;
 	if (result->patched) {

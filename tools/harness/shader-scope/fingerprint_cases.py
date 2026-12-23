@@ -62,7 +62,7 @@ def compile_cases(output, fxc, dxc):
     return records
 
 
-def render(exe, dll, shaders, rule, api="dx11"):
+def render(exe, dll, shaders, rule, api="dx11", replacements=()):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         shutil.copyfile(dll, root / "d3d11.dll")
@@ -73,6 +73,9 @@ target = {exe.name}
 require_admin = false
 [System]
 skip_early_includes_load = false
+check_foreground_window = 0
+[Hunting]
+reload_config = {"NO_VK_F22" if api == "dx11-reload" else "VK_F10"}
 [Include]
 include_recursive = Mods
 [Rendering]
@@ -81,6 +84,8 @@ shader_hash = 3dmigoto
 shader_regex_background = 0
 """)
         text(root / "Mods" / "case.ini", rule)
+        for file in replacements:
+            shutil.copyfile(file, root / "Mods" / file.name)
         try:
             return json.loads(execute(exe, [api, root / "d3d11.dll", shaders], root))
         except RuntimeError as error:

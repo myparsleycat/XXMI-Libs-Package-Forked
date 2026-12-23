@@ -656,10 +656,12 @@ bool HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 	// the game binding the shader again since, so make sure the one
 	// bound is the current one. Held across the unlock below so that a
 	// reload on another thread cannot release it under us:
-	if (orig_info->replacement && orig_info->replacement_from_regex) {
+	if (orig_info->replacement && (orig_info->replacement_from_regex || orig_info->replacement_from_fingerprint))
 		replacement = (ID3D11Shader*)orig_info->replacement;
+	else if (orig_info->restore_original && !orig_info->replacement && !orig_info->linkage)
+		replacement = (ID3D11Shader*)shader;
+	if (replacement)
 		replacement->AddRef();
-	}
 
 	// Now that we've finished updating our data structures we can drop the
 	// critical section before calling into DirectX to bind the replacement
@@ -798,7 +800,7 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 {
 	Profiling::State profiling_state;
 
-	if (!shader_regex_d3d_groups)
+	if (!shader_regex_d3d_groups && !ShaderRecords::fixes && mDeferredShaderGeneration == G->deferred_shader_generation)
 		return;
 
 	UpdateDeferredShaderGeneration();

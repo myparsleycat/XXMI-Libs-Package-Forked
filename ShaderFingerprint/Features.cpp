@@ -239,7 +239,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	SpirvReflect(code.data(), code.size(), &info, nullptr, &selected);
 	if (!info.valid || features.operations.empty())
 		return {};
-	features.resources_known = !incomplete && !features.specialized;
+	features.resources_known = !incomplete && !features.specialized && !info.incomplete_bindings;
 	features.discards = info.discard_count;
 	features.samples = uint32_t(std::ranges::count_if(features.operations, [](uint32_t op) { return op == 87 || op == 88; }));
 	for (bool output : {false, true}) {

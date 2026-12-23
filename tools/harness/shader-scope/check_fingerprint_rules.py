@@ -101,6 +101,31 @@ post ps-t1 = ref ps-t0
                 source.write_text("float4 main(uint id : SV_VertexID) : SV_Position {"
                                   "return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1); }")
                 subprocess.run(["dxc", "-T", "vs_6_0", "-Fo", shaders / "vs.bin", source], check=True)
+            for api in (["dx11", "dx12-warm"] if fmt == "dxbc" else ["dx12-warm"]):
+                shutil.copyfile(corpus / f"update.{fmt}", shaders / "ps.bin")
+                fix = f"[FingerprintFixMap]\nmatch_mode = family\nmatch_fingerprint = {tokens['day.' + fmt]}\n"
+                binary = fix + f"replace_{fmt} = night.{fmt}\n"
+                conflict = binary + fix.replace("FixMap", "FixOther") + f"replace_{fmt} = day.{fmt}\n"
+                exact = binary.replace("FixMap", "FixExact") + f"hash = {fnv64((corpus / ('update.' + fmt)).read_bytes())}\n"
+                strict_fix = binary.replace("FixMap", "FixStrict").replace("family", "strict").replace(
+                    tokens["day." + fmt], tokens["update." + fmt])
+                files = [corpus / f"{name}.{fmt}" for name in ("night", "partial", "day", "music")]
+                for rule, replaced in ((binary, True), (conflict, False), (conflict + exact, True),
+                                       (conflict + strict_fix, True), (binary.replace("night", "partial"), False),
+                                       (binary.replace("night", "music"), False), (binary.replace("night", "absent"), False)):
+                    pixels = render(harness, dll, shaders, rule, api, files)
+                    if pixels != manifest["dx11"]["night" if replaced else "update"]["original"]:
+                        raise AssertionError(f"{api} {fmt} replacement={replaced} got {pixels}")
+                if api == "dx11":
+                    initial = shaders / "replace.dxbc"
+                    changed = shaders / "next.dxbc"
+                    shutil.copyfile(corpus / "night.dxbc", initial)
+                    shutil.copyfile(corpus / "discard.dxbc", changed)
+                    for replacements, name in (([initial, changed], "discard"), ([initial], "update")):
+                        pixels = render(harness, dll, shaders, binary.replace("night", "replace"), "dx11-reload", replacements)
+                        if pixels != manifest["dx11"][name]["original"]:
+                            raise AssertionError(f"after reload expected {name}, got {pixels}")
+                print(api, fmt, "whole shader replacement, conflicts, layout and missing file passed")
             for name, skip in (("update", True), ("discard", False)):
                 shutil.copyfile(corpus / f"{name}.{fmt}", shaders / "ps.bin")
                 pixels = render(harness, dll, shaders, family + "handling = skip", "dx12-warm")

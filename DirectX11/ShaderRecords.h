@@ -12,7 +12,23 @@ extern std::atomic<bool> capture;
 extern std::atomic<bool> pending;
 void LinkCommands();
 bool Matches(uint64_t hash, const ShaderFingerprint::Selector &selector, std::string_view entry = {});
-void Configure(std::shared_ptr<const ShaderFingerprint::Rules> rules);
+struct Replacement {
+	std::vector<uint8_t> code;
+	ShaderFingerprint::Features features;
+	std::string entry;
+};
+
+struct Fix {
+	ShaderFingerprint::Mode mode;
+	std::optional<uint64_t> hash;
+	std::array<std::shared_ptr<const Replacement>, 3> binaries;
+};
+
+extern std::atomic<bool> fixes;
+void Configure(std::shared_ptr<const ShaderFingerprint::Rules> rules, size_t command_count = SIZE_MAX,
+	std::vector<Fix> replacements = {});
+std::vector<uint64_t> FixHashes();
+std::shared_ptr<const Replacement> LookupFix(uint64_t hash, std::string_view entry = {});
 std::unordered_map<uint64_t, std::vector<size_t>> Collect();
 
 void Observe(uint64_t hash, const void *code, size_t size);

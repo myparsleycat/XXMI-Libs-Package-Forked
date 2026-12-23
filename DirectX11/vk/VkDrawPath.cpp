@@ -267,6 +267,7 @@ struct PipelineVariant {
 	VkPipeline pipeline;
 	// A bit for each Dx12ShaderStage that has the patched shader
 	UINT patched;
+	bool original_layout;
 	MaterialSlots materials;
 	bool pending;
 	UINT generation;
@@ -297,6 +298,7 @@ struct Pipeline {
 	// wanted_generation this was worked out for
 	volatile LONG generation;
 	volatile bool wanted;
+	volatile UINT fix_stages;
 	// What its command lists would do, see Dx12WorkOutFilter
 	Dx12DrawFilter filter;
 };
@@ -333,7 +335,7 @@ static std::vector<SeenShader> seen_shaders;
 static std::unordered_map<UINT64, UINT> seen_stages;
 
 // The hashes of the [ShaderOverride] sections, as in dx12/DrawPath
-static std::unordered_set<UINT64> wanted_hashes;
+static std::unordered_set<UINT64> wanted_hashes, fix_hashes;
 static SRWLOCK wanted_lock = SRWLOCK_INIT;
 static unsigned seen_override_generation;
 // With hunting enabled every draw is the engine's business
@@ -1017,14 +1019,20 @@ static bool pipeline_wanted(Pipeline *pipeline)
 		return pipeline->wanted;
 
 	wanted = want_all;
-	if (!wanted) {
+	UINT fixes = 0;
+	if (!wanted || ShaderRecords::fixes) {
 		AcquireSRWLockShared(&wanted_lock);
 		for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
 			wanted |= pipeline->shaders[stage] && wanted_hashes.count(pipeline->shaders[stage]);
+		if (!fix_hashes.empty())
+			for (int index : { DX12_STAGE_VS, DX12_STAGE_PS })
+				if (fix_hashes.contains(pipeline->shaders[index]))
+					fixes |= 1u << index;
 		ReleaseSRWLockShared(&wanted_lock);
 	}
 
 	// Whoever reads the generation finds the answer that goes with it
+	pipeline->fix_stages = fixes;
 	pipeline->wanted = wanted;
 	MemoryBarrier();
 	pipeline->generation = generation;
@@ -6955,7 +6963,7 @@ static bool draw_is_boring(Pipeline *pipeline, const CmdState *state, bool index
 	// A frame being analysed has the dumps of the command lists do
 	// something, which the filter takes them not to
 	*reason = SLOW_SETTINGS;
-	if (want_all || G->analyse_frame || !overrides)
+	if (want_all || G->analyse_frame || !overrides || pipeline->fix_stages)
 		return false;
 
 	*reason = SLOW_LISTS;
@@ -8745,6 +8753,7 @@ struct PatchedShader {
 	std::atomic<bool> retired{};
 	std::atomic<LONG> state;
 	// Written before the state is
+	bool whole = false;
 	SpirvPatched patched;
 	// If it came from the cache, which is patched again when no pipeline can
 	// be made of it
@@ -8765,6 +8774,7 @@ struct SpirvShaderPlan {
 	std::atomic<bool> classified{};
 	ShaderPatchEligibility eligibility;
 	SpirvPatchCandidates groups;
+	std::shared_ptr<const ShaderRecords::Replacement> fix;
 };
 
 static struct {
@@ -8928,6 +8938,10 @@ static void patch_shader_job(PatchJob &job)
 				else
 					plan.eligibility.unconditional = true;
 			}
+			if (job.single_entry && ShaderRecords::fixes) {
+				plan.fix = ShaderRecords::LookupFix(job.hash, job.entry);
+				plan.eligibility.unconditional |= !!plan.fix;
+			}
 			plan.classified.store(true, std::memory_order_release);
 		}
 		SpirvPatchCandidates candidates;
@@ -8957,7 +8971,9 @@ static void patch_shader_job(PatchJob &job)
 				}
 			}
 		}
-		if (!cached) {
+		if (candidates.empty())
+			outcome = SpirvPatchOutcome::NO_MATCH;
+		else if (!cached) {
 			ShaderStats::Timer timer(ShaderStats::patch);
 			RenderTrace::Span patch("Vulkan.ShaderPatch", job.hash, job.stage);
 			outcome = SpirvPatchShader(job.code->data(), job.code->size(), dx12_stage_names[job.stage],
@@ -8965,6 +8981,15 @@ static void patch_shader_job(PatchJob &job)
 				dump, &patched, &why);
 			patch.result = outcome == SpirvPatchOutcome::PATCHED ? "patched" :
 				outcome == SpirvPatchOutcome::FAILED ? "failed" : "no match";
+		}
+		if (outcome == SpirvPatchOutcome::NO_MATCH && plan.fix) {
+			cache.reset();
+			cached = false;
+			patched = {};
+			patched.code.resize(plan.fix->code.size() / sizeof(uint32_t));
+			memcpy(patched.code.data(), plan.fix->code.data(), plan.fix->code.size());
+			job.shader->whole = true;
+			outcome = SpirvPatchOutcome::PATCHED;
 		}
 	}
 	if (dump)
@@ -9099,7 +9124,7 @@ static void patch_pipeline_job(PatchJob &job)
 		auto &variants = job.pipeline->variants;
 
 		for (auto variant = variants.begin(); variant != variants.end(); variant++) {
-			if (variant->patched == job.patched && variant->materials == (job.fragment ? job.fragment->materials : MaterialSlots{})
+			if (variant->patched == job.patched && variant->original_layout == (job.set == UINT_MAX) && variant->materials == (job.fragment ? job.fragment->materials : MaterialSlots{})
 			    && variant->pending && variant->generation == job.generation && variant->layout == job.layout_id && variant->blend == job.blend
 			    && !memcmp(variant->strides, job.strides, sizeof(variant->strides))) {
 				if (retry) {
@@ -9168,7 +9193,7 @@ static bool queue_patch_job(PatchJob &&job)
 static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout, MaterialSlots materials)
 {
 	const auto &rules = patching.rules[stage];
-	if (!rules || rules->empty()) {
+	if (!rules || (rules->empty() && !ShaderRecords::fixes)) {
 		ShaderStats::rejections.add();
 		return {};
 	}
@@ -9411,7 +9436,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	const auto materials = (patched & 1u << DX12_STAGE_PS) ? shaders[DX12_STAGE_PS]->materials : MaterialSlots{};
 	*pending = false;
 	auto matches = [&](const PipelineVariant &variant) {
-		return variant.patched == patched && variant.materials == materials && variant.generation == generation && variant.layout == layout_id
+		return variant.patched == patched && variant.original_layout == (set == UINT_MAX) && variant.materials == materials && variant.generation == generation && variant.layout == layout_id
 			&& variant.blend == draw->blend && !memcmp(variant.strides, draw->strides, sizeof(variant.strides));
 	};
 
@@ -9443,6 +9468,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 		placeholder.blend = draw->blend;
 		memcpy(placeholder.strides, draw->strides, sizeof(placeholder.strides));
 		placeholder.patched = patched;
+		placeholder.original_layout = set == UINT_MAX;
 		placeholder.materials = materials;
 		placeholder.pending = true;
 		placeholder.generation = generation;
@@ -9835,6 +9861,8 @@ static void patching_reloaded()
 	patching.declaration_stages.swap(declaration_stages);
 	patching.ini_param_count = (unsigned)max(G->iniParams.size(), (size_t)1);
 
+	if (ShaderRecords::fixes)
+		patching.any = true;
 	if (patching.any && !SpirvToolsAvailable()) {
 		patching.any = false;
 		return;
@@ -9939,7 +9967,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 			for (UINT bits = state->srv_mask[word] & patching.textures[stage][word]; _BitScanForward(&slot, bits) && !by_texture; bits &= bits - 1)
 				by_texture = state->srvs[word * 32 + slot] != ini_params && ShimViewOf(state->srvs[word * 32 + slot]);
 		}
-		if (!by_texture && !patching.always[stage])
+		if (!by_texture && !patching.always[stage] && !(pipeline->fix_stages & (1u << stage)))
 			continue;
 
 		patched[stage] = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage], materials);
@@ -10509,6 +10537,28 @@ static void capture_draw(DrawCallInfo &call)
 	});
 }
 
+static VkPipeline fixed_pipeline(Pipeline *pipeline)
+{
+	std::shared_ptr<PatchedShader> shaders[DX12_STAGE_PS + 1];
+	UINT stages = 0;
+	for (int stage : patch_stages) {
+		if (!(pipeline->fix_stages & (1u << stage)) || !pipeline->layouts[stage])
+			continue;
+		auto &program = shaders[stage];
+		program = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage], {});
+		if (program && program->state == PATCH_PENDING)
+			return VK_NULL_HANDLE;
+		if (program && program->state == PATCH_READY && program->whole)
+			stages |= 1u << stage;
+	}
+	if (!stages)
+		return VK_NULL_HANDLE;
+	ModDrawBatch draw{};
+	memcpy(draw.strides, pipeline->vb_strides, sizeof(draw.strides));
+	bool pending;
+	return patched_variant(pipeline, &draw, shaders, stages, pipeline->pipeline_layout, UINT_MAX, &pending);
+}
+
 bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed)
 {
@@ -10617,6 +10667,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 			auto pink = pipeline_variant(pipeline, nullptr, pipeline->vb_strides, nullptr, true);
 			if (pink.pipeline)
 				bind_pipeline(pink.pipeline);
+		} else if (!hunting_only && pipeline->fix_stages && G->fix_enabled) {
+			if (auto variant = fixed_pipeline(pipeline))
+				bind_pipeline(variant);
 		}
 		if (indexed)
 			draw_indexed(cmd, count, instances, first, vertex_offset, first_instance);
@@ -10734,6 +10787,12 @@ static void refresh_wanted()
 
 	AcquireSRWLockExclusive(&wanted_lock);
 	wanted_hashes.clear();
+	fix_hashes.clear();
+	if (ShaderRecords::fixes)
+		for (auto hash : ShaderRecords::FixHashes()) {
+			fix_hashes.insert(hash);
+			wanted_hashes.insert(hash);
+		}
 	for (const auto &entry : G->mShaderOverrideMap)
 		wanted_hashes.insert(entry.first);
 	ReleaseSRWLockExclusive(&wanted_lock);

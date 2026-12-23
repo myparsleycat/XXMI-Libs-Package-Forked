@@ -866,6 +866,7 @@ static bool ReloadShader(wchar_t *shaderPath, wchar_t *fileName, HackerDevice *d
 				G->mReloadedShaders[oldShader].replacement->Release();
 			G->mReloadedShaders[oldShader].replacement = replacement;
 			G->mReloadedShaders[oldShader].replacement_from_regex = false;
+			G->mReloadedShaders[oldShader].replacement_from_fingerprint = false;
 
 			// We do *not* replace the byteCode in the ReloadedShaders map,
 			// since that is used in future CopyToFixes and ShaderRegex which
@@ -1288,6 +1289,7 @@ static void RevertMissingShaders()
 		replacement->AddRef();
 		i->second.replacement = replacement;
 		i->second.replacement_from_regex = false;
+		i->second.replacement_from_fingerprint = false;
 		i->second.timeStamp = { 0 };
 		i->second.infoText.clear();
 
@@ -1310,6 +1312,8 @@ static void RevertMissingShaders()
 
 static void ReloadFixes(HackerDevice *device, void *private_data)
 {
+	if (ShaderRecords::fixes)
+		G->gReloadConfigPending = true;
 	LogInfo("> reloading *_replace.txt fixes from ShaderFixes\n");
 
 	if (G->SHADER_PATH[0])

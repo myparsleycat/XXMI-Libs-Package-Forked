@@ -177,6 +177,8 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	}
 	if (!type)
 		return;
+	if (depth)
+		info->incomplete_bindings = true;
 
 	switch (type->op) {
 		case OpTypeStruct:
@@ -590,9 +592,13 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 			case StorageUniformConstant:
 			case StorageUniform:
 			case StorageStorageBuffer:
-			case StoragePushConstant:
+			case StoragePushConstant: {
+				const auto before = info->bindings.size();
 				describe_resource(ids, id, storage, info);
+				if (info->bindings.size() == before)
+					info->incomplete_bindings = true;
 				break;
+			}
 		}
 	}
 

@@ -1,4 +1,8 @@
 #include "ShaderRecords.h"
+#include "../ShaderFingerprint/Container.h"
+#include "dx12/Dxc.h"
+#include "vk/Spirv.h"
+#include "vk/SpirvTools.h"
 #include "IniSections.h"
 #include "ShaderStats.h"
 #include "RenderTrace.h"
@@ -78,6 +82,7 @@ static Section CommandListSections[] = {
 	{L"Present", false},
 	{L"ShaderOverride", true},
 	{L"FingerprintOverride", true},
+	{L"FingerprintFix", true},
 	{L"CustomShader", true},
 	{L"ShaderRegex", true},
 	{L"FingerprintRegex", true},
@@ -2880,6 +2885,48 @@ struct FingerprintCallback {
 };
 static std::deque<FingerprintCallback> fingerprint_callbacks;
 
+static std::shared_ptr<const ShaderRecords::Replacement> LoadFingerprintFix(
+	const wstring &path, ShaderFingerprint::Format format, ShaderFingerprint::Stage stage)
+{
+	using namespace ShaderFingerprint;
+	std::ifstream input(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+	const auto length = std::streamoff(input.tellg());
+	if (length < 20 || length > 16 * 1024 * 1024 || length % 4)
+		return {};
+	auto fix = std::make_shared<ShaderRecords::Replacement>();
+	auto &code = fix->code;
+	code.resize(size_t(length));
+	if (!input.seekg(0).read(reinterpret_cast<char *>(code.data()), length))
+		return {};
+	std::optional<Features> features;
+	if (format == Format::SPIRV) {
+		std::span words(reinterpret_cast<const uint32_t *>(code.data()), code.size() / 4);
+		std::string error;
+		if (!SpirvValidate(words.data(), words.size(), SPIRV_LAYOUT_STRICT, &error))
+			return {};
+		SpirvInfo info{};
+		SpirvReflect(words.data(), words.size(), &info);
+		if (!info.valid || info.entry_count != 1)
+			return {};
+		fix->entry = std::move(info.entry);
+		features = AnalyzeSpirv(words, stage, fix->entry);
+	} else {
+		ShaderContainer::Blob container{code.data(), code.size()}, part;
+		UINT32 size;
+		if (!ShaderContainer::read32(container, 24, &size) || size != code.size() ||
+			ShaderContainer::find_part(container, "RTS0", &part))
+			return {};
+		features = AnalyzeD3D(code);
+		if (format == Format::DXIL && !Dx12DxcValidate(code))
+			return {};
+	}
+	if (!features || features->format != format || features->stage != stage ||
+		!features->resources_known || features->specialized)
+		return {};
+	fix->features = std::move(*features);
+	return fix;
+}
+
 static void ParseFingerprintSections()
 {
 	const wstring prefix = L"FingerprintOverride";
@@ -2900,16 +2947,58 @@ static void ParseFingerprintSections()
 		ParseCommandList(id, &callback.pre, &callback.post, FingerprintKeys);
 		selectors.push_back(std::move(*selector));
 	}
+	const size_t command_count = selectors.size();
+	std::vector<ShaderRecords::Fix> fixes;
+	const wstring fix_prefix = L"FingerprintFix";
+	end = prefix_upper_bound(ini_sections, fix_prefix);
+	for (auto i = ini_sections.lower_bound(fix_prefix); i != end; ++i) {
+		IniSectionScope scope(*i);
+		auto id = i->first.c_str();
+		auto selector = ParseFingerprintSelector(id, i->second);
+		const wchar_t *keys[] = {L"replace_dxbc", L"replace_dxil", L"replace_spirv"};
+		IniSectionSet seen;
+		bool valid = true;
+		for (const auto &line : i->second.kv_vec) {
+			auto key = line.first.c_str();
+			if (std::ranges::any_of(keys, [&](auto name) { return !_wcsicmp(key, name); })) {
+				valid &= !line.second.empty() && seen.insert(key).second;
+			} else if (!_wcsicmp(key, L"filter_index") ||
+					!std::ranges::any_of(FingerprintKeys, [&](auto name) { return name && !_wcsicmp(key, name); })) {
+				valid = false;
+			}
+		}
+		if (!valid || !selector || seen.empty()) {
+			IniWarningW(L"Invalid fingerprint fix in [%ls]\n", id);
+			continue;
+		}
+		auto &fix = fixes.emplace_back();
+		fix.mode = selector->mode;
+		fix.hash = selector->hash;
+		for (size_t j = 0; j < std::size(keys); ++j) {
+			auto file = GetIniWstring(id, keys[j]);
+			if (!file)
+				continue;
+			wstring path;
+			if (ResolveConfigFilePath(ini_section_directory(&i->second), file->c_str(), &path))
+				fix.binaries[j] = LoadFingerprintFix(path, ShaderFingerprint::Format(j), selector->references.front().stage);
+			if (!fix.binaries[j])
+				IniWarningW(L"Cannot load or validate %ls in [%ls]\n", file->c_str(), id);
+		}
+		selectors.push_back(std::move(*selector));
+	}
 	ShaderRecords::enabled = !selectors.empty() || ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
-	ShaderRecords::Configure(selectors.empty() ? nullptr : std::make_shared<ShaderFingerprint::Rules>(std::move(selectors)));
+	ShaderRecords::Configure(selectors.empty() ? nullptr : std::make_shared<ShaderFingerprint::Rules>(std::move(selectors)),
+		command_count, std::move(fixes));
 }
 
 void ShaderRecords::LinkCommands()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
 	for (auto &[hash, ids] : Collect()) {
-		if (ids.empty() && !G->mShaderOverrideMap.contains(hash))
+		if (ids.empty() && !G->mShaderOverrideMap.contains(hash)) {
+			++G->shader_override_generation;
 			continue;
+		}
 		auto &target = G->mShaderOverrideMap[hash];
 		target.draw_checks.reset();
 		target.fingerprint_filter = FLT_MAX;
@@ -7012,6 +7101,10 @@ void LoadConfigFile(bool parallel_shaders)
 
 	// Materials allocate their private IniParams after the last command list.
 	RegisterMaterialEffects(&shader_regex_hash);
+	if (ShaderRecords::fixes) {
+		shader_regex_dxil_groups = true;
+		dx12_keep_shader_bytecode = true;
+	}
 	index_shader_regex_groups(shader_regex_settings);
 	DxilCompilePatchRules();
 	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);
@@ -7386,6 +7479,14 @@ static void MarkAllShadersDeferredUnprocessed(HackerDevice *device)
 		// shaders that have been removed from disk, and removed from
 		// any that are loaded from disk:
 		auto &shader = i->second;
+		if (shader.replacement_from_fingerprint || (shader.replacement_from_regex &&
+				shader.replacement_regex_hash != shader_regex_hash)) {
+			if (shader.replacement)
+				shader.replacement->Release();
+			shader.replacement = nullptr;
+			shader.replacement_from_regex = shader.replacement_from_fingerprint = false;
+			shader.restore_original = true;
+		}
 		if (shader.deferred_replacement_processed && shader.deferred_replacement_candidate && !G->EXPORT_FIXED)
 			prewarm_shader_regex(device->GetPassThroughOrigDevice1(), shader.hash, shader.shaderType.c_str(), shader.byteCode, shader.linkage);
 		shader.deferred_replacement_processed = false;

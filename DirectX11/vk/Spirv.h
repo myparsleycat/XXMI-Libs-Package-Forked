@@ -60,6 +60,7 @@ struct SpirvVarying {
 
 struct SpirvInfo {
 	bool valid;
+	bool incomplete_bindings;
 	uint32_t version;
 	uint32_t generator;
 	// VkShaderStageFlagBits of the first entry point, 0 if there is none

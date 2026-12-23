@@ -1264,7 +1264,7 @@ void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 bool patch_candidate(const Dx12PipelineInfo &info)
 {
 	return info.shaders_known && !info.creation.empty() && info.shaders[DX12_STAGE_VS]
-		&& info.shaders[DX12_STAGE_VS]->dxil && std::ranges::any_of(info.shaders, DxilMayPatchBase);
+		&& (info.shaders[DX12_STAGE_VS]->dxil || ShaderRecords::fixes) && std::ranges::any_of(info.shaders, DxilMayPatchBase);
 }
 
 bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceChild *owner, unsigned limit)

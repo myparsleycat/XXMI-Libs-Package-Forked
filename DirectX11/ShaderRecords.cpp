@@ -12,7 +12,7 @@
 namespace ShaderRecords {
 using namespace ShaderFingerprint;
 
-std::atomic<bool> enabled, capture, pending;
+std::atomic<bool> enabled, capture, pending, fixes;
 
 namespace {
 struct Original {
@@ -30,21 +30,57 @@ std::mutex registry;
 std::unordered_multimap<uint64_t, Original> originals;
 std::unordered_set<uint64_t> ambiguous;
 size_t retained = 0;
-std::shared_ptr<const Rules> rules;
+struct Configuration {
+	std::shared_ptr<const Rules> selectors;
+	size_t command_count;
+	std::vector<Fix> replacements;
+};
+std::shared_ptr<const Configuration> rules;
+std::unordered_map<uint64_t, std::shared_ptr<const Replacement>> selected;
+
+static bool compatible(const Record &original, const Replacement &replacement)
+{
+	const auto &a = original.features;
+	const auto &b = replacement.features;
+	return a.stage == b.stage && a.format == b.format && original.entry == replacement.entry &&
+		a.resources_known && b.resources_known && !a.specialized && !b.specialized &&
+		a.inputs == b.inputs && a.outputs == b.outputs && a.resources == b.resources;
+}
 std::unordered_map<uint64_t, std::vector<size_t>> changes;
 
-void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const Rules> &snapshot)
+void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const Configuration> &snapshot)
 {
 	std::vector<size_t> ids;
 	if (source.fingerprint)
-		ids = snapshot->match(*source.record, *source.fingerprint);
+		ids = snapshot->selectors->match(*source.record, *source.fingerprint);
+	auto first = std::ranges::lower_bound(ids, snapshot->command_count);
+	std::shared_ptr<const Replacement> winner;
+	int priority = 0;
+	for (auto id = first; id != ids.end(); ++id) {
+		const auto &fix = snapshot->replacements[*id - snapshot->command_count];
+		const int rank = fix.hash == hash ? 3 : fix.mode == Mode::Strict ? 2 : 1;
+		const auto &binary = fix.binaries[size_t(source.record->features.format)];
+		if (rank > priority) {
+			priority = rank;
+			winner = binary;
+		} else if (rank == priority && (!binary || (winner && winner->code != binary->code))) {
+			winner.reset();
+		}
+	}
+	ids.erase(first, ids.end());
+	if (winner && (winner->code == source.code || !compatible(*source.record, *winner)))
+		winner.reset();
 	std::lock_guard guard(registry);
 	if (snapshot != rules)
 		return;
 	const bool unique = originals.count(hash) == 1 && !ambiguous.contains(hash);
-	if (!unique)
+	if (!unique) {
 		ids.clear();
-	if (!ids.empty() || !unique) {
+		selected.erase(hash);
+	} else if (winner) {
+		selected[hash] = std::move(winner);
+	}
+	if (!ids.empty() || !unique || selected.contains(hash)) {
 		changes[hash] = std::move(ids);
 		pending.store(true, std::memory_order_release);
 	}
@@ -70,6 +106,7 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			const auto budget = ShaderCache::memory_budget.load(std::memory_order_relaxed);
 			if (size > budget || retained > budget - size) {
 				if (originals.contains(hash) && ambiguous.insert(hash).second && rules) {
+					selected.erase(hash);
 					changes[hash].clear();
 					pending.store(true, std::memory_order_release);
 				}
@@ -91,7 +128,7 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			source->fingerprint = Summarize(*features);
 			source->record.emplace(next.fetch_add(1), hash, std::string(entry), std::move(*features));
 		}
-		std::shared_ptr<const Rules> snapshot;
+		std::shared_ptr<const Configuration> snapshot;
 		{
 			std::lock_guard guard(registry);
 			source->ready = true;
@@ -103,12 +140,35 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 }
 }
 
-void Configure(std::shared_ptr<const Rules> snapshot)
+std::vector<uint64_t> FixHashes()
 {
+	std::lock_guard guard(registry);
+	std::vector<uint64_t> hashes;
+	for (const auto &[hash, binary] : selected)
+		if (originals.count(hash) == 1)
+			hashes.push_back(hash);
+	return hashes;
+}
+
+std::shared_ptr<const Replacement> LookupFix(uint64_t hash, std::string_view entry)
+{
+	std::lock_guard guard(registry);
+	auto i = selected.find(hash);
+	if (i == selected.end() || originals.count(hash) != 1 || i->second->entry != entry)
+		return {};
+	return i->second;
+}
+
+void Configure(std::shared_ptr<const Rules> selectors, size_t command_count, std::vector<Fix> replacements)
+{
+	auto snapshot = selectors ? std::make_shared<const Configuration>(std::move(selectors), command_count,
+		std::move(replacements)) : nullptr;
 	std::vector<std::pair<uint64_t, const Original *>> known;
 	{
 		std::lock_guard guard(registry);
 		rules = snapshot;
+		fixes = snapshot && !snapshot->replacements.empty();
+		selected.clear();
 		changes.clear();
 		pending = false;
 		if (snapshot)
