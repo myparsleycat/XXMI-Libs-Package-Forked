@@ -165,8 +165,8 @@ static CommandListFrame command_list_frame()
 // What [Present] reads of the game's frame, taken at its boundary: the values
 // of all variables and of the local variables of [Present], the ini params,
 // and the slots of pools and what custom resources refer to as they were
-// before the boundary pass first changed them. Pools and custom resources
-// that only the presentation pass changes are as they are.
+// before the boundary pass first changed them. For repeats this includes
+// pools first accessed while presenting the original picture.
 struct BoundarySnapshot {
 	uint64_t number = 0;
 	unsigned generation = 0;
@@ -460,7 +460,7 @@ static void presentation_pass()
 	static PoolUndoLog pools;
 	static CustomResourceUndoLog resources, resources_kept;
 	static std::vector<float*> keep;
-	static std::vector<CustomResource*> keep_resources;
+	static std::vector<PresentationResource> keep_resources;
 	static std::vector<std::pair<float*, float>> kept;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
 
@@ -501,6 +501,7 @@ static void presentation_pass()
 		SaveCustomResourceForUndo(resource.custom_resource);
 		RestoreCustomResource(resource);
 	}
+	const size_t restored_pools = pools.size(), restored_resources = resources.size();
 	params_kept = G->iniParams;
 	set_params(snapshot.params);
 
@@ -524,20 +525,42 @@ static void presentation_pass()
 
 	for (float *variable : keep)
 		kept.emplace_back(variable, *variable);
-	for (CustomResource *resource : keep_resources)
-		resources_kept.push_back(SaveCustomResourceState(resource));
+	for (const auto &target : keep_resources) {
+		// Even evicted keys must advance the FIFO in order. Their slots
+		// already contain another binding, which belongs to a later write.
+		if (target.pool_key != UINT32_MAX && target.resource->pool->GetSlotKey(target.resource->pool_index) != target.pool_key)
+			resources_kept.emplace_back();
+		else
+			resources_kept.push_back(SaveCustomResourceState(target.resource));
+	}
 	for (auto write = writes.rbegin(); write != writes.rend(); ++write)
 		*write->first = write->second;
 	for (auto pool = pools.rbegin(); pool != pools.rend(); ++pool)
 		pool->first->RestoreState(pool->second);
 	for (auto resource = resources.rbegin(); resource != resources.rend(); ++resource)
 		RestoreCustomResource(*resource);
+	if (first && !left_buffers) {
+		// A repeat must see the keys and bindings from before this picture
+		// evicted them, even for pools the boundary pass never accessed.
+		for (size_t i = restored_pools; i < pools.size(); ++i)
+			snapshot.pools.push_back(std::move(pools[i]));
+		for (size_t i = restored_resources; i < resources.size(); ++i) {
+			if (resources[i].custom_resource->pool_index >= 0)
+				snapshot.resources.push_back(std::exchange(resources[i], CustomResourceSavedState{}));
+		}
+	}
 	ReleaseCustomResourceStates(resources);
 	set_params(params_kept);
 	for (auto &variable : kept)
 		*variable.first = variable.second;
-	for (auto &resource : resources_kept)
-		RestoreCustomResource(resource);
+	for (size_t i = 0; i < resources_kept.size(); ++i) {
+		CustomResource *destination = keep_resources[i].Resolve();
+		auto &state = resources_kept[i];
+		if (state.custom_resource) {
+			state.custom_resource = destination;
+			RestoreCustomResource(state);
+		}
+	}
 	ReleaseCustomResourceStates(resources_kept);
 
 	if (first) {

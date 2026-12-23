@@ -1040,6 +1040,8 @@ public:
 
 	size_t GetElementIndex(float id, bool use_ring_index, bool is_assignment);
 	CustomResource* GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
+	CustomResource* GetLocalResource(float id, bool use_ring_index, bool is_assignment);
+	uint32_t GetSlotKey(size_t slot) const;
 	CommandListVariable* GetVariable(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	size_t GetPoolSize();
 	unsigned GetLastUpdateFrame(float id, bool use_ring_index);
@@ -1129,9 +1131,13 @@ struct CustomResourceSavedState {
 };
 typedef std::vector<CustomResourceSavedState> CustomResourceUndoLog;
 extern CustomResourceUndoLog *custom_resource_undo_log;
-// While set as well, the custom resources assigned by commands that only the
-// presentation pass runs, like variable_keep_log
-extern std::vector<CustomResource*> *custom_resource_keep_log;
+struct PresentationResource {
+	CustomResource *resource;
+	uint32_t pool_key;
+
+	CustomResource *Resolve() const;
+};
+extern std::vector<PresentationResource> *custom_resource_keep_log;
 void SaveCustomResourceForUndo(CustomResource *custom_resource);
 CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource);
 void RestoreCustomResource(const CustomResourceSavedState &state);

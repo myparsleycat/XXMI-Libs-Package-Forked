@@ -61,7 +61,7 @@ unsigned presentation_owned_depth;
 PoolUndoLog *pool_undo_log;
 unsigned pool_undo_epoch = 1;
 CustomResourceUndoLog *custom_resource_undo_log;
-std::vector<CustomResource*> *custom_resource_keep_log;
+std::vector<PresentationResource> *custom_resource_keep_log;
 
 static CustomResourceSavedState save_custom_resource_state(CustomResource *custom_resource)
 {
@@ -89,6 +89,13 @@ CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource
 {
 	auto video_lock = custom_resource->LockVideo();
 	return save_custom_resource_state(custom_resource);
+}
+
+CustomResource *PresentationResource::Resolve() const
+{
+	// Undo can restore a proxy. The key still belongs to the pool that accepted the write.
+	return pool_key == UINT32_MAX ? resource
+		: resource->pool->GetLocalResource(BitCastToFloat(pool_key), false, true);
 }
 
 static void save_custom_resource_for_undo(CustomResource *custom_resource)
@@ -10233,6 +10240,11 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 	}
 }
 
+uint32_t CustomResourcePool::GetSlotKey(size_t slot) const
+{
+	return index_map && slot < index_table.size() ? index_table[slot].key : UINT32_MAX;
+}
+
 CustomResource* CustomResourcePool::GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment)
 {
 	if (source_pool)
@@ -10243,6 +10255,11 @@ CustomResource* CustomResourcePool::GetResource(float id, bool template_lookup, 
 	if (template_lookup)
 		return resource_template;
 
+	return GetLocalResource(id, use_ring_index, is_assignment);
+}
+
+CustomResource* CustomResourcePool::GetLocalResource(float id, bool use_ring_index, bool is_assignment)
+{
 	size_t pool_index = GetElementIndex(id, use_ring_index, is_assignment);
 
 	if (pool_index == SIZE_MAX)
@@ -10395,6 +10412,11 @@ void CustomResourcePool::ResetPool(bool reset_elements)
 
 	// Reset index state.
 	if (index_type & PoolIndexType::INDEX_TABLE_MASK) {
+		if (custom_resource_keep_log) {
+			std::erase_if(*custom_resource_keep_log, [this](const PresentationResource &target) {
+				return target.resource->pool == this && target.pool_key != UINT32_MAX;
+			});
+		}
 		last_replacement_index = elements.empty() ? 0 : pool_size - 1;
 		index_map->clear();
 	}
@@ -13603,8 +13625,12 @@ void ResourceCopyTarget::StoreInCustomResource(CommandListState *state, const Re
 
 	if (custom_resource_undo_log) {
 		save_custom_resource_for_undo(custom_resource);
-		if (custom_resource_keep_log && presentation_owned_depth)
-			custom_resource_keep_log->push_back(custom_resource);
+		if (custom_resource_keep_log && presentation_owned_depth) {
+			// A later write in this pass can reuse the same slot for another key.
+			uint32_t key = pool_dynamic_index_expression
+				? custom_resource->pool->GetSlotKey(custom_resource->pool_index) : UINT32_MAX;
+			custom_resource_keep_log->push_back({ custom_resource, key });
+		}
 	}
 	custom_resource->vk_buffer_binding = binding.resource && is_shim_device(state->mOrigDevice1)
 		? VkScopeRetainBuffer(binding.resource) : nullptr;
