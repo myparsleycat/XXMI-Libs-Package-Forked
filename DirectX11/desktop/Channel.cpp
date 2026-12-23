@@ -1,4 +1,5 @@
 #include "Channel.h"
+#include "Analysis.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -49,6 +50,9 @@ struct Inbound {
 	BeginTrial begin_trial;
 	EndTrial end_trial;
 	ULONGLONG trial_deadline = 0;
+	Hunt hunt;
+	Analyse analyse;
+	ULONGLONG control_deadline = 0;
 	SetToggleLock set_toggle_lock;
 	GetActiveMods get_active_mods;
 	GetKeyBindings get_key_bindings;
@@ -847,6 +851,18 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 		if (!decode(h, payload, &in.end_trial))
 			return write_error(h.request_id, "MALFORMED", "EndTrial");
 		break;
+	case MessageType::Hunt:
+		if (!decode(h, payload, &in.hunt) || in.hunt.action > HUNT_CLEAR || in.hunt.kind > HUNT_RT
+				|| in.hunt.limit > 256 || (in.hunt.action != HUNT_QUERY && !in.hunt.id))
+			return write_error(h.request_id, "MALFORMED", "Hunt");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
+	case MessageType::Analyse:
+		if (!decode(h, payload, &in.analyse) || in.analyse.action > ANALYSIS_CANCEL
+				|| (in.analyse.action != ANALYSIS_QUERY && !in.analyse.id))
+			return write_error(h.request_id, "MALFORMED", "Analyse");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
 	case MessageType::GetToggleLocks: {
 		GetToggleLocks request;
 		if (!decode(h, payload, &request)) {
@@ -1145,6 +1161,7 @@ void start(uint8_t render_api)
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
+		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
 	wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1251,6 +1268,8 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 			finish_trial(TRIAL_EXPIRED, connection);
 	}
 
+	DesktopAnalysis::UpdateAnalysis(connection);
+	DesktopAnalysis::UpdateHunting(connection);
 	bool overlay = render_api == RENDER_D3D11 && device && hacker_context;
 	if (overlay)
 		DesktopOverlayBegin(device, hacker_context, swap_chain, connection);
@@ -1271,6 +1290,26 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 		case MessageType::EndTrial:
 			end_trial(in);
 			break;
+		case MessageType::Hunt: {
+			HuntState reply;
+			const char *error = GetTickCount64() > in.control_deadline && in.hunt.action != HUNT_END
+				? "EXPIRED" : DesktopAnalysis::Hunting(device, in.hunt, reply, in.connection);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "Hunt", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::HuntState, in.request_id, reply, in.connection);
+			break;
+		}
+		case MessageType::Analyse: {
+			AnalysisState reply;
+			const char *error = GetTickCount64() > in.control_deadline && in.analyse.action == ANALYSIS_BEGIN
+				? "EXPIRED" : DesktopAnalysis::Analysis(device, in.analyse, reply, in.connection);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "Analyse", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::AnalysisState, in.request_id, reply, in.connection);
+			break;
+		}
 		case MessageType::GetToggleLocks:
 			get_toggle_locks(in);
 			break;
@@ -1364,6 +1403,8 @@ float DesktopPersistentValue(CommandListVariable *var)
 
 void DesktopChannelBeginConfigLoad()
 {
+	DesktopAnalysis::CancelAnalysis();
+	DesktopAnalysis::EndHunting();
 	finish_trial(TRIAL_RELOADED, 0);
 	AcquireSRWLockExclusive(&state_lock);
 	config_load_start_ms = GetTickCount64();

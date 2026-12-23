@@ -211,6 +211,8 @@ public:
 
 	FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceContext1 *pContext);
 	~FrameAnalysisContext();
+	bool CloseAnalysisLog();
+	void NextAnalysisFrame() { draw_call = 1; }
 
 	// public to allow CommandList access
 	void FrameAnalysisLog(const char *fmt, ...) override;

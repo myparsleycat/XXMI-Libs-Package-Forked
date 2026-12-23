@@ -612,11 +612,6 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 
 	if (new_event)
 		G->huntTime = time(NULL);
-	if (difftime(time(NULL), G->huntTime) > 60) {
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		TimeoutHuntingBuffers();
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
 }
 
 uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
@@ -671,6 +666,10 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 		Profiling::Spike::sample_mod_state();
 		if (desktop_channel_enabled)
 			DesktopChannelFrame(dx12_shim->hacker_device, NULL, (ShimNative() || vk_mods_active) ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
+		if (new_frame && G->hunting == HUNTING_MODE_ENABLED && difftime(time(NULL), G->huntTime) > 60) {
+			CriticalSectionGuard(&G->mCriticalSection);
+			TimeoutHuntingBuffers();
+		}
 		if (!state_only)
 			FrameCapture::BeforeOverlay();
 		if (!state_only && !G->suppress_overlay)

@@ -224,6 +224,50 @@ static void check_variable_limits(HANDLE h)
 
 static bool wait_count(volatile LONG *count, LONG above);
 
+static void check_analysis(HANDLE h)
+{
+	Hunt change;
+	HuntState initial, state;
+	auto hunt = [&](uint8_t action, HuntState &result) {
+		change.action = action;
+		return send(h, MessageType::Hunt, 131, change) && receive_as(h, MessageType::HuntState, 131, &result);
+	};
+	expect("read initial hunting state", hunt(HUNT_QUERY, initial));
+	change.id = 123;
+	expect("control hunting without a key", hunt(HUNT_BEGIN, state) && state.enabled && state.busy);
+	change.mode = initial.mode == 2 ? 0 : 2;
+	expect("change marking mode", hunt(HUNT_MODE, state) && state.mode == change.mode);
+	change.id++;
+	change.action = HUNT_END;
+	expect("a foreign hunt cannot restore selection", send(h, MessageType::Hunt, 132, change)
+		&& error_reply(h, 132, "UNKNOWN_HUNT"));
+	change.id--;
+	Analyse cmd;
+	AnalysisState result;
+	auto capture = [&](uint8_t action) {
+		cmd.action = action;
+		return send(h, MessageType::Analyse, 133, cmd) && receive_as(h, MessageType::AnalysisState, 133, &result);
+	};
+	expect("the immediate context can record frame analysis", capture(ANALYSIS_QUERY) && result.ready);
+	cmd.id = 321;
+	cmd.action = ANALYSIS_BEGIN;
+	cmd.max_resources = 10;
+	cmd.readback_mb = 1;
+	expect("reject zero frames", send(h, MessageType::Analyse, 134, cmd) && error_reply(h, 134, "INVALID_ARGUMENT"));
+	cmd.frames = 60;
+	expect("capture acceptance precedes execution", capture(ANALYSIS_BEGIN)
+		&& result.phase == ANALYSIS_RECORDING && result.recorded == 0);
+	expect("a second capture cannot displace the first", send(h, MessageType::Analyse, 135, cmd) && error_reply(h, 135, "BUSY"));
+	expect("cancellation closes the recording", capture(ANALYSIS_CANCEL) && result.phase == ANALYSIS_CANCELLED
+		&& result.recorded < 60 && capture(ANALYSIS_QUERY) && result.phase == ANALYSIS_CANCELLED);
+	cmd.id++;
+	cmd.frames = 1;
+	expect("an empty frame is reported as failed", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_FAILED && result.recorded == 1 && !result.detail.empty());
+	expect("ending the hunt restores previous settings", hunt(HUNT_END, state)
+		&& !state.busy && state.enabled == initial.enabled && state.mode == initial.mode);
+}
+
 static void check_trials(HANDLE h)
 {
 	BeginTrial begin;
@@ -1245,6 +1289,7 @@ static DWORD WINAPI client(LPVOID)
 	arm.x = arm.y = 0.5f;
 	expect("PickArm is refused as UNSUPPORTED", send(h, MessageType::PickArm, 6, arm) && error_reply(h, 6, "UNSUPPORTED"));
 
+	check_analysis(h);
 	check_trials(h);
 	check_reconnect(&h);
 	check_reply_backpressure(h);

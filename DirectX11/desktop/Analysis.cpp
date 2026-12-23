@@ -1,0 +1,249 @@
+#include "Analysis.h"
+#include "Channel.h"
+
+#include "../HackerDevice.h"
+#include "../FrameAnalysis.h"
+#include "../FrameCapture.h"
+#include "../globals.h"
+#include "../dx12/Bridge.h"
+
+#include <algorithm>
+#include <atomic>
+#include <ctime>
+
+namespace DesktopAnalysis {
+using namespace DesktopProtocol;
+
+namespace {
+constexpr uint32_t options = 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
+	| (uint32_t)FrameAnalysisOptions::FMT_BUF_TXT | (uint32_t)FrameAnalysisOptions::FMT_2D_DDS;
+
+struct Capture {
+	Analyse request;
+	AnalysisState state;
+	uint32_t connection = 0;
+	ULONGLONG deadline = 0;
+	FrameAnalysisOptions defaults{}, current{};
+	FrameAnalysisContext *immediate = nullptr;
+	bool cancelled = false;
+	bool changed = false;
+};
+
+Capture job;
+std::atomic<bool> recording;
+
+void phase(uint8_t next)
+{
+	job.state.phase = next;
+	job.state.frame = G->frame_no;
+	job.changed = true;
+}
+
+void stop()
+{
+	G->analyse_frame = false;
+	G->def_analyse_options = job.defaults;
+	G->cur_analyse_options = job.current;
+	recording = false;
+	phase(ANALYSIS_SAVING);
+	if (auto *context = std::exchange(job.immediate, nullptr)) {
+		bool saved = context->CloseAnalysisLog();
+		context->Release();
+		LogClosed(saved);
+	} else if (!FrameCapture::Current()) {
+		LogClosed(false);
+	}
+}
+
+FrameAnalysisContext *immediate_context(HackerDevice *device)
+{
+	FrameAnalysisContext *context = nullptr;
+	if (!dx12_shim && device && device->GetHackerContext())
+		device->GetHackerContext()->QueryInterface(IID_FrameAnalysisContext, (void**)&context);
+	return context;
+}
+}
+
+bool Recording() { return recording.load(std::memory_order_relaxed); }
+
+bool Active()
+{
+	return job.state.phase == ANALYSIS_RECORDING || job.state.phase == ANALYSIS_SAVING;
+}
+
+void Missing(const char *reason)
+{
+	if (Active()) {
+		if (!job.state.missing)
+			job.state.detail = reason;
+		job.state.missing++;
+	}
+}
+
+bool Reserve(uint64_t bytes)
+{
+	if (!Active())
+		return true;
+	if (bytes > ((uint64_t)job.request.readback_mb << 20) - job.state.reserved_bytes) {
+		Missing("readback budget exceeded");
+		return false;
+	}
+	job.state.reserved_bytes += bytes;
+	return true;
+}
+
+bool Resource()
+{
+	if (!Active())
+		return true;
+	if (job.state.resources >= job.request.max_resources) {
+		Missing("resource limit reached");
+		return false;
+	}
+	job.state.resources++;
+	return true;
+}
+
+bool Matches(uint32_t draw, const uint64_t *hashes, size_t count)
+{
+	if (!Recording())
+		return true;
+	const auto &filter = job.request;
+	job.state.draws++;
+	if (draw < filter.first_draw || (filter.last_draw && draw > filter.last_draw))
+		return false;
+	if (filter.shader && std::find(hashes, hashes + count, filter.shader) == hashes + count)
+		return false;
+	job.state.matched++;
+	return true;
+}
+
+void Advance()
+{
+	if (!Recording())
+		return;
+	++job.state.recorded;
+	job.changed = true;
+	if (job.state.recorded >= job.request.frames) {
+		stop();
+	} else {
+		++G->analyse_frame_no;
+		if (job.immediate)
+			job.immediate->NextAnalysisFrame();
+	}
+}
+
+void LogClosed(bool success)
+{
+	if (job.state.phase != ANALYSIS_SAVING)
+		return;
+	if (job.cancelled) {
+		phase(ANALYSIS_CANCELLED);
+	} else if (!success || !job.state.draws) {
+		job.state.detail = job.state.draws ? "capture log unavailable" : "no draw or dispatch recorded";
+		phase(ANALYSIS_FAILED);
+	} else if (!job.state.matched) {
+		job.state.detail = "no matching draw or dispatch";
+		phase(ANALYSIS_PARTIAL);
+	} else {
+		phase(job.state.missing ? ANALYSIS_PARTIAL : ANALYSIS_COMPLETE);
+	}
+}
+
+void CancelAnalysis()
+{
+	if (!Active())
+		return;
+	job.cancelled = true;
+	if (Recording()) {
+		if (!job.immediate)
+			FrameCapture::Cancel();
+		stop();
+	}
+}
+
+void UpdateAnalysis(uint32_t connection)
+{
+	if (!job.request.id)
+		return;
+	if (job.connection != connection || GetTickCount64() >= job.deadline)
+		CancelAnalysis();
+	if (job.changed && connection == job.connection) {
+		Event event{ EVENT_ANALYSIS_CHANGED, G->frame_no };
+		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, event, connection);
+		job.changed = false;
+	}
+	if (job.connection != connection && !Active())
+		job = {};
+}
+
+const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &reply, uint32_t connection)
+{
+	if (cmd.action == ANALYSIS_BEGIN) {
+		if (Active() || G->analyse_frame || G->gReloadConfigPending || FrameCapture::Current())
+			return "BUSY";
+		if (!cmd.frames || cmd.frames > 60 || !cmd.max_resources || cmd.max_resources > 4096
+				|| !cmd.readback_mb || cmd.readback_mb > 512 || cmd.options & ~options
+				|| (cmd.last_draw && cmd.first_draw > cmd.last_draw))
+			return "INVALID_ARGUMENT";
+		if (G->hunting != HUNTING_MODE_ENABLED)
+			return "HUNT_NOT_READY";
+		auto *context = immediate_context(device);
+		if (!dx12_shim && !context)
+			return "RESTART_WITH_HUNTING";
+		wchar_t folder[96];
+		time_t now = time(nullptr);
+		tm local{};
+		localtime_s(&local, &now);
+		auto pos = wcsftime(folder, 64, L"FrameAnalysis-%Y-%m-%d-%H%M%S", &local);
+		swprintf_s(folder + pos, 96 - pos, L"-%016llx", cmd.id);
+		auto defaults = G->def_analyse_options;
+		auto current = G->cur_analyse_options;
+		if (context)
+			context->CloseAnalysisLog();
+		G->def_analyse_options = FrameAnalysisOptions(cmd.options);
+		if (cmd.frames > 1)
+			G->def_analyse_options |= FrameAnalysisOptions::HOLD;
+		if (!Start(folder)) {
+			G->def_analyse_options = defaults;
+			if (context)
+				context->Release();
+			return "DIRECTORY_FAILED";
+		}
+		job = {};
+		job.defaults = defaults;
+		job.current = current;
+		job.immediate = context;
+		job.request = cmd;
+		job.connection = connection;
+		job.deadline = GetTickCount64() + 120000;
+		job.state.requested = cmd.frames;
+		job.state.directory = DesktopUtf8(folder, wcslen(folder));
+		job.state.options = cmd.options;
+		phase(ANALYSIS_RECORDING);
+		recording = true;
+	} else if (cmd.id) {
+		if (cmd.id != job.request.id || connection != job.connection)
+			return "UNKNOWN_CAPTURE";
+		if (cmd.action == ANALYSIS_CANCEL)
+			CancelAnalysis();
+	}
+	if (cmd.id) {
+		reply = job.state;
+		reply.ready = true;
+	} else {
+		auto *context = immediate_context(device);
+		reply.ready = dx12_shim || context;
+		if (context)
+			context->Release();
+		reply.frame = G->frame_no;
+		reply.options = options;
+		reply.phase = Active() ? job.state.phase : G->analyse_frame ? ANALYSIS_EXTERNAL : ANALYSIS_IDLE;
+		if (!reply.ready)
+			reply.detail = "restart the game with hunting enabled";
+		else if (G->hunting != HUNTING_MODE_ENABLED)
+			reply.detail = "enable hunting before capture";
+	}
+	return nullptr;
+}
+}

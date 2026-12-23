@@ -1,4 +1,5 @@
 #include "FrameDump.h"
+#include "../desktop/Analysis.h"
 #include "../FrameCapture.h"
 #include <bit>
 #include <DirectXTex.h>
@@ -75,9 +76,13 @@ void Dx12FinishCaptureLog(bool allow_pending)
 	});
 	if (allow_pending && !pending_hashes.empty() && ++hash_presents < CAPTURE_WAIT_PRESENTS)
 		return;
+	if (!pending_hashes.empty())
+		DesktopAnalysis::Missing("texture fingerprints did not complete");
 	pending_hashes.clear();
-	fclose(log_file);
+	bool saved = !ferror(log_file);
+	saved = fclose(log_file) == 0 && saved;
 	log_file = nullptr;
+	DesktopAnalysis::LogClosed(saved);
 }
 
 void Dx12EndCaptureLog(FILE *file)
@@ -316,6 +321,8 @@ void Dx12DumpResource(FrameCapture &session, ID3D11Resource *resource, const std
 
 static void remember(ID3D12Resource *resource, uint32_t hash, DXGI_FORMAT view_format, const wchar_t *name)
 {
+	if (!DesktopAnalysis::Resource())
+		return;
 	auto found = texture_index.find(resource);
 
 	if (found == texture_index.end()) {
@@ -513,6 +520,7 @@ static DXGI_FORMAT plane_format(DXGI_FORMAT format)
 
 static void note(const DumpedTexture *texture, const char *text)
 {
+	DesktopAnalysis::Missing(text);
 	if (log_file)
 		fprintf(log_file, "%08x at 0x%p not written: %s\n", texture->hash, texture->resource, text);
 	textures_failed++;
@@ -549,6 +557,8 @@ static UINT64 record_copy(size_t index, TextureCopy *copy)
 		return 0;
 	}
 
+	if (!DesktopAnalysis::Reserve(bytes))
+		return 0;
 	if (!allocate_readback(bytes, &copy->readback)) {
 		note(texture, "no memory to copy it to");
 		return 0;
@@ -660,6 +670,7 @@ static void link_names(const DumpedTexture *texture, const std::wstring &base)
 		if (!links_failed && log_file)
 			fprintf(log_file, "Unable to link %S to %S (error %lu): the files are in the deduped folder alone\n",
 				link.c_str(), target.c_str(), GetLastError());
+		DesktopAnalysis::Missing("texture link failed");
 		links_failed = true;
 		return;
 	}

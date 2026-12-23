@@ -1,4 +1,5 @@
 #include "FrameCapture.h"
+#include "desktop/Analysis.h"
 #include "util.h"
 #include "globals.h"
 #include "HackerContext.h"
@@ -46,7 +47,7 @@ void HackerContext::FrameAnalysisTrigger(Options options)
 void HackerContext::FrameAnalysisDump(ID3D11Resource *resource, Options options, const wchar_t *target,
 		DXGI_FORMAT format, UINT stride, UINT offset)
 {
-	if (G->analyse_frame && IsDx12ShimContext())
+	if (G->analyse_frame && !DesktopAnalysis::Recording() && IsDx12ShimContext())
 		FrameCapture::Open(VkInDrawScope() ? "Vulkan" : "D3D12").Command(resource, options, target, format, stride, offset);
 }
 
@@ -80,7 +81,7 @@ void FrameCapture::Command(ID3D11Resource *resource, Options formats, const wcha
 
 void FrameCapture::Trigger(Options options)
 {
-	if (!G->analyse_frame)
+	if (!G->analyse_frame || DesktopAnalysis::Recording())
 		return;
 	if (options & Options::PERSIST)
 		G->cur_analyse_options = options;
@@ -145,6 +146,8 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 		session.options |= Options::FMT_BUF_TXT;
 	session.frame = G->def_analyse_options & Options::HOLD ? G->analyse_frame_no : 0;
 	++session.number;
+	if (!DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT))
+		session.options = Options::INVALID;
 	session.suffix.clear();
 	constexpr Dx12ShaderStage order[] = { DX12_STAGE_VS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_GS, DX12_STAGE_PS, DX12_STAGE_CS };
 	for (auto stage : order) {
@@ -202,6 +205,8 @@ std::wstring FrameCapture::Name(const std::wstring &binding, uint32_t hash) cons
 
 bool FrameCapture::Reserve(UINT64 bytes)
 {
+	if (!DesktopAnalysis::Reserve(bytes))
+		return false;
 	constexpr UINT64 limit = 512ull << 20;
 	if (bytes > limit - reserved) {
 		if (log)
@@ -214,6 +219,7 @@ bool FrameCapture::Reserve(UINT64 bytes)
 
 void FrameCapture::Missing(const std::wstring &name, const char *why)
 {
+	DesktopAnalysis::Missing(why);
 	if (log)
 		fprintf(log, "       %S: %s\n", name.c_str(), why);
 	++missing;
@@ -221,6 +227,8 @@ void FrameCapture::Missing(const std::wstring &name, const char *why)
 
 void FrameCapture::Buffer(const std::wstring &name, CapturedBuffer desc, std::shared_ptr<CaptureReadback> data)
 {
+	if (!DesktopAnalysis::Resource())
+		return;
 	if (!data)
 		return Missing(name, "buffer range unavailable");
 	outputs.push_back({name, std::move(desc), options, std::move(data)});
@@ -228,6 +236,8 @@ void FrameCapture::Buffer(const std::wstring &name, CapturedBuffer desc, std::sh
 
 void FrameCapture::Image(const std::wstring &name, CapturedImage desc, std::shared_ptr<CaptureReadback> data)
 {
+	if (!DesktopAnalysis::Resource())
+		return;
 	if (!data)
 		return Missing(name, "image unavailable");
 	outputs.push_back({name, desc, options, std::move(data)});
@@ -406,6 +416,12 @@ void FrameCapture::Advance()
 {
 	if (!G->analyse_frame)
 		return;
+	if (DesktopAnalysis::Recording()) {
+		DesktopAnalysis::Advance();
+		idle_presents = 0;
+		one_shot.reset();
+		return;
+	}
 	if (!capture) {
 		if (++idle_presents < max_idle_presents)
 			return;
@@ -446,6 +462,8 @@ void FrameCapture::Presented()
 		session.number = 0;
 		return;
 	}
+	if (!session.log)
+		DesktopAnalysis::LogClosed(false);
 	Dx12EndCaptureLog(session.log);
 	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls, %u resources unavailable\n", session.path.c_str(), session.missing);
 	capture.reset();

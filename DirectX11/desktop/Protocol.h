@@ -47,6 +47,10 @@ enum class MessageType : uint16_t {
 	ReloadQueued      = 0x0061,
 	GetDiagnostics    = 0x0062,
 	DiagnosticsReply  = 0x0063,
+	Hunt              = 0x0070,
+	HuntState         = 0x0071,
+	Analyse           = 0x0072,
+	AnalysisState     = 0x0073,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -75,6 +79,8 @@ const uint64_t CAPABILITY_KEY_BINDINGS = 1ull << 5;
 const uint64_t CAPABILITY_RELOAD       = 1ull << 6;
 const uint64_t CAPABILITY_TRIAL        = 1ull << 7;
 const uint64_t CAPABILITY_SHARED_WATCH = 1ull << 8;
+const uint64_t CAPABILITY_HUNTING      = 1ull << 9;
+const uint64_t CAPABILITY_ANALYSIS     = 1ull << 10;
 
 enum KeyBindingKind : uint8_t {
 	KEY_ACTIVATE = 1,
@@ -112,6 +118,8 @@ enum EventKind : uint16_t {
 	EVENT_TOGGLE_LOCK_BLOCKED = 3,
 	EVENT_QUEUE_OVERFLOW       = 4,
 	EVENT_TRIAL_ENDED          = 5,
+	EVENT_HUNTING_CHANGED      = 6,
+	EVENT_ANALYSIS_CHANGED     = 7,
 };
 
 const uint8_t TRIGGER_DESKTOP = 1;
@@ -350,6 +358,77 @@ struct VarsApplied {
 struct Event {
 	uint16_t kind = 0;
 	uint64_t frame = 0;
+};
+
+enum HuntAction : uint8_t {
+	HUNT_QUERY, HUNT_BEGIN, HUNT_ENABLE, HUNT_DISABLE, HUNT_NEXT, HUNT_PREVIOUS,
+	HUNT_SELECT, HUNT_MARK, HUNT_MODE, HUNT_END, HUNT_CLEAR,
+};
+
+enum HuntKind : uint8_t {
+	HUNT_ALL, HUNT_VS, HUNT_HS, HUNT_DS, HUNT_GS, HUNT_PS, HUNT_CS, HUNT_IB, HUNT_VB, HUNT_RT,
+};
+
+enum AnalysisAction : uint8_t { ANALYSIS_QUERY, ANALYSIS_BEGIN, ANALYSIS_CANCEL };
+enum AnalysisPhase : uint8_t {
+	ANALYSIS_IDLE, ANALYSIS_RECORDING, ANALYSIS_SAVING, ANALYSIS_COMPLETE,
+	ANALYSIS_PARTIAL, ANALYSIS_FAILED, ANALYSIS_CANCELLED, ANALYSIS_EXTERNAL,
+};
+
+struct HuntTarget {
+	uint8_t kind = 0;
+	uint64_t value = 0;
+};
+
+struct Hunt {
+	uint8_t action = 0;
+	uint8_t kind = 0;
+	uint8_t mode = 0;
+	uint64_t id = 0;
+	uint64_t target = 0;
+	uint32_t offset = 0;
+	uint16_t limit = 0;
+};
+
+struct HuntState {
+	uint64_t frame = 0;
+	bool enabled = false;
+	bool busy = false;
+	uint8_t mode = 0;
+	uint16_t supported = 0;
+	uint32_t total = 0;
+	std::vector<HuntTarget> selected;
+	std::vector<HuntTarget> visited;
+	std::vector<HuntTarget> related;
+	bool truncated = false;
+};
+
+struct Analyse {
+	uint8_t action = 0;
+	uint64_t id = 0;
+	uint16_t frames = 0;
+	uint32_t options = 0;
+	uint32_t first_draw = 0;
+	uint32_t last_draw = 0;
+	uint64_t shader = 0;
+	uint16_t max_resources = 0;
+	uint16_t readback_mb = 0;
+};
+
+struct AnalysisState {
+	uint64_t frame = 0;
+	bool ready = false;
+	uint8_t phase = 0;
+	uint32_t options = 0;
+	uint16_t requested = 0;
+	uint16_t recorded = 0;
+	uint32_t draws = 0;
+	uint32_t matched = 0;
+	uint32_t resources = 0;
+	uint32_t missing = 0;
+	uint64_t reserved_bytes = 0;
+	std::string directory;
+	std::string detail;
 };
 
 struct PickArm {
@@ -783,6 +862,71 @@ template <class S> void Serialize(S &s, DiagnosticsReply &m)
 			s.str("message", d.message);
 		});
 	});
+}
+
+template <class S> void SerializeHuntTargets(S &s, const char *name, std::vector<HuntTarget> &targets)
+{
+	s.list(name, 2, 9, targets, [&](HuntTarget &target) {
+		s.object(NULL, [&] {
+			s.u8("kind", target.kind);
+			s.u64("value", target.value);
+		});
+	});
+}
+
+template <class S> void Serialize(S &s, Hunt &m)
+{
+	s.u8("action", m.action);
+	s.u8("kind", m.kind);
+	s.u8("mode", m.mode);
+	s.u64("id", m.id);
+	s.u64("target", m.target);
+	s.u32("offset", m.offset);
+	s.u16("limit", m.limit);
+}
+
+template <class S> void Serialize(S &s, HuntState &m)
+{
+	s.u64("frame", m.frame);
+	s.boolean("enabled", m.enabled);
+	s.boolean("busy", m.busy);
+	s.u8("mode", m.mode);
+	s.u16("supported", m.supported);
+	s.u32("total", m.total);
+	SerializeHuntTargets(s, "selected", m.selected);
+	SerializeHuntTargets(s, "visited", m.visited);
+	SerializeHuntTargets(s, "related", m.related);
+	s.boolean("truncated", m.truncated);
+}
+
+template <class S> void Serialize(S &s, Analyse &m)
+{
+	s.u8("action", m.action);
+	s.u64("id", m.id);
+	s.u16("frames", m.frames);
+	s.u32("options", m.options);
+	s.u32("firstDraw", m.first_draw);
+	s.u32("lastDraw", m.last_draw);
+	s.u64("shader", m.shader);
+	s.u16("maxResources", m.max_resources);
+	s.u16("readbackMB", m.readback_mb);
+}
+
+template <class S> void Serialize(S &s, AnalysisState &m)
+{
+	s.u64("frame", m.frame);
+	s.boolean("ready", m.ready);
+	s.u8("phase", m.phase);
+	s.u32("options", m.options);
+	s.u16("requested", m.requested);
+	s.u16("recorded", m.recorded);
+	s.u32("draws", m.draws);
+	s.u32("matched", m.matched);
+	s.u32("resources", m.resources);
+	s.u32("missing", m.missing);
+	s.u64("reservedBytes", m.reserved_bytes);
+	s.str("directory", m.directory);
+	s.str("detail", m.detail);
 }
 
 template <class S> void SerializeVars(S &s, std::vector<Var> &values)

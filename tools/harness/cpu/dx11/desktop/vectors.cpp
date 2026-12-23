@@ -113,6 +113,10 @@ int main(int argc, char **argv)
 			CASE(ReloadQueued, "ReloadQueued");
 			CASE(GetDiagnostics, "GetDiagnostics");
 			CASE(DiagnosticsReply, "DiagnosticsReply");
+			CASE(Hunt, "Hunt");
+			CASE(HuntState, "HuntState");
+			CASE(Analyse, "Analyse");
+			CASE(AnalysisState, "AnalysisState");
 			CASE(PickArm, "PickArm");
 			CASE(PickArmed, "PickArmed");
 			CASE(PickResult, "PickResult");

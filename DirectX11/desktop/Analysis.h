@@ -1,0 +1,26 @@
+#pragma once
+
+#include "Protocol.h"
+
+class HackerDevice;
+
+namespace DesktopAnalysis {
+const char *Hunting(HackerDevice *device, const DesktopProtocol::Hunt &command,
+	DesktopProtocol::HuntState &reply, uint32_t connection);
+void UpdateHunting(uint32_t connection);
+void EndHunting();
+
+const char *Analysis(HackerDevice *device, const DesktopProtocol::Analyse &command,
+	DesktopProtocol::AnalysisState &reply, uint32_t connection);
+void UpdateAnalysis(uint32_t connection);
+void CancelAnalysis();
+bool Start(const wchar_t *subdir);
+bool Active();
+bool Recording();
+void Advance();
+void LogClosed(bool success);
+bool Matches(uint32_t draw, const uint64_t *hashes, size_t count);
+bool Reserve(uint64_t bytes);
+bool Resource();
+void Missing(const char *reason);
+}
