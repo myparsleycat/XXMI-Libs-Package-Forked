@@ -139,13 +139,13 @@ void Observe(uint64_t hash, std::span<const uint32_t> code, const char *stage, s
 		observe(hash, {reinterpret_cast<const uint8_t *>(code.data()), code.size_bytes()}, Stage(found - names), entry);
 }
 
-const Record *Find(uint64_t hash, std::string_view stage, std::string_view entry)
+static const Original *lookup(uint64_t hash, std::string_view stage, std::string_view entry)
 {
 	std::lock_guard guard(registry);
 	if (ambiguous.contains(hash))
 		return nullptr;
 	auto [first, last] = originals.equal_range(hash);
-	const Record *result = nullptr;
+	const Original *result = nullptr;
 	for (; first != last; ++first) {
 		auto &candidate = first->second;
 		if ((!entry.empty() && candidate.entry != entry) || (candidate.stage && names[size_t(*candidate.stage)] != stage))
@@ -156,9 +156,21 @@ const Record *Find(uint64_t hash, std::string_view stage, std::string_view entry
 			continue;
 		if (result)
 			return nullptr;
-		result = &*candidate.record;
+		result = &candidate;
 	}
 	return result;
+}
+
+const Record *Find(uint64_t hash, std::string_view stage, std::string_view entry)
+{
+	auto source = lookup(hash, stage, entry);
+	return source ? &*source->record : nullptr;
+}
+
+bool Matches(uint64_t hash, const Selector &selector, std::string_view entry)
+{
+	auto source = lookup(hash, names[size_t(selector.references.front().stage)], entry);
+	return source && source->fingerprint && selector.matches(*source->record, *source->fingerprint);
 }
 
 namespace {

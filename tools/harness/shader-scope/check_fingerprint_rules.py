@@ -107,6 +107,18 @@ post ps-t1 = ref ps-t0
                 if (pixels["black"] == 256) != skip:
                     raise AssertionError(f"dx12 {fmt} {name} got {pixels}")
                 print("dx12", fmt, name, pixels)
+        shutil.copyfile(corpus / "day.dxil", shaders / "ps.bin")
+        for reference, pattern, skip in (("day", "storeOutput", True), ("discard", "storeOutput", False), ("day", "discard", False)):
+            regex = fr"""[FingerprintRegexSkip]
+shader_model = ps_6_0
+match_fingerprint = {tokens[reference + '.dxil']}
+handling = skip
+[FingerprintRegexSkip.DxilPattern]
+@dx\.op\.{pattern}
+"""
+            pixels = render(harness, dll, shaders, regex, "dx12-warm")
+            if (pixels["black"] == 256) != skip:
+                raise AssertionError(f"DXIL regex {reference} {pattern} {pixels}")
 
 
 if __name__ == "__main__":

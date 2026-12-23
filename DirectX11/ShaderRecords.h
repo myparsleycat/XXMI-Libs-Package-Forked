@@ -11,6 +11,7 @@ extern std::atomic<bool> enabled;
 extern std::atomic<bool> capture;
 extern std::atomic<bool> pending;
 void LinkCommands();
+bool Matches(uint64_t hash, const ShaderFingerprint::Selector &selector, std::string_view entry = {});
 void Configure(std::shared_ptr<const ShaderFingerprint::Rules> rules);
 std::unordered_map<uint64_t, std::vector<size_t>> Collect();
 

@@ -8847,6 +8847,7 @@ struct PatchJob {
 	// To patch the shader, at that entry point
 	std::shared_ptr<const std::vector<uint32_t>> code;
 	std::string entry;
+	bool single_entry;
 	std::string declarations;
 	unsigned ini_params;
 	// Or to make a pipeline with the patched shaders there are, of what this
@@ -8916,6 +8917,11 @@ static void patch_shader_job(PatchJob &job)
 		if (!plan.classified.load(std::memory_order_relaxed)) {
 			ShaderStats::classifications.add();
 			plan.groups = SpirvShaderGroups(*plan.rules, job.declarations);
+			// A shared layout plan cannot carry an entry-specific decision.
+			std::erase_if(plan.groups, [&](const auto &candidate) {
+				return candidate.group->fingerprint && (!job.single_entry ||
+					!ShaderRecords::Matches(job.hash, *candidate.group->fingerprint, job.entry));
+			});
 			for (const auto &candidate : plan.groups) {
 				if (auto slot = candidate.group->spirv_material_slot)
 					plan.eligibility.slots.include(*slot);
@@ -9218,6 +9224,7 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 		job.shader = shader;
 		job.code = layout->code;
 		job.entry = entry;
+		job.single_entry = single;
 		job.declarations = layout->declarations;
 		job.ini_params = patching.ini_param_count;
 		if (!queue_patch_job(std::move(job))) {
@@ -9766,7 +9773,7 @@ static void patching_reloaded()
 		auto has_callbacks = [](const ShaderRegexGroup *source) {
 			return shader_regex_groups.at(source->ini_section).has_callbacks();
 		};
-		if (((group.translated || group.inference) && has_callbacks(&group)) ||
+		if (((group.translated || group.inference || group.fingerprint) && has_callbacks(&group)) ||
 		    (group.projection && std::ranges::any_of(group.projection->providers, has_callbacks)))
 			patching.callback_groups.push_back(group.inference ? &shader_regex_groups.at(group.ini_section) : &group);
 		VkShaderStageFlags stage_flags = 0;

@@ -1,3 +1,4 @@
+#include "ShaderRecords.h"
 #include "ShaderRegex.h"
 #include "ShaderCache.h"
 #include "ShaderPatch.h"
@@ -859,7 +860,9 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 	// A classifier can set a variable read by a later, unconditional group
 	// during this same draw. Link both kinds in the original section order.
 	for (auto &[name, group] : shader_regex_groups) {
-		if (group.spirv() || (group.dxil() && !shader && group.patterns.empty()))
+		if (group.fingerprint && !ShaderRecords::Matches(hash, *group.fingerprint))
+			continue;
+		if ((group.spirv() && (!group.fingerprint || shader)) || (group.dxil() && !shader && group.patterns.empty()))
 			continue;
 		if (std::none_of(group.shader_models.begin(), group.shader_models.end(), [&](const std::string &model) {
 			return model.size() > length && model.starts_with(stage) && model[length] == '_'; }))
@@ -873,10 +876,10 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 		if (!group.has_callbacks())
 			continue;
 
-		if ((group.dxil() && shader) || group.translated || group.projection_provider) {
+		if ((group.dxil() && shader) || group.spirv() || group.translated || group.projection_provider) {
 			if (!std::ranges::contains(matches, name))
 				continue;
-		} else if (group.dx12_match) {
+		} else if (group.dx12_match && !group.fingerprint) {
 			if (!shader || !group.dx12_matches(shader))
 				continue;
 		} else if (!group.patterns.empty()) {
@@ -942,6 +945,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 struct ShaderRegexCandidates {
 	uint64_t configuration = 0;
 	bool needs_text = false;
+	bool fingerprints = false;
 	bool needs_samples = false;
 	bool color_shift = false;
 	std::vector<ShaderRegexGroup*> groups;
@@ -1079,6 +1083,7 @@ void index_shader_regex_groups(uint32_t settings)
 			}
 			auto &candidates = shader_regex_candidates[model];
 			candidates.needs_text |= !group.patterns.empty();
+			candidates.fingerprints |= !!group.fingerprint;
 			candidates.needs_samples |= group.pixel_map && group.pixel_map->kind == PixelMapPatch::Kind::Sample;
 			candidates.color_shift |= group.pixel_map && group.pixel_map->kind == PixelMapPatch::Kind::ColorShift;
 			candidates.groups.push_back(&group);
@@ -1142,8 +1147,15 @@ static ShaderCache::File shader_regex_file(UINT64 hash, const wchar_t *type, con
 		const ShaderRegexCandidates &candidates)
 {
 	UINT64 source = G->shader_hash_type == ShaderHashType::FNV ? hash : fnv_64_buf(data, size);
+	auto configuration = candidates.configuration;
+	if (candidates.fingerprints)
+		for (auto group : candidates.groups)
+			if (group->fingerprint) {
+				const bool matched = ShaderRecords::Matches(hash, *group->fingerprint);
+				configuration = fnv_64_buf(&matched, sizeof(matched), configuration);
+			}
 	return {G->SHADER_CACHE_PATH, ShaderCache::Kind::DX11,
-		{source, ShaderCache::fxc_identity(), candidates.configuration, hash, uint32_t(*type), uint32_t(size)}};
+		{source, ShaderCache::fxc_identity(), configuration, hash, uint32_t(*type), uint32_t(size)}};
 }
 
 static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *original, ShaderRegexResult *result)
@@ -1376,6 +1388,8 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 	const auto texcoord = material_effects && shader_model.starts_with("ps_") ? material_texcoord(bytecode) : UINT_MAX;
 	for (uint32_t j = 0; j < groups.size(); j++) {
 		auto *group = groups[j];
+		if (group->fingerprint && !ShaderRecords::Matches(hash, *group->fingerprint))
+			continue;
 
 		if (group->pixel_map && !group->pixel_map->supports_outputs(bytecode.data(), bytecode.size(), false))
 			continue;

@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "DxilPatch.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -3420,6 +3421,8 @@ static void classify_shader(const Dx12ShaderInfo *shader, DxilShaderPlan &plan)
 	};
 	ShaderRegexScratch scratch;
 	for (auto *group : stage_rules[shader->stage]) {
+		if (group->fingerprint && !ShaderRecords::Matches(shader->hash, *group->fingerprint))
+			continue;
 		if (!shader->dxil && (!group->pixel_map || group->pixel_map->kind == PixelMapPatch::Kind::LegacyCutout))
 			continue;
 		if (group->pixel_map) {
