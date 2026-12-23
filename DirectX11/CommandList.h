@@ -151,7 +151,6 @@ public:
 
 	// Resources resolved by a property read or a filter index comparison during a run,
 	// in storage ResolvedResourceScope owns for the length of that run.
-	// Emptied by anything that binds, which is what stops a resolve outliving what it read.
 	ResolvedResource *resolved_resources;
 	unsigned resolved_count;
 	unsigned resolved_capacity;
@@ -2470,7 +2469,6 @@ struct ExpressionStep {
 
 // Holds the resolves made during one command list run,
 // so that every property read and every texture filter comparison of one resource shares a single resolve of it.
-// Anything that binds clears them all: see SetResource().
 class ResolvedResourceScope {
 public:
 	explicit ResolvedResourceScope(CommandListState *state);

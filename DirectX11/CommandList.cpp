@@ -306,10 +306,6 @@ static inline void profile_command_list_cmd_end(CommandListCommand *cmd, Command
 }
 
 static void forget_active_check_texture_bindings(CommandListState *state, const CommandListCommand *command = nullptr);
-// Drops every resolve this run has made.
-// Called by anything that binds:
-// a resolve says what a slot held at the moment it was read,
-// so after a bind a cached one would answer for the resource that was there before it.
 void invalidate_resolved_resources(CommandListState *state)
 {
 	for (unsigned i = 0; i < state->resolved_count; i++)
@@ -318,16 +314,16 @@ void invalidate_resolved_resources(CommandListState *state)
 	state->resolved_count = 0;
 }
 
-// Drops the resolves a bind to one t or cb slot makes stale, and keeps the rest.
-// "this" goes too, since it may be a view of the same slot.
+// "this" may be a view of any slot in the range.
 // A dropped entry in the middle leaves a hole that is only reused once the entries after it are gone.
-static void invalidate_resolved_slot(CommandListState *state, ResourceCopyTargetType type, wchar_t shader_type, unsigned slot)
+static void invalidate_resolved_slots(CommandListState *state, ResourceCopyTargetType type, wchar_t shader_type,
+		unsigned first, unsigned count = 1)
 {
 	for (unsigned i = 0; i < state->resolved_count; i++) {
 		const ResolvedResourceKey &key = state->resolved_resources[i].key;
 
 		if (key.type == ResourceCopyTargetType::THIS_RESOURCE
-				|| (key.type == type && key.shader_type == shader_type && key.slot == slot))
+				|| (key.type == type && key.shader_type == shader_type && key.slot - first < count))
 			state->resolved_resources[i].Release();
 	}
 
@@ -365,7 +361,7 @@ struct ResolvedSlotInvalidator : SlotCache::DropListener {
 
 	void OnSlotDropped(wchar_t shader_type, unsigned slot) override
 	{
-		invalidate_resolved_slot(state, ResourceCopyTargetType::CONSTANT_BUFFER, shader_type, slot);
+		invalidate_resolved_slots(state, ResourceCopyTargetType::CONSTANT_BUFFER, shader_type, slot);
 	}
 };
 
@@ -13705,7 +13701,7 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 		return;
 
 	if (cached_slot)
-		invalidate_resolved_slot(state, type, shader_type, slot);
+		invalidate_resolved_slots(state, type, shader_type, slot);
 
 	// Binding an output unbinds the t slots that view it, so t writes pending until now must land before it:
 	bool output_bind = type == ResourceCopyTargetType::STREAM_OUTPUT
@@ -16787,7 +16783,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 			return false;
 		if (kind == Srv) {
 			const auto resolved = copy.dst.ResolveSlot(state);
-			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, resolved);
+			invalidate_resolved_slots(state, copy.dst.type, copy.dst.shader_type, resolved);
 			auto *srv = static_cast<ID3D11ShaderResourceView*>(view);
 			context->SetShaderResources(stage, resolved, 1, &srv);
 		} else {
@@ -16833,7 +16829,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 				first = size ? offset / 16 : 0;
 				count = size / 16;
 			}
-			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, slot);
+			invalidate_resolved_slots(state, copy.dst.type, copy.dst.shader_type, slot);
 		}
 		context->SetConstantBuffers(stage, slot, 1, &buffer, &first, &count);
 	}
@@ -17698,7 +17694,7 @@ bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state, unsigne
 	}
 	Profiling::resource_reference_copies += (unsigned)operations.size();
 	BindCommandListSrvs(state, shader_type, first, count, views);
-	invalidate_resolved_resources(state);
+	invalidate_resolved_slots(state, ResourceCopyTargetType::SHADER_RESOURCE, shader_type, first, count);
 	return true;
 }
 
@@ -17719,7 +17715,7 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 	if (null_only && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG) {
 		static ID3D11ShaderResourceView *const null_views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
 		BindCommandListSrvs(state, shader_type, first, count, null_views);
-		invalidate_resolved_resources(state);
+		invalidate_resolved_slots(state, ResourceCopyTargetType::SHADER_RESOURCE, shader_type, first, count);
 		return;
 	}
 
