@@ -76,6 +76,9 @@
 //   move, evict    with test: see move_test and evict_test below
 //   lowmip         with test: see lowmip_test below
 //   decay          the meshes' buffers left to D3D12's state decay, see decay below
+//   ib-views       cycle the visible index buffer length without changing the drawn indices
+//   vb-views       bind copies of the same positions at different offsets up to the same buffer end
+//   padded-vb      test with four extra bytes after mesh A's indexed vertices
 //   scene=file     the parts of real mods (cpu/dx12.sh); appear=N: a mod at a time
 //                  for N frames, CYCLES=N in the environment repeats them,
 //                  STEADY profiles the steady frames in place of the first ones
@@ -167,7 +170,7 @@ struct LatencyMarkerParams {
 };
 static_assert(sizeof(LatencyMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS_V1");
 static std::atomic<UINT> contend_rounds;
-static bool test;
+static bool test, padded_vb;
 // move (with test): the positions of mesh A are moved by copies between
 // buffers of the GPU, as an engine compacting its pools does: at frame 500 to
 // pool 1 +65792, at 600 to pool 2 +256, at 700 pool 2 whole to pool 3 by
@@ -261,6 +264,8 @@ static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // COMMON once its list is executed: the draws promote them from there, and
 // the buffers written again later go from COMMON
 static bool decay;
+static constexpr UINT VIEW_COUNT = 8, VIEW_SPACING = 1024;
+static bool ib_views, vb_views;
 static BYTE test_vb[VERTICES * 12], test_other_vb[VERTICES * 12];
 static UINT test_texels[TEXTURE_SIZE * TEXTURE_SIZE];
 static const UINT RING_VBS = 30;
@@ -1446,7 +1451,7 @@ static void create_scene(UINT mesh_count)
 {
 	const UINT64 vb_bytes[3] = { VERTICES * 12, VERTICES * 8, VERTICES * 16 };
 	const UINT strides[3] = { 12, 8, 16 };
-	const UINT64 ib_bytes = INDICES * 2;
+	const UINT64 ib_bytes = (INDICES + (ib_views ? VIEW_COUNT - 1 : 0)) * sizeof(UINT16);
 	const UINT64 per_mesh = 1024;
 	// lowmip: TEST_LOWMIP_FULL is the size of five of the others
 	UINT64 upload_bytes = mesh_count * per_mesh + (UINT64)(TEXTURES + 4) * TEXTURE_SIZE * TEXTURE_SIZE * 4 + 65536 + (root_uav ? WIDTH * HEIGHT * 4 : 0);
@@ -1498,13 +1503,22 @@ static void create_scene(UINT mesh_count)
 			for (v = 0; v < 6; v++)
 				indices[j * 6 + v] = (UINT16)(j * 4 + quad[v]);
 		}
+		if (ib_views)
+			std::fill_n(indices + INDICES, VIEW_COUNT - 1, UINT16(0));
 
 		for (j = 0; j < 3; j++) {
-			mesh->vb[j] = create_buffer(vb_bytes[j], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-			list->CopyBufferRegion(mesh->vb[j], 0, upload, offset, vb_bytes[j]);
+			const bool repeated = vb_views && j == 0;
+			// Include one float from the adjacent UV data in the upload, outside the index reach.
+			const UINT64 bytes = vb_bytes[j] + (padded_vb && i == TEST_A && j == 0 ? sizeof(float) : 0);
+			mesh->vb[j] = create_buffer(repeated ? VIEW_COUNT * VIEW_SPACING : bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+			if (repeated) {
+				for (UINT n = 0; n < VIEW_COUNT; n++)
+					list->CopyBufferRegion(mesh->vb[j], VIEW_SPACING / 2 + n * VIEW_SPACING, upload, offset, vb_bytes[j]);
+			} else
+				list->CopyBufferRegion(mesh->vb[j], 0, upload, offset, bytes);
 			if (!decay)
 				transition(list, mesh->vb[j], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-			mesh->views[j] = { mesh->vb[j]->GetGPUVirtualAddress(), (UINT)vb_bytes[j], strides[j] };
+			mesh->views[j] = { mesh->vb[j]->GetGPUVirtualAddress(), (UINT)bytes, strides[j] };
 			offset += vb_bytes[j];
 		}
 		mesh->ib = create_buffer(ib_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1927,6 +1941,18 @@ int main(int argc, char **argv)
 			draw_from_after_warmup = atoi(argv[a] + 23);
 			continue;
 		}
+		if (!strcmp(argv[a], "ib-views")) {
+			ib_views = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "vb-views")) {
+			vb_views = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "padded-vb")) {
+			test = padded_vb = true;
+			continue;
+		}
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "warmup=", 7)) warmup = max(1, atoi(argv[a] + 7));
 		else if (!strncmp(argv[a], "min-ms=", 7)) min_ms = strtoul(argv[a] + 7, NULL, 10);
@@ -2123,6 +2149,10 @@ int main(int argc, char **argv)
 	}
 	if (scene_queue_mode && side_test) {
 		printf("queue2=1 and side cannot be combined\n");
+		return 1;
+	}
+	if ((ib_views || vb_views) && (test || move_test || !scene_parts.empty())) {
+		printf("ib-views and vb-views require the default mesh buffers\n");
 		return 1;
 	}
 
@@ -3060,7 +3090,11 @@ int main(int argc, char **argv)
 				// out from the upload buffer of the frame. Not a scene
 				// part's with slot=vb0: its positions carry the hash.
 				bool hashed_vb0 = scene_on_vb0 && m < scene_parts.size();
-				if (m % 17 == 3 && DYNAMIC_UPLOADS && !hashed_vb0) {
+				if (vb_views) {
+					const UINT start = VIEW_SPACING / 2 + (f % VIEW_COUNT) * VIEW_SPACING;
+					views[0].BufferLocation += start;
+					views[0].SizeInBytes = VIEW_COUNT * VIEW_SPACING - start;
+				} else if (m % 17 == 3 && DYNAMIC_UPLOADS && !hashed_vb0) {
 					views[0].BufferLocation = dynamic_buffers[(m / 17) % DYNAMIC_UPLOADS]->GetGPUVirtualAddress();
 				} else if (m % 12 == 5 && m / 12 < RING_VBS && !hashed_vb0) {
 					at = ring_alloc(frame, VERTICES * 12, &data);
@@ -3126,7 +3160,10 @@ int main(int argc, char **argv)
 				}
 
 				state->IASetVertexBuffers(0, 3, views);
-				state->IASetIndexBuffer(&mesh->index_view);
+				auto indices = mesh->index_view;
+				if (ib_views)
+					indices.SizeInBytes = (INDICES + f % VIEW_COUNT) * sizeof(UINT16);
+				state->IASetIndexBuffer(&indices);
 				state->SetGraphicsRootConstantBufferView(0, frame->ring->GetGPUVirtualAddress() + at);
 				if (!unset_srv_table)
 					state->SetGraphicsRootDescriptorTable(1, table);

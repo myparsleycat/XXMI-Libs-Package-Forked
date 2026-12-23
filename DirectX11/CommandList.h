@@ -3,7 +3,9 @@
 #include <memory>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <climits>
 #include <string_view>
 #include <wrl/client.h>
 #include <unordered_map>
@@ -2648,7 +2650,7 @@ public:
 	void RunMatches(CommandListState *state, TextureOverrideMatches &matches, ResourceCopyTarget *checked = NULL);
 	// Checks every slot or pool element of a range target in turn:
 	void RunRange(CommandListState *state);
-	// Fills in what this command matched earlier in the draw call, if
+	// Fills in what this slot matched earlier in the draw call, if
 	// HackerContext still remembers. False if it has to be looked up:
 	bool RecallMatches(CommandListState *state, TextureOverrideMatches *matches);
 };
@@ -2676,6 +2678,7 @@ public:
 		uint8_t fetch;
 		uint8_t refetch_first;
 		uint8_t refetch_count;
+		bool repeated;
 	};
 	// Slots read by all fetches of a batch together. Also bounds the number
 	// of fetches, which run() relies on to track them in a bitmask:
@@ -2898,25 +2901,31 @@ struct CommandListCheckedAssignment {
 	bool operator==(const CommandListCheckedAssignment &other) const
 	{
 		return var == other.var && param_idx == other.param_idx && param_component == other.param_component
-			&& expression == other.expression && val == other.val;
+			&& expression == other.expression && std::bit_cast<uint32_t>(val) == std::bit_cast<uint32_t>(other.val);
 	}
 };
 
 // The slots a command list may run checktextureoverride on, see
 // CommandListOnlyChecksTextureOverrides():
 struct CommandListCheckedSlots {
+	// Each expression has two bits (true, false). A slot keeps only the bits
+	// common to all paths that check it, including calls from other lists.
+	using Conditions = uint16_t;
+	CommandListExpression *conditions[sizeof(Conditions) * CHAR_BIT / 2];
+	unsigned condition_count;
+	Conditions path;
+	Conditions vb_conditions[32], ib_conditions;
 	UINT vbs;
 	bool ib;
+	struct Register {
+		wchar_t shader_type;
+		Conditions conditions;
+		unsigned slot;
+	};
 	unsigned cb_count;
-	struct {
-		wchar_t shader_type;
-		unsigned slot;
-	} cbs[8];
+	Register cbs[8];
 	unsigned texture_count;
-	struct {
-		wchar_t shader_type;
-		unsigned slot;
-	} textures[16];
+	Register textures[16];
 	// Besides the checks the list may assign these, so it only does
 	// nothing while they would change nothing
 	unsigned assignment_count;

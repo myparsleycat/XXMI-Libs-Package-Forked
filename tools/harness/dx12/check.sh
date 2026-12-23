@@ -1,6 +1,6 @@
 #!/bin/bash
-# check.sh [test] [outputs] [game-targets] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
-# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
+# check.sh [test] [outputs] [game-targets] [decay] [buffer-views] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
+# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay buffer-views refetch draw-batch fold
 # move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
@@ -10,6 +10,7 @@
 #   outputs  isolated draw failures and depth-sorted MRT captures (requires Graphics Tools)
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
+#   buffer-views  repeated IB lengths, VB subranges and conditional VB checks after warmup
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
 #   draw-batch  valid splits reproduce the mesh and an invalid second range restores the whole mesh
 #   fold   conditions on targets in a list of a game's draw: which meshes each
@@ -370,6 +371,65 @@ o3 = ResourceBound" || bad=1
 if o3 !== null
 $skin
 endif" || bad=1
+	# Both paths check the same CB. After warmup neither path needs it until
+	# the outer switch turns on, then the other branch must still see it.
+	cp run/d3dx.ini run/d3dx.ini.fold || { ok=0; return; }
+	sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+	cat > run/Mods/harness.ini <<'EOF'
+[Constants]
+global $step = 0
+global $enabled = 0
+global $alternate = 0
+
+[Present]
+$step = $step + 1
+$enabled = $step > 620 && $step < 740
+$alternate = $step > 680
+
+[ShaderRegexChecks]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+if $enabled
+    run = CommandListSelect
+endif
+
+[CommandListSelect]
+if $alternate
+    CheckTextureOverride = vs-cb0
+else
+    CheckTextureOverride = vs-cb0
+endif
+
+[TextureOverrideConstants]
+match_type = Buffer
+match_usage = dynamic
+match_bind_flags = constant_buffer
+handling = skip
+EOF
+	rm -f run/dx12_report.txt
+	local out status got stopped
+	out=$(cd run && timeout 60 ./harness.exe frames=800 meshes=64 passes=2 test capture=590,650,710,770 2>&1); status=$?
+	got=$(echo "$out" | awk '/^  mesh *[0-9]+ A \(vb matches\)/ { print $NF }')
+	stopped=$(awk -F 'the engine saw | draws and skipped' '/the engine saw/ { if (++n == 2) print $2 }' run/dx12_report.txt)
+	if [ "$status" != 0 ] || [ "$(echo $got)" != "drawn hidden hidden drawn" ] || [ "$stopped" != 0 ]; then
+		echo "  conditional CB: exit $status, expected drawn hidden hidden drawn and 0 engine draws while disabled, got $(echo $got) and $stopped"
+		bad=1
+	fi
+	# The pixel patch still needs every draw. Once the vertex callback
+	# switches off again only Present should enter a command list.
+	cp case/dxil-iniparams.ini run/Mods/patch.ini
+	sed -i 's/^spike_log_threshold *=.*/spike_log_threshold = 0.01/' run/d3dx.ini
+	sed -i 's/^global \$step = 0/global $step = 610/' run/Mods/harness.ini
+	rm -f run/d3d11_spike_log.txt
+	out=$(cd run && timeout 60 ./harness.exe dxil frames=160 meshes=64 passes=2 test capture=5,40,100,150 2>&1); status=$?
+	mv run/d3dx.ini.fold run/d3dx.ini
+	rm -f run/Mods/patch.ini
+	got=$(echo "$out" | awk '/^  mesh *[0-9]+ A \(vb matches\)/ { print $NF }')
+	local runs
+	runs=$(awk -F '[()]' '/command list execution \(inclusive\)/ { n=$4 } END { print n }' run/d3d11_spike_log.txt)
+	if [ "$status" != 0 ] || [ "$(echo $got)" != "drawn hidden hidden drawn" ] || [ "$runs" != x1 ]; then
+		echo "  guarded callback: exit $status, expected drawn hidden hidden drawn and Present only, got $(echo $got) and $runs"
+		bad=1
+	fi
 	rm -f run/Mods/test.ini
 	cp case/Mods/harness.ini run/Mods/harness.ini
 	[ $bad = 0 ] && echo "fold: OK" || { echo "fold: FAILED"; ok=0; }
@@ -441,6 +501,85 @@ picture() {
 	echo "$out" | grep -v "draws a frame\|of that\|^other processes"
 	[ $status = 0 ] && echo "$out" | grep -q "^picture checksum"
 }
+
+run_buffer_views() (
+	set -e
+	local dir args fixed mode cycle fast bad=0
+	dir=$(mktemp -d run/buffer-views.XXXXXXXX)
+	trap 'rm -rf "$dir"' EXIT
+	cp run/harness.exe run/*.dll "$dir/"
+	python ../common/make_ini.py "$dir/d3dx.ini" System.check_foreground_window=0 Hunting.dx12_dump_hashes=1
+	mkdir "$dir/Mods"
+	cp case/test.ini "$dir/Mods/"
+	cat > "$dir/Mods/harness.ini" <<'EOF'
+[ShaderRegexChecks]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+CheckTextureOverride = vb0
+EOF
+	args="meshes=65 draw-from=64 passes=1"
+	fixed=$(picture "$dir" 610 "$args" fixed.bmp)
+	for mode in ib-views vb-views; do
+		rm -f "$dir/dx12_report.txt"
+		cycle=$(picture "$dir" 610 "$args $mode" cycle.bmp)
+		fast=$(awk -F 'looked up; | more draws' '/buffers were answered as before/ { if (++n == 2) print $2 }' "$dir/dx12_report.txt")
+		if ! cmp -s "$dir/fixed.bmp" "$dir/cycle.bmp" || [ "$fast" != 300 ]; then
+			echo "$mode: FAILED ($fixed vs $cycle, ${fast:-missing}/300 draws passed the filter after warmup)"
+			bad=1
+		else
+			echo "$mode: OK ($cycle, all 300 draws passed the filter after warmup)"
+		fi
+	done
+	local out got stopped
+	cat > "$dir/Mods/harness.ini" <<'EOF'
+[Constants]
+global $flag = 0
+
+[ShaderRegexChecks]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+$flag = -0.0
+if $flag === -0.0
+    CheckTextureOverride = vb0
+endif
+$flag = 0
+EOF
+	args="meshes=34 draw-from=30 passes=1"
+	out=$(cd "$dir" && timeout 60 ./harness.exe $args test frames=70 warmup=10 capture=60 2>&1)
+	got=$(echo "$out" | watched | cut -d' ' -f1-4)
+	if [ "$got" != "A=hidden B=drawn C=hidden control=drawn" ]; then
+		echo "signed-zero VB guard: FAILED ($got)"
+		bad=1
+	else
+		echo "signed-zero VB guard: OK"
+	fi
+
+	# Only the first enabled draw can hide A. B has the same hash without padding after frame 400.
+	cat > "$dir/Mods/harness.ini" <<'EOF'
+[Constants]
+global $step = 0
+global $enabled = 0
+
+[Present]
+$step = $step + 1
+$enabled = $step == 920
+
+[ShaderRegexChecks]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+if $enabled
+    CheckTextureOverride = vb0
+endif
+EOF
+	rm -f "$dir/dx12_report.txt"
+	out=$(cd "$dir" && timeout 60 ./harness.exe $args padded-vb frames=930 capture=919,920,921,922 2>&1)
+	got=$(echo "$out" | awk '/^  mesh *[0-9]+ [AB] / {print $NF}' | xargs)
+	stopped=$(awk -F 'the engine saw | draws and skipped' '/the engine saw/ { if (++n == 3) print $2 }' "$dir/dx12_report.txt")
+	if [ "$got" != "drawn drawn drawn drawn hidden hidden drawn drawn" ] || [ "$stopped" != 0 ]; then
+		echo "conditional index reach: FAILED (A/B: $got, ${stopped:-missing} engine draws while disabled)"
+		bad=1
+	else
+		echo "conditional index reach: OK (both hidden on activation, no engine draws after warmup)"
+	fi
+	exit "$bad"
+)
 
 run_draw_batch() {
 	local whole split name
@@ -1537,7 +1676,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
+for what in ${@:-test decay buffer-views refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	reshade)
@@ -1550,6 +1689,7 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 			run_reshade ReShade64.dll && run_reshade dxgi.dll
 		fi ;;
 	decay) run_decay ;;
+	buffer-views) run_buffer_views; [ $? = 0 ] || ok=0 ;;
 	refetch) run_refetch ;;
 	draw-batch) run_draw_batch ;;
 	fold) run_fold ;;

@@ -230,6 +230,7 @@ struct Dx12DrawFilter {
 	bool only_checks;
 	bool ib;
 	BYTE cb_count;
+	BYTE condition_count;
 	UINT vbs;
 	struct {
 		BYTE stage, slot;
@@ -243,6 +244,14 @@ struct Dx12DrawFilter {
 	UINT64 guards_zero, guards_nonzero;
 	// Bit per stage whose shader has a DXIL ShaderRegex patch
 	UINT dxil_patched_stages;
+	struct ConditionalSlots {
+		UINT vbs;
+		UINT16 textures;
+		BYTE cbs;
+		BYTE ib : 1;
+		BYTE nonzero : 1;
+		BYTE guard : 6;
+	} conditions[8];
 };
 
 struct Dx12DepthStencilAccess {

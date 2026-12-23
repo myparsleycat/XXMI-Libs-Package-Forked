@@ -264,6 +264,9 @@ bool ShimContext::IsOutput(const ShimView *input)
 {
 	unsigned long slot;
 
+	if (!mState->targets_set && !(mState->cs_uav_mask | mState->om_uav_mask))
+		return false;
+
 	for (auto *rtv : mState->rtvs)
 		if (rtv && ShimViewsOverlap(input, ShimViewOf(rtv), UINT_MAX))
 			return true;

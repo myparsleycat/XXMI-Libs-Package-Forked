@@ -121,7 +121,8 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue);
 
 void Dx12ShimNotImplemented(const char *method, bool *reported);
 
-void Dx12ShimLock();
+enum class Dx12LockAcquisition { Immediate, Contended };
+Dx12LockAcquisition Dx12ShimLock();
 void Dx12ShimUnlock();
 // By the calling thread
 bool Dx12ShimLockHeld();

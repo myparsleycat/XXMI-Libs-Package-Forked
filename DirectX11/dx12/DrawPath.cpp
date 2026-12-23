@@ -521,6 +521,15 @@ static std::vector<PendingReach> pending_reaches;
 static UINT reach_frame;
 static UINT64 reach_frame_bytes;
 
+// Upload age and the copy budget advance at Present. Pending readbacks
+// can finish separately, under the shim lock in update_reaches.
+static std::atomic<UINT> reach_revision{1};
+
+static UINT64 reach_window()
+{
+	return (UINT64(reach_revision.load(std::memory_order_relaxed)) << 32) | dx12_frame;
+}
+
 const UINT64 REACH_MAX_BYTES = 64 << 20;
 // Per frame, so that a scene coming into view does not copy all its meshes
 // at once
@@ -997,6 +1006,8 @@ static void update_reaches()
 	size_t done;
 	bool kept;
 
+	if (!pending_reaches.empty())
+		++reach_revision;
 	for (done = 0; done < pending_reaches.size(); done++) {
 		auto found = reaches.find(pending_reaches[done].key);
 
@@ -1140,6 +1151,7 @@ struct BufferCacheEntry {
 
 	UINT generation, config;
 	UINT64 stamp;
+	UINT64 unsettled_window; // Zero is reserved for settled lookups.
 	// No TextureOverride section can match the buffer
 	bool boring;
 	bool ib_asked, ib_found;
@@ -1167,6 +1179,8 @@ struct BufferCacheEntry {
 // changed if it was written since.
 struct alignas(64) BufferCacheSlot {
 	volatile LONG seq;
+	// Only the first slot's cursor is used, under the draw lock.
+	BYTE next_way;
 	BufferCacheEntry data;
 };
 // In buckets of this many: with one slot each, the few percent of a frame's
@@ -1177,6 +1191,11 @@ static BufferCacheSlot buffer_cache[32768];
 // bucket that are for something else are told by these, a bucket of them to
 // the cache line, without fetching the slots. Written before the slot is.
 static volatile UINT64 buffer_cache_tags[ARRAYSIZE(buffer_cache)];
+
+static UINT64 index_view_hash(UINT64 va, UINT bytes, UINT format)
+{
+	return va * 0x9e3779b97f4a7c15ull ^ (bytes | (UINT64(format) << 32)) * 0xff51afd7ed558ccdull;
+}
 
 // The first slot of the bucket
 static BufferCacheSlot* buffer_cache_slot(BufferCacheEntry *asked, UINT64 va, UINT64 bytes, UINT kind, UINT stride,
@@ -1193,7 +1212,9 @@ static BufferCacheSlot* buffer_cache_slot(BufferCacheEntry *asked, UINT64 va, UI
 		asked->ib_bytes = indices->SizeInBytes;
 		asked->ib_format = indices->Format;
 	}
-	mixed = (va ^ (asked->ib_va * 0x9e3779b97f4a7c15ull) ^ bytes ^ ((UINT64)stride << 40) ^ ((UINT64)kind << 60))
+	// Views ending at the same address can have identical va ^ bytes at many offsets.
+	const UINT64 shape = (bytes ^ (UINT64(stride) << 32)) * 0x9e3779b97f4a7c15ull;
+	mixed = (va ^ shape ^ index_view_hash(asked->ib_va, asked->ib_bytes, asked->ib_format) ^ (UINT64(kind) << 60))
 		* 0xff51afd7ed558ccdull;
 	*tag = mixed | 1;
 	return &buffer_cache[(mixed >> 49) & ~(UINT64)(BUFFER_CACHE_WAYS - 1)];
@@ -1209,7 +1230,6 @@ static bool same_buffer_asked(const BufferCacheEntry *a, const BufferCacheEntry 
 static BufferCacheSlot* buffer_cache_way(BufferCacheSlot *bucket, const BufferCacheEntry *asked, UINT64 tag, bool store)
 {
 	const volatile UINT64 *tags = &buffer_cache_tags[bucket - buffer_cache];
-	static UINT next;
 	UINT way;
 
 	for (way = 0; way < BUFFER_CACHE_WAYS; way++) {
@@ -1219,30 +1239,28 @@ static BufferCacheSlot* buffer_cache_way(BufferCacheSlot *bucket, const BufferCa
 	if (!store)
 		return NULL;
 	for (way = 0; way < BUFFER_CACHE_WAYS; way++) {
-		if (!bucket[way].data.generation)
-			return &bucket[way];
+		const auto &entry = bucket[way].data;
+		if (!entry.generation || entry.config != asked->config)
+			break;
 	}
-	return &bucket[next++ % BUFFER_CACHE_WAYS];
+	if (way == BUFFER_CACHE_WAYS) {
+		// Interleaved inserts into several buckets must not keep replacing the same way.
+		way = bucket->next_way;
+		bucket->next_way = (way + 1) % BUFFER_CACHE_WAYS;
+	}
+	return &bucket[way];
 }
 
-static bool buffer_cache_stamp(const BufferCacheEntry *cached, UINT64 *stamp)
+static UINT64 buffer_cache_stamp(const BufferCacheEntry *cached)
 {
-	UINT64 part;
-
-	*stamp = Dx12FindBufferStamp(cached->va);
-	if (!Dx12BufferHashStamp(cached->resource, cached->offset, cached->span, &part))
-		return false;
-	*stamp += part;
-	if (!cached->ib_asked)
-		return true;
-
-	*stamp += Dx12FindBufferStamp(cached->ib_va);
-	if (!cached->ib_found)
-		return true;
-	if (!Dx12BufferHashStamp(cached->ib, cached->ib_offset, cached->ib_span, &part))
-		return false;
-	*stamp += part;
-	return true;
+	UINT64 stamp = Dx12FindBufferStamp(cached->va)
+		+ Dx12BufferHashStamp(cached->resource, cached->offset, cached->span);
+	if (cached->ib_asked) {
+		stamp += Dx12FindBufferStamp(cached->ib_va);
+		if (cached->ib_found)
+			stamp += Dx12BufferHashStamp(cached->ib, cached->ib_offset, cached->ib_span);
+	}
+	return stamp;
 }
 
 // What an entry says is not for a list that copied to the buffers it went by:
@@ -1278,7 +1296,7 @@ static volatile LONG64* boring_unhashed_slot(UINT kind, UINT64 bytes, LONG64 *wo
 }
 
 // Without the lock
-static bool unhashed_buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va, UINT64 bytes, UINT kind)
+static bool uncached_buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va, UINT64 bytes, UINT kind, bool reach_only)
 {
 	ID3D12Resource *resource;
 	Dx12BufferHash hash;
@@ -1286,10 +1304,16 @@ static bool unhashed_buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64
 	LONG64 word;
 	bool own;
 
-	const auto slot = boring_unhashed_slot(kind, bytes, &word);
-	if (*slot != word)
-		return false;
-	return Dx12FindBuffer(va, &resource, &offset) && !Dx12FindListBufferHash(writes, resource, offset, &hash, &own);
+	if (!reach_only) {
+		const auto slot = boring_unhashed_slot(kind, bytes, &word);
+		if (*slot != word)
+			return false;
+	}
+	if (!Dx12FindBuffer(va, &resource, &offset))
+		return reach_only;
+	if (!Dx12FindListBufferHash(writes, resource, offset, &hash, &own))
+		return true;
+	return reach_only && dx12_frame - hash.frame < REACH_UPLOAD_AGE;
 }
 
 // Whether the lookups an entry was made from come to the same now. Without
@@ -1322,8 +1346,7 @@ static bool buffer_as_remembered(const BufferCacheEntry *cached)
 static void remember_buffer(BufferCacheEntry *cached, bool has_hash, const Dx12BufferHash *data, const ReachLookup *lookup)
 {
 	cached->generation = 0;
-	if (!buffer_cache_stamp(cached, &cached->stamp))
-		return;
+	cached->stamp = buffer_cache_stamp(cached);
 
 	cached->has_hash = has_hash;
 	cached->data = has_hash ? *data : Dx12BufferHash();
@@ -1338,13 +1361,14 @@ static void remember_buffer(BufferCacheEntry *cached, bool has_hash, const Dx12B
 static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride, const D3D12_INDEX_BUFFER_VIEW *indices);
 
 // stride and indices are for a vertex buffer
-static Published* publish_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride, const D3D12_INDEX_BUFFER_VIEW *indices)
+static Published* publish_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride, const D3D12_INDEX_BUFFER_VIEW *indices,
+		bool *cache_hit = nullptr)
 {
 	// Only what is asked is filled in, the rest of it is not looked at
 	// here: a mod's draw comes by for each of its buffers
 	BufferCacheEntry *cached, asked;
 	BufferCacheSlot *slot;
-	UINT64 stamp, tag;
+	UINT64 tag;
 
 	asked.ib_va = 0;
 	asked.ib_bytes = 0;
@@ -1355,9 +1379,12 @@ static Published* publish_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 
 	// In this order: the pointers are only good with the generation
 	if (cached && cached->config == config_generation && cached->generation
+	    && (!cached->unsettled_window || cached->unsettled_window == reach_window())
 	    && cached->generation == buffer_cache_generation(cached->resource) + 1
 	    && cached->entry->version == cached->entry_version && !list_wrote(scope_writes(), cached)
-	    && buffer_cache_stamp(cached, &stamp) && stamp == cached->stamp) {
+	    && buffer_cache_stamp(cached) == cached->stamp) {
+		if (cache_hit)
+			*cache_hit = true;
 		stats.buffers_remembered++;
 		cached->entry->frame = dx12_frame;
 		if (cached->reach)
@@ -1459,10 +1486,14 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 	}
 	has_hash = Dx12FindListBufferHash(scope_writes(), resource, offset, &data, &own);
 	lookup.settled = true;
-	if (has_hash && indices)
+	if (has_hash && indices) {
+		const UINT64 window = reach_window();
 		reach = vertex_reach(resource, offset, bytes, stride, &data, indices, &lookup);
+		if (!lookup.settled)
+			asked.unsettled_window = window;
+	}
 	// What the list's own copies decided is not what the others' draws go by
-	remember = lookup.settled && !own && !lookup.ib_own;
+	remember = !own && !lookup.ib_own && (lookup.settled || asked.unsettled_window);
 
 	entry = &published[{ resource, offset, kind }];
 	entry->frame = dx12_frame;
@@ -1485,6 +1516,8 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 	if (entry->resource && entry->bytes == bytes && entry->serial == asked.serial) {
 		if (entry->has_data_hash == has_hash && entry->data_hash == data.data_hash && entry->config == config_generation
 		    && entry->reach_bytes == (reach ? reach->bytes : 0) && entry->reach_hash == (reach ? reach->data_hash : 0)) {
+			if (!lookup.settled)
+				stats.lookups_unsettled++;
 			if (remember) {
 				asked.entry_version = entry->version;
 				remember_buffer(&asked, has_hash, &data, &lookup);
@@ -1514,8 +1547,6 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 					slot->data = asked;
 					InterlockedExchange(&slot->seq, seq + 2);
 				}
-			} else if (!lookup.settled) {
-				stats.lookups_unsettled++;
 			}
 			return entry;
 		}
@@ -1719,7 +1750,8 @@ static PublishedConstants* publish_constants(Dx12ShaderStage stage, UINT slot, U
 	}
 	if (entry->boring) {
 		auto cached = boring_constants_slot(stage, slot, bytes, &word);
-		InterlockedExchange64(cached, word);
+		if (*cached != word)
+			InterlockedExchange64(cached, word);
 	}
 	return entry;
 }
@@ -1829,6 +1861,8 @@ struct Dx12DrawScope {
 	MarkingMode marking;
 	Dx12GraphicsCommandList *list;
 	bool compute;
+	UINT primed_vbs;
+	bool primed_ib;
 	struct Targets {
 		Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
 		Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
@@ -2307,8 +2341,11 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 
 	view = &scope->list->mState.vertex_buffers[slot];
 	start = G->dx12_dump_hashes ? ticks() : 0;
+	bool cached = false;
 	entry = publish_buffer(view->BufferLocation, view->SizeInBytes, PUBLISHED_VERTEX_BUFFER, view->StrideInBytes,
-		&scope->list->mState.index_buffer);
+		&scope->list->mState.index_buffer, &cached);
+	if (cached)
+		scope->primed_vbs |= 1u << slot;
 	if (start)
 		stats.buffer_ticks += ticks() - start;
 	if (!entry)
@@ -2358,7 +2395,7 @@ ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format)
 		return NULL;
 	view = &scope->list->mState.index_buffer;
 
-	entry = publish_buffer(view->BufferLocation, view->SizeInBytes, PUBLISHED_INDEX_BUFFER, 0, NULL);
+	entry = publish_buffer(view->BufferLocation, view->SizeInBytes, PUBLISHED_INDEX_BUFFER, 0, NULL, &scope->primed_ib);
 	if (!entry)
 		return NULL;
 
@@ -2501,7 +2538,7 @@ static bool srv_may_be_declared(const Dx12ShaderInfo *shader, UINT slot)
 	return !shader || !shader->reflected || shader->unbounded_srv || slot >= 128 || (shader->srv[slot / 64] & (1ull << (slot % 64)));
 }
 
-static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12DescriptorSlot *view)
+static Published* lookup_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12DescriptorSlot *view)
 {
 	const Dx12ShaderInfo *shader = scope->pipeline->shaders[stage];
 	// A table reaches as far as the root signature says, which goes for
@@ -2540,13 +2577,20 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 	return publish_resource(view->resource);
 }
 
+static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12DescriptorSlot *view)
+{
+	Published *entry = lookup_scope_srv(stage, slot, view);
+	if (entry)
+		remember_texture(view->resource, entry);
+	return entry;
+}
+
 DXGI_FORMAT Dx12ScopePixelFormat(UINT slot)
 {
 	Dx12DescriptorSlot view;
 	auto *entry = scope ? publish_scope_srv(DX12_STAGE_PS, slot, &view) : nullptr;
 	if (!entry)
 		return DXGI_FORMAT_UNKNOWN;
-	remember_texture(view.resource, entry);
 	if (slot < SCOPE_PIXEL_SRVS && !(scope->material_srvs_checked & (1u << slot))) {
 		scope->material_srvs[slot] = {view.resource, view.format, view.dimension};
 		scope->material_srvs_checked |= 1u << slot;
@@ -2586,10 +2630,7 @@ ID3D11Resource* Dx12ScopePixelResource(UINT slot)
 		return NULL;
 	Dx12DescriptorSlot view;
 	Published *entry = publish_scope_srv(DX12_STAGE_PS, slot, &view);
-	if (!entry)
-		return NULL;
-	remember_texture(view.resource, entry);
-	return entry->resource;
+	return entry ? entry->resource : nullptr;
 }
 
 static ID3D11ShaderResourceView* game_shader_resource(Dx12ShaderStage stage, UINT slot)
@@ -2598,7 +2639,6 @@ static ID3D11ShaderResourceView* game_shader_resource(Dx12ShaderStage stage, UIN
 	Published *entry = publish_scope_srv(stage, slot, &view);
 	if (!entry)
 		return NULL;
-	remember_texture(view.resource, entry);
 	if (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
 		view.format = entry->desc.Format;
 		view.dimension = entry->desc.DepthOrArraySize == 1 ? D3D12_SRV_DIMENSION_TEXTURE2D : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -3132,6 +3172,15 @@ void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes)
 {
 	Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_GAME_DISPATCHED);
 	Profiling::Spike::reason(15, L"dispatches of the game while mods write buffers of the game's");
+	if (!unknown_writes) {
+		// A miss in written_filter rules out both stand-ins and tracked skin outputs.
+		// Resolve possible writes again under the lock before changing shared state.
+		bool possible = false;
+		if (dispatch_writes(list, false, [&](ID3D12Resource *resource, WrittenView) {
+				possible |= va_filter_has(written_filter, UINT64(resource));
+			}) && !possible)
+			return;
+	}
 	Dx12ShimLock();
 	// No scope of this dispatch has a number: 0 is none
 	if (unknown_writes)
@@ -7835,6 +7884,8 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 {
 	opened->list = list;
 	opened->compute = compute;
+	opened->primed_vbs = 0;
+	opened->primed_ib = false;
 	opened->marking = MarkingMode::INVALID;
 	opened->confirm_skin = !compute && (pipeline->vb_slots & 1) && skin_noted.contains(list->mState.vertex_buffers[0].BufferLocation);
 	opened->rejected_skin_output = 0;
@@ -8010,9 +8061,9 @@ static bool guard_holds(unsigned guard)
 		return !!guard_conditions[guard].expression->evaluate(NULL, dx12_shim->hacker_device);
 
 	value = assignment->expression ? assignment->expression->evaluate(NULL, dx12_shim->hacker_device) : assignment->val;
-	if (assignment->var)
-		return assignment->var->fval == value;
-	return G->iniParams[assignment->param_idx].*assignment->param_component == value;
+	// A later === test can distinguish a write of -0 from the current +0.
+	const float current = assignment->var ? assignment->var->fval : G->iniParams[assignment->param_idx].*assignment->param_component;
+	return std::bit_cast<uint32_t>(current) == std::bit_cast<uint32_t>(value);
 }
 
 // With the lock held
@@ -8072,16 +8123,33 @@ static bool shader_draw_checks(ShaderOverride &shader, CommandListCheckedSlots &
 	const auto &extra = shader.draw_checks->slots;
 	// When combined lists might exceed a limit, keep the original analysis
 	// which can coalesce duplicate slots and select alternate branch guards.
-	if (slots.cb_count + extra.cb_count > std::size(slots.cbs)
+	if (slots.condition_count + extra.condition_count > std::size(slots.conditions)
+			|| slots.cb_count + extra.cb_count > std::size(slots.cbs)
 			|| slots.texture_count + extra.texture_count > std::size(slots.textures)
 			|| slots.guard_count + extra.guard_count > std::size(slots.guards)
 			|| slots.assignment_count + extra.assignment_count > std::size(slots.assignments))
 		return CommandListOnlyChecksTextureOverrides(&shader.command_list, &slots)
 			&& CommandListOnlyChecksTextureOverrides(&shader.post_command_list, &slots);
+	const unsigned shift = 2 * slots.condition_count;
+	std::copy_n(extra.conditions, extra.condition_count, slots.conditions + slots.condition_count);
+	slots.condition_count += extra.condition_count;
+	// A VB or IB requested by both stages must be checked if either stage needs it.
+	for (UINT bits = extra.vbs; bits; bits &= bits - 1) {
+		const auto slot = std::countr_zero(bits);
+		slots.vb_conditions[slot] = (slots.vbs & (1u << slot)) ? 0 : extra.vb_conditions[slot] << shift;
+	}
+	if (extra.ib)
+		slots.ib_conditions = slots.ib ? 0 : extra.ib_conditions << shift;
 	slots.vbs |= extra.vbs;
 	slots.ib |= extra.ib;
-	std::copy_n(extra.cbs, extra.cb_count, slots.cbs + slots.cb_count);
-	std::copy_n(extra.textures, extra.texture_count, slots.textures + slots.texture_count);
+	auto append = [shift](auto *dest, const auto *regs, unsigned count) {
+		for (unsigned i = 0; i < count; ++i) {
+			dest[i] = regs[i];
+			dest[i].conditions <<= shift;
+		}
+	};
+	append(slots.cbs + slots.cb_count, extra.cbs, extra.cb_count);
+	append(slots.textures + slots.texture_count, extra.textures, extra.texture_count);
 	std::copy_n(extra.guards, extra.guard_count, slots.guards + slots.guard_count);
 	std::copy_n(extra.assignments, extra.assignment_count, slots.assignments + slots.assignment_count);
 	slots.cb_count += extra.cb_count;
@@ -8129,6 +8197,7 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const 
 		const UINT slot = slots.cbs[i].slot;
 		if (graphics && (stage == DX12_STAGE_CS || !constant_buffer_bytes(graphics->shaders[stage], slot)))
 			continue;
+		slots.cbs[filter->cb_count].conditions = slots.cbs[i].conditions;
 		filter->cbs[filter->cb_count++] = { (BYTE)stage, (BYTE)slot };
 	}
 
@@ -8141,6 +8210,7 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const 
 		const UINT slot = slots.textures[i].slot;
 		if (graphics && (stage == DX12_STAGE_CS || !srv_may_be_declared(graphics->shaders[stage], slot)))
 			continue;
+		slots.textures[filter->texture_count].conditions = slots.textures[i].conditions;
 		filter->textures[filter->texture_count++] = { (BYTE)stage, (BYTE)slot };
 	}
 
@@ -8160,6 +8230,36 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const 
 		filter->guards_nonzero |= 1ull << guard;
 	}
 
+	// Vulkan's filter can rely on a buffer check opening a scope for
+	// textures and vertex buffers. Keep that dependency for mixed lists.
+	filter->condition_count = 0;
+	if (only_checks && (graphics || (!slots.vbs && !filter->texture_count))) {
+		for (unsigned bit = 0; bit < 2 * slots.condition_count; ++bit) {
+			Dx12DrawFilter::ConditionalSlots group = {};
+			const UINT mask = 1u << bit;
+			for (UINT bits = slots.vbs; bits; bits &= bits - 1) {
+				const auto slot = std::countr_zero(bits);
+				if (slots.vb_conditions[slot] & mask)
+					group.vbs |= 1u << slot;
+			}
+			group.ib = (slots.ib_conditions & mask) != 0;
+			for (i = 0; i < filter->cb_count; ++i)
+				if (slots.cbs[i].conditions & mask)
+					group.cbs |= 1u << i;
+			for (i = 0; i < filter->texture_count; ++i)
+				if (slots.textures[i].conditions & mask)
+					group.textures |= 1u << i;
+			if (!group.vbs && !group.ib && !group.cbs && !group.textures)
+				continue;
+			// Unrepresented conditions leave their slots in the full set.
+			if (filter->condition_count == std::size(filter->conditions)
+			    || !register_guard(slots.conditions[bit / 2], nullptr, &guard))
+				break;
+			group.guard = guard;
+			group.nonzero = !(bit & 1);
+			filter->conditions[filter->condition_count++] = group;
+		}
+	}
 	filter->only_checks = only_checks;
 	filter->vbs = slots.vbs;
 	filter->ib = slots.ib;
@@ -8326,7 +8426,7 @@ static void add_draw_stamps(DrawStamps *stamps, const BufferCacheEntry *cached, 
 }
 
 static SlowReason buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va, UINT64 bytes, UINT kind, UINT stride,
-		const D3D12_INDEX_BUFFER_VIEW *indices, DrawStamps *stamps = NULL)
+		const D3D12_INDEX_BUFFER_VIEW *indices, DrawStamps *stamps = NULL, bool reach_only = false)
 {
 	BufferCacheEntry asked = {}, cached;
 	UINT64 stamp, tag;
@@ -8350,15 +8450,21 @@ static SlowReason buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va
 		// away does not change what the buffer is.
 		if (!cached.generation || cached.config != config_generation)
 			break;
+		if (cached.unsettled_window) {
+			if (cached.unsettled_window != reach_window())
+				break;
+			// A draw memo only tracks resource writes, not reach completion.
+			if (stamps)
+				stamps->whole = false;
+		}
 		if (list_wrote(writes, &cached)) {
 			if (stamps)
 				stamps->whole = false;
-			return unhashed_buffer_is_boring(writes, va, bytes, kind) ? SLOW_NOT : SLOW_VB_CHANGED;
+			return uncached_buffer_is_boring(writes, va, bytes, kind, reach_only) ? SLOW_NOT : SLOW_VB_CHANGED;
 		}
-		if (!cached.boring)
+		if (!reach_only && !cached.boring)
 			return SLOW_VB_WANTED;
-		if (!buffer_cache_stamp(&cached, &stamp))
-			return SLOW_VB_CHANGED;
+		stamp = buffer_cache_stamp(&cached);
 		if (stamp == cached.stamp) {
 			if (stamps)
 				add_draw_stamps(stamps, &cached, stamp);
@@ -8385,7 +8491,7 @@ static SlowReason buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va
 	}
 	if (stamps)
 		stamps->whole = false;
-	return unhashed_buffer_is_boring(writes, va, bytes, kind) ? SLOW_NOT : SLOW_VB_UNKNOWN;
+	return uncached_buffer_is_boring(writes, va, bytes, kind, reach_only) ? SLOW_NOT : SLOW_VB_UNKNOWN;
 }
 
 // The buffers of a draw all at once: most draws of a frame are of meshes drawn
@@ -8421,7 +8527,8 @@ static DrawMemo* draw_memo_bucket(const DrawMemoKey &key, UINT vb_count, UINT64 
 	// An empty trailing view only multiplies the four-slot hash.
 	static constexpr UINT64 empty_view_factors[] = { 1, mix, mix * mix, mix * mix * mix, mix * mix * mix * mix };
 	static_assert(ARRAYSIZE(empty_view_factors) == DRAW_MEMO_BUFFERS + 1);
-	UINT64 mixed = key.ib.BufferLocation * 0x9e3779b97f4a7c15ull ^ key.vb_slots ^ ((UINT64)key.ib_asked << 40);
+	UINT64 mixed = index_view_hash(key.ib.BufferLocation, key.ib.SizeInBytes, key.ib.Format)
+		^ key.vb_slots ^ ((UINT64)key.ib_asked << 40);
 
 	for (UINT i = 0; i < vb_count; i++) {
 		const D3D12_VERTEX_BUFFER_VIEW &vb = key.vbs[i];
@@ -8528,8 +8635,9 @@ static bool settings_slow()
 }
 
 // Without the lock: whether the command lists of the pipeline would do nothing
-// but ask about buffers, as of now. The filter as read is left in *worked_out.
-static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_out)
+// but ask about buffers, as of now. Only narrow the local copy: skinning
+// inference needs to distinguish an unchecked slot from a disabled check.
+static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_out, UINT *inactive_vbs = nullptr)
 {
 	LONG generation;
 	UINT64 guards;
@@ -8537,7 +8645,9 @@ static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter 
 	generation = filter->generation;
 	if (!generation || generation != (LONG)config_generation)
 		return SLOW_FILTER;
-	memcpy(worked_out, filter, sizeof(*worked_out));
+	memcpy(worked_out, filter, offsetof(Dx12DrawFilter, conditions));
+	if (worked_out->condition_count)
+		std::copy_n(filter->conditions, worked_out->condition_count, worked_out->conditions);
 	if (filter->generation != generation || worked_out->override_generation != G->shader_override_generation)
 		return SLOW_FILTER;
 	if (!worked_out->only_checks)
@@ -8551,6 +8661,33 @@ static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter 
 	// moving the generation on
 	if ((LONG)config_generation != generation)
 		return SLOW_FILTER;
+	if (worked_out->condition_count) {
+		UINT disabled_vbs = 0, inactive_cbs = 0, inactive_textures = 0;
+		for (unsigned i = 0; i < worked_out->condition_count; ++i) {
+			const auto &group = worked_out->conditions[i];
+			if (((guards >> group.guard) & 1) == group.nonzero)
+				continue;
+			disabled_vbs |= group.vbs;
+			if (group.ib)
+				worked_out->ib = false;
+			inactive_cbs |= group.cbs;
+			inactive_textures |= group.textures;
+		}
+		worked_out->vbs &= ~disabled_vbs;
+		if (inactive_vbs)
+			*inactive_vbs = disabled_vbs;
+		auto compact = [](auto &regs, BYTE &count, UINT inactive) {
+			if (!inactive)
+				return;
+			BYTE kept = 0;
+			for (BYTE i = 0; i < count; ++i)
+				if (!(inactive & (1u << i)))
+					regs[kept++] = regs[i];
+			count = kept;
+		};
+		compact(worked_out->cbs, worked_out->cb_count, inactive_cbs);
+		compact(worked_out->textures, worked_out->texture_count, inactive_textures);
+	}
 	return SLOW_NOT;
 }
 
@@ -8559,9 +8696,8 @@ bool Dx12FilterOnlyChecks(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_o
 	return filter_is_boring(filter, worked_out) == SLOW_NOT;
 }
 
-// Without the lock. SLOW_NOT only if the engine would look at the draw and
-// leave it at that.
-static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline)
+// SLOW_NOT only if the engine would look at the draw and leave it at that.
+static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool retry = false)
 {
 	SlowReason reason;
 	const Dx12CmdState *game = &list->mState;
@@ -8587,7 +8723,8 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 			return SLOW_SKIN;
 	}
 
-	reason = filter_is_boring(&pipeline->filter, &worked_out);
+	UINT inactive_vbs = 0;
+	reason = filter_is_boring(&pipeline->filter, &worked_out, &inactive_vbs);
 	if (reason != SLOW_NOT)
 		return reason;
 
@@ -8625,12 +8762,16 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		}
 		UINT64 tag = 0;
 		DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
-		if (!list->mBufferWrites.recorded.empty())
-			Profiling::Spike::reason(14, L"draws on a list that copied to buffers before them");
-		if (bucket && draw_memo_holds(bucket, tag, &memo_key, memo_buffers, &list->mBufferWrites)) {
-			Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
-		} else {
-			Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
+		const bool answered = bucket && draw_memo_holds(bucket, tag, &memo_key, memo_buffers, &list->mBufferWrites);
+		if (!retry) {
+			if (!list->mBufferWrites.recorded.empty())
+				Profiling::Spike::reason(14, L"draws on a list that copied to buffers before them");
+			if (answered)
+				Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
+			else
+				Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
+		}
+		if (!answered) {
 			for (vbs = checked_vbs; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 				if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 					continue;
@@ -8649,6 +8790,19 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		}
 	}
 
+	// A disabled slot needs its index reach on activation. Its matches cannot
+	// be treated as misses in a draw memo shared with active checks.
+	if (inactive_vbs && game->index_buffer.BufferLocation && game->index_buffer.SizeInBytes) {
+		for (vbs = inactive_vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+			const auto &view = game->vertex_buffers[slot];
+			if (!view.BufferLocation || !view.StrideInBytes)
+				continue;
+			reason = buffer_is_boring(&list->mBufferWrites, view.BufferLocation, view.SizeInBytes,
+				PUBLISHED_VERTEX_BUFFER, view.StrideInBytes, &game->index_buffer, nullptr, true);
+			if (reason != SLOW_NOT)
+				return reason;
+		}
+	}
 	if (!worked_out.cb_count && !worked_out.texture_count)
 		return SLOW_NOT;
 	Profiling::Spike::SampledScope spike_views(Profiling::Spike::DX12_FILTER_VIEWS);
@@ -8729,12 +8883,11 @@ static SlowReason skin_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	return SLOW_NOT;
 }
 
-// With the scope of a draw the engine looked at open: has everything the
-// filter goes by asked about, as the command lists may not have got to all of
-// it, for draw_is_boring to find the answers
+// Warm the filter for checks the command lists may not have reached.
 static void prime_filter(const Dx12PipelineInfo *pipeline)
 {
 	const Dx12DrawFilter *filter = &pipeline->filter;
+	Dx12DrawFilter active;
 	unsigned long slot;
 	DXGI_FORMAT format;
 	UINT vbs, i, stride;
@@ -8742,9 +8895,19 @@ static void prime_filter(const Dx12PipelineInfo *pipeline)
 	if (!filter->only_checks)
 		return;
 
-	for (vbs = filter->vbs; _BitScanForward(&slot, vbs); vbs &= vbs - 1)
+	// Skinning inference also needs the slots of disabled checks.
+	UINT inactive_vbs = 0;
+	if (!scope->compute && filter->condition_count && filter_is_boring(filter, &active, &inactive_vbs) == SLOW_NOT)
+		filter = &active;
+
+	// Only skip warming a cache hit. A first lookup can publish the buffer
+	// without installing a cache entry until the next lookup.
+	vbs = filter->vbs;
+	if (inactive_vbs && scope->list->mState.index_buffer.BufferLocation)
+		vbs |= inactive_vbs & pipeline->vb_slots;
+	for (vbs &= ~scope->primed_vbs; _BitScanForward(&slot, vbs); vbs &= vbs - 1)
 		Dx12ScopeVertexBuffer(slot, &stride);
-	if (filter->ib)
+	if (filter->ib && !scope->primed_ib)
 		Dx12ScopeIndexBuffer(&format);
 	for (i = 0; i < filter->cb_count; i++) {
 		Dx12ShaderStage stage = (Dx12ShaderStage)filter->cbs[i].stage;
@@ -8752,11 +8915,17 @@ static void prime_filter(const Dx12PipelineInfo *pipeline)
 
 		if (stage == DX12_STAGE_CS)
 			continue;
-		if (UINT bytes = constant_buffer_bytes(pipeline->shaders[stage], cb))
-			publish_constants(stage, cb, bytes);
+		if (UINT bytes = constant_buffer_bytes(pipeline->shaders[stage], cb)) {
+			LONG64 word;
+			auto cached = boring_constants_slot(stage, cb, bytes, &word);
+			if (*cached != word)
+				publish_constants(stage, cb, bytes);
+		}
 	}
-	for (i = 0; i < filter->texture_count; i++)
-		game_shader_resource((Dx12ShaderStage)filter->textures[i].stage, filter->textures[i].slot);
+	for (i = 0; i < filter->texture_count; i++) {
+		Dx12DescriptorSlot view;
+		publish_scope_srv((Dx12ShaderStage)filter->textures[i].stage, filter->textures[i].slot, &view);
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -8898,8 +9067,6 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		return false;
 	}
 	Dx12FlushFastDraws(list);
-	if (timed)
-		InterlockedIncrement(&slow_draws[reason]);
 	Profiling::Spike::reason(reason, slow_reason_names[reason]);
 
 	for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
@@ -8909,13 +9076,25 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 
 	if (timed)
 		times[0] = ticks();
-	Dx12ShimLock();
+	const auto acquisition = Dx12ShimLock();
 	if (!dx12_shim || scope) {
 		Dx12ShimUnlock();
 		return false;
 	}
-	if (timed)
+	if (timed) {
 		times[1] = ticks();
+		stats.wait_ticks += times[1] - times[0];
+	}
+
+	// The previous owner may have published this buffer while we waited.
+	if (acquisition == Dx12LockAcquisition::Contended && reason == SLOW_VB_UNKNOWN
+	    && draw_is_boring(list, pipeline, true) == SLOW_NOT) {
+		Dx12ShimUnlock();
+		list->mFastDraws++;
+		return false;
+	}
+	if (timed)
+		InterlockedIncrement(&slow_draws[reason]);
 
 	if (pipeline->filter.generation != (LONG)config_generation
 	    || pipeline->filter.override_generation != G->shader_override_generation)
@@ -9041,7 +9220,6 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	close_scope();
 	if (timed) {
 		times[4] = ticks();
-		stats.wait_ticks += times[1] - times[0];
 		stats.before_ticks += times[2] - times[1];
 		stats.draw_ticks += times[3] - times[2];
 		stats.after_ticks += times[4] - times[3];
@@ -9396,7 +9574,7 @@ void Dx12DrawPathFrameEnded()
 			"than asking %d, a condition of a command list %d (%u watched), IniParams %d, a vertex buffer not known %d, wanted by a mod %d, "
 			"written since %d, the index buffer %d, "
 			"a constant buffer %d, a buffer a mod had skinned %d, a texture %d; of the buffers looked up %u were none known, %u not settled, "
-			"%u too large to watch, %u new\n",
+			"%u changed during validation, %u new\n",
 			reasons[SLOW_SETTINGS], reasons[SLOW_FILTER], reasons[SLOW_LISTS], reasons[SLOW_GUARD], guard_count,
 			reasons[SLOW_INI_PARAMS], reasons[SLOW_VB_UNKNOWN],
 			reasons[SLOW_VB_WANTED], reasons[SLOW_VB_CHANGED], reasons[SLOW_IB], reasons[SLOW_CB], reasons[SLOW_SKIN], reasons[SLOW_TEXTURE],

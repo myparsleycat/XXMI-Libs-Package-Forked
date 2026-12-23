@@ -447,7 +447,7 @@ struct CommandProgram {
 		const ExpressionStep *operation{};
 
 		explicit Value(CommandListExpression &expression);
-		float evaluate(CommandListState *state) const;
+		float evaluate(CommandListState *state, HackerDevice *device = nullptr) const;
 	};
 	struct CachePlan {
 		static constexpr size_t max_inputs = 4;
@@ -516,6 +516,7 @@ struct CommandProgram {
 	std::unique_ptr<VulkanCommands> vulkan;
 
 	unsigned inline_depth{};
+	bool guarded = false;
 	void compile(CommandList &list, unsigned depth = 0, unsigned nested = 0);
 	void compile_call(CommandList &target, bool post, unsigned depth, unsigned nested);
 	void specialize();
@@ -528,7 +529,7 @@ struct CommandProgram {
 	size_t plan_path(uint32_t start);
 	void assign(const Instruction &instruction, CommandListState *state) const;
 	float assignment_value(const Instruction &inst, CommandListState *state) const;
-	uint32_t branch(uint32_t pc, CommandListState *state) const;
+	uint32_t branch(uint32_t pc, CommandListState *state, HackerDevice *device = nullptr) const;
 	bool can_run(const CommandList &list, const CommandListState &state) const;
 	void execute(CommandListState *state, ShimShader *compute = nullptr) const;
 	static void call(CommandList &list, CommandListState *state, bool recursive);
@@ -963,11 +964,20 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	// overrides that only use the old style filters are empty unless the
 	// user defines them) and _RunCommandList() would return immediately for
 	// them anyway, so bail out before constructing the state:
-	if (command_list->ResolveCommandList()->commands.empty()) {
+	auto *list = command_list->ResolveCommandList();
+	if (list->commands.empty()) {
 		if (present && pass != CommandListPass::BOUNDARY)
 			present->clear();
 		return;
 	}
+	// A shader patch can require the draw even when its callbacks have no work.
+	// Read the guards at entry, since pre commands may change the post conditions.
+	if (call_info && list->program && list->program->guarded && list->post == post &&
+			!list->material_scope() && !list->runtime_populated && pass == CommandListPass::NORMAL &&
+			mHackerContext->IsDx12ShimContext() && !G->analyse_frame && !GpuWatch::enabled &&
+			Profiling::mode == Profiling::Mode::NONE && gLogVerbosity < LogVerbosity::DEBUG &&
+			list->program->branch(0, nullptr, mHackerDevice) == list->program->code.size())
+		return;
 	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, command_list->ini_section.c_str());
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_OTHER, true);
 
@@ -2082,7 +2092,7 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 {
 	const CheckTextureOverrideResult *result;
 
-	result = state->mHackerContext->FindCheckTextureOverrideResult(this, state->call_info);
+	result = state->mHackerContext->FindCheckTextureOverrideResult(target, state->call_info);
 	if (!result)
 		return false;
 
@@ -2136,7 +2146,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 		if (memoise && can_use_game_bindings() && game_binding_known_miss(state->mHackerContext, target.type, srv_stage_index, target.slot)) {
-			state->mHackerContext->NoteCheckTextureOverrideResult(this, state->call_info, matches);
+			state->mHackerContext->NoteCheckTextureOverrideResult(target, state->call_info, matches);
 			return;
 		}
 		if (srv_stage_index >= 0) {
@@ -2162,7 +2172,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 
 		// Before running the matches, see RecallMatches():
 		if (memoise)
-			state->mHackerContext->NoteCheckTextureOverrideResult(this, state->call_info, matches);
+			state->mHackerContext->NoteCheckTextureOverrideResult(target, state->call_info, matches);
 	}
 
 	if (!matches.empty())
@@ -2285,42 +2295,40 @@ bool CheckTextureOverrideCommand::noop(bool post, bool ignore_cto_pre, bool igno
 
 static bool note_checked_slot(CheckTextureOverrideCommand *check, CommandListCheckedSlots *slots)
 {
-	unsigned i;
-
 	if (!is_static_pipeline_slot(check->target))
 		return false;
 
+	auto note_register = [&](auto &registers, unsigned &count) {
+		for (unsigned i = 0; i < count; i++) {
+			auto &reg = registers[i];
+			if (reg.shader_type == check->target.shader_type && reg.slot == check->target.slot) {
+				reg.conditions &= slots->path;
+				return true;
+			}
+		}
+		if (count == std::size(registers))
+			return false;
+		registers[count++] = { check->target.shader_type, slots->path, check->target.slot };
+		return true;
+	};
 	switch (check->target.type) {
-		case ResourceCopyTargetType::VERTEX_BUFFER:
-			if (check->target.slot >= 32)
+		case ResourceCopyTargetType::VERTEX_BUFFER: {
+			const auto slot = check->target.slot;
+			if (slot >= std::size(slots->vb_conditions))
 				return false;
-			slots->vbs |= 1u << check->target.slot;
+			auto &required = slots->vb_conditions[slot];
+			required = (slots->vbs & (1u << slot)) ? required & slots->path : slots->path;
+			slots->vbs |= 1u << slot;
 			return true;
+		}
 		case ResourceCopyTargetType::INDEX_BUFFER:
+			slots->ib_conditions = slots->ib ? slots->ib_conditions & slots->path : slots->path;
 			slots->ib = true;
 			return true;
 		case ResourceCopyTargetType::CONSTANT_BUFFER:
-			for (i = 0; i < slots->cb_count; i++) {
-				if (slots->cbs[i].shader_type == check->target.shader_type && slots->cbs[i].slot == check->target.slot)
-					return true;
-			}
-			if (slots->cb_count == ARRAYSIZE(slots->cbs))
-				return false;
-			slots->cbs[slots->cb_count].shader_type = check->target.shader_type;
-			slots->cbs[slots->cb_count].slot = check->target.slot;
-			slots->cb_count++;
-			return true;
+			return note_register(slots->cbs, slots->cb_count);
 		case ResourceCopyTargetType::SHADER_RESOURCE:
-			for (i = 0; i < slots->texture_count; i++) {
-				if (slots->textures[i].shader_type == check->target.shader_type && slots->textures[i].slot == check->target.slot)
-					return true;
-			}
-			if (slots->texture_count == ARRAYSIZE(slots->textures))
-				return false;
-			slots->textures[slots->texture_count].shader_type = check->target.shader_type;
-			slots->textures[slots->texture_count].slot = check->target.slot;
-			slots->texture_count++;
-			return true;
+			return note_register(slots->textures, slots->texture_count);
 		default:
 			return false;
 	}
@@ -2396,10 +2404,26 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 	// Evaluating the condition changes nothing, and either branch may be
 	// the one that runs, unless only one of them will do and the condition
 	// is one that can be watched:
+	using Conditions = CommandListCheckedSlots::Conditions;
+	const Conditions parent = slots->path;
+	Conditions positive = 0;
+	if (expression_is_stateless(guard->evaluatable.get())) {
+		unsigned i = 0;
+		while (i < slots->condition_count && slots->conditions[i] != guard)
+			++i;
+		if (i < std::size(slots->conditions)) {
+			if (i == slots->condition_count)
+				slots->conditions[slots->condition_count++] = guard;
+			positive = 1u << (2 * i);
+		}
+	}
+	slots->path = parent | positive;
 	bool if_true = branch_only_checks_texture_overrides(branch->true_commands_pre.get(),
 			branch->true_commands_post.get(), slots, depth + 1);
+	slots->path = parent | (positive << 1);
 	bool if_false = branch_only_checks_texture_overrides(branch->false_commands_pre.get(),
 			branch->false_commands_post.get(), slots, depth + 1);
+	slots->path = parent;
 
 	if (!if_true && !if_false)
 		return false;
@@ -4533,7 +4557,7 @@ static void UpdateScissorInfo(CommandListState *state)
 static bool find_native_output_filter_overrides(ResourceCopyTarget &target, CommandListState *state,
 		TextureOverrideMatches *matches);
 
-static float matches_filter_index(TextureOverrideMatches &matches);
+static float matches_filter_index(std::span<TextureOverride *const> matches);
 
 float CommandListOperand::process_texture_filter(CommandListState *state)
 {
@@ -4558,8 +4582,14 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 	{
 		case ResourceCopyTargetEvaluationMode::RESOURCE:
 		{
+			// An empty check does not distinguish an unbound slot (-0) from a bound miss (+0).
+			if (state->call_info && !state->pixel_slots && !G->track_region_hashes && !G->analyse_frame
+					&& is_static_pipeline_slot(texture_filter_target) && !(state->shim && Dx12InSkinDispatch())) {
+				const auto *result = state->mHackerContext->FindCheckTextureOverrideResult(texture_filter_target, state->call_info);
+				if (result && result->count)
+					return matches_filter_index({result->matches, result->count});
+			}
 			TextureOverrideMatches matches;
-			TextureOverrideMatches::reverse_iterator rit;
 			bool resource_found;
 
 			const auto type = texture_filter_target.type;
@@ -4590,24 +4620,7 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 			if (!resource_found)
 				return -0.0f;
 
-			// A resource was bound, but no matching texture override was found:
-			if (matches.empty())
-				return 0.0f;
-
-			// If there are multiple matches, we want the filter_index with the
-			// highest priority, which will be the last in the list that has a
-			// filter index. In the future we may also want a namespaced version of
-			// this (and checktextureoverride) to limit the check to sections
-			// appearing in the same namespace or with a given prefix (but we don't
-			// want to do string processing on the namespace here - the candidates
-			// should already be narrowed down during ini parsing):
-			for (rit = matches.rbegin(); rit != matches.rend(); rit++) {
-				if ((*rit)->filter_index != FLT_MAX)
-					return (*rit)->filter_index;
-			}
-
-			// No match had a filter_index, but there was at least one match:
-			return 1.0f;
+			return matches_filter_index(matches);
 		}
 
 		case ResourceCopyTargetEvaluationMode::VARIABLE:
@@ -14052,10 +14065,8 @@ void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const Re
 }
 
 // The filter_index of the highest priority match for a resource that was bound.
-static float matches_filter_index(TextureOverrideMatches &matches)
+static float matches_filter_index(std::span<TextureOverride *const> matches)
 {
-	TextureOverrideMatches::reverse_iterator rit;
-
 	// A resource was bound, but no matching texture override was found:
 	if (matches.empty())
 		return 0.0f;
@@ -14067,7 +14078,7 @@ static float matches_filter_index(TextureOverrideMatches &matches)
 	// appearing in the same namespace or with a given prefix (but we don't
 	// want to do string processing on the namespace here - the candidates
 	// should already be narrowed down during ini parsing):
-	for (rit = matches.rbegin(); rit != matches.rend(); rit++) {
+	for (auto rit = matches.rbegin(); rit != matches.rend(); ++rit) {
 		if ((*rit)->filter_index != FLT_MAX)
 			return (*rit)->filter_index;
 	}
@@ -16078,8 +16089,11 @@ void ResourceCopyOperation::NoteFailedView(CommandListState *state, const Resour
 	failed_view = { resource, ViewTargetType(state, target), stride, offset, size, format, options };
 }
 
-static bool ViewMatchesResource(ID3D11View *view, ID3D11Resource *resource)
+static bool ViewMatchesResource(const CommandListState *state, ID3D11View *view, ID3D11Resource *resource)
 {
+	if (state->shim)
+		return ShimViewOf(view)->resource11 == resource;
+
 	ID3D11Resource *tmp_resource = NULL;
 
 	view->GetResource(&tmp_resource);
@@ -16106,8 +16120,7 @@ static ResourceCopyTargetType EquivTarget(ResourceCopyTargetType type)
 
 // The source's own view, if it is a view of dst_resource of the kind the
 // destination takes. A custom resource holds a view of any kind; a pipeline
-// slot needs one of its own kind, which only a QueryInterface can confirm,
-// since the target type a view came from says nothing about what it is.
+// slot needs one of its own kind, regardless of the target it came from.
 //
 // Widening the target type comparison this replaces to also accept a custom
 // resource on either side would be shorter, but SetResource casts a view
@@ -16123,9 +16136,10 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 {
 	ResourceCopyTargetType type = dst->type;
 	const IID *iid;
+	ShimView::Kind kind;
 	void *typed = NULL;
 
-	if (!view || !ViewMatchesResource(view, resource))
+	if (!view || !ViewMatchesResource(state, view, resource))
 		return NULL;
 
 	if (type == ResourceCopyTargetType::THIS_RESOURCE) {
@@ -16139,19 +16153,26 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 			return view;
 		case ResourceCopyTargetType::SHADER_RESOURCE:
 			iid = &__uuidof(ID3D11ShaderResourceView);
+			kind = ShimView::SRV;
 			break;
 		case ResourceCopyTargetType::RENDER_TARGET:
 			iid = &__uuidof(ID3D11RenderTargetView);
+			kind = ShimView::RTV;
 			break;
 		case ResourceCopyTargetType::DEPTH_STENCIL_TARGET:
 			iid = &__uuidof(ID3D11DepthStencilView);
+			kind = ShimView::DSV;
 			break;
 		case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 			iid = &__uuidof(ID3D11UnorderedAccessView);
+			kind = ShimView::UAV;
 			break;
 		default:
 			return NULL;
 	}
+
+	if (state->shim)
+		return ShimViewOf(view)->kind == kind ? view : nullptr;
 
 	if (FAILED(view->QueryInterface(*iid, &typed)))
 		return NULL;
@@ -16466,7 +16487,7 @@ void ResourceCopyOperation::ReferenceSource(CommandListState* state, ResourceCop
 		dst_info->view = UsableRefView(&dst_target, state, src_info->view, dst_info->resource);
 	}
 	if (!dst_info->view && *cache.view) {
-		if (ViewMatchesResource(*cache.view, dst_info->resource)) {
+		if (ViewMatchesResource(state, *cache.view, dst_info->resource)) {
 			dst_info->view = *cache.view;
 		} else {
 			LogDebug("Resource copying: Releasing stale view cache\n");
@@ -16628,15 +16649,10 @@ static ID3D11View *borrow_reference_view(const ResourceCopyOperation &op, const 
 {
 	if (!live_resource(source, state))
 		return nullptr;
-	if (source.view) {
-		if (!state->shim)
-			return UsableRefView(&op.dst, state, source.view, source.resource);
-		const auto *view = ShimViewOf(source.view);
-		const auto kind = op.dst.type == ResourceCopyTargetType::SHADER_RESOURCE ? ShimView::SRV : ShimView::UAV;
-		return view->resource11 == source.resource && view->kind == kind ? source.view : nullptr;
-	}
+	if (source.view)
+		return UsableRefView(&op.dst, state, source.view, source.resource);
 	// The operation's cached view can predate a device change.
-	return op.cached_view && ViewMatchesResource(op.cached_view, source.resource) ? op.cached_view : nullptr;
+	return op.cached_view && ViewMatchesResource(state, op.cached_view, source.resource) ? op.cached_view : nullptr;
 }
 
 CommandProgram::Value::Value(CommandListExpression &source) : expression(&source)
@@ -16660,10 +16676,10 @@ CommandProgram::Value::Value(CommandListExpression &source) : expression(&source
 	}
 }
 
-inline float CommandProgram::Value::evaluate(CommandListState *state) const
+inline float CommandProgram::Value::evaluate(CommandListState *state, HackerDevice *device) const
 {
 	if (!right)
-		return expression->evaluate(state);
+		return expression->evaluate(state, device);
 	if (!operation)
 		return *right;
 	return apply_operator(*operation, left ? *left : std::numeric_limits<float>::quiet_NaN(), *right);
@@ -17220,6 +17236,10 @@ void CommandProgram::plan_caches()
 				test.cache = index;
 				pc = next;
 			}
+			// CachePlan accepts only constants, globals and IniParams. If these
+			// tests can reach the end, they can run before a draw state exists.
+			if (!start && code[pc].target == code.size())
+				guarded = true;
 			if (simple && pc == start)
 				continue;
 			first.op = Op::CachedBranch;
@@ -17262,15 +17282,17 @@ float CommandProgram::assignment_value(const Instruction &inst, CommandListState
 	return slot.value;
 }
 
-uint32_t CommandProgram::branch(uint32_t pc, CommandListState *state) const
+uint32_t CommandProgram::branch(uint32_t pc, CommandListState *state, HackerDevice *device) const
 {
 	const uint16_t index = code[pc].cache;
+	if (!index)
+		return values[code[pc].operand].evaluate(state, device) ? pc + 1 : code[pc].target;
 	bool hit;
 	auto &slot = caches[index - 1].lookup(hit);
 	if (!hit) {
 		do {
 			const auto &test = code[pc];
-			pc = values[test.operand].evaluate(state) ? pc + 1 : test.target;
+			pc = values[test.operand].evaluate(state, device) ? pc + 1 : test.target;
 		} while (pc < code.size() && code[pc].op == Op::BranchFalse && code[pc].cache == index);
 		slot.next = pc;
 	}
@@ -19299,9 +19321,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	CheckTextureOverrideBatchBindings bindings(fetches);
 	const bool track_regions = G->track_region_hashes;
 	bool matched = false;
-	// Each line of a batch is a command of its own, so with no results noted
-	// when the batch starts, one for a line can only come from the command
-	// lists of a match:
+	// With an empty cache, only repeated slots or nested commands can have a result.
 	const bool none_noted = context->CheckTextureOverrideResultCount() == 0;
 	// See HackerContext::mGameSrvs. Region hashes are looked up by more than
 	// the resource, the D3D12 and Vulkan paths do not bind through the
@@ -19342,7 +19362,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		TextureOverrideMatches matches;
 
-		if (base == fetch.first_slot && !(none_noted && !matched) && command->RecallMatches(state, &matches)) {
+		if (base == fetch.first_slot && (!none_noted || matched || check.repeated) && command->RecallMatches(state, &matches)) {
 			if (!matches.empty())
 				run_matches(command, matches);
 			continue;
@@ -19350,7 +19370,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 
 		COMMAND_LIST_LOG(state, "%S\n", command->ini_line.c_str());
 		if (use_game_bindings && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
-			context->NoteCheckTextureOverrideResult(command, state->call_info, matches);
+			context->NoteCheckTextureOverrideResult(command->target, state->call_info, matches);
 			continue;
 		}
 		const bool borrow_buffer = shim && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE;
@@ -19416,7 +19436,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		}
 
 		if (base == fetch.first_slot)
-			context->NoteCheckTextureOverrideResult(command, state->call_info, matches);
+			context->NoteCheckTextureOverrideResult(command->target, state->call_info, matches);
 		if (!matches.empty())
 			run_matches(command, matches);
 	}
@@ -19467,7 +19487,7 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 			saves_calls = true;
 
 		// Binding indices are filled in below, once the ranges are known:
-		batch->checks.push_back({command, slot, static_cast<uint8_t>(f), 0, 0});
+		batch->checks.push_back({command, slot, static_cast<uint8_t>(f), 0, 0, false});
 	}
 
 	for (size_t f = 0; f < batch->fetches.size(); f++) {
@@ -19500,6 +19520,13 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 		check->refetch_count = static_cast<uint8_t>(last_remaining[f] - first_remaining[f] + 1);
 	}
 
+	uint32_t seen = 0;
+	for (auto &check : batch->checks) {
+		const uint32_t bit = 1u << check.binding;
+		check.repeated = (seen & bit) != 0;
+		seen |= bit;
+	}
+
 	// Shown by the command profiler in place of the individual lines:
 	batch->ini_line = run[0]->ini_line + L" ... +" + std::to_wstring(run.size() - 1);
 	out.push_back(batch);
@@ -19508,9 +19535,7 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 // Optimiser pass: replaces every run of two or more adjacent batchable
 // checktextureoverride commands with a batch. Any other command ends the
 // run, since it may change what the slots hold. The order of commands is
-// preserved, and the merged commands themselves stay shared between the pre
-// and post command lists, which HackerContext::FindCheckTextureOverrideResult()
-// depends on to recognise them.
+// preserved.
 void merge_check_texture_override_batches(CommandList *command_list)
 {
 	CommandList::Commands out;
@@ -19984,7 +20009,7 @@ bool SlotRangeCopyOperation::optimise(HackerDevice *device)
 // slot), otherwise creates one and caches it per slot.
 ID3D11View* SlotRangeCopyOperation::ViewForSlot(CommandListState *state, unsigned index, ID3D11Resource *resource, ID3D11View *src_view)
 {
-	if (src_view && ViewMatchesResource(src_view, resource)) {
+	if (src_view && ViewMatchesResource(state, src_view, resource)) {
 		REFIID iid = dst.type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW
 			? __uuidof(ID3D11UnorderedAccessView) : __uuidof(ID3D11ShaderResourceView);
 		void *typed = NULL;
@@ -19996,7 +20021,7 @@ ID3D11View* SlotRangeCopyOperation::ViewForSlot(CommandListState *state, unsigne
 		cached_views.resize(index + 1, nullptr);
 
 	if (cached_views[index]) {
-		if (ViewMatchesResource(cached_views[index], resource)) {
+		if (ViewMatchesResource(state, cached_views[index], resource)) {
 			cached_views[index]->AddRef();
 			return cached_views[index];
 		}

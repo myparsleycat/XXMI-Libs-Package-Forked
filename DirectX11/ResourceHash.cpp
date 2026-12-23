@@ -2928,9 +2928,15 @@ bool TextureOverrideCandidatesEmpty(ID3D11Resource *resource)
 	if (G->mTextureOverrideMap.empty() && G->mFuzzyTextureOverrides.empty())
 		return true;
 
+	auto *miss_slot = texture_override_miss_slot(resource);
+	if (miss_slot->load(std::memory_order_relaxed) == resource)
+		return true;
+
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	candidates = get_texture_override_candidates(resource);
 	empty = !candidates || (!candidates->hash_matches && candidates->fuzzy_matches.empty());
+	if (empty)
+		miss_slot->store(resource, std::memory_order_relaxed);
 	LeaveCriticalSection(&G->mCriticalSection);
 
 	return empty;

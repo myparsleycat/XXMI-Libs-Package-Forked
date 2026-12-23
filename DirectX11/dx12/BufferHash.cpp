@@ -60,13 +60,16 @@ struct MovedRange {
 };
 static std::multimap<UINT64, MovedRange> pending_moves;
 
-// See Dx12BufferHashStamp. A counter per 64 KiB of a resource that is counted
-// up by what is written there, shared with whatever else hashes to it, and
-// one per resource for what covers too many of those to count them all up.
+// Short queries watch the individual 64 KiB ranges and any wide write.
+// Wide queries watch both write counters, including partial overwrites.
+// Hash collisions can only force revalidation.
 const UINT STAMP_SHIFT = 16;
 const UINT64 STAMP_MAX_SPAN = 16;
 static volatile LONG64 range_stamps[65536];
-static volatile LONG64 resource_stamps[1024];
+struct ResourceStamps {
+	volatile LONG64 wide, narrow;
+};
+static ResourceStamps resource_stamps[1024];
 
 static volatile LONG64* range_stamp(ID3D12Resource *resource, UINT64 granule)
 {
@@ -75,9 +78,9 @@ static volatile LONG64* range_stamp(ID3D12Resource *resource, UINT64 granule)
 	return &range_stamps[hash >> 48];
 }
 
-static volatile LONG64* resource_stamp(ID3D12Resource *resource)
+static ResourceStamps &resource_stamp(ID3D12Resource *resource)
 {
-	return &resource_stamps[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 54];
+	return resource_stamps[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 54];
 }
 
 // How many of the resources that hash to a slot have ranges, counted with the
@@ -97,25 +100,26 @@ static void stamp_write(ID3D12Resource *resource, UINT64 offset, UINT64 bytes)
 	UINT64 first = offset >> STAMP_SHIFT, last = (offset + (bytes ? bytes - 1 : 0)) >> STAMP_SHIFT;
 
 	if (last - first >= STAMP_MAX_SPAN) {
-		InterlockedIncrement64(resource_stamp(resource));
+		InterlockedIncrement64(&resource_stamp(resource).wide);
 		return;
 	}
+	InterlockedIncrement64(&resource_stamp(resource).narrow);
 	for (; first <= last; first++)
 		InterlockedIncrement64(range_stamp(resource, first));
 }
 
-bool Dx12BufferHashStamp(ID3D12Resource *resource, UINT64 offset, UINT64 bytes, UINT64 *stamp)
+UINT64 Dx12BufferHashStamp(ID3D12Resource *resource, UINT64 offset, UINT64 bytes)
 {
 	UINT64 first = offset >> STAMP_SHIFT, last = (offset + (bytes ? bytes - 1 : 0)) >> STAMP_SHIFT;
-
-	if (last - first >= STAMP_MAX_SPAN)
-		return false;
+	const auto &stamps = resource_stamp(resource);
 
 	// The counters only go up, so their sum is the same only if each is
-	*stamp = (UINT64)*resource_stamp(resource);
+	UINT64 stamp = (UINT64)stamps.wide;
+	if (last - first >= STAMP_MAX_SPAN)
+		return stamp + (UINT64)stamps.narrow;
 	for (; first <= last; first++)
-		*stamp += (UINT64)*range_stamp(resource, first);
-	return true;
+		stamp += (UINT64)*range_stamp(resource, first);
+	return stamp;
 }
 
 UINT Dx12BufferHashStampCounters(ID3D12Resource *resource, UINT64 offset, UINT64 bytes, const volatile LONG64 **counters, UINT max)
@@ -123,12 +127,17 @@ UINT Dx12BufferHashStampCounters(ID3D12Resource *resource, UINT64 offset, UINT64
 	UINT64 first = offset >> STAMP_SHIFT, last = (offset + (bytes ? bytes - 1 : 0)) >> STAMP_SHIFT;
 	UINT count = 0;
 
-	if (last - first >= STAMP_MAX_SPAN || last - first + 2 > max)
+	const bool wide = last - first >= STAMP_MAX_SPAN;
+	if ((wide ? 2 : last - first + 2) > max)
 		return 0;
 
-	counters[count++] = resource_stamp(resource);
-	for (; first <= last; first++)
-		counters[count++] = range_stamp(resource, first);
+	auto &stamps = resource_stamp(resource);
+	counters[count++] = &stamps.wide;
+	if (wide)
+		counters[count++] = &stamps.narrow;
+	else
+		for (; first <= last; first++)
+			counters[count++] = range_stamp(resource, first);
 	return count;
 }
 
@@ -921,7 +930,7 @@ void Dx12ForgetBufferHashes(ID3D12Resource *resource)
 		buffer_samples.erase(resource);
 	if (buffer_ranges.erase(resource)) {
 		InterlockedDecrement(with_ranges(resource));
-		InterlockedIncrement64(resource_stamp(resource));
+		InterlockedIncrement64(&resource_stamp(resource).wide);
 	}
 	ReleaseSRWLockExclusive(&buffer_lock);
 }

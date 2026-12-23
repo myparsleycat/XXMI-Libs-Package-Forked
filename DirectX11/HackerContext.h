@@ -132,19 +132,20 @@ struct MappedResourceInfo {
 // Any HackerDevice will be the superset object ID3D11DeviceContext1 in all cases
 // except for Win7 missing the evil platform_update.
 
-// What a checktextureoverride command matched when it last ran, see
-// HackerContext::mCheckTextureOverrideResults:
+// Matches for a fixed pipeline slot during one draw.
 struct CheckTextureOverrideResult {
 	static const unsigned MAX_MATCHES = 4;
 
-	const CheckTextureOverrideCommand *command;
-	// The slot the command names, which is all that forgetting a result
-	// by slot asks of it:
 	ResourceCopyTargetType type;
 	wchar_t shader_type;
 	unsigned slot;
 	unsigned count;
 	TextureOverride *matches[MAX_MATCHES];
+
+	bool MatchesSlot(const ResourceCopyTarget &target) const
+	{
+		return type == target.type && shader_type == target.shader_type && slot == target.slot;
+	}
 };
 
 struct DeferredTextureWrite {
@@ -311,11 +312,7 @@ private:
 	} mShaderHandleCache[1 << SHADER_HANDLE_CACHE_BITS];
 	const ShaderHandleCacheEntry* LookupShaderHandle(ID3D11DeviceChild *shader);
 
-	// What the checktextureoverride commands that ran so far during the
-	// draw call in progress matched (for most of them: nothing), so that
-	// running the same commands again (typically from the post command
-	// lists, having run from the pre command lists already) can skip
-	// looking up bindings that cannot have changed. Only in use from the
+	// Checks of the same fixed slot share matches, including misses, from the
 	// start of BeforeDraw() to the end of AfterDraw(), for command lists
 	// run with the DrawCallInfo of that draw call. Running a command that
 	// might change the bindings forgets the results for the slots it may
@@ -531,7 +528,7 @@ public:
 	void ResetCallCounters() { draw_number = 0; dispatch_number = 0; mInitialTexturesSnapshot.Clear(); };
 
 	// public to allow CommandList access, see mCheckTextureOverrideResults:
-	void NoteCheckTextureOverrideResult(const CheckTextureOverrideCommand *command, const DrawCallInfo *call_info, const TextureOverrideMatches &matches)
+	void NoteCheckTextureOverrideResult(const ResourceCopyTarget &target, const DrawCallInfo *call_info, const TextureOverrideMatches &matches)
 	{
 		if (!call_info || call_info != mCheckTextureOverrideResultsDraw)
 			return;
@@ -540,17 +537,13 @@ public:
 			return;
 
 		CheckTextureOverrideResult &result = mCheckTextureOverrideResults[mCheckTextureOverrideResultCount++];
-		result.command = command;
-		result.type = command->target.type;
-		result.shader_type = command->target.shader_type;
-		result.slot = command->target.slot;
+		result.type = target.type;
+		result.shader_type = target.shader_type;
+		result.slot = target.slot;
 		result.count = (unsigned)matches.size();
 		for (unsigned i = 0; i < result.count; i++)
 			result.matches[i] = matches[i];
 	}
-	// NULL unless the command has run before during this draw call and
-	// nothing may have bound to its slot since. The result does not outlive
-	// the next command that runs, copy the matches before running theirs:
 	// Whether command lists run with call_info belong to the draw call in
 	// progress, from the start of BeforeDraw() to the end of AfterDraw():
 	bool InDrawCommandLists(const DrawCallInfo *call_info) const
@@ -567,17 +560,18 @@ public:
 	bool mDrawOutputRtvsKnown, mDrawOutputDsvKnown;
 	void ForgetDrawOutputViews() { mDrawOutputRtvsKnown = mDrawOutputDsvKnown = false; }
 
-	const CheckTextureOverrideResult* FindCheckTextureOverrideResult(const CheckTextureOverrideCommand *command, const DrawCallInfo *call_info) const
+	// Copy matches before running commands that may invalidate the slot.
+	const CheckTextureOverrideResult* FindCheckTextureOverrideResult(const ResourceCopyTarget &target, const DrawCallInfo *call_info) const
 	{
-		if (!call_info || call_info != mCheckTextureOverrideResultsDraw)
+		if (!InDrawCommandLists(call_info))
 			return NULL;
 		unsigned hint = mCheckTextureOverrideResultHint;
-		if (hint < mCheckTextureOverrideResultCount && mCheckTextureOverrideResults[hint].command == command) {
+		if (hint < mCheckTextureOverrideResultCount && mCheckTextureOverrideResults[hint].MatchesSlot(target)) {
 			mCheckTextureOverrideResultHint = hint + 1;
 			return &mCheckTextureOverrideResults[hint];
 		}
 		for (unsigned i = 0; i < mCheckTextureOverrideResultCount; i++) {
-			if (mCheckTextureOverrideResults[i].command == command) {
+			if (mCheckTextureOverrideResults[i].MatchesSlot(target)) {
 				mCheckTextureOverrideResultHint = i + 1;
 				return &mCheckTextureOverrideResults[i];
 			}
@@ -589,13 +583,13 @@ public:
 		if (checks.size() > mCheckTextureOverrideResultCount || !InDrawCommandLists(call_info))
 			return false;
 		// Slot writes can remove results and reorder the survivors. Only skip
-		// the batch if every command still has its own empty result.
+		// the batch if every slot still has an empty result.
 		unsigned first = mCheckTextureOverrideResultHint;
 		if (first + checks.size() > mCheckTextureOverrideResultCount)
 			first = 0;
 		for (size_t i = 0; i < checks.size(); ++i) {
 			const auto &result = mCheckTextureOverrideResults[first + i];
-			if (result.command != checks[i].command.get() || result.count)
+			if (result.count || !result.MatchesSlot(checks[i].command->target))
 				return false;
 		}
 		mCheckTextureOverrideResultHint = first + static_cast<unsigned>(checks.size());

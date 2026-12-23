@@ -3,7 +3,6 @@
 #include "crc32c.h"
 
 #include <array>
-#include <atomic>
 #include <deque>
 #include <bit>
 #include <cassert>
@@ -75,6 +74,7 @@ static void Dx12ForgetBufferHashes(TestResource *resource)
 
 #define ID3D12Resource TestResource
 #include "tracker.inc"
+#include "buffer.inc"
 #include "dred.inc"
 #undef ID3D12Resource
 
@@ -112,6 +112,20 @@ static void test_va_stamps()
 
 	TestResource large(start, bytes);
 	track(&large);
+	const volatile LONG64 *hash_counters[17];
+	const UINT count = Dx12BufferHashStampCounters(&large, page - 1, mib, hash_counters, std::size(hash_counters));
+	auto hash_stamp = [&] {
+		UINT64 sum = 0;
+		for (UINT i = 0; i < count; ++i)
+			sum += (UINT64)*hash_counters[i];
+		return sum;
+	};
+	const auto original = hash_stamp();
+	stamp_write(&large, page + mib - 2, 1);
+	assert(hash_stamp() != original);
+	const auto partial = hash_stamp();
+	stamp_write(&large, 0, bytes);
+	assert(hash_stamp() != partial);
 	assert(Dx12FindBufferStamp(unrelated) == outside);
 	assert(Dx12FindBufferStamp(start) != first_stamp);
 	assert(Dx12FindBufferStamp(last) != last_stamp);
@@ -315,6 +329,51 @@ static void test_texture_rows(UINT row_bytes, UINT pitch, size_t pause_at, UINT 
 	assert(dx12_texture_stats.hashed == finished_before + 1);
 }
 
+namespace replacement {
+struct Published;
+struct VertexReach;
+constexpr UINT config_generation = 2;
+
+#include "buffer_cache.inc"
+
+static bool access_view(UINT bucket_index, UINT view, bool store)
+{
+	BufferCacheEntry request = {};
+	request.va = 256ull * (bucket_index * 2 * BUFFER_CACHE_WAYS + view);
+	request.generation = 1;
+	request.config = config_generation;
+	const UINT64 tag = request.va | 1;
+	auto *slot = buffer_cache_way(buffer_cache + bucket_index * BUFFER_CACHE_WAYS, &request, tag, store);
+	if (store) {
+		buffer_cache_tags[slot - buffer_cache] = tag;
+		slot->data = request;
+	}
+	return slot != nullptr;
+}
+
+static void test_replacement(bool stale)
+{
+	const UINT buckets = stale ? 1 : BUFFER_CACHE_WAYS;
+	for (UINT i = 0; i < buckets; ++i)
+		for (UINT view = 1; view <= BUFFER_CACHE_WAYS; ++view)
+			access_view(i, view, true);
+
+	if (stale) {
+		buffer_cache[BUFFER_CACHE_WAYS - 1].data.config = config_generation - 1;
+		access_view(0, BUFFER_CACHE_WAYS + 1, true);
+		for (UINT view = 1; view < BUFFER_CACHE_WAYS; ++view)
+			assert(access_view(0, view, false));
+	} else {
+		for (UINT view = BUFFER_CACHE_WAYS + 1; view <= 2 * BUFFER_CACHE_WAYS; ++view)
+			for (UINT i = 0; i < buckets; ++i)
+				access_view(i, view, true);
+		for (UINT i = 0; i < buckets; ++i)
+			for (UINT view = BUFFER_CACHE_WAYS + 1; view <= 2 * BUFFER_CACHE_WAYS; ++view)
+				assert(access_view(i, view, false));
+	}
+}
+}
+
 namespace ordering {
 struct ID3D12CommandQueue {};
 struct ID3D12Fence {
@@ -344,6 +403,8 @@ int main(int argc, char **argv)
 		ordering::test_completion_during_lookup();
 	} else if (!strcmp(argv[1], "va")) {
 		test_va_stamps();
+	} else if (!strcmp(argv[1], "buckets") || !strcmp(argv[1], "stale")) {
+		replacement::test_replacement(!strcmp(argv[1], "stale"));
 	} else if (!strcmp(argv[1], "dred")) {
 		test_dred_readback();
 	} else if (!strcmp(argv[1], "dred-overlap-va")) {
