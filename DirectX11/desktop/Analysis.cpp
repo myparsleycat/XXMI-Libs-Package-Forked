@@ -4,6 +4,7 @@
 #include "../HackerDevice.h"
 #include "../FrameAnalysis.h"
 #include "../FrameCapture.h"
+#include "../ShaderCache.h"
 #include "../globals.h"
 #include "../dx12/Bridge.h"
 
@@ -18,7 +19,16 @@ namespace {
 constexpr uint32_t options = 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
 	| (uint32_t)FrameAnalysisOptions::FMT_BUF_TXT | (uint32_t)FrameAnalysisOptions::FMT_2D_DDS;
 
+struct Writes {
+	uint64_t bytes = 0;
+	std::vector<std::move_only_function<bool()>> files;
+	std::atomic<bool> cancel{}, done{};
+	uint32_t failed = 0;
+	bool submitted = false;
+};
+
 struct Capture {
+	std::unique_ptr<Writes> writes;
 	Analyse request;
 	AnalysisState state;
 	uint32_t connection = 0;
@@ -31,6 +41,26 @@ struct Capture {
 
 Capture job;
 std::atomic<bool> recording;
+
+void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
+{
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+	// The render thread owns the batch until done, including after cancellation.
+	auto &writes = *job.writes;
+	for (auto &file : writes.files) {
+		if (writes.cancel)
+			break;
+		try {
+			if (!file())
+				++writes.failed;
+		} catch (...) {
+			++writes.failed;
+		}
+		file = nullptr;
+	}
+	writes.files.clear();
+	writes.done = true;
+}
 
 void phase(uint8_t next)
 {
@@ -133,10 +163,37 @@ void Advance()
 	}
 }
 
+void QueueWrite(size_t bytes, std::move_only_function<bool()> write)
+{
+	if (job.cancelled)
+		return;
+	auto &writes = *job.writes;
+	if (bytes > (uint64_t(job.request.readback_mb) << 20) - writes.bytes || writes.files.size() >= job.request.max_resources) {
+		Missing("file queue budget exceeded");
+		return;
+	}
+	writes.files.push_back(std::move(write));
+	writes.bytes += bytes;
+}
+
 void LogClosed(bool success)
 {
 	if (job.state.phase != ANALYSIS_SAVING)
 		return;
+	auto &writes = *job.writes;
+	if (writes.submitted && !writes.done)
+		return;
+	if (!writes.files.empty() && success && !job.cancelled) {
+		writes.submitted = true;
+		if (ShaderCache::submit_worker(write_files))
+			return;
+		writes.failed = UINT32(writes.files.size());
+	}
+	writes.files.clear();
+	if (writes.failed) {
+		job.state.missing += writes.failed;
+		job.state.detail = "resource file write failed";
+	}
 	if (job.cancelled) {
 		phase(ANALYSIS_CANCELLED);
 	} else if (!success || !job.state.draws) {
@@ -155,6 +212,7 @@ void CancelAnalysis()
 	if (!Active())
 		return;
 	job.cancelled = true;
+	job.writes->cancel = true;
 	if (Recording()) {
 		if (!job.immediate)
 			FrameCapture::Cancel();
@@ -168,6 +226,8 @@ void UpdateAnalysis(uint32_t connection)
 		return;
 	if (job.connection != connection || GetTickCount64() >= job.deadline)
 		CancelAnalysis();
+	if (job.state.phase == ANALYSIS_SAVING && job.writes->done)
+		LogClosed(true);
 	if (job.changed && connection == job.connection) {
 		Event event{ EVENT_ANALYSIS_CHANGED, G->frame_no };
 		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, event, connection);
@@ -212,6 +272,7 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		}
 		job = {};
 		job.defaults = defaults;
+		job.writes = std::make_unique<Writes>();
 		job.current = current;
 		job.immediate = context;
 		job.request = cmd;

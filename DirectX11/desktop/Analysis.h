@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Protocol.h"
+#include <functional>
 
 class HackerDevice;
 
@@ -19,6 +20,7 @@ bool Active();
 bool Recording();
 void Advance();
 void LogClosed(bool success);
+void QueueWrite(size_t bytes, std::move_only_function<bool()> write);
 bool Matches(uint32_t draw, const uint64_t *hashes, size_t count);
 bool Reserve(uint64_t bytes);
 bool Resource();

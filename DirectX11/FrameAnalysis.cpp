@@ -553,6 +553,29 @@ void FrameAnalysisContext::Dump2DResourceImmediateCtx(ID3D11Texture2D *staging,
 	const wchar_t *wic_ext = L".jpg";
 	size_t ext, save_ext;
 
+	if (DesktopAnalysis::Recording()) {
+		DirectX::ScratchImage image;
+		hr = DirectX::CaptureTexture(GetHackerDevice()->GetPassThroughOrigDevice1(), GetDumpingContext(), staging, image);
+		if (FAILED(hr) || !image.GetImageCount()) {
+			FALogErr(L"Texture readback failed: 0x%x\n", hr);
+			return;
+		}
+		ext = filename.find_last_of(L'.');
+		if (ext == wstring::npos) {
+			DesktopAnalysis::Missing("missing texture extension");
+			return;
+		}
+		filename.replace(ext, wstring::npos, L".dds");
+		auto size = image.GetPixelsSize();
+		DesktopAnalysis::QueueWrite(size, [image = std::move(image), filename = std::move(filename), mips = G->dump_mips]() {
+			if (mips)
+				return SUCCEEDED(DirectX::SaveToDDSFile(image.GetImages(), image.GetImageCount(), image.GetMetadata(),
+					DirectX::DDS_FLAGS_NONE, filename.c_str()));
+			return SUCCEEDED(DirectX::SaveToDDSFile(*image.GetImages(), DirectX::DDS_FLAGS_NONE, filename.c_str()));
+		});
+		return;
+	}
+
 	save_filename = dedupe_tex2d_filename(staging, orig_desc, dedupe_filename, MAX_PATH, filename.c_str(), format);
 
 	ext = filename.find_last_of(L'.');
@@ -1656,6 +1679,44 @@ void FrameAnalysisContext::DumpBufferImmediateCtx(ID3D11Buffer *staging, D3D11_B
 	hr = GetDumpingContext()->Map(staging, 0, D3D11_MAP_READ, 0, &map);
 	if (FAILED(hr)) {
 		FALogErr(L"DumpBuffer failed to map staging resource: 0x%x\n", hr);
+		return;
+	}
+
+	if (DesktopAnalysis::Recording()) {
+		using Kind = CapturedBuffer::Kind;
+		CapturedBuffer desc{Kind::Resource, idx, stride, ib_fmt};
+		desc.offset = offset;
+		if (buf_type_mask & FrameAnalysisOptions::DUMP_CB)
+			desc.kind = Kind::Constant;
+		else if ((analyse_options & FrameAnalysisOptions::FMT_BUF_TXT) && (buf_type_mask & FrameAnalysisOptions::DUMP_XB_MASK)) {
+			auto mesh = std::make_shared<CapturedMesh>();
+			mesh->topology = topology;
+			if (call_info)
+				mesh->call = *call_info;
+			if (buf_type_mask & FrameAnalysisOptions::DUMP_VB) {
+				desc.kind = Kind::Vertex;
+				determine_vb_count(&count, staged_ib_for_vb, call_info, ib_off_for_vb, ib_fmt);
+				mesh->call.VertexCount = count;
+				mesh->call.FirstVertex = first;
+				if (layout)
+					mesh->layout = std::make_unique<HackerInputLayout>(nullptr, layout->GetElements(), layout->GetElementCount(), nullptr, 0);
+			} else {
+				desc.kind = Kind::Index;
+				mesh->call.IndexCount = count;
+				mesh->call.FirstIndex = first;
+			}
+			desc.mesh = std::move(mesh);
+		}
+		ext = filename.find_last_of(L'.');
+		if (ext == wstring::npos) {
+			DesktopAnalysis::Missing("missing buffer extension");
+			GetDumpingContext()->Unmap(staging, 0);
+			return;
+		}
+		filename.resize(ext);
+		FrameCapture::QueueBuffer(std::move(filename), std::move(desc), analyse_options,
+			{static_cast<BYTE*>(map.pData), orig_desc->ByteWidth});
+		GetDumpingContext()->Unmap(staging, 0);
 		return;
 	}
 

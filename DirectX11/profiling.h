@@ -223,6 +223,7 @@ namespace Profiling {
 			OVERRIDE_CHECK,
 			TEXTURE_SIGNATURE,
 			SKIN_RESOLVE,
+			PRESENT_PASS,
 			// With spike_log_command_detail, see SelfTime:
 			CL_OTHER,
 			CL_CHECK_BATCH,

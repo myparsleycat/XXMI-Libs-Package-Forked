@@ -292,7 +292,7 @@ static void boundary_pass(uint64_t ticks)
 		snapshot.number = 0;
 		return;
 	}
-	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] at the frame boundary");
+	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PASS, L"[Present] at the frame boundary");
 
 	boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
 
@@ -406,7 +406,7 @@ static void repeat_present_list()
 	static VariableWriteLog repeat_writes;
 	static PoolUndoLog pool_states;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
-	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] of the game's frame run again");
+	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PASS, L"[Present] of the game's frame run again");
 
 	InterlockedIncrement64(&dx12_stats.present_reruns);
 
@@ -471,7 +471,7 @@ static void presentation_pass()
 		skip_present_list();
 		return;
 	}
-	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] for the picture presented");
+	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PASS, L"[Present] for the picture presented");
 
 	const bool first = !snapshot.presented;
 	if (!first)

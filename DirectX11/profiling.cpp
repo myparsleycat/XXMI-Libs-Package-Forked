@@ -744,6 +744,7 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 	L"checking texture overrides and running matches",
 	L"querying texture dHashes and fingerprints",
 	L"D3D12: resolving skinning resources",
+	L"frame boundary and presentation passes (including command lists)",
 	L"command list self time: interpreter, conditions, other commands",
 	L"command list self time: checktextureoverride batches",
 	L"command list self time: resource copy commands",

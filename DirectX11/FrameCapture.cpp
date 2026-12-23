@@ -261,15 +261,46 @@ static bool write_buffer(const std::wstring &stem, const CapturedBuffer &desc, O
 	D3D11_MAPPED_SUBRESOURCE map{data.data()};
 	if (desc.kind == Kind::Index) {
 		const auto &mesh = *desc.mesh;
-		return DumpIBTxt(path.c_str(), &map, size, desc.format, 0, mesh.call.FirstIndex,
+		return DumpIBTxt(path.c_str(), &map, size, desc.format, desc.offset, mesh.call.FirstIndex,
 			mesh.call.IndexCount, mesh.topology);
 	}
 	if (desc.kind == Kind::Vertex) {
 		const auto &mesh = *desc.mesh;
-		return DumpVBTxt(path.c_str(), &map, size, desc.slot, desc.stride, 0, mesh.call.FirstVertex,
+		return DumpVBTxt(path.c_str(), &map, size, desc.slot, desc.stride, desc.offset, mesh.call.FirstVertex,
 			mesh.call.VertexCount, mesh.layout.get(), mesh.topology, &mesh.call);
 	}
-	return DumpBufferTxt(path.c_str(), &map, size, desc.kind == Kind::Constant ? 'c' : '?', desc.kind == Kind::Constant ? desc.slot : -1, desc.stride, 0);
+	return DumpBufferTxt(path.c_str(), &map, size, desc.kind == Kind::Constant ? 'c' : '?', desc.slot, desc.stride, desc.offset);
+}
+
+void FrameCapture::QueueBuffer(std::wstring stem, CapturedBuffer desc, Options formats, std::span<BYTE> data)
+{
+	try {
+		DesktopAnalysis::QueueWrite(data.size(), [stem = std::move(stem), desc = std::move(desc), formats,
+				bytes = std::vector<BYTE>(data.begin(), data.end())]() mutable {
+			return write_buffer(stem, desc, formats, bytes);
+		});
+	} catch (const std::bad_alloc &) {
+		DesktopAnalysis::Missing("buffer copy allocation failed");
+	}
+}
+
+void FrameCapture::QueueImage(std::wstring stem, CapturedImage image, std::span<BYTE> data, std::vector<std::wstring> links)
+{
+	try {
+		DesktopAnalysis::QueueWrite(data.size(), [path = stem + L".dds", image, links = std::move(links),
+				bytes = std::vector<BYTE>(data.begin(), data.end())]() mutable {
+			DirectX::Image source{image.width, image.height, image.format, image.row_pitch, bytes.size(), bytes.data()};
+			if (FAILED(DirectX::SaveToDDSFile(source, DirectX::DDS_FLAGS_FORCE_DX10_EXT, path.c_str())))
+				return false;
+			bool saved = true;
+			for (const auto &link : links)
+				if (!CreateHardLinkW(link.c_str(), path.c_str(), nullptr))
+					saved = false;
+			return saved;
+		});
+	} catch (const std::bad_alloc &) {
+		DesktopAnalysis::Missing("image copy allocation failed");
+	}
 }
 
 static bool save_jpeg(const DirectX::Image &image, const wchar_t *filename);
@@ -313,6 +344,13 @@ void FrameCapture::Flush()
 				call.VertexCount = IndexedVertexCount(data, buffer->format, call);
 			if (!(out.formats & Options::DUMP_IB))
 				continue;
+		}
+		if (DesktopAnalysis::Active()) {
+			if (buffer)
+				QueueBuffer(stem, *buffer, out.formats, data);
+			else
+				QueueImage(stem, std::get<CapturedImage>(out.desc), data);
+			continue;
 		}
 		if (buffer && !buffer->mesh) {
 			auto key = std::hash<std::string_view>{}({reinterpret_cast<const char*>(data.data()), data.size()});
@@ -465,6 +503,7 @@ void FrameCapture::Presented()
 	if (!session.log)
 		DesktopAnalysis::LogClosed(false);
 	Dx12EndCaptureLog(session.log);
-	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls, %u resources unavailable\n", session.path.c_str(), session.missing);
+	if (!DesktopAnalysis::Active())
+		LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls, %u resources unavailable\n", session.path.c_str(), session.missing);
 	capture.reset();
 }

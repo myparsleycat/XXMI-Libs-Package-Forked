@@ -701,7 +701,23 @@ static void write_batch(std::vector<TextureCopy> *batch, const FrameCapture &ses
 		if (session.frame)
 			name = std::format(L"{}.{}", session.frame, name);
 		auto base = session.path + L"\\deduped\\" + name;
-		if (write_dds((base + L".dds").c_str(), &copy)) {
+		if (DesktopAnalysis::Active()) {
+			const auto &footprint = copy.footprint.Footprint;
+			const auto offset = copy.footprint.Offset;
+			const size_t bytes = size_t(footprint.RowPitch) * (copy.rows - 1) + copy.row_bytes;
+			D3D12_RANGE range{size_t(offset), size_t(offset) + bytes}, nothing{};
+			void *data;
+			if (SUCCEEDED(copy.readback->Map(0, &range, &data))) {
+				auto &names = textures[copy.texture].names;
+				for (auto &entry : names)
+					entry = session.path + L"\\" + entry;
+				FrameCapture::QueueImage(base, {copy.format, footprint.Width, footprint.Height, footprint.RowPitch},
+					{static_cast<BYTE*>(data) + offset, bytes}, std::move(names));
+				copy.readback->Unmap(0, &nothing);
+			} else {
+				note(texture, "texture readback failed");
+			}
+		} else if (write_dds((base + L".dds").c_str(), &copy)) {
 			textures_written++;
 			if (log_file) {
 				fprintf(log_file, "%08x at 0x%p: deduped\\%S.dds, %ux%u format=%u, read by %Iu draws\n",
@@ -753,7 +769,7 @@ void Dx12FlushCapture(FrameCapture &session)
 	textures.clear();
 	texture_index.clear();
 
-	if (log_file)
+	if (log_file && !DesktopAnalysis::Active())
 		fprintf(log_file, "%u textures written at presentation, %u unavailable\n", textures_written, textures_failed);
 	log_file = nullptr;
 }
