@@ -62,7 +62,7 @@ def compile_cases(output, fxc, dxc):
     return records
 
 
-def render(exe, dll, shaders, rule):
+def render(exe, dll, shaders, rule, api="dx11"):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         shutil.copyfile(dll, root / "d3d11.dll")
@@ -81,7 +81,10 @@ shader_hash = 3dmigoto
 shader_regex_background = 0
 """)
         text(root / "Mods" / "case.ini", rule)
-        return json.loads(execute(exe, ["dx11", root / "d3d11.dll", shaders], root))
+        try:
+            return json.loads(execute(exe, [api, root / "d3d11.dll", shaders], root))
+        except RuntimeError as error:
+            raise RuntimeError((root / "stderr.log").read_text(errors="replace")) from error
 
 
 def baseline(output, exe, dll):

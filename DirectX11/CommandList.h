@@ -462,6 +462,7 @@ public:
 class RunLinkedCommandList : public CommandListCommand {
 public:
 	CommandList *link;
+	bool fingerprint = false;
 
 	RunLinkedCommandList(CommandList *link) :
 		link(link)

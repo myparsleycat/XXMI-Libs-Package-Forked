@@ -155,7 +155,7 @@ struct ConstantDispatches {
     }
 };
 
-static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, bool indirect_write) {
+static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, bool indirect_write, bool warm) {
     ComPtr<IDXGIFactory4> f; check(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)));
     ComPtr<IDXGIAdapter> a; check(f->EnumWarpAdapter(IID_PPV_ARGS(&a)));
     ComPtr<ID3D12Device> d; check(D3D12CreateDevice(a.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
@@ -177,6 +177,10 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, boo
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; pd.SampleMask = UINT_MAX; pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pso; check(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
+    if (warm) {
+        check(swap->Present(0, 0));
+        wait(q.Get(), fence.Get(), ++tick, event.get());
+    }
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; hp.CreationNodeMask = hp.VisibleNodeMask = 1;
     D3D12_RESOURCE_DESC tr = {}; tr.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; tr.Width = tr.Height = 16; tr.DepthOrArraySize = tr.MipLevels = 1; tr.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tr.SampleDesc.Count = 1; tr.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     ComPtr<ID3D12Resource> target; check(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &tr, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&target)));
@@ -226,7 +230,7 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, boo
     void *mapped; D3D12_RANGE range = {0, (SIZE_T)bytes}; check(rb->Map(0, &range, &mapped)); Pixels result = pixels((unsigned char *)mapped + foot.Offset, foot.Footprint.RowPitch); D3D12_RANGE empty = {}; rb->Unmap(0, &empty);
     check(swap->Present(0, 0)); wait(q.Get(), fence.Get(), ++tick, event.get()); return result;
 }
-static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bool signal, bool sync) {
+static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bool signal, bool sync, bool music) {
     const bool mrt = secondary_format != DXGI_FORMAT_UNKNOWN;
     DXGI_SWAP_CHAIN_DESC sd = {}; sd.BufferDesc.Width = sd.BufferDesc.Height = 32; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.OutputWindow = w; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     ComPtr<IDXGISwapChain> swap; ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> c;
@@ -235,7 +239,7 @@ static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bo
         std::cout << "sync" << std::endl;
         std::cin.get();
     }
-    auto vb = read(dir / "vs.bin"), pb = read(dir / "ps.bin"); ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; check(d->CreateVertexShader(vb.data(), vb.size(), nullptr, &vs)); check(d->CreatePixelShader(pb.data(), pb.size(), nullptr, &ps));
+    auto vb = read(dir / (music ? "material-vs.bin" : "vs.bin")), pb = read(dir / "ps.bin"); ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; check(d->CreateVertexShader(vb.data(), vb.size(), nullptr, &vs)); check(d->CreatePixelShader(pb.data(), pb.size(), nullptr, &ps));
     D3D11_TEXTURE2D_DESC td = {}; td.Width = td.Height = 16; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_RENDER_TARGET;
     ComPtr<ID3D11Texture2D> target; check(d->CreateTexture2D(&td, nullptr, &target)); ComPtr<ID3D11RenderTargetView> rtv; check(d->CreateRenderTargetView(target.Get(), nullptr, &rtv));
     ComPtr<ID3D11Texture2D> second;
@@ -254,6 +258,41 @@ static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bo
     float clear[] = {0, 0, 0, 1}; c->ClearRenderTargetView(rtv.Get(), clear);
     if (mrt) c->ClearRenderTargetView(auxiliary.Get(), clear);
     c->VSSetShader(vs.Get(), nullptr, 0); c->PSSetShader(ps.Get(), nullptr, 0); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+    ComPtr<ID3D11ShaderResourceView> original_view;
+    if (music) {
+        D3D11_TEXTURE2D_DESC image = {};
+        image.Width = image.Height = 16;
+        image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
+        image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<unsigned> texels(256);
+        for (auto color : {0xff0000ffu, 0xff00ff00u}) {
+            std::fill(texels.begin(), texels.end(), color);
+            D3D11_SUBRESOURCE_DATA data = {texels.data(), 64};
+            ComPtr<ID3D11Texture2D> texture;
+            ComPtr<ID3D11ShaderResourceView> view;
+            check(d->CreateTexture2D(&image, &data, &texture));
+            check(d->CreateShaderResourceView(texture.Get(), nullptr, &view));
+            if (!original_view) {
+                original_view = view;
+                c->PSSetShaderResources(0, 1, view.GetAddressOf());
+                c->PSSetShaderResources(1, 1, view.GetAddressOf());
+            } else
+                c->PSSetShaderResources(3, 1, view.GetAddressOf());
+        }
+        const float values[] = {0, 0, 2, 2, 0, 0, 1, 1};
+        D3D11_BUFFER_DESC desc = {sizeof(values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+        D3D11_SUBRESOURCE_DATA data = {values};
+        ComPtr<ID3D11Buffer> buffer;
+        check(d->CreateBuffer(&desc, &data, &buffer));
+        c->PSSetConstantBuffers(0, 1, buffer.GetAddressOf());
+        D3D11_SAMPLER_DESC sampling = {};
+        sampling.AddressU = sampling.AddressV = sampling.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampling.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        ComPtr<ID3D11SamplerState> sampler;
+        check(d->CreateSamplerState(&sampling, &sampler));
+        c->PSSetSamplers(2, 1, sampler.GetAddressOf());
+    }
     if (signal) {
         const float values[] = {0, 0, 0, 0, 1, 1, 1, 1};
         D3D11_BUFFER_DESC desc = {sizeof(values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
@@ -272,6 +311,12 @@ static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bo
         c->ClearRenderTargetView(rtv.Get(), clear);
     }
     c->DrawIndexedInstanced(3, 1, 3, 0, 0);
+    if (music) {
+        ComPtr<ID3D11ShaderResourceView> restored;
+        c->PSGetShaderResources(1, 1, &restored);
+        if (restored.Get() != original_view.Get())
+            throw std::runtime_error("filtered texture was not restored");
+    }
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     Pixels result;
     for (UINT index = 0; index < (mrt ? 2u : 1u); ++index) {
@@ -430,16 +475,18 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
         shim_probe(argv[1] + 5, argv[2], argv[3]);
         return 0;
     }
+    const bool warm = !wcscmp(argv[1], L"dx12-warm");
     const bool indirect = !wcscmp(argv[1], L"dx12-indirect");
     const bool slices = indirect || !wcscmp(argv[1], L"dx12-slices");
     const bool constants = slices || !wcscmp(argv[1], L"dx12-cb");
     const bool signal = !wcscmp(argv[1], L"dx11-signal");
+    const bool music = !wcscmp(argv[1], L"dx11-music");
     const bool sync = !wcscmp(argv[1], L"dx11-sync");
     DXGI_FORMAT secondary = DXGI_FORMAT_UNKNOWN;
     if (signal || !wcscmp(argv[1], L"dx11-mrt")) secondary = DXGI_FORMAT_R8G8B8A8_UNORM;
     else if (!wcscmp(argv[1], L"dx11-mrt-uint")) secondary = DXGI_FORMAT_R8G8B8A8_UINT;
-    else if (!constants && !sync && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
+    else if (!music && !warm && !constants && !sync && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
-    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants, slices, indirect) : dx11(w, argv[3], secondary, signal, sync); DestroyWindow(w);
+    HWND w = window(); Pixels p = warm || constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants, slices, indirect, warm) : dx11(w, argv[3], secondary, signal, sync, music); DestroyWindow(w);
     std::cout << "{\"red\":" << p.red << ",\"green\":" << p.green << ",\"black\":" << p.black << ",\"other\":" << p.other << "}\n"; return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; } }

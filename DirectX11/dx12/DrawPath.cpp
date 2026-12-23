@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "DrawPath.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -9539,6 +9540,8 @@ void Dx12DrawPathFrameEnded()
 		log_selected_shaders();
 
 	link_shader_regex();
+	if (ShaderRecords::pending.load(std::memory_order_acquire))
+		ShaderRecords::LinkCommands();
 	if (regex_config_ready) {
 		QueryPerformanceFrequency(&frequency);
 		Dx12LogInfo("Frame %u: %.3f ms from configuration load to linking %zu shaders\n",

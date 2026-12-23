@@ -4537,7 +4537,17 @@ bool RunExplicitCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_ct
 void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 {
 	// ShaderRegex also links new pipelines after the INI optimiser has run.
-	commands.push_back(entry);
+	if (!entry->fingerprint && !commands.empty()) {
+		auto position = commands.end();
+		while (position != commands.begin()) {
+			auto *link = dynamic_cast<RunLinkedCommandList *>(std::prev(position)->get());
+			if (!link || !link->fingerprint)
+				break;
+			--position;
+		}
+		commands.insert(position, entry);
+	} else
+		commands.push_back(entry);
 	if (commands.size() == 1 && !entry->link->runtime_populated && !entry->link->material_scope() && entry->link->post == post)
 		program = entry->link->program;
 	else if (program || entry->link->program)
@@ -4844,8 +4854,8 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 		}
 
 		const auto *override = mHackerContext->LookupShaderOverride(hash);
-		if (override && override->filter_index != FLT_MAX)
-			return override->filter_index;
+		if (override && override->effective_filter() != FLT_MAX)
+			return override->effective_filter();
 		if (shader_target.shader_type == L'p') {
 			const auto filter = MaterialCallbackFilter();
 			if (filter != FLT_MAX)
@@ -4862,8 +4872,8 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 		if (!shader_override)
 			return 0.0;  // Positive zero means shader bound with no ShaderOverride.
 
-		if (shader_override->filter_index != FLT_MAX)
-			return shader_override->filter_index;
+		if (shader_override->effective_filter() != FLT_MAX)
+			return shader_override->effective_filter();
 
 		return 1.0;  // Matched ShaderOverride / ShaderRegex, but no filter_index.
 	}

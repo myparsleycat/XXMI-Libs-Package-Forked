@@ -10718,6 +10718,8 @@ static void link_shader_regex()
 static void refresh_wanted()
 {
 	link_shader_regex();
+	if (ShaderRecords::pending.load(std::memory_order_acquire))
+		ShaderRecords::LinkCommands();
 
 	if (seen_override_generation == G->shader_override_generation)
 		return;

@@ -43,6 +43,8 @@
     <ClCompile Include="..\DirectX11\vk\Spirv.cpp" />
     <ClCompile Include="Features.cpp" />
     <ClCompile Include="Match.cpp" />
+    <ClCompile Include="Selector.cpp" />
+    <ClInclude Include="Selector.h" />
     <ClInclude Include="Match.h" />
     <ClInclude Include="Fnv.h" />
     <ClCompile Include="Record.cpp" />

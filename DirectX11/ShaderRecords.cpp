@@ -12,7 +12,7 @@
 namespace ShaderRecords {
 using namespace ShaderFingerprint;
 
-std::atomic<bool> enabled, capture;
+std::atomic<bool> enabled, capture, pending;
 
 namespace {
 struct Original {
@@ -21,7 +21,8 @@ struct Original {
 	std::optional<Stage> stage;
 	std::once_flag once;
 	std::optional<Record> record;
-	std::atomic<bool> ready = false;
+	std::optional<Fingerprint> fingerprint;
+	bool ready = false;
 };
 
 constexpr std::string_view names[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
@@ -29,6 +30,25 @@ std::mutex registry;
 std::unordered_multimap<uint64_t, Original> originals;
 std::unordered_set<uint64_t> ambiguous;
 size_t retained = 0;
+std::shared_ptr<const Rules> rules;
+std::unordered_map<uint64_t, std::vector<size_t>> changes;
+
+void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const Rules> &snapshot)
+{
+	std::vector<size_t> ids;
+	if (source.fingerprint)
+		ids = snapshot->match(*source.record, *source.fingerprint);
+	std::lock_guard guard(registry);
+	if (snapshot != rules)
+		return;
+	const bool unique = originals.count(hash) == 1 && !ambiguous.contains(hash);
+	if (!unique)
+		ids.clear();
+	if (!ids.empty() || !unique) {
+		changes[hash] = std::move(ids);
+		pending.store(true, std::memory_order_release);
+	}
+}
 
 void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> stage, std::string_view entry)
 {
@@ -49,8 +69,10 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			const size_t size = sizeof(Original) + code.size() + entry.size();
 			const auto budget = ShaderCache::memory_budget.load(std::memory_order_relaxed);
 			if (size > budget || retained > budget - size) {
-				if (originals.contains(hash))
-					ambiguous.insert(hash);
+				if (originals.contains(hash) && ambiguous.insert(hash).second && rules) {
+					changes[hash].clear();
+					pending.store(true, std::memory_order_release);
+				}
 				++ShaderCache::dropped;
 				return;
 			}
@@ -65,11 +87,44 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 		static std::atomic<uint64_t> next = 1;
 		auto features = stage ? AnalyzeSpirv({reinterpret_cast<const uint32_t *>(code.data()), code.size() / 4}, *stage, entry)
 			: AnalyzeD3D(code);
-		if (features)
+		if (features) {
+			source->fingerprint = Summarize(*features);
 			source->record.emplace(next.fetch_add(1), hash, std::string(entry), std::move(*features));
-		source->ready.store(true, std::memory_order_release);
+		}
+		std::shared_ptr<const Rules> snapshot;
+		{
+			std::lock_guard guard(registry);
+			source->ready = true;
+			snapshot = rules;
+		}
+		if (snapshot)
+			evaluate(hash, *source, snapshot);
 	});
 }
+}
+
+void Configure(std::shared_ptr<const Rules> snapshot)
+{
+	std::vector<std::pair<uint64_t, const Original *>> known;
+	{
+		std::lock_guard guard(registry);
+		rules = snapshot;
+		changes.clear();
+		pending = false;
+		if (snapshot)
+			for (const auto &[hash, source] : originals)
+				if (source.ready)
+					known.emplace_back(hash, &source);
+	}
+	for (auto [hash, source] : known)
+		evaluate(hash, *source, snapshot);
+}
+
+std::unordered_map<uint64_t, std::vector<size_t>> Collect()
+{
+	std::lock_guard guard(registry);
+	pending = false;
+	return std::exchange(changes, {});
 }
 
 void Observe(uint64_t hash, const void *code, size_t size)
@@ -95,7 +150,7 @@ const Record *Find(uint64_t hash, std::string_view stage, std::string_view entry
 		auto &candidate = first->second;
 		if ((!entry.empty() && candidate.entry != entry) || (candidate.stage && names[size_t(*candidate.stage)] != stage))
 			continue;
-		if (!candidate.ready.load(std::memory_order_acquire) || !candidate.record)
+		if (!candidate.ready || !candidate.record)
 			return nullptr;
 		if (stage != names[size_t(candidate.record->features.stage)])
 			continue;

@@ -912,7 +912,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 	    i != shader_override->command_list.commands.end(); i = next) {
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
-		if (link) {
+		if (link && !link->fingerprint) {
 			shader_override->command_list.program.reset();
 			next = shader_override->command_list.commands.erase(i);
 			ret = true;
@@ -923,7 +923,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 	    i != shader_override->post_command_list.commands.end(); i = next) {
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
-		if (link) {
+		if (link && !link->fingerprint) {
 			shader_override->post_command_list.program.reset();
 			next = shader_override->post_command_list.commands.erase(i);
 			ret = true;

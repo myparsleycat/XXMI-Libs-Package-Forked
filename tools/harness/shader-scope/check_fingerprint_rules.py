@@ -1,0 +1,92 @@
+"""Exercise the INI to original-shader callback path with DX11 WARP."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from fingerprint_cases import execute, fnv64, render
+
+
+def main(harness, dll, features, corpus):
+    manifest = json.loads((corpus / "cases.json").read_text())
+    tokens = {}
+    for row in subprocess.check_output([features, corpus, "--measure"], text=True).splitlines():
+        if "\t" in row:
+            name, _, token, _ = row.split("\t")
+            tokens[name] = token
+    day = tokens["day.dxbc"]
+    night = tokens["night.dxbc"]
+    known = fnv64((corpus / "day.dxbc").read_bytes())
+    strict = f"[FingerprintOverrideA]\nmatch_fingerprint = {day}\n"
+    family = strict + f"match_mode = family\nmatch_fingerprint = {night}\nmatch_outputs = o1.xyzw o2.xyzw o3.xyzw\n"
+    combined = f"""[Constants]
+global $calls = 0
+[ShaderOverrideExact]
+hash = {known}
+$calls = 1
+[FingerprintOverrideZ]
+hash = {known}
+match_fingerprint = {day}
+match_fingerprint = {day}
+$calls = $calls + 1
+{family}
+if $calls == 2
+    handling = skip
+endif
+"""
+    with tempfile.TemporaryDirectory() as temp:
+        shaders = Path(temp)
+        execute(harness, ["compile", shaders], shaders)
+        for name, rule, expected in (
+            ("stripped", strict + "handling = skip", True),
+            ("update", strict + "handling = skip", False),
+            ("update", family + "handling = skip", True),
+            ("discard", family + "handling = skip", False),
+            ("partial", family + "handling = skip", False),
+            ("day", combined, True),
+            ("day", strict + f"hash = {known}\nmatch_outputs = o0.xyz\nhandling = skip", False),
+            ("day", strict + "match_unknown = 1\nhandling = skip", False),
+            ("day", strict + "match_fingerprint = sfp1-00\nhandling = skip", False),
+            ("day", strict + "match_resources = cb=1\nhandling = skip", False),
+        ):
+            shutil.copyfile(corpus / f"{name}.dxbc", shaders / "ps.bin")
+            pixels = render(harness, dll, shaders, rule)
+            wanted = (dict(red=0, green=0, black=256, other=0) if expected
+                      else manifest["dx11"][name]["original"])
+            if pixels != wanted:
+                raise AssertionError(f"{name} expected {wanted}, got {pixels} for {rule}")
+            print(name, "skip" if expected else "original")
+        shutil.copyfile(corpus / "music.dxbc", shaders / "ps.bin")
+        for texture, color in (("ffff00000000ffff", "green"), ("ffffffffffffffff", "red")):
+            music = f"""[FilterOriginal]
+match_dhash = {texture}
+match_confidence = 1
+match_format = R8G8B8A8_UNORM
+[FingerprintOverrideMusic]
+match_fingerprint = {tokens['music.dxbc']}
+match_resources = texture=1 sampler=1 cb=1
+pre ps-t[FilterOriginal] = ref ps-t3
+post ps-t1 = ref ps-t0
+"""
+            actual = render(harness, dll, shaders, music, "dx11-music")
+            if actual[color] != 256:
+                raise AssertionError(f"expected {color} music texture, got {actual}")
+            print("music", color, "restored")
+        for fmt in ("dxbc", "dxil"):
+            if fmt == "dxil":
+                source = shaders / "fullscreen.hlsl"
+                source.write_text("float4 main(uint id : SV_VertexID) : SV_Position {"
+                                  "return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1); }")
+                subprocess.run(["dxc", "-T", "vs_6_0", "-Fo", shaders / "vs.bin", source], check=True)
+            for name, skip in (("update", True), ("discard", False)):
+                shutil.copyfile(corpus / f"{name}.{fmt}", shaders / "ps.bin")
+                pixels = render(harness, dll, shaders, family + "handling = skip", "dx12-warm")
+                if (pixels["black"] == 256) != skip:
+                    raise AssertionError(f"dx12 {fmt} {name} got {pixels}")
+                print("dx12", fmt, name, pixels)
+
+
+if __name__ == "__main__":
+    main(*(Path(arg).resolve() for arg in sys.argv[1:]))

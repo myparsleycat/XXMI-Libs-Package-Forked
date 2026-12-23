@@ -70,6 +70,20 @@ int wmain(int argc, wchar_t **argv) try
 		const auto music = fingerprint(analyze(root / ("music" + suffix), Stage::Pixel, "musicPS"));
 		const auto day = analyze(root / ("day" + suffix), Stage::Pixel, "mapPS");
 		const auto map = fingerprint(day);
+		if (suffix == ".dxbc") {
+			const std::string tokens[] = {Token(day), Token(day)};
+			auto accepted = ParseSelector(tokens, "strict", "o3.xyzw", "", "", "", 17);
+			auto rejected = ParseSelector(tokens, "strict", "o3.xyz", "", "", "", 17);
+			if (!accepted || !rejected)
+				throw std::runtime_error("cannot parse original selectors");
+			ShaderRecords::Configure(std::make_shared<Rules>(std::vector{*accepted}));
+			ShaderRecords::Configure(std::make_shared<Rules>(std::vector{*rejected}));
+			if (!ShaderRecords::Collect().empty())
+				throw std::runtime_error("stale match survived configuration change");
+			ShaderRecords::Configure(std::make_shared<Rules>(std::vector{*accepted}));
+			if (ShaderRecords::Collect().at(17) != std::vector<size_t>{0})
+				throw std::runtime_error("reload lost or duplicated the retained original");
+		}
 		if (day.outputs.size() != 4 || day.outputs[3].location != 3 || day.outputs[3].mask != 15 ||
 				day.discards || day.samples != 0u || !day.resources_known || !day.resources.empty())
 			throw std::runtime_error("incorrect map interface " + suffix);
@@ -90,6 +104,8 @@ int wmain(int argc, wchar_t **argv) try
 					shader.outputs.size() != 4 || shader.outputs[3].mask != (variant == std::string_view("partial") ? 7 : 15))
 				throw std::runtime_error("lost output mask or discard in " + variant + suffix);
 		}
+		if (suffix == ".dxbc" && !ShaderRecords::Collect().at(17).empty())
+			throw std::runtime_error("collision kept a fingerprint callback");
 		if (ShaderRecords::Find(17, "ps"))
 			throw std::runtime_error("ambiguous original selected by public hash");
 		for (const std::string variant : {"music", "masked", "effect"}) {

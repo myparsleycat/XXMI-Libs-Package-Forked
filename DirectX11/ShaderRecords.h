@@ -1,12 +1,18 @@
 #pragma once
 
-#include "../ShaderFingerprint/Record.h"
+#include "../ShaderFingerprint/Selector.h"
+#include <memory>
+#include <unordered_map>
 #include <atomic>
 
 namespace ShaderRecords {
 
 extern std::atomic<bool> enabled;
 extern std::atomic<bool> capture;
+extern std::atomic<bool> pending;
+void LinkCommands();
+void Configure(std::shared_ptr<const ShaderFingerprint::Rules> rules);
+std::unordered_map<uint64_t, std::vector<size_t>> Collect();
 
 void Observe(uint64_t hash, const void *code, size_t size);
 void Observe(uint64_t hash, std::span<const uint32_t> code, const char *stage, std::string_view entry);

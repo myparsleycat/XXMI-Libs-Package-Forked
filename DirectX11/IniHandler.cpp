@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <limits>
 #include <list>
+#include <deque>
 #include <ranges>
 #include <charconv>
 #include <iterator>
@@ -76,6 +77,7 @@ static Section CommandListSections[] = {
 	{L"Constants", false},
 	{L"Present", false},
 	{L"ShaderOverride", true},
+	{L"FingerprintOverride", true},
 	{L"CustomShader", true},
 	{L"ShaderRegex", true},
 	{L"BuiltInCommandList", true},
@@ -2520,7 +2522,7 @@ static void ParseCommandList(const wchar_t *id,
 				// allowed duplicate keys *except for these
 				// whitelisted entries*, so check for
 				// duplicates here:
-				if (!whitelisted_keys.insert(*key).second)
+				if (!whitelisted_keys.insert(*key).second && !(*key == L"match_fingerprint" && !_wcsnicmp(id, L"Fingerprint", 11)))
 					IniWarningW(L"Duplicate non-command list key found: %ls\n - [%ls]\n", key->c_str(), id);
 
 				continue;
@@ -2817,6 +2819,149 @@ static bool dx12_hashes_provisional;
 bool IniDx12HashesProvisional()
 {
 	return dx12_hashes_provisional;
+}
+
+static constexpr const wchar_t *FingerprintKeys[] = {
+	L"hash", L"hash_dx12", L"hash_vulkan", L"match_mode", L"match_fingerprint",
+	L"match_outputs", L"match_resources", L"match_cb_bytes", L"match_cb_used", L"filter_index", nullptr
+};
+
+static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section)
+{
+	IniSectionSet seen;
+	for (const auto &line : section.kv_vec) {
+		const auto *key = line.first.c_str();
+		bool selector = !_wcsnicmp(key, L"match_", 6) || !_wcsnicmp(key, L"hash", 4);
+		bool known = false;
+		for (auto name : FingerprintKeys)
+			if (name && !_wcsicmp(key, name))
+				known = true;
+		if ((selector && !known) || (known && (line.second.empty() ||
+				(_wcsicmp(key, L"match_fingerprint") && !seen.insert(key).second))))
+			return {};
+	}
+	auto ascii = [](const wstring &value) {
+		std::string result;
+		for (wchar_t c : value)
+			result += c < 128 ? char(towlower(c)) : '?';
+		return result;
+	};
+	auto value = [&](const wchar_t *name, const char *fallback = "") -> std::string {
+		auto *text = GetIniWstring(id, name);
+		return text ? ascii(*text) : std::string(fallback);
+	};
+	std::vector<std::string> tokens;
+	for (auto &token : GetIniStringMultipleKeys(id, L"match_fingerprint"))
+		tokens.push_back(ascii(token));
+	std::optional<uint64_t> hash;
+	for (const auto *key : {L"hash", L"hash_dx12", L"hash_vulkan"}) {
+		if (!seen.contains(key))
+			continue;
+		bool found = false;
+		auto candidate = GetIniHash(id, key, 0, &found);
+		if (!found)
+			return {};
+		if (!_wcsicmp(key, L"hash") || (!_wcsicmp(key, L"hash_dx12") && dx12_shim) ||
+				(!_wcsicmp(key, L"hash_vulkan") && vk_mods_active))
+			hash = candidate;
+		if (G->extended_rendering && !dx12_shim && !vk_mods_active && _wcsicmp(key, L"hash"))
+			dx12_hashes_provisional = true;
+	}
+	return ShaderFingerprint::ParseSelector(tokens, value(L"match_mode", "strict"), value(L"match_outputs"),
+		value(L"match_resources"), value(L"match_cb_bytes"), value(L"match_cb_used"), hash);
+}
+
+struct FingerprintCallback {
+	ShaderFingerprint::Mode mode;
+	float filter;
+	CommandList pre, post;
+	std::shared_ptr<RunLinkedCommandList> pre_link, post_link;
+};
+static std::deque<FingerprintCallback> fingerprint_callbacks;
+
+static void ParseFingerprintSections()
+{
+	const wstring prefix = L"FingerprintOverride";
+	fingerprint_callbacks.clear();
+	std::vector<ShaderFingerprint::Selector> selectors;
+	auto end = prefix_upper_bound(ini_sections, prefix);
+	for (auto i = ini_sections.lower_bound(prefix); i != end; ++i) {
+		IniSectionScope scope(*i);
+		auto id = i->first.c_str();
+		auto selector = ParseFingerprintSelector(id, i->second);
+		if (!selector) {
+			IniWarningW(L"Invalid or unsupported fingerprint selector in [%ls]\n", id);
+			continue;
+		}
+		auto &callback = fingerprint_callbacks.emplace_back();
+		callback.mode = selector->mode;
+		callback.filter = GetIniFloat(id, L"filter_index", FLT_MAX, nullptr);
+		ParseCommandList(id, &callback.pre, &callback.post, FingerprintKeys);
+		selectors.push_back(std::move(*selector));
+	}
+	ShaderRecords::enabled = !selectors.empty() || ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
+	ShaderRecords::Configure(selectors.empty() ? nullptr : std::make_shared<ShaderFingerprint::Rules>(std::move(selectors)));
+}
+
+void ShaderRecords::LinkCommands()
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+	for (auto &[hash, ids] : Collect()) {
+		if (ids.empty() && !G->mShaderOverrideMap.contains(hash))
+			continue;
+		auto &target = G->mShaderOverrideMap[hash];
+		target.draw_checks.reset();
+		target.fingerprint_filter = FLT_MAX;
+		++G->shader_override_generation;
+		if (ids.empty()) {
+			for (auto *list : {&target.command_list, &target.post_command_list}) {
+				if (std::erase_if(list->commands, [](const auto &command) {
+						auto link = dynamic_cast<RunLinkedCommandList *>(command.get());
+						return link && link->fingerprint;
+					}))
+					list->program.reset();
+			}
+			continue;
+		}
+		if (target.command_list.ini_section.empty()) {
+			target.command_list.ini_section = fingerprint_callbacks[ids.front()].pre.ini_section + L".Match";
+			target.post_command_list.ini_section = target.command_list.ini_section;
+			target.post_command_list.post = true;
+		}
+		auto append = [](CommandList &list, CommandList &source, std::shared_ptr<RunLinkedCommandList> &link) {
+			if (!link) {
+				if (source.noop())
+					return;
+				link = std::make_shared<RunLinkedCommandList>(&source);
+				link->fingerprint = true;
+				link->ini_line = L"[" + source.ini_section + L"] run = linked command list";
+			}
+			list.AppendLink(link);
+		};
+		bool resolved = false;
+		for (auto mode : {ShaderFingerprint::Mode::Strict, ShaderFingerprint::Mode::Family}) {
+			float filter = FLT_MAX;
+			bool conflict = false;
+			for (auto id : ids) {
+				auto &callback = fingerprint_callbacks[id];
+				if (callback.mode != mode)
+					continue;
+				append(target.command_list, callback.pre, callback.pre_link);
+				append(target.post_command_list, callback.post, callback.post_link);
+				if (callback.filter != FLT_MAX) {
+					conflict |= filter != FLT_MAX && filter != callback.filter;
+					filter = callback.filter;
+				}
+			}
+			if (!resolved && filter != FLT_MAX) {
+				resolved = true;
+				if (conflict)
+					LogInfo("Conflicting shader fingerprint filters for %016llx\n", hash);
+				else
+					target.fingerprint_filter = filter;
+			}
+		}
+	}
 }
 
 static void ParseShaderOverrideSections()
@@ -6743,7 +6888,6 @@ void LoadConfigFile(bool parallel_shaders)
 	// [Hunting]
 	ParseHuntingSection();
 	ShaderRecords::capture = GetIniBool(L"Hunting", L"capture_shader_fingerprints", false, nullptr);
-	ShaderRecords::enabled = ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
 
 	ParseDesktopSection();
 
@@ -6816,6 +6960,7 @@ void LoadConfigFile(bool parallel_shaders)
 	ParseExplicitCommandListSections();
 
 	ParseShaderOverrideSections();
+	ParseFingerprintSections();
 	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader, candidate_policy);
 	ParseTextureOverrideSections();
 
