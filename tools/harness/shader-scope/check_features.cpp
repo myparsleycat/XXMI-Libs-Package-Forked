@@ -65,7 +65,16 @@ int wmain(int argc, wchar_t **argv) try
 	if (!measure && argc != 2)
 		throw std::runtime_error("expected the fingerprint_cases.py output directory");
 	fs::path root = argv[1];
+	std::string incompatible;
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
+		const auto load = analyze(root / ("load" + suffix), Stage::Pixel, "loadPS");
+		const auto integer = analyze(root / ("uint-load" + suffix), Stage::Pixel, "loadPS");
+		const auto flat = analyze(root / ("flat" + suffix), Stage::Pixel, "loadPS");
+		const auto reference = fingerprint(load);
+		if (load.resources == integer.resources)
+			incompatible += " texture type" + suffix;
+		if (load.inputs == flat.inputs || Compare(fingerprint(flat), {&reference, 1}, Mode::Family).accepted())
+			incompatible += " interpolation" + suffix;
 		const auto prop = fingerprint(analyze(root / ("prop" + suffix), Stage::Vertex, "propVS"));
 		const auto original = analyze(root / ("music" + suffix), Stage::Pixel, "musicPS");
 		const auto music = fingerprint(original);
@@ -126,6 +135,12 @@ int wmain(int argc, wchar_t **argv) try
 		}
 		for (const std::string variant : {"prop", "precise", "instance"}) {
 			auto shader = analyze(root / (variant + suffix), Stage::Vertex, "propVS");
+			if (suffix == ".spirv" && variant == "instance") {
+				const auto vertex = analyze(root / "vertex-index.spirv", Stage::Vertex, "propVS");
+				const auto instanced = fingerprint(shader);
+				if (shader.inputs == vertex.inputs || Compare(fingerprint(vertex), {&instanced, 1}, Mode::Family).accepted())
+					incompatible += " vertex/instance index";
+			}
 			if (suffix == ".spirv" && (shader.outputs.size() != 1 ||
 					shader.outputs.front().semantic != "sv_position" || shader.outputs.front().mask != 15))
 				throw std::runtime_error("missing SPIR-V position output");
@@ -155,6 +170,9 @@ int wmain(int argc, wchar_t **argv) try
 		}
 		std::cout << suffix << " passed\n";
 	}
+
+	if (!incompatible.empty())
+		throw std::runtime_error("undistinguished interfaces:" + incompatible);
 
 	// Two fragment entries with different output locations in a single module.
 	const uint32_t module[] = {

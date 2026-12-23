@@ -204,6 +204,29 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			const auto sample_count = out->samples.size();
 			switch (op)
 			{
+			case D3D10_SB_OPCODE_DCL_INPUT_PS:
+			case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
+			{
+				if (!operations)
+					break;
+				// SIV has a name token after the register index.
+				const auto tail = op == D3D10_SB_OPCODE_DCL_INPUT_PS_SIV ? 8 : 4;
+				if (end - first_operand < tail + 4)
+					return false;
+				const auto operand = read_u32(first_operand);
+				if (DECODE_D3D10_SB_OPERAND_TYPE(operand) != D3D10_SB_OPERAND_TYPE_INPUT)
+					break;
+				if (DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(operand) != D3D10_SB_OPERAND_INDEX_1D ||
+					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+					return false;
+				const auto reg = read_u32(end - tail);
+				const auto mode = DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(token);
+				if (reg >= operations->interpolation.size() ||
+					(operations->interpolation[reg] && operations->interpolation[reg] != mode))
+					return false;
+				operations->interpolation[reg] = uint8_t(mode);
+				break;
+			}
 			case D3D10_SB_OPCODE_DCL_OUTPUT:
 				if (length >= 3 && DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER &&
 				    DECODE_D3D10_SB_OPERAND_TYPE(read_u32(tokens + 4)) == D3D10_SB_OPERAND_TYPE_OUTPUT)
@@ -267,6 +290,12 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 				if (operations && last >= out->resources.size())
 					operations->resources_known = false;
 				for (uint32_t slot = first; slot <= last && slot < out->resources.size(); ++slot) {
+					if (operations && declaration.type == ShaderResourceType::TYPED) {
+						const auto types = read_u32(tokens + value_token * 4);
+						const auto type = DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(types, 0);
+						if (types == unsigned(type) * 0x1111u)
+							operations->return_types[slot] = uint8_t(type);
+					}
 					if (ranged)
 						range_ids[slot] = read_u32(tokens + index_token * 4);
 					out->resources[slot] = declaration;

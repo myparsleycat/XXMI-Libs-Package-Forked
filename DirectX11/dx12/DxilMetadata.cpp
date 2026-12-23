@@ -36,7 +36,8 @@ const unsigned CST_SETTYPE = 1, CST_NULL = 2, CST_INTEGER = 4, CST_AGGREGATE = 7
 const unsigned CST_GEP = 12, CST_INBOUNDS_GEP = 20;
 const unsigned METADATA_STRING = 1, METADATA_VALUE = 2, METADATA_NODE = 3, METADATA_NAME = 4, METADATA_DISTINCT_NODE = 5,
 	METADATA_KIND = 6, METADATA_NAMED_NODE = 10;
-const UINT DXIL_STRUCTURED_BUFFER = 12, DXIL_ACCELERATION_STRUCTURE = 16, DXIL_ELEMENT_STRIDE_TAG = 1;
+const UINT DXIL_STRUCTURED_BUFFER = 12, DXIL_ACCELERATION_STRUCTURE = 16;
+const UINT DXIL_ELEMENT_TYPE_TAG = 0, DXIL_ELEMENT_STRIDE_TAG = 1;
 const UINT DXIL_SEMANTIC_VERTEX_ID = 1, DXIL_SEMANTIC_TARGET = 16;
 const UINT DXIL_CREATE_HANDLE = 57, DXIL_TRACE_RAY = 157, DXIL_ALLOCATE_RAY_QUERY = 178, DXIL_TRACE_RAY_INLINE = 179,
 	DXIL_COMMITTED_CONTRIBUTION = 215, DXIL_ANNOTATE_HANDLE = 216, DXIL_CREATE_HANDLE_FROM_BINDING = 217;
@@ -1131,6 +1132,17 @@ struct Reader {
 		return true;
 	}
 
+	UINT resource_property(const MetadataEntry *tags, UINT property)
+	{
+		if (tags)
+			for (auto pair : tags->operands | std::views::chunk(2)) {
+				UINT tag, value;
+				if (pair.size() == 2 && integer(pair[0], &tag) && tag == property && integer(pair[1], &value))
+					return value;
+			}
+		return 0;
+	}
+
 	const MetadataEntry *entry_point()
 	{
 		auto entries = named.find("dx.entryPoints");
@@ -1198,8 +1210,9 @@ struct Reader {
 			return result;
 		for (auto operand : inputs->operands) {
 			const auto *element = node(operand);
-			UINT id, rows, start, column;
+			UINT id, rows, start, column, interpolation;
 			if (!element || element->operands.size() < 10 || !integer(element->operands[0], &id) ||
+			    !integer(element->operands[5], &interpolation) || interpolation > UINT8_MAX ||
 			    !integer(element->operands[6], &rows) || !integer(element->operands[8], &start) ||
 			    !integer(element->operands[9], &column))
 				return {};
@@ -1208,7 +1221,7 @@ struct Reader {
 			if (id >= UINT8_MAX || rows > result.size() - start)
 				return {};
 			for (UINT row = 0; row < rows; ++row)
-				result[start + row] = {static_cast<BYTE>(id), static_cast<BYTE>(row)};
+				result[start + row] = {static_cast<BYTE>(id), static_cast<BYTE>(row), static_cast<BYTE>(interpolation)};
 		}
 		return result;
 	}
@@ -1475,7 +1488,7 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 		if (!list)
 			continue;
 		// The resource kind is at operand 6. The tag list follows two SRV
-		// fields or four UAV fields, with element stride under tag 1.
+		// fields or four UAV fields.
 		const size_t tag_list = i ? 10 : 8;
 		for (UINT64 operand : list->operands) {
 			buffer = reader.node(operand);
@@ -1489,6 +1502,7 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 				found.complete = false;
 				continue;
 			}
+			const MetadataEntry *tags = buffer->operands.size() > tag_list ? reader.node(buffer->operands[tag_list]) : nullptr;
 			if (kind != DXIL_STRUCTURED_BUFFER) {
 				if (reader.inline_query && !i && kind == DXIL_ACCELERATION_STRUCTURE && binding.count && binding.count != UINT_MAX &&
 						binding.reg <= UINT_MAX - (binding.count - 1)) {
@@ -1505,30 +1519,22 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 					if (!kind || !binding.count || binding.reg >= found.srv_dimensions.size() ||
 							binding.count > found.srv_dimensions.size() - binding.reg)
 						found.complete = false;
-					for (UINT slot = binding.reg; slot < found.srv_dimensions.size() && slot - binding.reg < binding.count; ++slot)
+					const auto component = reader.resource_property(tags, DXIL_ELEMENT_TYPE_TAG);
+					for (UINT slot = binding.reg; slot < found.srv_dimensions.size() && slot - binding.reg < binding.count; ++slot) {
 						found.srv_dimensions[slot] = dimensions[kind];
+						found.srv_component_types[slot] = component <= UINT8_MAX ? BYTE(component) : 0;
+					}
 				} else
 					found.complete = false;
 				continue;
 			}
-			const MetadataEntry *tags = buffer->operands.size() > tag_list ? reader.node(buffer->operands[tag_list]) : nullptr;
-			if (!tags) {
+			binding.stride = reader.resource_property(tags, DXIL_ELEMENT_STRIDE_TAG);
+			if (!binding.stride) {
 				found.complete = false;
 				continue;
 			}
-			for (auto pair : tags->operands | std::views::chunk(2)) {
-				if (pair.size() != 2)
-					break;
-				UINT tag;
-				if (reader.integer(pair[0], &tag) && tag == DXIL_ELEMENT_STRIDE_TAG
-				    && reader.integer(pair[1], &binding.stride)) {
-					binding.uav = i != 0;
-					found.structured.push_back(binding);
-					break;
-				}
-			}
-			if (!binding.stride)
-				found.complete = false;
+			binding.uav = i != 0;
+			found.structured.push_back(binding);
 		}
 	}
 	const UINT threads = reader.buffer_store && !reader.inline_query && found.cbuffers.size() == 1 &&

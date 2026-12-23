@@ -22,6 +22,15 @@ enum SpirvKind {
 	SPIRV_ACCELERATION_STRUCTURE,
 };
 
+struct SpirvVarying {
+	uint32_t location;
+	uint32_t components;
+	uint32_t component = 0;
+	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned } scalar = Unknown;
+	uint32_t builtin = UINT32_MAX;
+	bool flat = false, no_perspective = false, centroid = false, sample = false;
+};
+
 struct SpirvBinding {
 	uint32_t set, binding;
 	SpirvKind kind;
@@ -35,6 +44,7 @@ struct SpirvBinding {
 	uint32_t dim;
 	bool arrayed;
 	bool multisampled;
+	SpirvVarying::Scalar sampled_type;
 	// Of a ubo: how many bytes from its start the shader reads up to, and
 	// whether it indexes an array in it with something that is no constant.
 	// What the assembly of a D3D11 shader says of a constant buffer.
@@ -47,15 +57,6 @@ struct SpirvBinding {
 			(kind == SPIRV_SSBO && read_only);
 	}
 	bool is_sampler() const { return kind == SPIRV_SAMPLER || kind == SPIRV_TEXTURE_SAMPLER; }
-};
-
-// An input or an output of the stage that has a location
-struct SpirvVarying {
-	uint32_t location;
-	// 1 to 4
-	uint32_t components;
-	uint32_t component = 0;
-	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned } scalar = Unknown;
 };
 
 struct SpirvInfo {

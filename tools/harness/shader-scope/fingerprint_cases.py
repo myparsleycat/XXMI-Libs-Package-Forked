@@ -19,6 +19,7 @@ CASES = (
     ("partial", "mapPS", "PARTIAL", "partial-output", "training"),
     ("discard", "mapPS", "OTHER_PASS", "cutout", "evaluation"),
     ("music", "musicPS", None, "music", "reference"),
+    ("load", "loadPS", None, "load", "compatibility"),
     ("masked", "musicPS", "OTHER_PASS", "masked-ui", "evaluation"),
     ("effect", "effectPS", None, "effect", "evaluation"),
     ("prop", "propVS", None, "static", "reference"),
@@ -49,6 +50,14 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
             if fmt == "spirv":
                 args += ["-spirv"]
             variants = [(name, split, [])]
+            if name == "instance" and fmt == "spirv":
+                variants.append(("vertex-index", "compatibility", ["-D", "VERTEX_INDEX"]))
+            if name == "load":
+                variants.extend([("uint-load", split, ["-D", "UINT_LOAD"]),
+                                 ("flat", split, ["-D", "INTERPOLATION=nointerpolation"])])
+                if fmt == "dxbc":
+                    variants.append(("linear-blue", split, ["-D", "BLUE"]))
+                    variants.append(("flat-blue", split, ["-D", "INTERPOLATION=nointerpolation", "-D", "BLUE"]))
             if fmt != "spirv" and name == "day":
                 variants.append(("early", "compatibility", ["-D", "EARLY"]))
             if fmt != "spirv" and name == "music":

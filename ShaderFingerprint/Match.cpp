@@ -75,6 +75,10 @@ std::optional<Fingerprint> Summarize(const Features &f)
 			}
 			mix(fp.native, field.index);
 			mix(fp.native, field.active);
+			// Preserve the v1 encoding for ordinary linear inputs and SV_Position.
+			const auto standard = field.semantic == "sv_position" ? Interpolation::NoPerspective : Interpolation::Linear;
+			if (field.interpolation != Interpolation::Undefined && field.interpolation != standard)
+				mix(fp.layout, field.interpolation);
 			fp.native = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.native);
 			if (field.semantic.starts_with("sv_") && field.semantic != "sv_target") {
 				mix(fp.native, field.mask);
@@ -96,6 +100,8 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		constants |= resource.kind == Kind::Constants;
 		mix(fp.layout, resource.kind);
 		mix(fp.layout, resource.dimension);
+		if (resource.texture_type == Scalar::Signed || resource.texture_type == Scalar::Unsigned)
+			mix(fp.layout, resource.texture_type);
 		if (resource.sampler_mode == ShaderSamplers::Comparison || resource.sampler_mode == ShaderSamplers::Mono) {
 			mix(fp.native, resource.sampler_mode);
 			special_sampler = true;

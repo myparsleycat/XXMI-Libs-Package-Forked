@@ -159,6 +159,18 @@ and mono samplers require native references. Recapture those shaders if
 the original records did not distinguish sampler modes. Existing default
 sampler tokens still work.
 
+Texture declarations must have a known 32-bit float, signed integer or
+unsigned integer return type. Mixed or unknown return types prevent automatic
+selection and whole replacement. Pixel inputs distinguish flat, linear and
+non-perspective interpolation, including centroid and sample qualifiers.
+Recapture integer textures and inputs with non-default interpolation if the
+reference predates these checks.
+
+SPIR-V input references include the type and identity of `VertexIndex`,
+`InstanceIndex` and `FragCoord`. Other built-in inputs prevent automatic
+selection and whole replacement. Recapture shaders with built-in inputs
+before using older SPIR-V references for native matching.
+
 SPIR-V vertex references include position, point size, clip distances and
 cull distances, whether declared separately or in a built-in block. Recapture
 older SPIR-V references that omitted built-in outputs before using these rules.

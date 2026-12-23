@@ -125,6 +125,12 @@ post ps-t1 = ref ps-t0
         sampler = f"[FingerprintFixMusic]\nmatch_fingerprint = {tokens['music.dxbc']}\nreplace_dxbc = comparison.dxbc\n"
         if render(harness, dll, shaders, sampler, "dx11-music", [corpus / "comparison.dxbc"])["red"] != 256:
             incompatible.append("DX11 comparison sampler")
+        shutil.copyfile(corpus / "load.dxbc", shaders / "ps.bin")
+        for name, expected in (("linear-blue", "other"), ("uint-load", "red"), ("flat-blue", "red")):
+            fix = f"[FingerprintFixLoad]\nmatch_fingerprint = {tokens['load.dxbc']}\nreplace_dxbc = {name}.dxbc\n"
+            pixels = render(harness, dll, shaders, fix, "dx11-music", [corpus / f"{name}.dxbc"])
+            if pixels[expected] != 256:
+                raise AssertionError(f"DX11 {name} expected {expected}, got {pixels}")
         for fmt in ("dxbc", "dxil"):
             if fmt == "dxil":
                 source = shaders / "fullscreen.hlsl"

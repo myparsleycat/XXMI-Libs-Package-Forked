@@ -4,13 +4,33 @@
 
 namespace ShaderFingerprint {
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Interface, location, mask, scalar, semantic, index, active)
+inline void to_json(nlohmann::json &document, const Interface &field)
+{
+	document = {{"location", field.location}, {"mask", field.mask}, {"scalar", field.scalar},
+		{"semantic", field.semantic}, {"index", field.index}, {"active", field.active}};
+	if (field.interpolation != Interpolation::Undefined)
+		document["interpolation"] = field.interpolation;
+}
+
+inline void from_json(const nlohmann::json &document, Interface &field)
+{
+	document.at("location").get_to(field.location);
+	document.at("mask").get_to(field.mask);
+	document.at("scalar").get_to(field.scalar);
+	document.at("semantic").get_to(field.semantic);
+	document.at("index").get_to(field.index);
+	document.at("active").get_to(field.active);
+	field.interpolation = document.value("interpolation", Interpolation::Undefined);
+}
+
 inline void to_json(nlohmann::json &document, const Resource &resource)
 {
 	document = {{"kind", resource.kind}, {"dimension", resource.dimension}, {"space", resource.space},
 		{"slot", resource.slot}, {"bytes", resource.bytes}, {"used", resource.used}, {"dynamic", resource.dynamic}};
 	if (resource.sampler_mode != ShaderSamplers::None)
 		document["sampler_mode"] = resource.sampler_mode;
+	if (resource.texture_type != Scalar::Unknown)
+		document["texture_type"] = resource.texture_type;
 }
 
 inline void from_json(const nlohmann::json &document, Resource &resource)
@@ -21,6 +41,7 @@ inline void from_json(const nlohmann::json &document, Resource &resource)
 	document.at("slot").get_to(resource.slot);
 	document.at("bytes").get_to(resource.bytes);
 	resource.sampler_mode = document.value("sampler_mode", ShaderSamplers::None);
+	resource.texture_type = document.value("texture_type", Scalar::Unknown);
 	if (!document.at("used").is_null())
 		resource.used = document.at("used").get<uint32_t>();
 	if (!document.at("dynamic").is_null())
@@ -56,7 +77,9 @@ std::optional<Record> Decode(std::string_view text)
 			if (!std::ranges::is_sorted(*fields))
 				return {};
 			for (const auto &field : *fields)
-				if (field.scalar > Scalar::Unsigned || field.mask > 15 || (field.active & ~field.mask) || (!field.mask && field.scalar != Scalar::Unknown))
+				if (field.scalar > Scalar::Unsigned || field.mask > 15 || (field.active & ~field.mask) || (!field.mask && field.scalar != Scalar::Unknown) ||
+					field.interpolation > Interpolation::NoPerspectiveSample ||
+					(field.interpolation != Interpolation::Undefined && (fields != &f.inputs || f.stage != Stage::Pixel)))
 					return {};
 		}
 		if (!std::ranges::is_sorted(f.resources))
@@ -64,6 +87,8 @@ std::optional<Record> Decode(std::string_view text)
 		for (const auto &resource : f.resources)
 			if (resource.kind > Kind::Storage || resource.dimension > Dimension::CubeArray ||
 				resource.sampler_mode > ShaderSamplers::Mono ||
+				resource.texture_type > Scalar::Unsigned ||
+				(resource.texture_type != Scalar::Unknown && resource.kind != Kind::Texture) ||
 				(resource.sampler_mode != ShaderSamplers::None && (resource.kind != Kind::Sampler || f.format == Format::SPIRV)))
 				return {};
 		// The JSON decoder accepts narrowing numeric conversions and duplicate keys.

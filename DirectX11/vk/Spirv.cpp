@@ -46,6 +46,10 @@ enum {
 	DecorationRowMajor = 4,
 	DecorationMatrixStride = 7,
 	DecorationBuiltIn = 11,
+	DecorationNoPerspective = 13,
+	DecorationFlat = 14,
+	DecorationCentroid = 16,
+	DecorationSample = 17,
 	DecorationNonWritable = 24,
 	DecorationLocation = 30,
 	DecorationComponent = 31,
@@ -79,6 +83,7 @@ struct Id {
 	uint32_t set, binding, location;
 	uint32_t component = 0;
 	uint32_t builtin = NONE;
+	bool flat = false, no_perspective = false, centroid = false, sample = false;
 	uint32_t array_stride;
 	bool buffer_block, non_writable;
 	// By member, for a struct
@@ -91,6 +96,17 @@ struct Id {
 	// For a variable: which of SpirvInfo::bindings it is
 	uint32_t described;
 };
+
+static SpirvVarying::Scalar scalar_type(const Id &type)
+{
+	if (type.count && type.operands[0] == 32) {
+		if (type.op == OpTypeFloat)
+			return SpirvVarying::Float;
+		if (type.op == OpTypeInt && type.count >= 2)
+			return type.operands[1] ? SpirvVarying::Signed : SpirvVarying::Unsigned;
+	}
+	return SpirvVarying::Unknown;
+}
 
 static std::string literal_string(const uint32_t *words, uint32_t count)
 {
@@ -233,6 +249,8 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	}
 	// Sampled type, Dim, Depth, Arrayed, ...
 	if (image && image->count >= 4) {
+		if (image->operands[0] < ids.size())
+			binding.sampled_type = scalar_type(ids[image->operands[0]]);
 		binding.dim = image->operands[1];
 		binding.arrayed = !!image->operands[3];
 		binding.multisampled = image->count >= 5 && image->operands[4];
@@ -364,17 +382,17 @@ static void describe_varying(const std::vector<Id> &ids, const Id *variable, std
 		return;
 	type = &ids[type->operands[1]];
 	varying.component = variable->component;
+	varying.builtin = variable->builtin;
+	varying.flat = variable->flat;
+	varying.no_perspective = variable->no_perspective;
+	varying.centroid = variable->centroid;
+	varying.sample = variable->sample;
 	if (type->op == OpTypeVector && type->count >= 2 && type->operands[0] < ids.size()) {
 		varying.components = type->operands[1];
 		type = &ids[type->operands[0]];
 	} else if (type->op == OpTypeInt || type->op == OpTypeFloat || type->op == OpTypeBool)
 		varying.components = 1;
-	if (type->count && type->operands[0] == 32) {
-		if (type->op == OpTypeFloat)
-			varying.scalar = SpirvVarying::Float;
-		else if (type->op == OpTypeInt && type->count >= 2)
-			varying.scalar = type->operands[1] ? SpirvVarying::Signed : SpirvVarying::Unsigned;
-	}
+	varying.scalar = scalar_type(*type);
 	if (varying.components < 1 || varying.components > 4)
 		varying.components = 4;
 	list->push_back(varying);
@@ -452,6 +470,14 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].buffer_block = true;
 				if (ins[2] == DecorationNonWritable)
 					ids[ins[1]].non_writable = true;
+				if (ins[2] == DecorationFlat)
+					ids[ins[1]].flat = true;
+				if (ins[2] == DecorationNoPerspective)
+					ids[ins[1]].no_perspective = true;
+				if (ins[2] == DecorationCentroid)
+					ids[ins[1]].centroid = true;
+				if (ins[2] == DecorationSample)
+					ids[ins[1]].sample = true;
 				if (count < 4)
 					break;
 				if (ins[2] == DecorationDescriptorSet)
@@ -589,11 +615,12 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 
 		switch (storage) {
 			case StorageInput:
-				if (id->location == NONE)
-					break;
-				_snprintf_s(text, _TRUNCATE, "%u:", id->location);
-				info->inputs += text + id->name + " ";
-				describe_varying(ids, id, &info->in);
+				if (id->location != NONE) {
+					_snprintf_s(text, _TRUNCATE, "%u:", id->location);
+					info->inputs += text + id->name + " ";
+				}
+				if (entry || id->location != NONE)
+					describe_varying(ids, id, &info->in);
 				break;
 			case StorageOutput:
 				if (id->location != NONE)

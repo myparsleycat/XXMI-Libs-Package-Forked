@@ -22,13 +22,36 @@ void samplers(Features &features, const ShaderSamplers &bindings)
 			features.resources.push_back({Kind::Sampler, Dimension::None, 0, slot, 0, {}, {}, bindings.slots[slot]});
 }
 
+void texture(Features &features, Dimension dim, uint32_t space, uint32_t slot, Scalar type)
+{
+	features.resources_known &= type != Scalar::Unknown && dim != Dimension::None;
+	features.resources.emplace_back(Kind::Texture, dim, space, slot).texture_type = type;
+}
+
+bool read_interpolation(Features &features, auto mode_for_register)
+{
+	if (features.stage != Stage::Pixel)
+		return true;
+	for (auto &field : features.inputs) {
+		if (field.location == UINT32_MAX)
+			continue;
+		if (field.location >= D3D11_PS_INPUT_REGISTER_COUNT)
+			return false;
+		field.interpolation = Interpolation(mode_for_register(field.location));
+		if (field.interpolation > Interpolation::NoPerspectiveSample ||
+			(field.interpolation == Interpolation::Undefined && field.active && !field.semantic.starts_with("sv_")))
+			return false;
+	}
+	return true;
+}
+
 bool dxbc(std::span<const uint8_t> code, Features &features)
 {
 	ShaderBindings bindings;
 	ShaderSamplers states;
 	DxbcOperations operations;
 	if (!get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &states, &operations) ||
-		operations.early_depth_stencil)
+		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
 	features.resources_known = operations.resources_known;
@@ -47,10 +70,15 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		const auto &resource = bindings.resources[i];
 		if (resource.type == ShaderResourceType::NONE)
 			continue;
-		Kind kind = resource.type == ShaderResourceType::STRUCTURED ? Kind::Structured :
-			resource.type == ShaderResourceType::RAW ? Kind::Raw : Kind::Texture;
-		features.resources.push_back({kind, kind == Kind::Texture ? dimension(resource.dimension) : Dimension::Buffer,
-			0, i, resource.stride});
+		if (resource.type == ShaderResourceType::TYPED) {
+			const auto type = operations.return_types[i];
+			texture(features, dimension(resource.dimension), 0, i,
+				type == D3D_RETURN_TYPE_FLOAT ? Scalar::Float : type == D3D_RETURN_TYPE_UINT ? Scalar::Unsigned :
+				type == D3D_RETURN_TYPE_SINT ? Scalar::Signed : Scalar::Unknown);
+		} else {
+			const auto kind = resource.type == ShaderResourceType::STRUCTURED ? Kind::Structured : Kind::Raw;
+			features.resources.push_back({kind, Dimension::Buffer, 0, i, resource.stride});
+		}
 	}
 	samplers(features, states);
 	return true;
@@ -61,6 +89,7 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	Dx12DxilResources bindings;
 	bool fixed;
 	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
+		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
 		!Dx12ReadDxilOperations(program, features.operations))
 		return false;
 	features.resources_known = fixed && bindings.complete;
@@ -73,9 +102,14 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 		features.resources.push_back({buffer.uav ? Kind::Storage : Kind::Structured, Dimension::Buffer,
 			buffer.space, buffer.reg, buffer.stride});
 	}
-	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i)
-		if (auto d = bindings.srv_dimensions[i])
-			features.resources.push_back({Kind::Texture, dimension(d), 0, i});
+	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i) {
+		if (auto d = bindings.srv_dimensions[i]) {
+			constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
+			const auto type = bindings.srv_component_types[i];
+			texture(features, dimension(d), 0, i, type == F32 ? Scalar::Float :
+				type == I32 ? Scalar::Signed : type == U32 ? Scalar::Unsigned : Scalar::Unknown);
+		}
+	}
 	samplers(features, bindings.samplers);
 	uint32_t samples = 0;
 	for (auto op : features.operations) {
@@ -295,11 +329,31 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	features.samples = uint32_t(std::ranges::count_if(features.operations, [](uint32_t op) { return op == 87 || op == 88; }));
 	for (bool output : {false, true}) {
 		for (const auto &field : output ? info.out : info.in) {
-			if (field.component > 3 || field.components > 4 - field.component)
+			if (field.component > 3 || field.components > 4 - field.component || field.scalar == SpirvVarying::Unknown)
 				return {};
-			auto mask = field.scalar == SpirvVarying::Unknown ? 0 : ((1u << field.components) - 1) << field.component;
-			(output ? features.outputs : features.inputs).push_back(
-				{field.location, uint8_t(mask), Scalar(field.scalar), {}, 0});
+			auto mask = ((1u << field.components) - 1) << field.component;
+			Interface slot{field.location, uint8_t(mask), Scalar(field.scalar), {}, 0};
+			if (!output && field.location == UINT32_MAX) {
+				constexpr uint32_t VertexIndex = 42, InstanceIndex = 43, FragCoord = 15;
+				if (stage == Stage::Vertex && (field.builtin == VertexIndex || field.builtin == InstanceIndex) &&
+					field.components == 1 && field.scalar != SpirvVarying::Float)
+					slot.semantic = field.builtin == VertexIndex ? "sv_vertexid" : "sv_instanceid";
+				else if (stage == Stage::Pixel && field.builtin == FragCoord &&
+						field.components == 4 && field.scalar == SpirvVarying::Float)
+					slot.semantic = "sv_position";
+				else
+					return {};
+			} else if (!output && stage == Stage::Pixel) {
+				if (field.flat)
+					slot.interpolation = Interpolation::Flat;
+				else if (field.sample)
+					slot.interpolation = field.no_perspective ? Interpolation::NoPerspectiveSample : Interpolation::Sample;
+				else if (field.centroid)
+					slot.interpolation = field.no_perspective ? Interpolation::NoPerspectiveCentroid : Interpolation::Centroid;
+				else
+					slot.interpolation = field.no_perspective ? Interpolation::NoPerspective : Interpolation::Linear;
+			}
+			(output ? features.outputs : features.inputs).push_back(std::move(slot));
 		}
 	}
 	for (const auto &b : info.bindings) {
@@ -315,7 +369,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		case SPIRV_TEXTURE_SAMPLER:
 		case SPIRV_TEXTURE:
 		case SPIRV_TEXEL_BUFFER:
-			features.resources.push_back({Kind::Texture, dimension(b), b.set, b.binding});
+			texture(features, dimension(b), b.set, b.binding, Scalar(b.sampled_type));
 			if (b.kind != SPIRV_TEXTURE_SAMPLER)
 				break;
 			[[fallthrough]];

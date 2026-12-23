@@ -71,7 +71,29 @@ float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {
 }
 #endif
 
+#ifdef UINT_LOAD
+Texture2D<uint4> source : register(t1);
+#else
+Texture2D<float4> source : register(t1);
+#endif
+
+#ifndef INTERPOLATION
+#define INTERPOLATION linear
+#endif
+float4 loadPS(INTERPOLATION float2 uv : TEXCOORD0) : SV_Target0 {
+    float value = source.Load(int3(saturate(uv) * 15, 0)).x;
+#if defined(UINT_LOAD) || defined(BLUE)
+    return float4(0, value, 1, 1);
+#else
+    return float4(value, 0, 0, 1);
+#endif
+}
+
+#ifdef VERTEX_INDEX
+float4 propVS(float3 p : POSITION, uint instance : SV_VertexID) : SV_Position {
+#else
 float4 propVS(float3 p : POSITION, uint instance : SV_InstanceID) : SV_Position {
+#endif
 #ifdef INSTANCED
     uint i = (instance & 7) * 4;
 #else

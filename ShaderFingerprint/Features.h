@@ -15,6 +15,10 @@ namespace ShaderFingerprint {
 enum class Format : uint8_t { DXBC, DXIL, SPIRV };
 enum class Stage : uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute };
 enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
+// DXBC and DXIL use the same interpolation mode numbers.
+enum class Interpolation : uint8_t {
+	Undefined, Flat, Linear, Centroid, NoPerspective, NoPerspectiveCentroid, Sample, NoPerspectiveSample
+};
 enum class Kind : uint8_t { Constants, Sampler, Texture, Structured, Raw, Storage };
 enum class Dimension : uint8_t { None, Buffer, D1, D1Array, D2, D2Array, D2MS, D2MSArray, D3, Cube, CubeArray };
 
@@ -25,6 +29,7 @@ struct Interface {
 	std::string semantic;
 	uint32_t index;
 	uint8_t active = 0;
+	Interpolation interpolation = Interpolation::Undefined;
 	auto operator<=>(const Interface &) const = default;
 };
 
@@ -36,6 +41,7 @@ struct Resource {
 	std::optional<uint32_t> used;
 	std::optional<bool> dynamic;
 	ShaderSamplers::Mode sampler_mode = ShaderSamplers::None;
+	Scalar texture_type = Scalar::Unknown;
 	auto operator<=>(const Resource &) const = default;
 };
 

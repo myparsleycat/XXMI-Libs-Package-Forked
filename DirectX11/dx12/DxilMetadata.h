@@ -29,6 +29,7 @@ using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_
 struct DxilInputRow {
 	BYTE id = UINT8_MAX;
 	BYTE row = 0;
+	BYTE interpolation = 0;
 };
 using DxilInputRows = std::array<DxilInputRow, D3D12_PS_INPUT_REGISTER_COUNT>;
 
@@ -115,6 +116,7 @@ struct Dx12DxilResources {
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
 	std::array<BYTE, 128> srv_dimensions{};
+	std::array<BYTE, 128> srv_component_types{};
 	ShaderSamplers samplers;
 	DxilInputRows input_rows;
 	DxilTargetIds target_ids;

@@ -496,7 +496,7 @@ tools\harness\cpu\dx11\build.bat
 tools\harness\shader-scope\check_fingerprints.bat C:\temp\fingerprint-check
 ```
 
-The Windows SDK DXC may lack SPIR-V code generation. CI reads the 11
+The Windows SDK DXC may lack SPIR-V code generation. CI reads the
 precompiled modules in `testdata/shader-fingerprints`. To regenerate them,
 run the source build below and copy the resulting `*.spirv` files to that
 directory. The checked fixtures use DXC 1.9.0.5512 from Vulkan SDK 1.4.363.0.
