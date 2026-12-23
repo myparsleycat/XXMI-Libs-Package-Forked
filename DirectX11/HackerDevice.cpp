@@ -10,6 +10,7 @@
 
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
+#include "ShaderRecords.h"
 #include "lock.h"
 
 #include "HackerDevice.h"
@@ -2739,6 +2740,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateShader(const void *pShaderBytecode
 
 	// Calculate hash
 	hash = hash_shader(pShaderBytecode, BytecodeLength);
+	if (ShaderRecords::enabled.load(std::memory_order_relaxed))
+		ShaderRecords::Observe(hash, pShaderBytecode, BytecodeLength);
 
 	Profiling::Spike::Scope spike(Profiling::Spike::SHADER_CREATE, shaderType, hash);
 

@@ -17,7 +17,7 @@ DEPENDENCIES = COMMON.parents[2] / "Dependencies"
 FRAMES = 12
 
 
-def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0):
+def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0, fingerprints=False):
     directory.mkdir()
     shutil.copy2(dll, directory / "d3d11.dll")
     for library in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
@@ -27,7 +27,7 @@ def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0):
                     "Loader.target=harness.exe", "Loader.require_admin=false",
                     "System.config_initialization_delay=-1", "System.check_foreground_window=0",
                     f"Logging.log_level={level}", f"Logging.spike_log_threshold={spike_threshold}",
-                    f"Hunting.hunting={hunting}",
+                    f"Hunting.hunting={hunting}", f"Hunting.capture_shader_fingerprints={int(fingerprints)}",
                     f"Hunting.analyse_options={options}", "Hunting.verbose_overlay=0"], check=True)
 
 

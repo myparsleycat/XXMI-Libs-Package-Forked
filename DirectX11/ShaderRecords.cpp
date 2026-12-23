@@ -1,0 +1,150 @@
+#include "ShaderRecords.h"
+#include "ShaderCache.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace ShaderRecords {
+using namespace ShaderFingerprint;
+
+std::atomic<bool> enabled, capture;
+
+namespace {
+struct Original {
+	std::vector<uint8_t> code;
+	std::string entry;
+	std::optional<Stage> stage;
+	std::once_flag once;
+	std::optional<Record> record;
+	std::atomic<bool> ready = false;
+};
+
+constexpr std::string_view names[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
+std::mutex registry;
+std::unordered_multimap<uint64_t, Original> originals;
+std::unordered_set<uint64_t> ambiguous;
+size_t retained = 0;
+
+void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> stage, std::string_view entry)
+{
+	Original *source = nullptr;
+	{
+		std::lock_guard guard(registry);
+		if (ambiguous.contains(hash))
+			return;
+		auto [first, last] = originals.equal_range(hash);
+		for (; first != last; ++first) {
+			auto &candidate = first->second;
+			if (candidate.stage == stage && candidate.entry == entry && std::ranges::equal(candidate.code, code)) {
+				source = &candidate;
+				break;
+			}
+		}
+		if (!source) {
+			const size_t size = sizeof(Original) + code.size() + entry.size();
+			const auto budget = ShaderCache::memory_budget.load(std::memory_order_relaxed);
+			if (size > budget || retained > budget - size) {
+				if (originals.contains(hash))
+					ambiguous.insert(hash);
+				++ShaderCache::dropped;
+				return;
+			}
+			source = &originals.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::tuple{})->second;
+			source->stage = stage;
+			source->entry = entry;
+			source->code.assign(code.begin(), code.end());
+			retained += size;
+		}
+	}
+	std::call_once(source->once, [&] {
+		static std::atomic<uint64_t> next = 1;
+		auto features = stage ? AnalyzeSpirv({reinterpret_cast<const uint32_t *>(code.data()), code.size() / 4}, *stage, entry)
+			: AnalyzeD3D(code);
+		if (features)
+			source->record.emplace(next.fetch_add(1), hash, std::string(entry), std::move(*features));
+		source->ready.store(true, std::memory_order_release);
+	});
+}
+}
+
+void Observe(uint64_t hash, const void *code, size_t size)
+{
+	observe(hash, {static_cast<const uint8_t *>(code), size}, {}, {});
+}
+
+void Observe(uint64_t hash, std::span<const uint32_t> code, const char *stage, std::string_view entry)
+{
+	auto found = std::ranges::find(names, stage);
+	if (found != std::end(names))
+		observe(hash, {reinterpret_cast<const uint8_t *>(code.data()), code.size_bytes()}, Stage(found - names), entry);
+}
+
+const Record *Find(uint64_t hash, std::string_view stage, std::string_view entry)
+{
+	std::lock_guard guard(registry);
+	if (ambiguous.contains(hash))
+		return nullptr;
+	auto [first, last] = originals.equal_range(hash);
+	const Record *result = nullptr;
+	for (; first != last; ++first) {
+		auto &candidate = first->second;
+		if ((!entry.empty() && candidate.entry != entry) || (candidate.stage && names[size_t(*candidate.stage)] != stage))
+			continue;
+		if (!candidate.ready.load(std::memory_order_acquire) || !candidate.record)
+			return nullptr;
+		if (stage != names[size_t(candidate.record->features.stage)])
+			continue;
+		if (result)
+			return nullptr;
+		result = &*candidate.record;
+	}
+	return result;
+}
+
+namespace {
+std::mutex writer;
+std::filesystem::path folder;
+std::unordered_set<uint64_t> saved;
+std::ofstream draws;
+}
+
+void SetCaptureDirectory(const wchar_t *directory)
+{
+	std::lock_guard guard(writer);
+	draws = {};
+	saved.clear();
+	if (directory && capture.load(std::memory_order_relaxed)) {
+		folder = directory;
+		draws.open(folder / "shader-draws.tsv");
+	}
+}
+
+void Save(const char *api, unsigned frame, unsigned draw, uint64_t hash,
+	const char *stage, std::string_view entry)
+{
+	const auto *record = Find(hash, stage, entry);
+	if (!record)
+		return;
+	std::lock_guard guard(writer);
+	if (!draws.is_open())
+		return;
+	if (!saved.contains(record->id)) {
+		auto data = Encode(*record);
+		if (data.size() > MaxRecordBytes)
+			return;
+		std::ofstream file(folder / std::format("shader-{}.sfc", record->id), std::ios::binary);
+		file.write(data.data(), data.size());
+		file.close();
+		if (!file)
+			return;
+		saved.insert(record->id);
+	}
+	draws << std::format("{}\t{}\t{}\t{}\t{}\n", api, frame, draw, stage, record->id);
+}
+
+}

@@ -1,6 +1,7 @@
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
 
+#include "ShaderRecords.h"
 #include "lock.h"
 
 #include "D3D11Wrapper.h"
@@ -2892,6 +2893,14 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 		return;
 	}
 
+	if (ShaderRecords::capture.load(std::memory_order_relaxed)) {
+		const uint64_t hashes[] = {mCurrentVertexShader, mCurrentHullShader, mCurrentDomainShader,
+			mCurrentGeometryShader, mCurrentPixelShader, mCurrentComputeShader};
+		const char *names[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
+		for (unsigned i = compute ? 5 : 0; i < (compute ? 6u : 5u); ++i)
+			if (hashes[i])
+				ShaderRecords::Save("D3D11", G->analyse_frame_no, draw_call, hashes[i], names[i]);
+	}
 	analyse_options &= (FrameAnalysisOptions)~FrameAnalysisOptions::STEREO_MASK;
 	analyse_options |= FrameAnalysisOptions::MONO;
 

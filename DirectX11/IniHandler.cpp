@@ -1,3 +1,4 @@
+#include "ShaderRecords.h"
 #include "IniSections.h"
 #include "ShaderStats.h"
 #include "RenderTrace.h"
@@ -6741,6 +6742,8 @@ void LoadConfigFile(bool parallel_shaders)
 
 	// [Hunting]
 	ParseHuntingSection();
+	ShaderRecords::capture = GetIniBool(L"Hunting", L"capture_shader_fingerprints", false, nullptr);
+	ShaderRecords::enabled = ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
 
 	ParseDesktopSection();
 

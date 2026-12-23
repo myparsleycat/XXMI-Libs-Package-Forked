@@ -56,6 +56,7 @@
 
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
+#include "ShaderRecords.h"
 #include "lock.h"
 #include "ShaderStats.h"
 
@@ -293,6 +294,7 @@ void HackerSwapChain::RunFrameActions()
 			G->analyse_frame_no++;
 		} else {
 			G->analyse_frame = false;
+			ShaderRecords::SetCaptureDirectory(nullptr);
 			if (G->DumpUsage)
 				DumpUsage(G->ANALYSIS_PATH);
 			LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls\n", G->ANALYSIS_PATH);

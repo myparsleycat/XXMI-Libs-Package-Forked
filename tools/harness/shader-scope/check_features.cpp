@@ -1,4 +1,5 @@
-#include "ShaderFingerprint/Features.h"
+#include "DirectX11/ShaderRecords.h"
+#include <thread>
 
 #include <algorithm>
 #include <filesystem>
@@ -22,6 +23,8 @@ static Features analyze(const fs::path &path, Stage stage, std::string_view entr
 	const std::span bytes(reinterpret_cast<const uint8_t *>(words.data()), size_t(size));
 	bool spirv = path.extension() == ".spirv";
 	auto result = spirv ? AnalyzeSpirv(words, stage, entry) : AnalyzeD3D(bytes);
+	if (path.filename() == "day.dxbc" || path.filename() == "discard.dxbc")
+		ShaderRecords::Observe(17, bytes.data(), bytes.size());
 	if (!result || result->stage != stage)
 		throw std::runtime_error("unreadable shader or incorrect stage: " + path.string());
 	if (spirv ? AnalyzeSpirv(std::span(words).first(words.size() - 1), stage, entry) :
@@ -40,6 +43,11 @@ int wmain(int argc, wchar_t **argv) try
 		if (day.outputs.size() != 4 || day.outputs[3].location != 3 || day.outputs[3].mask != 15 ||
 				day.discards || day.samples != 0u || !day.resources_known || !day.resources.empty())
 			throw std::runtime_error("incorrect map interface " + suffix);
+		if (suffix == ".dxbc") {
+			const auto *record = ShaderRecords::Find(17, "ps");
+			if (!record || record->features != day || Decode(Encode(*record)) != *record)
+				throw std::runtime_error("captured features did not survive replay");
+		}
 		if (suffix == ".dxbc" && day != analyze(root / "stripped.dxbc", Stage::Pixel, "mapPS"))
 			throw std::runtime_error("stripping metadata changed shader features");
 		for (const std::string variant : {"night", "update", "partial", "discard"}) {
@@ -48,6 +56,8 @@ int wmain(int argc, wchar_t **argv) try
 					shader.outputs.size() != 4 || shader.outputs[3].mask != (variant == std::string_view("partial") ? 7 : 15))
 				throw std::runtime_error("lost output mask or discard in " + variant + suffix);
 		}
+		if (ShaderRecords::Find(17, "ps"))
+			throw std::runtime_error("ambiguous original selected by public hash");
 		for (const std::string variant : {"music", "masked", "effect"}) {
 			const auto shader = analyze(root / (variant + suffix), Stage::Pixel,
 				variant == std::string_view("effect") ? "effectPS" : "musicPS");
@@ -85,6 +95,15 @@ int wmain(int argc, wchar_t **argv) try
 			a->outputs[0].location != 0 || b->outputs[0].location != 1 ||
 			AnalyzeSpirv(module, Stage::Pixel, "missing") || AnalyzeSpirv(module, Stage::Vertex, "a"))
 		throw std::runtime_error("wrong SPIR-V entry point");
+	{
+		std::vector<std::jthread> readers;
+		for (unsigned i = 0; i < 8; ++i)
+			readers.emplace_back([&, i] { ShaderRecords::Observe(23, module, "ps", i % 2 ? "a" : "b"); });
+	}
+	const auto *first = ShaderRecords::Find(23, "ps", "a");
+	const auto *second = ShaderRecords::Find(23, "ps", "b");
+	if (!first || !second || first->features != *a || second->features != *b || ShaderRecords::Find(23, "ps"))
+		throw std::runtime_error("concurrent entry registration lost distinct originals");
 	std::vector<uint32_t> specialized(std::begin(module), std::end(module));
 	*std::ranges::find(specialized, 0x4002bu) = 0x40032u; // OpSpecConstant
 	auto variant = AnalyzeSpirv(specialized, Stage::Pixel, "a");

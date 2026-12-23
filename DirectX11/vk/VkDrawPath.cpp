@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "VkBlockSpace.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -309,7 +310,11 @@ static SRWLOCK registry_lock = SRWLOCK_INIT;
 static std::unordered_map<VkShaderModule, UINT64> shader_modules;
 // By hash, and kept: pipelines point at them
 static std::unordered_map<UINT64, ShaderLayout*> shader_layouts;
-static std::unordered_map<VkPipeline, UINT64> compute_pipelines;
+struct ComputeShader {
+	UINT64 hash;
+	std::string entry;
+};
+static std::unordered_map<VkPipeline, ComputeShader> compute_pipelines;
 static std::unordered_map<VkPipeline, Pipeline*> pipelines;
 static std::unordered_map<VkPipelineLayout, UINT64> retired_layout_epochs;
 static std::atomic<bool> has_retired_layouts;
@@ -746,8 +751,12 @@ static UINT64 stage_hash(const VkPipelineShaderStageCreateInfo *stage)
 void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInfo *info)
 {
 	AcquireSRWLockExclusive(&registry_lock);
-	compute_pipelines[pipeline] = stage_hash(&info->stage);
+	const auto hash = stage_hash(&info->stage);
+	compute_pipelines[pipeline] = {hash, info->stage.pName ? info->stage.pName : ""};
 	ReleaseSRWLockExclusive(&registry_lock);
+	if (ShaderRecords::enabled.load(std::memory_order_relaxed) && hash && info->stage.pName)
+		if (auto code = VkShaderCode(hash))
+			ShaderRecords::Observe(hash, *code, "cs", info->stage.pName);
 }
 
 static std::shared_ptr<BlendTargets> pipeline_targets(VkRenderPass pass);
@@ -887,6 +896,12 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	pipelines[pipeline] = entry;
 
 	ReleaseSRWLockExclusive(&registry_lock);
+	if (ShaderRecords::enabled.load(std::memory_order_relaxed)) {
+		for (int index = 0; index < DX12_STAGE_COUNT; ++index)
+			if (shaders[index] && !entry->entries[index].empty())
+				if (auto code = VkShaderCode(shaders[index]))
+					ShaderRecords::Observe(shaders[index], *code, dx12_stage_names[index], entry->entries[index]);
+	}
 }
 
 void VkModsForgetPipeline(VkPipeline pipeline)
@@ -5516,7 +5531,7 @@ void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 		Dx12ShimLock();
 		DrawCallInfo call;
 		call.type = indexed ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
-		auto &session = FrameCapture::Begin("Vulkan", cmd, call, state->pipeline->shaders);
+		auto &session = FrameCapture::Begin("Vulkan", cmd, call, state->pipeline->shaders, false, state->pipeline->entries);
 		if (session.log)
 			fprintf(session.log, "       maximum draws=%u\n", draws);
 		Dx12ShimUnlock();
@@ -5907,7 +5922,7 @@ bool VkSkipDispatch(VkCommandBuffer cmd)
 	VkPipeline pipeline = cmd_state(cmd)->compute_pipeline;
 	AcquireSRWLockShared(&registry_lock);
 	auto found = compute_pipelines.find(pipeline);
-	UINT64 hash = found == compute_pipelines.end() ? 0 : found->second;
+	UINT64 hash = found == compute_pipelines.end() ? 0 : found->second.hash;
 	ReleaseSRWLockShared(&registry_lock);
 	if (!hash)
 		return false;
@@ -8334,7 +8349,7 @@ static bool record_mod_draws()
 			else
 				api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
 			if (G->analyse_frame)
-				FrameCapture::Begin("Vulkan", scope->cmd, draw.call_info(batch.indexed), game->pipeline->shaders, true);
+				FrameCapture::Begin("Vulkan", scope->cmd, draw.call_info(batch.indexed), game->pipeline->shaders, true, game->pipeline->entries);
 		}
 		first = end;
 	}
@@ -10409,12 +10424,15 @@ void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirec
 	AcquireSRWLockShared(&registry_lock);
 	auto found = compute_pipelines.find(state.compute_pipeline);
 	UINT64 shaders[DX12_STAGE_COUNT]{};
-	UINT64 hash = shaders[DX12_STAGE_CS] = found == compute_pipelines.end() ? 0 : found->second;
+	UINT64 hash = shaders[DX12_STAGE_CS] = found == compute_pipelines.end() ? 0 : found->second.hash;
+	std::string entries[DX12_STAGE_COUNT];
+	if (hash)
+		entries[DX12_STAGE_CS] = found->second.entry;
 	auto layout = shader_layouts.find(hash);
 	auto *shader = layout == shader_layouts.end() ? nullptr : layout->second;
 	ReleaseSRWLockShared(&registry_lock);
 	DrawCallInfo call(indirect ? DrawCall::DispatchIndirect : DrawCall::Dispatch, 0, 0, 0, 0, 0, 0, nullptr, 0, x, y, z);
-	auto &session = FrameCapture::Begin("Vulkan", cmd, call, shaders);
+	auto &session = FrameCapture::Begin("Vulkan", cmd, call, shaders, false, entries);
 	if (shader && state.compute_sets) {
 		capture_transfers(cmd, [&] { capture_stage(session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
 	}
@@ -10428,7 +10446,7 @@ static void capture_draw(DrawCallInfo &call)
 	auto cmd = scope->cmd;
 	const auto &state = scope->state;
 	auto *pipeline = state.pipeline;
-	auto &session = FrameCapture::Begin("Vulkan", cmd, call, pipeline->shaders);
+	auto &session = FrameCapture::Begin("Vulkan", cmd, call, pipeline->shaders, false, pipeline->entries);
 	if (G->analyse_fingerprints && session.log) {
 		auto *shader = pipeline->layouts[DX12_STAGE_PS];
 		for (UINT slot = 0; shader && slot < shader->views.size(); ++slot) {
@@ -10617,7 +10635,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	if (!game_drawn && opened.mod_draws_failed)
 		draw_game();
 	else if (!game_drawn && G->analyse_frame)
-		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders);
+		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
 
 	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {

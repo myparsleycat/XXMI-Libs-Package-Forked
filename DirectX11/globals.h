@@ -70,6 +70,7 @@ enum class MarkingAction {
 	DUMP_MASK  = 0x000000e, // HLSL, Assembly and/or ShaderRegex is selected
 	MONO_SS    = 0x0000010,
 	SS_IF_PINK = 0x0000040,
+	FINGERPRINT = 0x0000080,
 
 	DEFAULT    = 0x0000003,
 };
@@ -81,6 +82,7 @@ static EnumName_t<const wchar_t *, MarkingAction> MarkingActionNames[] = {
 	{L"regex", MarkingAction::REGEX},
 	{L"ShaderRegex", MarkingAction::REGEX},
 	{L"clipboard", MarkingAction::CLIPBOARD},
+	{L"fingerprint", MarkingAction::FINGERPRINT},
 	{L"mono_snapshot", MarkingAction::MONO_SS},
 	{L"snapshot_if_pink", MarkingAction::SS_IF_PINK},
 	{NULL, MarkingAction::INVALID} // End of list marker

@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "Analysis.h"
 #include "Channel.h"
 
@@ -72,6 +73,7 @@ void phase(uint8_t next)
 void stop()
 {
 	G->analyse_frame = false;
+	ShaderRecords::SetCaptureDirectory(nullptr);
 	G->def_analyse_options = job.defaults;
 	G->cur_analyse_options = job.current;
 	recording = false;

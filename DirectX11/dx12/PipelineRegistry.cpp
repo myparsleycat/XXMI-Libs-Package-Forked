@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "PipelineRegistry.h"
 #include "RayTrace.h"
 
@@ -617,6 +618,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		hash = fnv_64_buf(bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	}
 
+	if (ShaderRecords::enabled.load(std::memory_order_relaxed))
+		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	AcquireSRWLockShared(&shader_lock);
 	auto i = shaders.find(hash);
 	if (i != shaders.end())

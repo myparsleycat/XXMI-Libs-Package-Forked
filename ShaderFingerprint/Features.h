@@ -41,7 +41,7 @@ struct Features {
 	std::vector<Interface> inputs, outputs;
 	std::vector<Resource> resources;
 	std::vector<uint32_t> operations;
-	std::optional<uint32_t> samples;
+	uint32_t samples = 0;
 	uint32_t discards = 0;
 	bool resources_known = true;
 	bool specialized = false;

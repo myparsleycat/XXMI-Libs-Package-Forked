@@ -1,3 +1,4 @@
+#include "ShaderRecords.h"
 #include "FrameCapture.h"
 #include "desktop/Analysis.h"
 #include "util.h"
@@ -137,7 +138,8 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 	}
 }
 
-FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes, bool mod)
+FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes,
+	bool mod, const std::string *entries)
 {
 	auto &session = Open(api);
 	session.options = mod ? G->cur_analyse_options : one_shot.value_or(G->cur_analyse_options);
@@ -156,6 +158,9 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 			wchar_t name[32];
 			swprintf_s(name, L"-%S=%016llx", dx12_stage_names[stage], hashes[stage]);
 			session.suffix += name;
+			if (session.options != Options::INVALID && ShaderRecords::capture.load(std::memory_order_relaxed))
+				ShaderRecords::Save(api, session.frame, session.number, hashes[stage],
+					dx12_stage_names[stage], entries ? std::string_view(entries[stage]) : std::string_view{});
 		}
 	}
 	if (auto *file = session.log) {
@@ -468,6 +473,7 @@ void FrameCapture::Advance()
 		return;
 	}
 	G->analyse_frame = false;
+	ShaderRecords::SetCaptureDirectory(nullptr);
 	idle_presents = 0;
 	one_shot.reset();
 }
@@ -477,6 +483,7 @@ void FrameCapture::Cancel()
 	if (!capture)
 		write_status("Frame analysis was aborted before a draw or dispatch was recorded.\n");
 	G->analyse_frame = false;
+	ShaderRecords::SetCaptureDirectory(nullptr);
 	idle_presents = 0;
 	one_shot.reset();
 }

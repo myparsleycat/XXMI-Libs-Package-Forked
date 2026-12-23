@@ -42,6 +42,8 @@
     <ClCompile Include="..\DirectX11\dx12\DxilMetadata.cpp" />
     <ClCompile Include="..\DirectX11\vk\Spirv.cpp" />
     <ClCompile Include="Features.cpp" />
+    <ClCompile Include="Record.cpp" />
+    <ClInclude Include="Record.h" />
     <ClInclude Include="Features.h" />
     <ClInclude Include="Container.h" />
   </ItemGroup>
