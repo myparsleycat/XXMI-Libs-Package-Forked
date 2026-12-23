@@ -224,6 +224,42 @@ static void check_variable_limits(HANDLE h)
 
 static bool wait_count(volatile LONG *count, LONG above);
 
+static void check_profile(HANDLE h)
+{
+	Profile command;
+	ProfileState state;
+	auto call = [&](uint8_t action) {
+		command.action = action;
+		return send(h, MessageType::Profile, 188, command) && receive_as(h, MessageType::ProfileState, 188, &state);
+	};
+	command.id = 731;
+	command.frames = 8193;
+	command.action = PROFILE_BEGIN;
+	expect("limit the profile buffer", send(h, MessageType::Profile, 188, command)
+		&& error_reply(h, 188, "INVALID_ARGUMENT"));
+	command.frames = 32;
+	command.warmup = 1;
+	command.flags = PROFILE_DETAIL;
+	expect("start a detailed profile", call(PROFILE_BEGIN) && state.phase == PROFILE_WARMUP);
+	command.id++;
+	expect("a second profile cannot take over", send(h, MessageType::Profile, 188, command)
+		&& error_reply(h, 188, "BUSY"));
+	command.id--;
+	expect("cancel detailed timing", call(PROFILE_CANCEL) && state.phase == PROFILE_CANCELLED);
+	command.id++;
+	command.frames = 3;
+	command.flags = PROFILE_THREAD_CPU;
+	command.limit = 2;
+	expect("start a basic profile after cancellation", call(PROFILE_BEGIN));
+	for (unsigned i = 0; i < 8 && state.phase != PROFILE_COMPLETE; ++i)
+		if (!call(PROFILE_QUERY))
+			break;
+	expect("warmup is excluded and the page is bounded", state.phase == PROFILE_COMPLETE
+		&& state.warmed == 1 && state.recorded == 3 && state.samples.size() == 2 && state.metrics.empty());
+	command.offset = 2;
+	expect("read the last profile sample", call(PROFILE_QUERY) && state.samples.size() == 1 && state.offset == 2);
+}
+
 static void check_analysis(HANDLE h)
 {
 	Hunt change;
@@ -1290,6 +1326,7 @@ static DWORD WINAPI client(LPVOID)
 	expect("PickArm is refused as UNSUPPORTED", send(h, MessageType::PickArm, 6, arm) && error_reply(h, 6, "UNSUPPORTED"));
 
 	check_analysis(h);
+	check_profile(h);
 	check_trials(h);
 	check_reconnect(&h);
 	check_reply_backpressure(h);

@@ -123,7 +123,8 @@ static std::vector<uint32_t> load(const char *name)
 static VkPhysicalDeviceMemoryProperties memory_properties;
 static VkDevice device;
 
-static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkDeviceMemory *memory)
+static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkDeviceMemory *memory,
+		const void *next = nullptr)
 {
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -131,6 +132,7 @@ static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemor
 	VkBuffer buffer;
 	uint32_t i;
 
+	info.pNext = next;
 	info.size = size;
 	info.usage = usage;
 	CHECK(vk.CreateBuffer(device, &info, NULL, &buffer));
@@ -1173,10 +1175,13 @@ int main(int argc, char **argv)
 	// mapped: no copy for Vulkan to see, and the index buffer followed by
 	// the vertices after some padding
 	VkDeviceMemory pool_memory;
+	// An empty external-memory declaration keeps Hunting from adding TRANSFER_SRC
+	// to the non-transfer pool. Both upload paths must be exercised.
+	VkExternalMemoryBufferCreateInfo pool_external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory);
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_transfer ? nullptr : &pool_external);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;
 	void *pool_mapped;
 	// A white texture of two by two, so that a draw is the colour it was

@@ -252,6 +252,7 @@
     <ClInclude Include="dx12\ReadbackRing.h" />
     <ClInclude Include="desktop\Channel.h" />
     <ClInclude Include="desktop\Analysis.h" />
+    <ClInclude Include="desktop\Profile.h" />
     <ClInclude Include="desktop\DesktopOverlay.h" />
     <ClInclude Include="desktop\Protocol.h" />
     <ClInclude Include="dx12\Dx12Hooks.h" />

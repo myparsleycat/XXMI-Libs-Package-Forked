@@ -51,6 +51,8 @@ enum class MessageType : uint16_t {
 	HuntState         = 0x0071,
 	Analyse           = 0x0072,
 	AnalysisState     = 0x0073,
+	Profile           = 0x0074,
+	ProfileState      = 0x0075,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -81,6 +83,7 @@ const uint64_t CAPABILITY_TRIAL        = 1ull << 7;
 const uint64_t CAPABILITY_SHARED_WATCH = 1ull << 8;
 const uint64_t CAPABILITY_HUNTING      = 1ull << 9;
 const uint64_t CAPABILITY_ANALYSIS     = 1ull << 10;
+const uint64_t CAPABILITY_PROFILE      = 1ull << 11;
 
 enum KeyBindingKind : uint8_t {
 	KEY_ACTIVATE = 1,
@@ -429,6 +432,53 @@ struct AnalysisState {
 	uint64_t reserved_bytes = 0;
 	std::string directory;
 	std::string detail;
+};
+
+enum ProfileAction : uint8_t { PROFILE_QUERY, PROFILE_BEGIN, PROFILE_STOP, PROFILE_CANCEL };
+enum ProfilePhase : uint8_t { PROFILE_IDLE, PROFILE_WARMUP, PROFILE_RECORDING, PROFILE_DRAINING,
+	PROFILE_COMPLETE, PROFILE_CANCELLED, PROFILE_EXPIRED };
+enum ProfileOptions : uint8_t { PROFILE_THREAD_CPU = 1, PROFILE_DETAIL = 2 };
+
+struct Profile {
+	uint8_t action = 0;
+	uint64_t id = 0;
+	uint16_t frames = 0;
+	uint16_t warmup = 0;
+	uint32_t duration_ms = 0;
+	uint8_t flags = 0;
+	uint16_t offset = 0;
+	uint16_t limit = 0;
+};
+
+struct ProfileFrame {
+	uint64_t frame = 0;
+	uint64_t interval_ns = 0;
+	uint32_t draws = 0;
+	uint16_t main_category = 0;
+	uint64_t main_ns = 0;
+};
+
+struct ProfileMetric {
+	uint8_t kind = 0;
+	uint16_t category = 0;
+	std::string name;
+	uint64_t calls = 0;
+	uint64_t total_ns = 0;
+	uint64_t bytes = 0;
+};
+
+struct ProfileState {
+	uint8_t phase = 0;
+	uint8_t flags = 0;
+	uint16_t warmed = 0;
+	uint16_t recorded = 0;
+	uint64_t cpu_ns = 0;
+	bool cpu_valid = false;
+	bool truncated = false;
+	uint32_t incomplete_gpu = 0;
+	uint16_t offset = 0;
+	std::vector<ProfileFrame> samples;
+	std::vector<ProfileMetric> metrics;
 };
 
 struct PickArm {
@@ -927,6 +977,56 @@ template <class S> void Serialize(S &s, AnalysisState &m)
 	s.u64("reservedBytes", m.reserved_bytes);
 	s.str("directory", m.directory);
 	s.str("detail", m.detail);
+}
+
+template <class S> void Serialize(S &s, Profile &m)
+{
+	s.u8("action", m.action);
+	s.u64("id", m.id);
+	s.u16("frames", m.frames);
+	s.u16("warmup", m.warmup);
+	s.u32("durationMS", m.duration_ms);
+	s.u8("flags", m.flags);
+	s.u16("offset", m.offset);
+	s.u16("limit", m.limit);
+}
+
+template <class S> void Serialize(S &s, ProfileFrame &m)
+{
+	s.u64("frame", m.frame);
+	s.u64("intervalNS", m.interval_ns);
+	s.u32("draws", m.draws);
+	s.u16("mainCategory", m.main_category);
+	s.u64("mainNS", m.main_ns);
+}
+
+template <class S> void Serialize(S &s, ProfileMetric &m)
+{
+	s.u8("kind", m.kind);
+	s.u16("category", m.category);
+	s.str("name", m.name);
+	s.u64("calls", m.calls);
+	s.u64("totalNS", m.total_ns);
+	s.u64("bytes", m.bytes);
+}
+
+template <class S> void Serialize(S &s, ProfileState &m)
+{
+	s.u8("phase", m.phase);
+	s.u8("flags", m.flags);
+	s.u16("warmed", m.warmed);
+	s.u16("recorded", m.recorded);
+	s.u64("cpuNS", m.cpu_ns);
+	s.boolean("cpuValid", m.cpu_valid);
+	s.boolean("truncated", m.truncated);
+	s.u32("incompleteGPU", m.incomplete_gpu);
+	s.u16("offset", m.offset);
+	s.list("samples", 2, 30, m.samples, [&](ProfileFrame &item) {
+		s.object(NULL, [&] { Serialize(s, item); });
+	});
+	s.list("metrics", 2, 29, m.metrics, [&](ProfileMetric &item) {
+		s.object(NULL, [&] { Serialize(s, item); });
+	});
 }
 
 template <class S> void SerializeVars(S &s, std::vector<Var> &values)

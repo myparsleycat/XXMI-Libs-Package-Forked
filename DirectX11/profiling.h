@@ -1,6 +1,7 @@
 #pragma once
 
 #include <wrl.h>
+#include <atomic>
 #include <string>
 
 struct Dx12ResourceCreationTiming;
@@ -218,6 +219,10 @@ namespace Profiling {
 			WAIT_FRAME_LATENCY,
 			WAIT_RENDER_INSIDE,
 			WAIT_RENDER_OUTSIDE,
+			DISPATCH_PRE,
+			OVERRIDE_CHECK,
+			TEXTURE_SIGNATURE,
+			SKIN_RESOLVE,
 			// With spike_log_command_detail, see SelfTime:
 			CL_OTHER,
 			CL_CHECK_BATCH,
@@ -253,8 +258,8 @@ namespace Profiling {
 		const Category FIRST_NESTED = MOD_RESOURCE_ON_USE;
 
 		// In QueryPerformanceCounter ticks, 0 while disabled:
-		extern INT64 threshold;
-		extern bool command_detail;
+		extern std::atomic<INT64> threshold;
+		extern std::atomic<bool> command_detail;
 
 		// A frame is logged for taking threshold_ms, or relative times
 		// the recent average, whichever is given
@@ -292,7 +297,7 @@ namespace Profiling {
 		void gpu_lines(const GpuLine *lines, size_t count);
 		// D3D11: GPU time of the frame actions before Present of a
 		// frame, known a few frames later
-		void d3d11_frame_actions_gpu(double ms);
+		void d3d11_frame_actions_gpu(double ms, unsigned frame);
 		// A wait on the render thread outside 3DMigoto, by the module
 		// whose code called it
 		void wait_caller(HMODULE module, INT64 ticks);

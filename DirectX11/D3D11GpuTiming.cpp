@@ -3,12 +3,14 @@
 #include <initializer_list>
 
 #include "profiling.h"
+#include "globals.h"
 
 namespace {
 
 struct Frame {
 	ID3D11Query *disjoint, *begin, *end;
 	bool pending;
+	unsigned number;
 };
 
 // More than the frames a driver queues ahead. Plain pointers, left alone at
@@ -67,7 +69,7 @@ void collect(ID3D11DeviceContext *context)
 			return;
 		frame.pending = false;
 		if (!disjoint.Disjoint && disjoint.Frequency && end >= begin)
-			Profiling::Spike::d3d11_frame_actions_gpu((end - begin) * 1000.0 / disjoint.Frequency);
+			Profiling::Spike::d3d11_frame_actions_gpu((end - begin) * 1000.0 / disjoint.Frequency, frame.number);
 	}
 }
 
@@ -86,6 +88,7 @@ D3D11FrameActionsGpuTiming::D3D11FrameActionsGpuTiming(ID3D11Device *device, ID3
 	if (frame.pending)
 		return;
 	context->Begin(frame.disjoint);
+	frame.number = G->frame_no;
 	context->End(frame.begin);
 	timed = true;
 }

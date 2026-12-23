@@ -117,6 +117,8 @@ int main(int argc, char **argv)
 			CASE(HuntState, "HuntState");
 			CASE(Analyse, "Analyse");
 			CASE(AnalysisState, "AnalysisState");
+			CASE(Profile, "Profile");
+			CASE(ProfileState, "ProfileState");
 			CASE(PickArm, "PickArm");
 			CASE(PickArmed, "PickArmed");
 			CASE(PickResult, "PickResult");

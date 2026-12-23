@@ -1,5 +1,6 @@
 #include "Channel.h"
 #include "Analysis.h"
+#include "Profile.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -52,6 +53,7 @@ struct Inbound {
 	ULONGLONG trial_deadline = 0;
 	Hunt hunt;
 	Analyse analyse;
+	Profile profile;
 	ULONGLONG control_deadline = 0;
 	SetToggleLock set_toggle_lock;
 	GetActiveMods get_active_mods;
@@ -857,6 +859,12 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 			return write_error(h.request_id, "MALFORMED", "Hunt");
 		in.control_deadline = GetTickCount64() + 7000;
 		break;
+	case MessageType::Profile:
+		if (!decode(h, payload, &in.profile) || in.profile.action > PROFILE_CANCEL
+				|| !in.profile.id || in.profile.limit > 512)
+			return write_error(h.request_id, "MALFORMED", "Profile");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
 	case MessageType::Analyse:
 		if (!decode(h, payload, &in.analyse) || in.analyse.action > ANALYSIS_CANCEL
 				|| (in.analyse.action != ANALYSIS_QUERY && !in.analyse.id))
@@ -1161,7 +1169,7 @@ void start(uint8_t render_api)
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
-		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS
+		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
 	wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1270,6 +1278,7 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 
 	DesktopAnalysis::UpdateAnalysis(connection);
 	DesktopAnalysis::UpdateHunting(connection);
+	DesktopProfile::Advance(connection);
 	bool overlay = render_api == RENDER_D3D11 && device && hacker_context;
 	if (overlay)
 		DesktopOverlayBegin(device, hacker_context, swap_chain, connection);
@@ -1298,6 +1307,16 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 				DesktopChannelQueueError(in.request_id, error, "Hunt", in.connection);
 			else
 				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::HuntState, in.request_id, reply, in.connection);
+			break;
+		}
+		case MessageType::Profile: {
+			ProfileState reply;
+			const char *error = GetTickCount64() > in.control_deadline && in.profile.action == PROFILE_BEGIN
+				? "EXPIRED" : DesktopProfile::Request(in.profile, reply, in.connection, render_api);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "Profile", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::ProfileState, in.request_id, reply, in.connection);
 			break;
 		}
 		case MessageType::Analyse: {
@@ -1403,6 +1422,7 @@ float DesktopPersistentValue(CommandListVariable *var)
 
 void DesktopChannelBeginConfigLoad()
 {
+	DesktopProfile::BeforeReload();
 	DesktopAnalysis::CancelAnalysis();
 	DesktopAnalysis::EndHunting();
 	finish_trial(TRIAL_RELOADED, 0);
@@ -1426,6 +1446,7 @@ void DesktopChannelBeginConfigLoad()
 
 void DesktopChannelEndConfigLoad(uint32_t loaded_inis)
 {
+	DesktopProfile::AfterReload();
 	capturing_diagnostics = false;
 	ULONGLONG elapsed = GetTickCount64() - config_load_start_ms;
 	AcquireSRWLockExclusive(&state_lock);

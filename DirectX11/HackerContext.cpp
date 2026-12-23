@@ -2274,6 +2274,7 @@ STDMETHODIMP_(void) HackerContext::SOSetTargets(THIS_
 
 bool HackerContext::BeforeDispatch(DispatchContext *context)
 {
+	Profiling::Spike::Scope dispatch_timing(Profiling::Spike::DISPATCH_PRE);
 	dispatch_number++;
 
 	if (mShaderResourceViewCacheCount && mShaderResourceViewCacheFrame != G->frame_no)
