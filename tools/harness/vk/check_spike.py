@@ -13,7 +13,7 @@ def require(condition, message):
 def run(folder, seconds, frames=60, *, pool_transfer=False):
     result = subprocess.run(
         [str(folder / "harness.exe"), "--pool", "--bonetick", "--frames", str(frames),
-         "--min-seconds", str(seconds), *(["--pool-transfer"] if pool_transfer else [])],
+         "--min-seconds", str(seconds), "--pool-transfer" if pool_transfer else "--pool-no-transfer"],
         cwd=folder, capture_output=True, text=True, timeout=60,
     )
     require(result.returncode == 0 and "FAILED" not in result.stdout,
@@ -67,10 +67,8 @@ def main():
             require("reading and comparing shadow pages" not in summary[1],
                     "Retaining a transfer source still reads its pages on the CPU")
             log.rename(folder / "spike-srv-transfer.txt")
-        mod.write_text("""[Constants]
-global $captured = 0
-
-[ResourceFirst]
+        # The profiler discards the first frame before accumulating its first summary.
+        mod.write_text("""[ResourceFirst]
 [ResourceSecond]
 
 [ShaderRegexRelease]
@@ -82,12 +80,11 @@ endif
 [TextureOverrideRelease]
 hash = f9cebfae
 match_index_count = 6
-if DRAW_TYPE == 4 && vs-t0 !== null && !$captured
+if DRAW_TYPE == 4 && vs-t0 !== null && FRAME_NUMBER == 5
     ResourceFirst = ref vs-t0
     ResourceSecond = ref ResourceFirst
     ResourceFirst = null
     ResourceSecond = null
-    $captured = 1
 endif
 """, encoding="utf-8")
         run(folder, 11)

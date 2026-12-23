@@ -3,7 +3,8 @@ from pathlib import Path
 
 
 source = Path(sys.argv[1]).read_text(encoding="utf-8-sig")
-definitions = source[source.index("const UINT SHADOW_PAGE ="):source.index("static void finish_refresh_of(")]
+start = source.index("const UINT SHADOW_PAGE =")
+definitions = source[start:source.index("\n", source.index(" constants_sources;", start)) + 1]
 fill = source[source.index("void VkScopeFillShadow("):source.index("// The bones of everything the game draws")]
 start = source.index("ConstantsSource *source = &constants_sources[&object->r];")
 end = source.index("object->r.version++;", start) + len("object->r.version++;")

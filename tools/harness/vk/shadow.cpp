@@ -21,6 +21,8 @@ struct ShimResource {
 	std::vector<BYTE> shadow;
 	UINT64 version = 0;
 	bool shadow_pending = false, upload_pending = false, cpu_only = true;
+	struct VkShimResourceState *vk = nullptr;
+	bool readback_pending = false;
 	bool foreign = false;
 	UINT64 foreign_va = 0;
 	GpuResource *resource = nullptr;
@@ -29,6 +31,7 @@ struct ShimResource {
 };
 struct ShimBuffer { ShimResource r; };
 using ID3D11Buffer = ShimBuffer;
+static bool ShimNative() { return false; }
 static ShimResource* ShimResourceOf(ShimBuffer *buffer) { return &buffer->r; }
 static bool ShimUploadShadow(ShimResource *resource, UINT64, UINT64)
 {
@@ -52,7 +55,9 @@ static void require(bool condition, const char *message)
 	if (!condition)
 		throw std::runtime_error(message);
 }
-static void finish_refresh_of(const ShimResource *) { waits++; }
+static void VkScopeFinishRefresh(const ShimResource *) { waits++; }
+// Saved draw paths from before the native backend use the file-local name.
+static void finish_refresh_of(const ShimResource *resource) { VkScopeFinishRefresh(resource); }
 static void read_constants(BYTE *dst, VkBuffer buffer, VkDeviceSize offset, size_t bytes)
 {
 	require(buffer == 7 && offset <= input.size() && bytes <= input.size() - offset, "source range");
