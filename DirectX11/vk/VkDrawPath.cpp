@@ -6094,7 +6094,6 @@ static VkDescriptorSet spare_set(const GameSet *game)
 {
 	VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorSetAllocateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-	std::vector<VkDescriptorPoolSize> sizes = game->layout->pool_sizes;
 	SpareSets *spare = &spare_sets[game->layout.get()];
 	VkDescriptorSetLayout layouts[SETS_PER_POOL];
 	VkDescriptorSet sets[SETS_PER_POOL];
@@ -6110,9 +6109,10 @@ static VkDescriptorSet spare_set(const GameSet *game)
 		auto found = set_layouts.find(game->layout_handle);
 		alive = found != set_layouts.end() && found->second == game->layout;
 		ReleaseSRWLockShared(&descriptor_lock);
-		if (!alive || sizes.empty())
+		if (!alive || game->layout->pool_sizes.empty())
 			return VK_NULL_HANDLE;
 
+		auto sizes = game->layout->pool_sizes;
 		for (VkDescriptorPoolSize &size : sizes)
 			size.descriptorCount *= SETS_PER_POOL;
 		pool_info.maxSets = SETS_PER_POOL;
@@ -6147,8 +6147,9 @@ static VkDescriptorSet mod_set(const GameSet *game, const std::vector<SetReplace
 	static std::vector<VkCopyDescriptorSet> copies;
 	VkDescriptorSet set;
 
-	auto found = mod_sets.find(std::forward_as_tuple(game->set, game->generation, replacements));
-	if (found != mod_sets.end()) {
+	const auto key = std::forward_as_tuple(game->set, game->generation, replacements);
+	const auto found = mod_sets.lower_bound(key);
+	if (found != mod_sets.end() && !mod_sets.key_comp()(key, found->first)) {
 		found->second.used_frame = mods_frame;
 		return found->second.set;
 	}
@@ -6202,7 +6203,7 @@ static VkDescriptorSet mod_set(const GameSet *game, const std::vector<SetReplace
 	}
 	api.UpdateDescriptorSets(mods_device, (uint32_t)writes.size(), writes.data(), (uint32_t)copies.size(), copies.data());
 
-	mod_sets[ModSetKey(game->set, game->generation, replacements)] = { set, game->layout, mods_frame };
+	mod_sets.emplace_hint(found, key, ModSet{ set, game->layout, mods_frame });
 	stats.sets_made++;
 	return set;
 }
@@ -8613,17 +8614,23 @@ static bool replace_buffers(const ShimState *mod, ModDrawBatch *draw)
 	// Kept from draw to draw for what it has grown to, as scope is
 	static std::vector<SetReplacement> descriptors;
 	const char *why = NULL;
-	UINT i, count = 0, set;
+	UINT count = 0;
 	GameSet tracked;
 
 	if (!collect_replaced(mod, replaced, &count, draw->draw_count))
 		return false;
 
-	descriptors.clear();
-	for (set = 0; set < MAX_SETS && count && !why; set++) {
-		for (i = 0; i < count && replaced[i].slot->set != set; i++);
-		if (i == count)
-			continue;
+	static_assert(MAX_REPLACED <= 32 && MAX_SETS <= 32);
+	UINT sets = 0, indices[MAX_SETS] = {};
+	for (UINT i = 0; i < count; ++i) {
+		const UINT set = replaced[i].slot->set;
+		if (set < MAX_SETS) {
+			sets |= 1u << set;
+			indices[set] |= 1u << i;
+		}
+	}
+	for (; sets && !why; sets &= sets - 1) {
+		const UINT set = std::countr_zero(sets);
 		if (!game->sets[set] || !game->layouts[set]) {
 			why = "no descriptor set was bound at the number of the set of a buffer the mod has set";
 			break;
@@ -8641,15 +8648,14 @@ static bool replace_buffers(const ShimState *mod, ModDrawBatch *draw)
 		} else {
 			tracked = { game->sets[set], found->layout, found->layout_handle, found->generation };
 		}
-		for (i = 0; i < count && !why; i++) {
+		for (UINT pending = indices[set]; pending && !why; pending &= pending - 1) {
+			const UINT i = std::countr_zero(pending);
 			const ModBuffer *buffer = &replaced[i].buffer;
 			UINT number = replaced[i].slot->binding;
 			const SetBinding *binding;
 			const SetBuffer *bound;
 			VkDeviceSize size = 0;
 
-			if (replaced[i].slot->set != set)
-				continue;
 			binding = number < found->layout->bindings.size() ? &found->layout->bindings[number] : NULL;
 			if (replaced[i].view) {
 				// Without it the draw only looks wrong
