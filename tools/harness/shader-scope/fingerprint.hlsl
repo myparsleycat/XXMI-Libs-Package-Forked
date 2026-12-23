@@ -1,0 +1,64 @@
+cbuffer Transform : register(b0) {
+    float4 rows[32];
+}
+Texture2D image : register(t1);
+SamplerState linearSampler : register(s2);
+
+float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
+             out float4 material : SV_Target2,
+#ifdef PARTIAL
+             out float3 light : SV_Target3
+#else
+             out float4 light : SV_Target3
+#endif
+) : SV_Target0 {
+    float2 uv = pos.xy / 16;
+    normal = float4(uv, 0, 1);
+    material = normal.yxwz;
+#ifdef PARTIAL
+    light = material.xyz;
+#else
+    light = material * 0.5;
+#endif
+#ifdef OTHER_PASS
+    clip(uv.x - 0.5);
+    return float4(0, 1, 0, 1);
+#elif defined(NIGHT)
+    return float4(0, 0, saturate(uv.x * 0.75 + 0.25), 1);
+#elif defined(UPDATE)
+    return float4(saturate(uv.y + 1), 0, 0, 1);
+#else
+    return float4(1, 0, 0, 1);
+#endif
+}
+
+float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    float2 mask = saturate((rows[0].zw - rows[0].xy - abs(uv)) * rows[1].zw);
+    float4 color = image.Sample(linearSampler, uv);
+#ifdef OTHER_PASS
+    clip(color.a - mask.y);
+    return color * mask.x;
+#else
+    return color * mask.x * mask.y;
+#endif
+}
+
+float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    float4 glow = image.Sample(linearSampler, uv * 3.5);
+    return lerp(glow, rows[1], step(0.998, glow.a));
+}
+
+float4 propVS(float3 p : POSITION, uint instance : SV_InstanceID) : SV_Position {
+#ifdef INSTANCED
+    uint i = (instance & 7) * 4;
+#else
+    uint i = 0;
+#endif
+#ifdef PRECISE
+    precise float4 position;
+#else
+    float4 position;
+#endif
+    position = p.y * rows[i+1] + p.x * rows[i] + p.z * rows[i+2] + rows[i+3];
+    return position;
+}

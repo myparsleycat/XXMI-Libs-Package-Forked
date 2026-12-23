@@ -484,6 +484,28 @@ tools\harness\vk\build.bat
 python tools\harness\shader-scope\check_mark.py
 ```
 
+## Shader fingerprint reference cases
+
+Build the x64 Release DLL and the scope harness. Run with FXC from the Windows
+SDK and a DXC with SPIR-V support (for example from the Vulkan SDK) on PATH.
+Use a new output directory for each run.
+
+```bat
+python -B tools\harness\shader-scope\fingerprint_cases.py --exe tools\harness\shader-scope\bin\harness.exe --dll x64\Release\d3d11.dll --output C:\temp\shader-cases
+```
+
+The corpus contains DXBC, DXIL and SPIR-V versions of the same HLSL entry
+points. The DX11 WARP baseline draws each map variant with no override, the
+reference hash and a declaration pattern. A skipped draw produces a black
+target. Removing reflection changes the hash. The pattern accepts a cutout
+pass with the same outputs and rejects a pass missing one channel.
+
+`cases.json` records the DLL digest, input binaries, roles and pixel counts.
+Use the reference and training rows to build a rule. Keep the evaluation
+rows separate. The different formats of a source share its split. The
+stripped copy is a metadata stability check, not a new game version.
+Use separately identified game captures to measure update coverage.
+
 ## Shader replacement inventory
 
 Run the inventory against one or more Mods folders. Use a new path for the report.

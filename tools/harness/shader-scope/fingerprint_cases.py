@@ -1,0 +1,122 @@
+"""Build a labelled shader corpus and replay the exact-hash / pattern baseline."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from check import execute, fnv64, text
+
+
+# A negative for the map family can still satisfy the old declaration pattern.
+# Keep the intended role independent of what either matcher happens to accept.
+CASES = (
+    ("day", "mapPS", None, "map", "reference"),
+    ("update", "mapPS", "UPDATE", "map", "evaluation"),
+    ("night", "mapPS", "NIGHT", "map", "training"),
+    ("partial", "mapPS", "PARTIAL", "partial-output", "training"),
+    ("discard", "mapPS", "OTHER_PASS", "cutout", "evaluation"),
+    ("music", "musicPS", None, "music", "reference"),
+    ("masked", "musicPS", "OTHER_PASS", "masked-ui", "evaluation"),
+    ("effect", "effectPS", None, "effect", "evaluation"),
+    ("prop", "propVS", None, "static", "reference"),
+    ("precise", "propVS", "PRECISE", "precise", "evaluation"),
+    ("instance", "propVS", "INSTANCED", "instanced", "evaluation"),
+)
+
+GBUFFER = r"""[ShaderRegexMap]
+shader_model = ps_4_0 ps_5_0
+handling = skip
+
+[ShaderRegexMap.Pattern]
+dcl_output o1\.xyzw\n
+dcl_output o2\.xyzw\n
+dcl_output o3\.xyzw\n
+"""
+
+
+def compile_cases(output, fxc, dxc):
+    records = []
+    for fmt in ("dxbc", "dxil", "spirv"):
+        for name, entry, define, family, split in CASES:
+            stage = entry[-2:].lower()
+            profile = stage + ("_5_0" if fmt == "dxbc" else "_6_0")
+            args = [fxc if fmt == "dxbc" else dxc, "-nologo", "-O3", "-T", profile, "-E", entry]
+            if define:
+                args += ["-D", define]
+            if fmt == "spirv":
+                args += ["-spirv"]
+            variants = [(name, split, [])]
+            if fmt == "dxbc" and name == "day":
+                variants.append(("stripped", "evaluation", ["-Qstrip_reflect"]))
+            for variant, subset, flags in variants:
+                path = output / f"{variant}.{fmt}"
+                subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name("fingerprint.hlsl")],
+                               check=True, stdout=subprocess.DEVNULL)
+                records.append(dict(file=path.name, format=fmt, stage=stage,
+                                    entry=entry if fmt == "spirv" else None,
+                                    hash=fnv64(path.read_bytes()), family=family,
+                                    split=subset))
+    return records
+
+
+def render(exe, dll, shaders, rule):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        shutil.copyfile(dll, root / "d3d11.dll")
+        for name in ("dxcompiler.dll", "dxil.dll"):
+            shutil.copyfile(dll.with_name(name), root / name)
+        text(root / "d3dx.ini", f"""[Loader]
+target = {exe.name}
+require_admin = false
+[System]
+skip_early_includes_load = false
+[Include]
+include_recursive = Mods
+[Rendering]
+extended_rendering = true
+shader_hash = 3dmigoto
+shader_regex_background = 0
+""")
+        text(root / "Mods" / "case.ini", rule)
+        return json.loads(execute(exe, ["dx11", root / "d3d11.dll", shaders], root))
+
+
+def baseline(output, exe, dll):
+    day = fnv64((output / "day.dxbc").read_bytes())
+    exact = f"[ShaderOverrideMap]\nhash = {day}\nhandling = skip\n"
+    observations = {}
+    with tempfile.TemporaryDirectory() as temp:
+        shaders = Path(temp)
+        execute(exe, ["compile", shaders], shaders)
+        for name in ("day", "stripped", "update", "night", "partial", "discard"):
+            shutil.copyfile(output / f"{name}.dxbc", shaders / "ps.bin")
+            pixels = {key: render(exe, dll, shaders, rule)
+                      for key, rule in (("original", ""), ("hash", exact), ("regex", GBUFFER))}
+            if pixels["original"]["black"] == 256:
+                raise AssertionError(f"{name}: original draw cannot be distinguished from a skip")
+            for key, skip in (("hash", name == "day"), ("regex", name != "partial")):
+                expected = dict(red=0, green=0, black=256, other=0) if skip else pixels["original"]
+                if pixels[key] != expected:
+                    raise AssertionError(f"{name}/{key}: expected {expected}, got {pixels[key]}")
+            observations[name] = pixels
+    return observations
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--dll", required=True, type=Path)
+    parser.add_argument("--fxc", default="fxc")
+    parser.add_argument("--dxc", default="dxc")
+    options = parser.parse_args()
+    options.output.mkdir(parents=True, exist_ok=False)
+    cases = compile_cases(options.output, options.fxc, options.dxc)
+    pixels = baseline(options.output, options.exe.resolve(), options.dll.resolve())
+    text(options.output / "cases.json", json.dumps(
+        dict(source="synthetic", dll_sha256=hashlib.sha256(options.dll.read_bytes()).hexdigest(),
+             shaders=cases, dx11=pixels), indent=2))
+    print(f"PASS: {len(cases)} shaders, {len(pixels)} DX11 baseline comparisons")
