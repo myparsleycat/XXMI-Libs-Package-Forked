@@ -346,6 +346,13 @@ struct SubmittedBottom {
 	};
 	std::vector<Part> parts;
 	Range alternate_positions{};
+	UINT slot_count = 0;
+	bool HasReplacement() const {
+		for (const auto &part : parts)
+			if (part.replacement)
+				return true;
+		return false;
+	}
 	bool operator==(const SubmittedBottom &) const = default;
 };
 
@@ -357,6 +364,17 @@ struct SubmittedScene {
 };
 
 class History {
+	struct HiddenKey {
+		Range indices;
+		UINT width, count;
+		auto operator<=>(const HiddenKey &) const = default;
+	};
+	struct HiddenBottom {
+		Range result;
+		UINT slots = 0;
+		std::vector<HiddenKey> keys;
+		bool ready = false;
+	};
 	struct Build {
 		Location location;
 		Range result;
@@ -369,6 +387,7 @@ class History {
 		std::vector<Input> inputs;
 		std::optional<Location> barrier;
 		bool single = false;
+		bool all_hidden = false;
 		std::weak_ptr<SceneStorage> native;
 		UINT slots = 0;
 	};
@@ -377,6 +396,7 @@ class History {
 		Location build;
 		std::optional<Location> barrier;
 		std::vector<UINT64> bottoms;
+		std::vector<HiddenBottom> hidden_bottoms;
 	};
 	std::optional<Active> active;
 	struct Version {
@@ -396,6 +416,8 @@ class History {
 		Location build;
 	};
 	std::map<Range, PreviousInput> previous_inputs;
+	std::set<HiddenKey> hidden_geometries;
+	std::map<UINT64, HiddenBottom> hidden_bottoms;
 	UINT requested_frame = 0, requested_generation = 0;
 	std::map<UINT64, std::weak_ptr<SceneStorage>> requested_snapshots;
 

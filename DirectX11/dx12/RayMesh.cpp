@@ -209,6 +209,10 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 		// A skin dispatch may be submitted before Present while its first
 		// geometry consumer is submitted after it. Never carry matched draws.
 		previous_inputs.clear();
+		if (generation != config || !ordered) {
+			hidden_geometries.clear();
+			hidden_bottoms.clear();
+		}
 		if (ordered && generation == config && now - frame == 1) {
 			if (active) {
 				for (UINT64 address : active->bottoms) {
@@ -276,6 +280,14 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 			if (active && write->resource == active->top.result.resource)
 				active.reset();
 			poses.erase(write->resource);
+			std::erase_if(hidden_geometries, [&](const HiddenKey &key) { return key.indices.resource == write->resource; });
+			std::erase_if(hidden_bottoms, [&](const auto &entry) {
+				if (entry.second.result.resource == write->resource)
+					return true;
+				return std::ranges::any_of(entry.second.keys, [&](const HiddenKey &key) {
+					return key.indices.resource == write->resource;
+				});
+			});
 			if (auto version = writes.find(write->resource); version != writes.end())
 				++version->second;
 			if (!write->dispatch || pending.empty())
@@ -286,6 +298,17 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 				poses.emplace(write->resource, Version{submission, *it->second, now});
 			}
 		} else if (auto *surface = std::get_if<Surface>(&command)) {
+			const HiddenKey hidden_key{surface->original.indices, surface->original.width, surface->original.count};
+			if (!surface->unsupported && !surface->auxiliary) {
+				if (surface->skipped && surface->outputs.empty()) {
+					hidden_geometries.insert(hidden_key);
+				} else {
+					hidden_geometries.erase(hidden_key);
+					std::erase_if(hidden_bottoms, [&](const auto &entry) {
+						return std::ranges::find(entry.second.keys, hidden_key) != entry.second.keys.end();
+					});
+				}
+			}
 			auto mesh = find_mesh(surface->original);
 			if (!mesh || mesh->conflict)
 				continue;
@@ -315,32 +338,67 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 				mesh->replacement = surface->replacement;
 				mesh->producer = submission;
 			}
+			if (mesh->conflict && !surface->auxiliary) {
+				hidden_geometries.erase(hidden_key);
+				std::erase_if(hidden_bottoms, [&](const auto &entry) {
+					return std::ranges::find(entry.second.keys, hidden_key) != entry.second.keys.end();
+				});
+			}
 		} else if (auto *bottom = std::get_if<Bottom>(&command)) {
 			active.reset();
 			builds.erase(bottom->result.address);
+			hidden_bottoms.erase(bottom->result.address);
 			if (!bottom->result.resource)
 				continue;
 			Build build{submission, bottom->result, 0};
 			build.single = bottom->single_build;
 			build.native = bottom->native;
 			build.slots = bottom->triangle_count;
+			bool all_hidden = bottom->triangle_count > 0;
+			std::vector<HiddenKey> hidden_keys;
 			for (const auto &triangle : recording.Triangles(*bottom)) {
-				if (auto mesh = find_mesh(triangle.geometry))
-					build.inputs.push_back({triangle, std::move(mesh), writes.at(triangle.geometry.vertices.resource)});
+				const HiddenKey key{triangle.geometry.indices, triangle.geometry.width, triangle.geometry.count};
+				const bool cached_hidden = hidden_geometries.contains(key);
+				auto mesh = find_mesh(triangle.geometry);
+				if (!mesh && cached_hidden) {
+					mesh = std::make_shared<Match>(Match{submission, Pose{triangle.geometry.vertices, 0, 0, triangle.geometry.stride, 0},
+						watch(triangle.geometry.indices.resource)});
+					mesh->confirmed = true;
+					mesh->selected = Selection{};
+					mesh->producer = submission;
+				}
+				if (mesh) {
+					const bool mesh_hidden = !mesh->conflict && ((mesh->selected && !mesh->selected->indices) || (!mesh->selected && cached_hidden));
+					all_hidden &= mesh_hidden;
+					if (mesh_hidden)
+						hidden_keys.push_back(key);
+					build.inputs.push_back({triangle, std::move(mesh), watch(triangle.geometry.vertices.resource)});
+				} else {
+					all_hidden = false;
+				}
 			}
 			if (!build.inputs.empty()) {
+				build.all_hidden = all_hidden && build.inputs.size() == build.slots;
 				build.version = watch(bottom->result.resource);
+				if (build.all_hidden)
+					hidden_bottoms[bottom->result.address] = HiddenBottom{bottom->result, build.slots, std::move(hidden_keys), false};
 				builds.emplace(bottom->result.address, std::move(build));
 			}
 		} else if (auto *barrier = std::get_if<Barrier>(&command)) {
 			if (active && (!barrier->resource || active->top.result.resource == barrier->resource) && after(active->build))
 				active->barrier = submission;
-			for (auto &[_, build] : builds)
-				if ((!barrier->resource || build.result.resource == barrier->resource) && after(build.location))
+			for (auto &[address, build] : builds)
+				if ((!barrier->resource || build.result.resource == barrier->resource) && after(build.location)) {
 					build.barrier = submission;
+					if (build.all_hidden) {
+						if (auto it = hidden_bottoms.find(address); it != hidden_bottoms.end())
+							it->second.ready = true;
+					}
+				}
 		} else if (auto *top = std::get_if<Top>(&command)) {
 			active.reset();
 			builds.erase(top->result.address);
+			hidden_bottoms.erase(top->result.address);
 			auto &scene = scenes.emplace_back(Scene{ordinal});
 			Active next{*top, submission};
 			for (auto &[address, build] : builds) {
@@ -348,21 +406,29 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 					continue;
 				const auto start = scene.candidates.size();
 				for (auto &input : build.inputs) {
-					if (find_mesh(input.triangle.geometry) == input.mesh)
+					const HiddenKey key{input.triangle.geometry.indices, input.triangle.geometry.width, input.triangle.geometry.count};
+					if (find_mesh(input.triangle.geometry) == input.mesh || (build.all_hidden && hidden_geometries.contains(key)))
 						scene.candidates.push_back({build.location, build.result, input.triangle.slot, input.mesh});
 				}
 				if (scene.candidates.size() == start)
 					continue;
 				if (scene.candidates.size() - start == build.slots && build.result.resource != top->result.resource &&
-						(build.single || !build.native.expired()))
+						(build.single || build.all_hidden || !build.native.expired()))
 					next.bottoms.push_back(address);
 			}
-			if (top->result.resource && !top->snapshot.expired() && !next.bottoms.empty())
+			for (const auto &[address, hb] : hidden_bottoms) {
+				if (!hb.ready || hb.result.resource == top->result.resource || builds.contains(address))
+					continue;
+				next.hidden_bottoms.push_back(hb);
+			}
+			if (top->result.resource && !top->snapshot.expired() && (!next.bottoms.empty() || !next.hidden_bottoms.empty()))
 				active = std::move(next);
 		} else {
 			active.reset();
 			poses.clear();
 			previous_inputs.clear();
+			hidden_geometries.clear();
+			hidden_bottoms.clear();
 			builds.clear();
 			writes.clear();
 			pending.clear();
@@ -420,12 +486,13 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 	SubmittedScene scene{active->top, active->top.snapshot.lock(), active->build};
 	if (!scene.snapshot)
 		return {};
+	const size_t total_bottoms = active->bottoms.size() + active->hidden_bottoms.size();
 	for (UINT64 bottom : active->bottoms) {
 		const auto &build = builds.at(bottom);
 		if (writes.at(build.result.resource) != build.version)
 			return {};
-		SubmittedBottom object{build.result, build.native.lock()};
-		if (!build.single && !object.native)
+		SubmittedBottom object{build.result, build.native.lock(), {}, {}, build.slots};
+		if (!build.single && !build.all_hidden && !object.native)
 			continue;
 		bool changed = false, valid = true;
 		for (const auto &[triangle, match, vertex_version] : build.inputs) {
@@ -436,9 +503,12 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 				break;
 			}
 			auto replacement = match->replacement.lock();
-			const bool hidden = match->selected && !match->selected->indices;
+			const bool hidden_now = match->selected && !match->selected->indices;
+			const bool hidden_cached = !match->selected && hidden_geometries.contains(
+				HiddenKey{triangle.geometry.indices, triangle.geometry.width, triangle.geometry.count});
+			const bool hidden = hidden_now || hidden_cached;
 			if (replacement || hidden) {
-				if (!Dx12QueueAfter(consumer.queue, match->producer.queue, match->producer.order))
+				if ((replacement || hidden_now) && !Dx12QueueAfter(consumer.queue, match->producer.queue, match->producer.order))
 					return {};
 				changed = true;
 				if (hidden)
@@ -451,9 +521,9 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 				? match->materials : nullptr;
 			object.parts.push_back({triangle.slot, std::move(replacement), match->producer, std::move(materials)});
 		}
-		if (!valid || !changed || object.parts.empty())
+		if (!valid || !changed)
 			continue;
-		if (active->bottoms.size() > 1) {
+		if (total_bottoms > 1 && object.HasReplacement()) {
 			const auto &first = object.parts.front();
 			if (first.slot || !first.materials || first.materials->Columns().empty() ||
 					first.materials->coordinates.Channels().empty())
@@ -484,8 +554,29 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 		}
 		scene.objects.push_back(std::move(object));
 	}
+	for (const auto &hb : active->hidden_bottoms) {
+		bool intact = true;
+		for (const auto &[ordinal, command] : record.commands) {
+			if (ordinal >= consumer.ordinal)
+				break;
+			if (std::holds_alternative<Barrier>(command))
+				continue;
+			const auto *write = std::get_if<Write>(&command);
+			if (!write || write->resource == active->top.result.resource)
+				return {};
+			if (write->resource == hb.result.resource || std::ranges::any_of(hb.keys, [&](const HiddenKey &key) {
+					return write->resource == key.indices.resource;
+				})) {
+				intact = false;
+				break;
+			}
+		}
+		if (intact)
+			scene.objects.push_back(SubmittedBottom{hb.result, nullptr, {}, {}, hb.slots});
+	}
 	if (scene.objects.empty())
 		return {};
+	std::ranges::stable_partition(scene.objects, [](const auto &object) { return object.HasReplacement(); });
 	return scene;
 }
 

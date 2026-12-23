@@ -2100,7 +2100,7 @@ static bool resolve_hits(std::span<const HitTrace> traces, UINT rows, const auto
 		UINT mask = 0;
 		for (const auto &trace : traces) {
 			const auto &instance = trace.instances[i];
-			if ((search && (instance.mask != 255 || instance.access != HitInstance::Access::RequireReplacement)) ||
+			if ((search && ((instance.mask != 255 && (instance.mask != 0 || !instance.geometry.empty())) || instance.access != HitInstance::Access::RequireReplacement)) ||
 					instance.contribution > 0xffffff || instance.mask > 255 ||
 					instance.mask != row.mask || instance.contribution != row.contribution)
 				return false;
