@@ -18,6 +18,8 @@ struct Selector {
 	bool matches(const Record &record, const Fingerprint &target) const;
 };
 
+std::string FamilyToken(std::span<const std::string> tokens);
+
 std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::string_view mode,
 	std::string_view outputs, std::string_view resources, std::string_view declared, std::string_view used,
 	std::optional<uint64_t> hash);

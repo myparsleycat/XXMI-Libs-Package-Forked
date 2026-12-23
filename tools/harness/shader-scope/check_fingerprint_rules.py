@@ -12,10 +12,12 @@ from fingerprint_cases import execute, fnv64, render
 def main(harness, dll, features, corpus):
     manifest = json.loads((corpus / "cases.json").read_text())
     tokens = {}
+    captures = {}
     for row in subprocess.check_output([features, corpus, "--measure"], text=True).splitlines():
         if "\t" in row:
-            name, _, token, _ = row.split("\t")
+            name, _, token, record = row.split("\t")
             tokens[name] = token
+            captures[name] = record
     day = tokens["day.dxbc"]
     night = tokens["night.dxbc"]
     known = fnv64((corpus / "day.dxbc").read_bytes())
@@ -39,7 +41,26 @@ endif
     with tempfile.TemporaryDirectory() as temp:
         shaders = Path(temp)
         execute(harness, ["compile", shaders], shaders)
+        for key, data in captures.items():
+            (shaders / (key + ".sfc")).write_bytes(data.encode())
+        tool = dll.with_name("ShaderFingerprintTool.exe")
+        include = ["day.dxbc.sfc", "night.dxbc.sfc", "day.spirv.sfc"]
+        labels = ["--exclude", "discard.dxbc.sfc", "--review", "update.dxbc.sfc"]
+        for filename, examples in (("first.ini", include), ("second.ini", [*reversed(include), include[1]])):
+            result = subprocess.check_output([tool, "family", filename, "--include", *examples, *labels],
+                                             cwd=shaders, text=True)
+            if "review match" not in result:
+                raise AssertionError(result)
+        auto = (shaders / "first.ini").read_text()
+        assert auto == (shaders / "second.ini").read_text()
+        for output, excluded in (("first.ini", "partial.dxbc.sfc"), ("conflict.ini", "stripped.dxbc.sfc")):
+            command = [tool, "family", output, "--include", *include, "--exclude", excluded]
+            assert subprocess.run(command, cwd=shaders, capture_output=True).returncode == 1
+        assert (shaders / "first.ini").read_text() == auto and not (shaders / "conflict.ini").exists()
         for name, rule, expected in (
+            ("update", auto + "handling = skip", True),
+            ("discard", auto + "handling = skip", False),
+            ("day", auto.replace("family", "strict") + "handling = skip", False),
             ("stripped", strict + "handling = skip", True),
             ("update", strict + "handling = skip", False),
             ("update", family + "handling = skip", True),

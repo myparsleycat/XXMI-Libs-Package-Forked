@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <charconv>
 #include <sstream>
+#include <format>
+#include <ranges>
+#include "Fnv.h"
 
 namespace ShaderFingerprint {
 namespace {
@@ -16,6 +19,18 @@ bool number(std::string_view field, std::optional<uint32_t> &out)
 }
 }
 
+std::string FamilyToken(std::span<const std::string> tokens)
+{
+	std::string result = "sff1-";
+	for (const auto &token : tokens) {
+		if (!token.starts_with("sfp1-"))
+			return {};
+		result.append(token, 5);
+		result += '.';
+	}
+	return result + std::format("{:016x}", fnv_64_buf(result.data(), result.size()));
+}
+
 std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::string_view mode,
 	std::string_view outputs, std::string_view resources, std::string_view declared, std::string_view used,
 	std::optional<uint64_t> hash)
@@ -28,6 +43,23 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 		return {};
 	if (tokens.empty() || tokens.size() > 64)
 		return {};
+	std::vector<std::string> family;
+	if (tokens.front().starts_with("sff1-")) {
+		if (rule.mode != Mode::Family || tokens.size() != 1 || tokens.front().size() > 64 * MaxTokenChars + 21)
+			return {};
+		const auto &token = tokens.front();
+		const auto end = token.rfind('.');
+		if (end == std::string::npos || token.size() - end != 17)
+			return {};
+		for (auto part : std::string_view(token).substr(5, end - 5) | std::views::split('.')) {
+			if (family.size() == 64 || part.empty() || part.size() > MaxTokenChars - 5)
+				return {};
+			family.emplace_back("sfp1-").append(part.begin(), part.end());
+		}
+		if (family.empty() || FamilyToken(family) != token)
+			return {};
+		tokens = family;
+	}
 	std::vector<std::string_view> unique(tokens.begin(), tokens.end());
 	std::ranges::sort(unique);
 	unique.erase(std::ranges::unique(unique).begin(), unique.end());

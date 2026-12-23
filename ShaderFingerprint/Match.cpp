@@ -130,10 +130,10 @@ std::string Token(const Features &f)
 
 std::optional<Fingerprint> ParseToken(std::string_view token)
 {
-	if (!token.starts_with("sfp1-"))
+	if (!token.starts_with("sfp1-") || token.size() > MaxTokenChars)
 		return {};
 	token.remove_prefix(5);
-	if (token.size() % 8 || token.size() < (header + 6) * 8 || token.size() > (header + MaxInstructions + 1) * 8)
+	if (token.size() % 8 || token.size() < (header + 6) * 8)
 		return {};
 	std::vector<uint32_t> words(token.size() / 8);
 	for (auto &byte : std::as_writable_bytes(std::span(words))) {
