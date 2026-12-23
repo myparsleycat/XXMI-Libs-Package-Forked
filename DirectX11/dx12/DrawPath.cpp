@@ -4434,11 +4434,6 @@ static void apply_constant_buffer(Dx12ShaderStage stage, UINT slot, const ShimSt
 		dx12_shim->device->CreateConstantBufferView(&desc, descriptor);
 }
 
-static UINT count_bits(UINT64 bits)
-{
-	return popcount((uint32_t)bits) + popcount((uint32_t)(bits >> 32));
-}
-
 // Writes the tables the extended root signature of the draw has for the
 // registers of the mod's shaders the game's has nothing for, in the order of
 // Dx12ExtendedSignature, with what the mod has bound there and null views for
@@ -4448,21 +4443,20 @@ static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE
 	const Dx12ExtendedSignature *extension = &scope->extension;
 	D3D12_CONSTANT_BUFFER_VIEW_DESC desc;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-	UINT size, reg;
+	const auto &extra = extension->extra;
 
 	for (Dx12ShaderStage stage : graphics_stages) {
 		const ShimStageState *bound = &mod->stages[stage];
 		if (extension->parameters[stage] < 0)
 			continue;
 
-		size = count_bits(extension->extra.cbv[stage]) + count_bits(extension->extra.srv[stage][0])
-			+ count_bits(extension->extra.srv[stage][1]) + count_bits(extension->extra.uav[stage]);
+		const UINT size = std::popcount(extra.cbv[stage]) + std::popcount(extra.srv[stage][0])
+			+ std::popcount(extra.srv[stage][1]) + std::popcount(extra.uav[stage]);
 		if (!table_room(size, extension->parameters[stage], &cpu, &tables[stage]))
 			return false;
 
-		for (reg = 0; reg < 64; reg++) {
-			if (!(extension->extra.cbv[stage] & 1ull << reg))
-				continue;
+		for (auto mask = extra.cbv[stage]; mask; mask &= mask - 1) {
+			const UINT reg = std::countr_zero(mask);
 			// The game's binds nothing there for a buffer of its own to be
 			// left in place, as apply_constant_buffer leaves it
 			if (reg < SHIM_CBV_SLOTS && (constant_buffer_view(reg, bound, &desc) || game_constant_buffer_view(reg, bound, &desc)))
@@ -4471,28 +4465,26 @@ static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE
 				dx12_shim->device->CreateConstantBufferView(NULL, cpu);
 			cpu.ptr += dx12_shim_view_increment;
 		}
-		for (reg = 0; reg < SHIM_SRV_SLOTS; reg++) {
-			const Dx12ShaderInfo *shader = scope->shaders[stage];
-
-			if (!(extension->extra.srv[stage][reg / 64] & 1ull << reg % 64))
-				continue;
-			if (shader && !shader->raw_reads.empty()) {
-				auto binding = std::ranges::find(shader->raw_reads, reg, &Dx12RawRead::srv);
-				if (binding != shader->raw_reads.end()) {
-					if (!write_raw_read(mod, binding->uav, cpu))
-						return false;
-					cpu.ptr += dx12_shim_view_increment;
-					continue;
+		const Dx12ShaderInfo *shader = scope->shaders[stage];
+		for (UINT word = 0; word < ARRAYSIZE(extra.srv[stage]); ++word) {
+			for (auto mask = extra.srv[stage][word]; mask; mask &= mask - 1) {
+				const UINT reg = word * 64 + std::countr_zero(mask);
+				if (shader && !shader->raw_reads.empty()) {
+					auto binding = std::ranges::find(shader->raw_reads, reg, &Dx12RawRead::srv);
+					if (binding != shader->raw_reads.end()) {
+						if (!write_raw_read(mod, binding->uav, cpu))
+							return false;
+						cpu.ptr += dx12_shim_view_increment;
+						continue;
+					}
 				}
+				if (!write_added_srv(mod, stage, reg, cpu))
+					return false;
+				cpu.ptr += dx12_shim_view_increment;
 			}
-			if (!write_added_srv(mod, stage, reg, cpu))
-				return false;
-			cpu.ptr += dx12_shim_view_increment;
 		}
-		for (reg = 0; reg < 64; reg++) {
-			if (!(extension->extra.uav[stage] & 1ull << reg))
-				continue;
-			const Dx12ShaderInfo *shader = scope->shaders[stage];
+		for (auto mask = extra.uav[stage]; mask; mask &= mask - 1) {
+			const UINT reg = std::countr_zero(mask);
 			if (stage == DX12_STAGE_PS && (scope->patched_stages & 1u << stage)) {
 				if (!bind_raw_store(mod, reg, cpu, writes))
 					return false;
