@@ -1,4 +1,5 @@
 #include "TextureDHash.h"
+#include "../TextureDHash.h"
 #include "Bridge.h"
 #include "DrawPath.h"
 #include "Dx12CommandQueue.h"
@@ -219,11 +220,22 @@ bool Dx12GetTextureDHash(TextureHashQuery &query, UINT preferred, bool rehash, s
 		UINT64 generation;
 		LONG state;
 		if (fingerprint) {
-			bool written = std::ranges::any_of(list->mDHashWrites, [&](const auto &w) {
-				return w.resource == result.source && (w.mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-					(w.mip >= first && w.mip - first < count));
+			const UINT short_side = (std::min)(texture->mDesc.Width, texture->mDesc.Height);
+			const bool affects_selection = std::ranges::any_of(list->mDHashWrites, [&](const auto &w) {
+				if (w.resource != result.source)
+					return false;
+				if (w.mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+					return true;
+				if (w.mip < first || w.mip - first >= count)
+					return false;
+				if (!known || w.mip == result.completed_mip)
+					return true;
+				// Preferred levels compete coarsest first. Fallback levels compete finest first.
+				if (preferred && IsPreferredDHashMip(result.completed_mip, first, short_side, preferred))
+					return w.mip > result.completed_mip && IsPreferredDHashMip(w.mip, first, short_side, preferred);
+				return w.mip < result.completed_mip;
 			});
-			if (!written) {
+			if (!affects_selection) {
 				if (!Dx12DHashMip(result.source, result.serial, preferred, 0, first, count, &mip, &generation, &state))
 					return false;
 				if (known && mip == result.completed_mip && generation == result.completed) {

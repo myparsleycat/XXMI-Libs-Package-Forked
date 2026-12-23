@@ -27,6 +27,11 @@ inline void DHashRect::subtract(DHashRect cut, std::vector<DHashRect> &out) cons
 	if (cut.right < right) out.push_back({cut.right, cut.top, right, cut.bottom});
 }
 
+inline bool IsPreferredDHashMip(unsigned mip, unsigned first, unsigned short_side, unsigned preferred)
+{
+	return mip == first || (std::max)(1u, short_side >> mip) >= preferred;
+}
+
 inline int SelectDHashMip(std::span<const uint64_t> written, unsigned width, unsigned height,
 	unsigned preferred, uint64_t after, unsigned first, unsigned count)
 {
@@ -36,7 +41,7 @@ inline int SelectDHashMip(std::span<const uint64_t> written, unsigned width, uns
 	int selected = -1;
 	for (unsigned i = first; i < end; ++i) {
 		unsigned mip = preferred ? end - 1 - (i - first) : i;
-		if (mip != first && preferred && (std::max)(1u, (std::min)(width, height) >> mip) < preferred)
+		if (preferred && !IsPreferredDHashMip(mip, first, (std::min)(width, height), preferred))
 			continue;
 		if (written[mip] > after && (selected < 0 || written[mip] > written[selected])) {
 			selected = static_cast<int>(mip);

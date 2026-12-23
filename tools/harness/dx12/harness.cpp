@@ -251,7 +251,7 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test, bc5_fixture, bc7_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
 static bool split_fixture, placed_fixture, alias_fixture;
-static bool clamp_fixture, streamed_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
+static bool clamp_fixture, streamed_fixture, other_mip_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
 static bool animated_rt;
 static ID3D12Heap *fixture_heap;
 static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
@@ -1622,8 +1622,9 @@ static void create_scene(UINT mesh_count)
 			view.Format = desc.Format;
 			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			view.Texture2D.MostDetailedMip = partial_fixture || streamed_fixture || clamp_fixture ? 0 : 1;
-			view.Texture2D.MipLevels = streamed_fixture || clamp_fixture ? 2 : 1;
+			const bool full_view = streamed_fixture || clamp_fixture || other_mip_fixture;
+			view.Texture2D.MostDetailedMip = partial_fixture || full_view ? 0 : 1;
+			view.Texture2D.MipLevels = full_view ? 2 : 1;
 			view.Texture2D.ResourceMinLODClamp = clamp_fixture ? 1.0f : 0.0f;
 			device->CreateShaderResourceView(textures[i], &view, cpu);
 			cpu.ptr += view_size;
@@ -1901,6 +1902,7 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-other-mip")) { bc5_fixture = other_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
 		if (!strcmp(argv[a], "animated-rt")) { rt_fixture = animated_rt = true; continue; }
 		if (!strcmp(argv[a], "dhash-uav")) { uav_fixture = true; continue; }
@@ -2622,6 +2624,9 @@ int main(int argc, char **argv)
 		};
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
+		if (other_mip_fixture)
+			for (auto *list : lists)
+				write_bc5_mip(list, f % 2);
 		if (rt_fixture && (animated_rt || f == 100)) {
 			auto *texture = textures[TEST_TEXTURE_B];
 			const float red[] = {animated_rt ? float(f % 2) : 1.f, 0, 0, 1};

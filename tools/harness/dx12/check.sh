@@ -1439,12 +1439,12 @@ match_dhash = $digest
 			echo "filter: FAILED, $fixture original [$original], want [$replaced], got [$matched]"; ok=0
 		fi
 	done
-	for fixture in bc5-mip bc7-mip bc5-clamp bc5-streamed bc5-refresh dhash-rt dhash-uav-mip bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
+	for fixture in bc5-mip bc7-mip bc5-clamp bc5-streamed bc5-refresh bc5-other-mip dhash-rt dhash-uav-mip bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
 		local fp=$(printf 'ff4000ffdf4000ff204000ff004000ff%.0s' {1..4})
 		local expected=0
 		case "$fixture" in
 			bc7-mip) fp=$(printf '370d04fe%.0s' {1..16}) ;;
-			bc5-refresh) fp=$(printf '000000ff%.0s' {1..16}) ;;
+			bc5-refresh|bc5-other-mip) fp=$(printf '000000ff%.0s' {1..16}) ;;
 			dhash-*) fp=$(printf 'ff0000ff%.0s' {1..16}) ;;
 			bc5-copy-partial|bc5-split|bc5-alias|bc5-overwrite) expected=-1 ;;
 		esac
