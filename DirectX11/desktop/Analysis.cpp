@@ -34,13 +34,13 @@ struct Capture {
 	uint32_t connection = 0;
 	ULONGLONG deadline = 0;
 	FrameAnalysisOptions defaults{}, current{};
-	FrameAnalysisContext *immediate = nullptr;
 	bool cancelled = false;
 	bool changed = false;
 };
 
 Capture job;
 std::atomic<bool> recording;
+std::atomic<FrameAnalysisContext*> immediate;
 
 void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
 {
@@ -76,7 +76,7 @@ void stop()
 	G->cur_analyse_options = job.current;
 	recording = false;
 	phase(ANALYSIS_SAVING);
-	if (auto *context = std::exchange(job.immediate, nullptr)) {
+	if (auto *context = immediate.exchange(nullptr)) {
 		bool saved = context->CloseAnalysisLog();
 		context->Release();
 		LogClosed(saved);
@@ -95,6 +95,11 @@ FrameAnalysisContext *immediate_context(HackerDevice *device)
 }
 
 bool Recording() { return recording.load(std::memory_order_relaxed); }
+
+bool IncludesContext(const FrameAnalysisContext *context)
+{
+	return !Recording() || immediate.load() == context;
+}
 
 bool Active()
 {
@@ -122,7 +127,7 @@ bool Reserve(uint64_t bytes)
 	return true;
 }
 
-bool Resource()
+bool ReserveResource()
 {
 	if (!Active())
 		return true;
@@ -158,8 +163,8 @@ void Advance()
 		stop();
 	} else {
 		++G->analyse_frame_no;
-		if (job.immediate)
-			job.immediate->NextAnalysisFrame();
+		if (auto *context = immediate.load())
+			context->NextAnalysisFrame();
 	}
 }
 
@@ -214,7 +219,7 @@ void CancelAnalysis()
 	job.cancelled = true;
 	job.writes->cancel = true;
 	if (Recording()) {
-		if (!job.immediate)
+		if (!immediate.load())
 			FrameCapture::Cancel();
 		stop();
 	}
@@ -274,7 +279,7 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		job.defaults = defaults;
 		job.writes = std::make_unique<Writes>();
 		job.current = current;
-		job.immediate = context;
+		immediate = context;
 		job.request = cmd;
 		job.connection = connection;
 		job.deadline = GetTickCount64() + 120000;

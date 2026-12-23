@@ -61,6 +61,8 @@ static DWORD launch_tick, first_present_ms;
 // client lets them go on, so that the first configuration reload runs when
 // the client chooses
 static volatile LONG hold_present = 1, present_held, frames_presented;
+enum AnalysisScene : LONG { NO_SCENE, TWO_SWAP_CHAINS, VOLUME_TEXTURE };
+static volatile LONG analysis_scene, analysis_frames;
 static HWND harness_window;
 static bool srgb_back_buffer;
 // In srgb mode the render loop presents with a geometry shader bound that
@@ -300,6 +302,17 @@ static void check_analysis(HANDLE h)
 	cmd.frames = 1;
 	expect("an empty frame is reported as failed", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
 		&& result.phase == ANALYSIS_FAILED && result.recorded == 1 && !result.detail.empty());
+	InterlockedExchange(&analysis_scene, TWO_SWAP_CHAINS);
+	expect("the secondary swap chain is presenting", wait_count(&analysis_frames, 0));
+	cmd.id++;
+	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
+	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
+	cmd.id++;
+	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
+	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_PARTIAL && result.missing == 1 && !result.detail.empty());
+	InterlockedExchange(&analysis_scene, NO_SCENE);
 	expect("ending the hunt restores previous settings", hunt(HUNT_END, state)
 		&& !state.busy && state.enabled == initial.enabled && state.mode == initial.mode);
 }
@@ -1339,17 +1352,68 @@ static DWORD WINAPI client(LPVOID)
 	return 0;
 }
 
-static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
+static HWND create_secondary(IDXGISwapChain *swap, CreateFn create, IDXGISwapChain **secondary, ID3D11Device **device)
 {
 	HWND other = CreateWindowW(L"channel-harness", L"secondary", WS_OVERLAPPEDWINDOW, 40, 40,
 		WIDTH, HEIGHT, NULL, NULL, GetModuleHandleW(NULL), NULL);
 	DXGI_SWAP_CHAIN_DESC desc;
 	CHECK(swap->GetDesc(&desc));
 	desc.OutputWindow = other;
+	CHECK(create(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+		&desc, secondary, device, NULL, NULL));
+	return other;
+}
+
+static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
 	IDXGISwapChain *secondary;
 	ID3D11Device *device;
-	CHECK(create(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
-		&desc, &secondary, &device, NULL, NULL));
+	HWND other = create_secondary(swap, create, &secondary, &device);
+	D3D11_TEXTURE3D_DESC desc = { 4, 4, 4, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+	ID3D11Texture3D *volume;
+	ID3D11ShaderResourceView *view;
+	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
+	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
+	volume->Release();
+	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
+	ID3DBlob *blob;
+	ID3D11VertexShader *vs, *other_vs;
+	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
+	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
+	CHECK(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &other_vs));
+	blob->Release();
+	ID3D11DeviceContext *other_context;
+	device->GetImmediateContext(&other_context);
+	other_context->VSSetShader(other_vs, NULL, 0);
+	other_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	while (analysis_scene && !client_done && GetTickCount() - launch_tick < 120000) {
+		if (analysis_scene == TWO_SWAP_CHAINS) {
+			CHECK(secondary->Present(0, 0));
+			other_context->Draw(3, 0);
+		}
+		ctx->VSSetShader(vs, NULL, 0);
+		ctx->VSSetShaderResources(0, 1, &view);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->Draw(3, 0);
+		CHECK(swap->Present(0, 0));
+		InterlockedIncrement(&analysis_frames);
+	}
+	ctx->ClearState();
+	other_context->ClearState();
+	other_context->Release();
+	other_vs->Release();
+	vs->Release();
+	view->Release();
+	secondary->Release();
+	device->Release();
+	DestroyWindow(other);
+}
+
+static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
+{
+	IDXGISwapChain *secondary;
+	ID3D11Device *device;
+	HWND other = create_secondary(swap, create, &secondary, &device);
 
 	RECT rect;
 	GetClientRect(window, &rect);
@@ -1533,6 +1597,8 @@ int main(int argc, char **argv)
 			Sleep(1);
 			continue;
 		}
+		if (analysis_scene)
+			present_analysis_scene(swap, create, dev, ctx);
 		ctx->OMSetRenderTargets(1, &rtv, NULL);
 		ctx->ClearRenderTargetView(rtv, color);
 		if (InterlockedExchange(&hide_window_cursor, 0))

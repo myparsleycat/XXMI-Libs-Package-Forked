@@ -115,7 +115,8 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 		auto hash = ScopeMeshHash(buffer, call, format, 0);
 		if (log)
 			fprintf(log, "       ib=%08x\n", hash);
-		if ((options & Options::DUMP_IB) || ((options & Options::DUMP_VB) && (options & Options::FMT_BUF_TXT))) {
+		const bool vertex_text = (options & Options::DUMP_VB) && (options & Options::FMT_BUF_TXT);
+		if (((options & Options::DUMP_IB) || vertex_text) && DesktopAnalysis::ReserveResource()) {
 			CapturedBuffer desc{Kind::Index, -1, 0, format, mesh};
 			Buffer(Name(L"ib", hash), desc, copy(desc));
 		}
@@ -129,7 +130,7 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 		auto hash = ScopeMeshHash(buffer, call, DXGI_FORMAT_UNKNOWN, stride);
 		if (log)
 			fprintf(log, "       vb%d=%08x\n", slot, hash);
-		if (options & Options::DUMP_VB) {
+		if ((options & Options::DUMP_VB) && DesktopAnalysis::ReserveResource()) {
 			CapturedBuffer desc{Kind::Vertex, slot, stride, DXGI_FORMAT_UNKNOWN, mesh};
 			Buffer(Name(L"vb" + std::to_wstring(slot), hash), desc, copy(desc));
 		}
@@ -227,8 +228,6 @@ void FrameCapture::Missing(const std::wstring &name, const char *why)
 
 void FrameCapture::Buffer(const std::wstring &name, CapturedBuffer desc, std::shared_ptr<CaptureReadback> data)
 {
-	if (!DesktopAnalysis::Resource())
-		return;
 	if (!data)
 		return Missing(name, "buffer range unavailable");
 	outputs.push_back({name, std::move(desc), options, std::move(data)});
@@ -236,8 +235,6 @@ void FrameCapture::Buffer(const std::wstring &name, CapturedBuffer desc, std::sh
 
 void FrameCapture::Image(const std::wstring &name, CapturedImage desc, std::shared_ptr<CaptureReadback> data)
 {
-	if (!DesktopAnalysis::Resource())
-		return;
 	if (!data)
 		return Missing(name, "image unavailable");
 	outputs.push_back({name, desc, options, std::move(data)});
@@ -269,7 +266,8 @@ static bool write_buffer(const std::wstring &stem, const CapturedBuffer &desc, O
 		return DumpVBTxt(path.c_str(), &map, size, desc.slot, desc.stride, desc.offset, mesh.call.FirstVertex,
 			mesh.call.VertexCount, mesh.layout.get(), mesh.topology, &mesh.call);
 	}
-	return DumpBufferTxt(path.c_str(), &map, size, desc.kind == Kind::Constant ? 'c' : '?', desc.slot, desc.stride, desc.offset);
+	const bool constant = desc.kind == Kind::Constant;
+	return DumpBufferTxt(path.c_str(), &map, size, constant ? 'c' : '?', constant ? desc.slot : -1, desc.stride, desc.offset);
 }
 
 void FrameCapture::QueueBuffer(std::wstring stem, CapturedBuffer desc, Options formats, std::span<BYTE> data)

@@ -67,7 +67,7 @@ void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebug(fmt, ap);
 
-	if (!G->analyse_frame || (DesktopAnalysis::Recording() && GetPassThroughOrigContext1()->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)) {
+	if (!G->analyse_frame || !DesktopAnalysis::IncludesContext(this)) {
 		CloseAnalysisLog();
 		return;
 	}
@@ -118,7 +118,7 @@ void FrameAnalysisContext::vFrameAnalysisLogW(const wchar_t* fmt, va_list ap)
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebugW(fmt, ap);
 
-	if (!G->analyse_frame || (DesktopAnalysis::Recording() && GetPassThroughOrigContext1()->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)) {
+	if (!G->analyse_frame || !DesktopAnalysis::IncludesContext(this)) {
 		CloseAnalysisLog();
 		return;
 	}
@@ -673,7 +673,7 @@ void FrameAnalysisContext::Dump2DResource(ID3D11Texture2D *resource, wchar_t
 			}
 			bytes += slice * staging_desc.ArraySize;
 		}
-		if (!DesktopAnalysis::Resource() || !DesktopAnalysis::Reserve(bytes))
+		if (!DesktopAnalysis::ReserveResource() || !DesktopAnalysis::Reserve(bytes))
 			return;
 	}
 	if ((staging_desc.Usage != D3D11_USAGE_STAGING) || !(staging_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ) || (staging_desc.Format != format)) {
@@ -1569,7 +1569,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		for (FrameAnalysisDeferredDumpBufferArgs &i : *deferred_buffers) {
 			// Process key inputs to allow user to abort long running frame analysis sessions:
 			DispatchInputEvents(GetHackerDevice());
-			if (!G->analyse_frame)
+			if (!G->analyse_frame || DesktopAnalysis::Recording())
 				break;
 
 			this->analyse_options = i.analyse_options;
@@ -1589,7 +1589,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		for (FrameAnalysisDeferredDumpTex2DArgs &i : *deferred_tex2d) {
 			// Process key inputs to allow user to abort long running frame analysis sessions:
 			DispatchInputEvents(GetHackerDevice());
-			if (!G->analyse_frame)
+			if (!G->analyse_frame || DesktopAnalysis::Recording())
 				break;
 
 			this->analyse_options = i.analyse_options;
@@ -1818,7 +1818,7 @@ void FrameAnalysisContext::DumpBuffer(ID3D11Buffer *buffer, wchar_t *filename,
 		return;
 
 	buffer->GetDesc(&desc);
-	if (DesktopAnalysis::Recording() && (!DesktopAnalysis::Resource() || !DesktopAnalysis::Reserve(desc.ByteWidth)))
+	if (DesktopAnalysis::Recording() && (!DesktopAnalysis::ReserveResource() || !DesktopAnalysis::Reserve(desc.ByteWidth)))
 		return;
 	memcpy(&orig_desc, &desc, sizeof(D3D11_BUFFER_DESC));
 
@@ -1872,6 +1872,7 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 				FALogInfo(L"Skipped dumping Buffer (No buffer formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+			DesktopAnalysis::Missing("D3D11 Texture1D capture is unsupported");
 			FALogInfo(L"Skipped dumping Texture1D: %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
@@ -1882,6 +1883,7 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 				FALogInfo(L"Skipped dumping Texture2D (No Texture2D formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+			DesktopAnalysis::Missing("D3D11 Texture3D capture is unsupported");
 			FALogInfo(L"Skipped dumping Texture3D: %ls\n", filename);
 			break;
 		default:
@@ -2855,7 +2857,7 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 	if (DesktopAnalysis::Recording()) {
 		const uint64_t stages[] = { mCurrentVertexShader, mCurrentHullShader, mCurrentDomainShader,
 			mCurrentGeometryShader, mCurrentPixelShader, mCurrentComputeShader };
-		if (GetPassThroughOrigContext1()->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
+		if (!DesktopAnalysis::IncludesContext(this) ||
 				!DesktopAnalysis::Matches(draw_call, stages + (compute ? 5 : 0), compute ? 1 : 5)) {
 			++draw_call;
 			return;

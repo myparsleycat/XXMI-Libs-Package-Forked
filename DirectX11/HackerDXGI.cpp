@@ -282,9 +282,7 @@ void HackerSwapChain::RunFrameActions()
 	RunPresentCommandList(mHackerDevice, mHackerContext, mPresentWindow);
 	VideoFrameEnd(mHackerContext->GetPassThroughOrigContext1());
 
-	if (G->analyse_frame && DesktopAnalysis::Recording()) {
-		DesktopAnalysis::Advance();
-	} else if (G->analyse_frame) {
+	if (G->analyse_frame && !DesktopAnalysis::Recording()) {
 		// We don't allow hold to be changed mid-frame due to potential
 		// for filename conflicts, so use def_analyse_options:
 		if (G->def_analyse_options & FrameAnalysisOptions::HOLD) {

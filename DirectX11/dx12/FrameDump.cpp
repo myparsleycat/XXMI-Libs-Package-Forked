@@ -321,8 +321,6 @@ void Dx12DumpResource(FrameCapture &session, ID3D11Resource *resource, const std
 
 static void remember(ID3D12Resource *resource, uint32_t hash, DXGI_FORMAT view_format, const wchar_t *name)
 {
-	if (!DesktopAnalysis::Resource())
-		return;
 	auto found = texture_index.find(resource);
 
 	if (found == texture_index.end()) {
@@ -341,6 +339,8 @@ static void capture_view(FrameCapture &session, Dx12GraphicsCommandList *list, c
 	if (!stride || !view.size || !info.va || view.offset >= info.desc.Width / stride ||
 			view.size > info.desc.Width / stride - view.offset)
 		return session.Missing(name, "unknown buffer view range");
+	if (!DesktopAnalysis::ReserveResource())
+		return;
 	session.Buffer(name, {Kind::Resource, -1, stride}, copy_buffer(list, info.va + view.offset * stride,
 		UINT64(view.size) * stride, usage));
 }
@@ -406,7 +406,7 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 			if (session.options & Options::FMT_BUF_MASK)
 				capture_view(session, list, name, info, view, shader->srv_buffer[reg], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		} else if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.desc.SampleDesc.Count == 1) {
-			if (!copy_image(session, list, ShimViewOf(srv)->resource11, (DXGI_FORMAT)view.format, name))
+			if (DesktopAnalysis::ReserveResource() && !copy_image(session, list, ShimViewOf(srv)->resource11, (DXGI_FORMAT)view.format, name))
 				remember(view.resource, hash, (DXGI_FORMAT)view.format, (name + L".dds").c_str());
 		} else
 			session.Missing(name, "unsupported SRV dimension or sample count");
@@ -449,7 +449,8 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 			for (auto slots = shader->cbv; slots; slots &= slots - 1) {
 				int slot = std::countr_zero(slots);
 				Dx12DescriptorSlot view{};
-				if (!Dx12ResolveRegister(&state, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view))
+				if (!Dx12ResolveRegister(&state, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view)
+						|| !DesktopAnalysis::ReserveResource())
 					continue;
 				UINT bytes = slot < DX12_CB_SIZES ? shader->cb_bytes[slot] : 0;
 				if (!bytes || (view.size && view.size < bytes))
@@ -470,7 +471,7 @@ void Dx12FrameDumpOutputs(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 	if (!session)
 		return;
 	auto target = [&](ID3D11View *view, const std::wstring &binding) {
-		if (!view)
+		if (!view || !DesktopAnalysis::ReserveResource())
 			return;
 		auto *v = ShimViewOf(view);
 		auto name = session->Name(binding, hash_of(v->resource11));

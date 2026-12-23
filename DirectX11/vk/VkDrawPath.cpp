@@ -4,6 +4,7 @@
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
+#include "../desktop/Analysis.h"
 #include <format>
 
 #include <immintrin.h>
@@ -10235,6 +10236,8 @@ static void capture_image(FrameCapture &session, VkCommandBuffer cmd, GameImage 
 		if (mip >= image->mips)
 			return session.Missing(name, "image view unavailable");
 	}
+	if (!DesktopAnalysis::ReserveResource())
+		return;
 	const auto &format = *image->format;
 	const auto aspects = VkShimImageAspects(format.vk);
 	const UINT width = max(image->width >> mip, 1u), height = max(image->height >> mip, 1u);
@@ -10358,6 +10361,8 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 					session.Missing(session.Name(name), why);
 					continue;
 				}
+				if (!DesktopAnalysis::ReserveResource())
+					continue;
 				bool constant = view.kind == SPIRV_UBO;
 				if (constant && view.bytes)
 					source.range = (std::min)(source.range, VkDeviceSize(view.bytes));

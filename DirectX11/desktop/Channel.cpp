@@ -1223,6 +1223,14 @@ void ParseDesktopSection()
 	loaded = true;
 }
 
+static void release_driving_swap_chain()
+{
+	if (DesktopAnalysis::Recording())
+		DesktopAnalysis::CancelAnalysis();
+	driving_swap_chain = nullptr;
+	DesktopOverlaySwapChainReleased(connection_id.load());
+}
+
 void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, uint8_t render_api,
 	HackerSwapChain *swap_chain)
 {
@@ -1239,10 +1247,11 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 			if (++other_presents < TAKEOVER_PRESENTS)
 				return;
 			LogInfo("Desktop channel: swap chain %p takes over from %p\n", swap_chain, driving_swap_chain);
-			DesktopOverlaySwapChainReleased(connection_id.load());
+			release_driving_swap_chain();
 		}
 		other_presents = 0;
 		driving_swap_chain = swap_chain;
+		DesktopAnalysis::Advance();
 	}
 	if (!started)
 		start(render_api);
@@ -1377,11 +1386,11 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 
 void DesktopChannelSwapChainReleased(HackerSwapChain *swap_chain)
 {
+	CriticalSectionGuard(&G->mCriticalSection);
 	std::lock_guard<std::mutex> lock(frame_lock);
 	if (!swap_chain || swap_chain != driving_swap_chain)
 		return;
-	driving_swap_chain = NULL;
-	DesktopOverlaySwapChainReleased(connection_id.load());
+	release_driving_swap_chain();
 	flush_pending();
 }
 
