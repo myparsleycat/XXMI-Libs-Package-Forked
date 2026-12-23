@@ -2101,6 +2101,7 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 
 void CheckTextureOverrideCommand::run(CommandListState *state)
 {
+	Profiling::Spike::Scope override_timing(Profiling::Spike::OVERRIDE_CHECK);
 	if (target.IsRange()) {
 		RunRange(state);
 		return;

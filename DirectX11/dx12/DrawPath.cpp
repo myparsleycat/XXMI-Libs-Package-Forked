@@ -4595,6 +4595,7 @@ static bool skin_view(const Dx12DescriptorSlot *view, UINT count, UINT64 *va, UI
 static bool resolve_skin(Dx12GraphicsCommandList *list, const Dx12RootSignatureInfo *signature, UINT x, UINT y, UINT z,
 		SkinDispatch *skin)
 {
+	Profiling::Spike::Scope skin_timing(Profiling::Spike::SKIN_RESOLVE);
 	const Dx12CmdState *state = &list->mState;
 	Dx12DescriptorSlot source, weights, output;
 	Dx12RegisterLocation location;

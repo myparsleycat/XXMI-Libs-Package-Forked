@@ -3796,6 +3796,7 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 
 void GetTextureHashes(HackerContext *context, std::span<TextureHashQuery*> queries)
 {
+	Profiling::Spike::Scope signature_timing(Profiling::Spike::TEXTURE_SIGNATURE);
 	const UINT preferred = G->dhash_mip_size;
 	const bool fingerprint = queries.front()->hash.is_fingerprint();
 	if (context->IsDx12ShimContext()) {

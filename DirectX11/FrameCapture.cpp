@@ -1,4 +1,5 @@
 #include "FrameCapture.h"
+#include "desktop/Analysis.h"
 #include "util.h"
 #include "globals.h"
 #include "HackerContext.h"
@@ -46,7 +47,7 @@ void HackerContext::FrameAnalysisTrigger(Options options)
 void HackerContext::FrameAnalysisDump(ID3D11Resource *resource, Options options, const wchar_t *target,
 		DXGI_FORMAT format, UINT stride, UINT offset)
 {
-	if (G->analyse_frame && IsDx12ShimContext())
+	if (G->analyse_frame && !DesktopAnalysis::Recording() && IsDx12ShimContext())
 		FrameCapture::Open(VkInDrawScope() ? "Vulkan" : "D3D12").Command(resource, options, target, format, stride, offset);
 }
 
@@ -80,7 +81,7 @@ void FrameCapture::Command(ID3D11Resource *resource, Options formats, const wcha
 
 void FrameCapture::Trigger(Options options)
 {
-	if (!G->analyse_frame)
+	if (!G->analyse_frame || DesktopAnalysis::Recording())
 		return;
 	if (options & Options::PERSIST)
 		G->cur_analyse_options = options;
@@ -114,7 +115,8 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 		auto hash = ScopeMeshHash(buffer, call, format, 0);
 		if (log)
 			fprintf(log, "       ib=%08x\n", hash);
-		if ((options & Options::DUMP_IB) || ((options & Options::DUMP_VB) && (options & Options::FMT_BUF_TXT))) {
+		const bool vertex_text = (options & Options::DUMP_VB) && (options & Options::FMT_BUF_TXT);
+		if (((options & Options::DUMP_IB) || vertex_text) && DesktopAnalysis::ReserveResource()) {
 			CapturedBuffer desc{Kind::Index, -1, 0, format, mesh};
 			Buffer(Name(L"ib", hash), desc, copy(desc));
 		}
@@ -128,7 +130,7 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 		auto hash = ScopeMeshHash(buffer, call, DXGI_FORMAT_UNKNOWN, stride);
 		if (log)
 			fprintf(log, "       vb%d=%08x\n", slot, hash);
-		if (options & Options::DUMP_VB) {
+		if ((options & Options::DUMP_VB) && DesktopAnalysis::ReserveResource()) {
 			CapturedBuffer desc{Kind::Vertex, slot, stride, DXGI_FORMAT_UNKNOWN, mesh};
 			Buffer(Name(L"vb" + std::to_wstring(slot), hash), desc, copy(desc));
 		}
@@ -145,6 +147,8 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 		session.options |= Options::FMT_BUF_TXT;
 	session.frame = G->def_analyse_options & Options::HOLD ? G->analyse_frame_no : 0;
 	++session.number;
+	if (!DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT))
+		session.options = Options::INVALID;
 	session.suffix.clear();
 	constexpr Dx12ShaderStage order[] = { DX12_STAGE_VS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_GS, DX12_STAGE_PS, DX12_STAGE_CS };
 	for (auto stage : order) {
@@ -202,6 +206,8 @@ std::wstring FrameCapture::Name(const std::wstring &binding, uint32_t hash) cons
 
 bool FrameCapture::Reserve(UINT64 bytes)
 {
+	if (!DesktopAnalysis::Reserve(bytes))
+		return false;
 	constexpr UINT64 limit = 512ull << 20;
 	if (bytes > limit - reserved) {
 		if (log)
@@ -214,6 +220,7 @@ bool FrameCapture::Reserve(UINT64 bytes)
 
 void FrameCapture::Missing(const std::wstring &name, const char *why)
 {
+	DesktopAnalysis::Missing(why);
 	if (log)
 		fprintf(log, "       %S: %s\n", name.c_str(), why);
 	++missing;
@@ -251,15 +258,47 @@ static bool write_buffer(const std::wstring &stem, const CapturedBuffer &desc, O
 	D3D11_MAPPED_SUBRESOURCE map{data.data()};
 	if (desc.kind == Kind::Index) {
 		const auto &mesh = *desc.mesh;
-		return DumpIBTxt(path.c_str(), &map, size, desc.format, 0, mesh.call.FirstIndex,
+		return DumpIBTxt(path.c_str(), &map, size, desc.format, desc.offset, mesh.call.FirstIndex,
 			mesh.call.IndexCount, mesh.topology);
 	}
 	if (desc.kind == Kind::Vertex) {
 		const auto &mesh = *desc.mesh;
-		return DumpVBTxt(path.c_str(), &map, size, desc.slot, desc.stride, 0, mesh.call.FirstVertex,
+		return DumpVBTxt(path.c_str(), &map, size, desc.slot, desc.stride, desc.offset, mesh.call.FirstVertex,
 			mesh.call.VertexCount, mesh.layout.get(), mesh.topology, &mesh.call);
 	}
-	return DumpBufferTxt(path.c_str(), &map, size, desc.kind == Kind::Constant ? 'c' : '?', desc.kind == Kind::Constant ? desc.slot : -1, desc.stride, 0);
+	const bool constant = desc.kind == Kind::Constant;
+	return DumpBufferTxt(path.c_str(), &map, size, constant ? 'c' : '?', constant ? desc.slot : -1, desc.stride, desc.offset);
+}
+
+void FrameCapture::QueueBuffer(std::wstring stem, CapturedBuffer desc, Options formats, std::span<BYTE> data)
+{
+	try {
+		DesktopAnalysis::QueueWrite(data.size(), [stem = std::move(stem), desc = std::move(desc), formats,
+				bytes = std::vector<BYTE>(data.begin(), data.end())]() mutable {
+			return write_buffer(stem, desc, formats, bytes);
+		});
+	} catch (const std::bad_alloc &) {
+		DesktopAnalysis::Missing("buffer copy allocation failed");
+	}
+}
+
+void FrameCapture::QueueImage(std::wstring stem, CapturedImage image, std::span<BYTE> data, std::vector<std::wstring> links)
+{
+	try {
+		DesktopAnalysis::QueueWrite(data.size(), [path = stem + L".dds", image, links = std::move(links),
+				bytes = std::vector<BYTE>(data.begin(), data.end())]() mutable {
+			DirectX::Image source{image.width, image.height, image.format, image.row_pitch, bytes.size(), bytes.data()};
+			if (FAILED(DirectX::SaveToDDSFile(source, DirectX::DDS_FLAGS_FORCE_DX10_EXT, path.c_str())))
+				return false;
+			bool saved = true;
+			for (const auto &link : links)
+				if (!CreateHardLinkW(link.c_str(), path.c_str(), nullptr))
+					saved = false;
+			return saved;
+		});
+	} catch (const std::bad_alloc &) {
+		DesktopAnalysis::Missing("image copy allocation failed");
+	}
 }
 
 static bool save_jpeg(const DirectX::Image &image, const wchar_t *filename);
@@ -303,6 +342,13 @@ void FrameCapture::Flush()
 				call.VertexCount = IndexedVertexCount(data, buffer->format, call);
 			if (!(out.formats & Options::DUMP_IB))
 				continue;
+		}
+		if (DesktopAnalysis::Active()) {
+			if (buffer)
+				QueueBuffer(stem, *buffer, out.formats, data);
+			else
+				QueueImage(stem, std::get<CapturedImage>(out.desc), data);
+			continue;
 		}
 		if (buffer && !buffer->mesh) {
 			auto key = std::hash<std::string_view>{}({reinterpret_cast<const char*>(data.data()), data.size()});
@@ -406,6 +452,12 @@ void FrameCapture::Advance()
 {
 	if (!G->analyse_frame)
 		return;
+	if (DesktopAnalysis::Recording()) {
+		DesktopAnalysis::Advance();
+		idle_presents = 0;
+		one_shot.reset();
+		return;
+	}
 	if (!capture) {
 		if (++idle_presents < max_idle_presents)
 			return;
@@ -446,7 +498,10 @@ void FrameCapture::Presented()
 		session.number = 0;
 		return;
 	}
+	if (!session.log)
+		DesktopAnalysis::LogClosed(false);
 	Dx12EndCaptureLog(session.log);
-	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls, %u resources unavailable\n", session.path.c_str(), session.missing);
+	if (!DesktopAnalysis::Active())
+		LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls, %u resources unavailable\n", session.path.c_str(), session.missing);
 	capture.reset();
 }

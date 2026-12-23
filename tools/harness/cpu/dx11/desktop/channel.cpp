@@ -47,6 +47,8 @@ typedef HRESULT (WINAPI *CreateFn)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT
 
 static const UINT WIDTH = 320, HEIGHT = 180;
 static const char *TEST_VARIABLE = "$\\Mods\\channel\\mod.ini\\test";
+static const char *PERSIST_VARIABLE = "$\\Mods\\channel\\mod.ini\\preview";
+static const char *OTHER_VARIABLE = "$\\Mods\\channel\\mod.ini\\other";
 static volatile LONG failures;
 static bool mouse_test;
 static constexpr LRESULT GAME_MOUSE = 0x10000;
@@ -59,6 +61,8 @@ static DWORD launch_tick, first_present_ms;
 // client lets them go on, so that the first configuration reload runs when
 // the client chooses
 static volatile LONG hold_present = 1, present_held, frames_presented;
+enum AnalysisScene : LONG { NO_SCENE, TWO_SWAP_CHAINS, VOLUME_TEXTURE };
+static volatile LONG analysis_scene, analysis_frames;
 static HWND harness_window;
 static bool srgb_back_buffer;
 // In srgb mode the render loop presents with a geometry shader bound that
@@ -218,6 +222,190 @@ static void check_variable_limits(HANDLE h)
 	ok = send(h, MessageType::SetVars, 106, set) && receive_as(h, MessageType::VarsApplied, 106, &applied);
 	expect("SetVars accepts a response of exactly 4 MiB", ok && applied.values.size() == set.vars.size()
 		&& applied.values[0].exists && applied.values[0].value == 9 && applied.values.back().name == set.vars.back().name);
+}
+
+static bool wait_count(volatile LONG *count, LONG above);
+
+static void check_profile(HANDLE h)
+{
+	Profile command;
+	ProfileState state;
+	auto call = [&](uint8_t action) {
+		command.action = action;
+		return send(h, MessageType::Profile, 188, command) && receive_as(h, MessageType::ProfileState, 188, &state);
+	};
+	command.id = 731;
+	command.frames = 8193;
+	command.action = PROFILE_BEGIN;
+	expect("limit the profile buffer", send(h, MessageType::Profile, 188, command)
+		&& error_reply(h, 188, "INVALID_ARGUMENT"));
+	command.frames = 32;
+	command.warmup = 1;
+	command.flags = PROFILE_DETAIL;
+	expect("start a detailed profile", call(PROFILE_BEGIN) && state.phase == PROFILE_WARMUP);
+	command.id++;
+	expect("a second profile cannot take over", send(h, MessageType::Profile, 188, command)
+		&& error_reply(h, 188, "BUSY"));
+	command.id--;
+	expect("cancel detailed timing", call(PROFILE_CANCEL) && state.phase == PROFILE_CANCELLED);
+	command.id++;
+	command.frames = 3;
+	command.flags = PROFILE_THREAD_CPU;
+	command.limit = 2;
+	expect("start a basic profile after cancellation", call(PROFILE_BEGIN));
+	for (unsigned i = 0; i < 8 && state.phase != PROFILE_COMPLETE; ++i)
+		if (!call(PROFILE_QUERY))
+			break;
+	expect("warmup is excluded and the page is bounded", state.phase == PROFILE_COMPLETE
+		&& state.warmed == 1 && state.recorded == 3 && state.samples.size() == 2 && state.metrics.empty());
+	command.offset = 2;
+	expect("read the last profile sample", call(PROFILE_QUERY) && state.samples.size() == 1 && state.offset == 2);
+}
+
+static void check_analysis(HANDLE h)
+{
+	Hunt change;
+	HuntState initial, state;
+	auto hunt = [&](uint8_t action, HuntState &result) {
+		change.action = action;
+		return send(h, MessageType::Hunt, 131, change) && receive_as(h, MessageType::HuntState, 131, &result);
+	};
+	expect("read initial hunting state", hunt(HUNT_QUERY, initial));
+	change.id = 123;
+	expect("control hunting without a key", hunt(HUNT_BEGIN, state) && state.enabled && state.busy);
+	change.mode = initial.mode == 2 ? 0 : 2;
+	expect("change marking mode", hunt(HUNT_MODE, state) && state.mode == change.mode);
+	change.id++;
+	change.action = HUNT_END;
+	expect("a foreign hunt cannot restore selection", send(h, MessageType::Hunt, 132, change)
+		&& error_reply(h, 132, "UNKNOWN_HUNT"));
+	change.id--;
+	Analyse cmd;
+	AnalysisState result;
+	auto capture = [&](uint8_t action) {
+		cmd.action = action;
+		return send(h, MessageType::Analyse, 133, cmd) && receive_as(h, MessageType::AnalysisState, 133, &result);
+	};
+	expect("the immediate context can record frame analysis", capture(ANALYSIS_QUERY) && result.ready);
+	cmd.id = 321;
+	cmd.action = ANALYSIS_BEGIN;
+	cmd.max_resources = 10;
+	cmd.readback_mb = 1;
+	expect("reject zero frames", send(h, MessageType::Analyse, 134, cmd) && error_reply(h, 134, "INVALID_ARGUMENT"));
+	cmd.frames = 60;
+	expect("capture acceptance precedes execution", capture(ANALYSIS_BEGIN)
+		&& result.phase == ANALYSIS_RECORDING && result.recorded == 0);
+	expect("a second capture cannot displace the first", send(h, MessageType::Analyse, 135, cmd) && error_reply(h, 135, "BUSY"));
+	expect("cancellation closes the recording", capture(ANALYSIS_CANCEL) && result.phase == ANALYSIS_CANCELLED
+		&& result.recorded < 60 && capture(ANALYSIS_QUERY) && result.phase == ANALYSIS_CANCELLED);
+	cmd.id++;
+	cmd.frames = 1;
+	expect("an empty frame is reported as failed", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_FAILED && result.recorded == 1 && !result.detail.empty());
+	InterlockedExchange(&analysis_scene, TWO_SWAP_CHAINS);
+	expect("the secondary swap chain is presenting", wait_count(&analysis_frames, 0));
+	cmd.id++;
+	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
+	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
+	cmd.id++;
+	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
+	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_PARTIAL && result.missing == 1 && !result.detail.empty());
+	InterlockedExchange(&analysis_scene, NO_SCENE);
+	expect("ending the hunt restores previous settings", hunt(HUNT_END, state)
+		&& !state.busy && state.enabled == initial.enabled && state.mode == initial.mode);
+}
+
+static void check_trials(HANDLE h)
+{
+	BeginTrial begin;
+	begin.id = 41;
+	begin.duration_ms = 10000;
+	begin.vars = { { PERSIST_VARIABLE, 7 }, { "$missing", 8 } };
+	TrialState state;
+	GetVars get;
+	get.names = { PERSIST_VARIABLE, OTHER_VARIABLE };
+	VarsReply vars;
+	auto read_values = [&](float preview, float other) {
+		return send(h, MessageType::GetVars, 111, get) && receive_as(h, MessageType::VarsReply, 111, &vars)
+			&& vars.values.size() == 2 && vars.values[0].exists && vars.values[1].exists
+			&& vars.values[0].value == preview && vars.values[1].value == other;
+	};
+	auto start = [&]() {
+		return send(h, MessageType::BeginTrial, 112, begin) && receive_as(h, MessageType::TrialState, 112, &state)
+			&& state.id == begin.id && state.status == TRIAL_ACTIVE;
+	};
+	auto stop = [&](uint8_t status) {
+		return send(h, MessageType::EndTrial, 113, EndTrial{ begin.id }) && receive_as(h, MessageType::TrialState, 113, &state)
+			&& state.id == begin.id && state.status == status;
+	};
+	expect("a rejected preview changes no variables", send(h, MessageType::BeginTrial, 110, begin)
+		&& error_reply(h, 110, "INVALID_VARIABLE") && read_values(3, 1));
+	begin.vars.resize(1);
+	expect("a preview is visible", start() && read_values(7, 1));
+	expect("a second preview cannot replace the first", send(h, MessageType::BeginTrial, 114, begin)
+		&& error_reply(h, 114, "BUSY"));
+	expect("a different owner cannot restore a preview", send(h, MessageType::EndTrial, 115, EndTrial{ 42 })
+		&& error_reply(h, 115, "UNKNOWN_TRIAL") && read_values(7, 1));
+	expect("explicit restore is idempotent", stop(TRIAL_ENDED) && state.preserved.empty() && stop(TRIAL_ENDED) && read_values(3, 1));
+	begin.id++;
+	VarsApplied applied;
+	SetVars set;
+	set.vars = { { OTHER_VARIABLE, 6 } };
+	ReloadQueued queued;
+	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied)
+		&& send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) && receive_as(h, MessageType::ReloadQueued, 117, &queued);
+	Received r;
+	Event event;
+	while (ok && (ok = receive(h, &r))) {
+		if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
+				&& event.kind == EVENT_RELOADED)
+			break;
+	}
+	expect("reload saves unrelated persistent edits without the preview", ok && stop(TRIAL_RELOADED) && read_values(3, 6));
+	begin.id++;
+	begin.duration_ms = 150;
+	expect("a bounded preview starts", start());
+	Sleep(220);
+	expect("expiry restores the original value", stop(TRIAL_EXPIRED) && read_values(3, 6));
+	InterlockedExchange(&present_held, 0);
+	InterlockedExchange(&hold_present, 1);
+	begin.id++;
+	Pong pong;
+	ok = wait_count(&present_held, 0) && send(h, MessageType::BeginTrial, 122, begin)
+		&& send(h, MessageType::Ping, 123, Ping{}) && receive_as(h, MessageType::Pong, 123, &pong);
+	Sleep(220);
+	InterlockedExchange(&hold_present, 0);
+	expect("a preview queued while Present is stopped cannot apply after its deadline",
+		ok && error_reply(h, 122, "EXPIRED") && read_values(3, 6));
+	begin.id++;
+	begin.duration_ms = 10000;
+	set.vars = begin.vars;
+	expect("a permanent write of the previewed value takes priority", start() && send(h, MessageType::SetVars, 118, set)
+		&& receive_as(h, MessageType::VarsApplied, 118, &applied) && stop(TRIAL_ENDED)
+		&& state.preserved.size() == 1 && !_stricmp(state.preserved.front().c_str(), PERSIST_VARIABLE) && read_values(7, 6));
+	WatchVarsReply watch;
+	auto configure = [&](WatchVars request, uint32_t count) {
+		return send(h, MessageType::WatchVars, 119, request) && receive_as(h, MessageType::WatchVarsReply, 119, &watch)
+			&& watch.mode == request.mode && watch.watched_count == count;
+	};
+	expect("additional watches merge with the base watch", configure({ WATCH_EXPLICIT, { TEST_VARIABLE } }, 1)
+		&& configure({ WATCH_ADDITIONAL, { PERSIST_VARIABLE, TEST_VARIABLE } }, 2)
+		&& configure({ WATCH_KEY_BOUND, {} }, 2));
+	begin.id++;
+	begin.vars = { { TEST_VARIABLE, 9 } };
+	VarChanged change;
+	expect("the shared watch reports a Desktop write", send(h, MessageType::BeginTrial, 120, begin)
+		&& receive_as(h, MessageType::VarChanged, 0, &change) && change.source == VAR_CHANGE_DESKTOP
+		&& change.changes.size() == 1 && change.changes.front().old_value == 2 && change.changes.front().new_value == 9
+		&& receive_as(h, MessageType::TrialState, 120, &state));
+	expect("clearing the shared watch retains the base", configure({ WATCH_EXPLICIT, { TEST_VARIABLE } }, 2)
+		&& configure({ WATCH_CLEAR_ADDITIONAL, {} }, 1) && stop(TRIAL_ENDED));
+	set.vars = { { TEST_VARIABLE, 5 } };
+	begin.id++;
+	expect("leave a preview active for the reconnect test", send(h, MessageType::SetVars, 121, set)
+		&& receive_as(h, MessageType::VarsApplied, 121, &applied) && start());
 }
 
 static void check_reconnect(HANDLE *connection)
@@ -1150,6 +1338,9 @@ static DWORD WINAPI client(LPVOID)
 	arm.x = arm.y = 0.5f;
 	expect("PickArm is refused as UNSUPPORTED", send(h, MessageType::PickArm, 6, arm) && error_reply(h, 6, "UNSUPPORTED"));
 
+	check_analysis(h);
+	check_profile(h);
+	check_trials(h);
 	check_reconnect(&h);
 	check_reply_backpressure(h);
 	check_variable_limits(h);
@@ -1161,17 +1352,68 @@ static DWORD WINAPI client(LPVOID)
 	return 0;
 }
 
-static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
+static HWND create_secondary(IDXGISwapChain *swap, CreateFn create, IDXGISwapChain **secondary, ID3D11Device **device)
 {
 	HWND other = CreateWindowW(L"channel-harness", L"secondary", WS_OVERLAPPEDWINDOW, 40, 40,
 		WIDTH, HEIGHT, NULL, NULL, GetModuleHandleW(NULL), NULL);
 	DXGI_SWAP_CHAIN_DESC desc;
 	CHECK(swap->GetDesc(&desc));
 	desc.OutputWindow = other;
+	CHECK(create(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+		&desc, secondary, device, NULL, NULL));
+	return other;
+}
+
+static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
 	IDXGISwapChain *secondary;
 	ID3D11Device *device;
-	CHECK(create(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
-		&desc, &secondary, &device, NULL, NULL));
+	HWND other = create_secondary(swap, create, &secondary, &device);
+	D3D11_TEXTURE3D_DESC desc = { 4, 4, 4, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+	ID3D11Texture3D *volume;
+	ID3D11ShaderResourceView *view;
+	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
+	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
+	volume->Release();
+	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
+	ID3DBlob *blob;
+	ID3D11VertexShader *vs, *other_vs;
+	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
+	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
+	CHECK(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &other_vs));
+	blob->Release();
+	ID3D11DeviceContext *other_context;
+	device->GetImmediateContext(&other_context);
+	other_context->VSSetShader(other_vs, NULL, 0);
+	other_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	while (analysis_scene && !client_done && GetTickCount() - launch_tick < 120000) {
+		if (analysis_scene == TWO_SWAP_CHAINS) {
+			CHECK(secondary->Present(0, 0));
+			other_context->Draw(3, 0);
+		}
+		ctx->VSSetShader(vs, NULL, 0);
+		ctx->VSSetShaderResources(0, 1, &view);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->Draw(3, 0);
+		CHECK(swap->Present(0, 0));
+		InterlockedIncrement(&analysis_frames);
+	}
+	ctx->ClearState();
+	other_context->ClearState();
+	other_context->Release();
+	other_vs->Release();
+	vs->Release();
+	view->Release();
+	secondary->Release();
+	device->Release();
+	DestroyWindow(other);
+}
+
+static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
+{
+	IDXGISwapChain *secondary;
+	ID3D11Device *device;
+	HWND other = create_secondary(swap, create, &secondary, &device);
 
 	RECT rect;
 	GetClientRect(window, &rect);
@@ -1246,7 +1488,7 @@ static void write_mod_ini(const std::string &folder)
 		fclose(f);
 		return;
 	}
-	fprintf(f, "[Constants]\nglobal $test = 2\n");
+	fprintf(f, "[Constants]\nglobal $test = 2\nglobal persist $preview = 3\nglobal persist $other = 1\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
 	fclose(f);
@@ -1355,6 +1597,8 @@ int main(int argc, char **argv)
 			Sleep(1);
 			continue;
 		}
+		if (analysis_scene)
+			present_analysis_scene(swap, create, dev, ctx);
 		ctx->OMSetRenderTargets(1, &rtv, NULL);
 		ctx->ClearRenderTargetView(rtv, color);
 		if (InterlockedExchange(&hide_window_cursor, 0))

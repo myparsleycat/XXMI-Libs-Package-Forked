@@ -6,6 +6,7 @@
 #include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "FrameCapture.h"
+#include "desktop/Analysis.h"
 #include "Globals.h"
 #include "input.h"
 
@@ -47,8 +48,16 @@ FrameAnalysisContext::FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceC
 
 FrameAnalysisContext::~FrameAnalysisContext()
 {
-	if (frame_analysis_log)
-		fclose(frame_analysis_log);
+	CloseAnalysisLog();
+}
+
+bool FrameAnalysisContext::CloseAnalysisLog()
+{
+	auto file = std::exchange(frame_analysis_log, nullptr);
+	if (!file)
+		return false;
+	bool ok = !ferror(file);
+	return fclose(file) == 0 && ok;
 }
 
 void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
@@ -58,10 +67,8 @@ void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebug(fmt, ap);
 
-	if (!G->analyse_frame) {
-		if (frame_analysis_log)
-			fclose(frame_analysis_log);
-		frame_analysis_log = NULL;
+	if (!G->analyse_frame || !DesktopAnalysis::IncludesContext(this)) {
+		CloseAnalysisLog();
 		return;
 	}
 
@@ -111,10 +118,8 @@ void FrameAnalysisContext::vFrameAnalysisLogW(const wchar_t* fmt, va_list ap)
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebugW(fmt, ap);
 
-	if (!G->analyse_frame) {
-		if (frame_analysis_log)
-			fclose(frame_analysis_log);
-		frame_analysis_log = NULL;
+	if (!G->analyse_frame || !DesktopAnalysis::IncludesContext(this)) {
+		CloseAnalysisLog();
 		return;
 	}
 
@@ -188,6 +193,7 @@ void FrameAnalysisContext::FrameAnalysisLogW(const wchar_t* fmt, ...)
 } while (0)
 
 #define FALogErr(fmt, ...) { \
+	DesktopAnalysis::Missing("D3D11 resource unavailable, see capture log"); \
 	LogInfoW("Frame Analysis: " fmt, __VA_ARGS__); \
 	FrameAnalysisLogW("3DMigoto " fmt, __VA_ARGS__); \
 } while (0)
@@ -547,6 +553,29 @@ void FrameAnalysisContext::Dump2DResourceImmediateCtx(ID3D11Texture2D *staging,
 	const wchar_t *wic_ext = L".jpg";
 	size_t ext, save_ext;
 
+	if (DesktopAnalysis::Recording()) {
+		DirectX::ScratchImage image;
+		hr = DirectX::CaptureTexture(GetHackerDevice()->GetPassThroughOrigDevice1(), GetDumpingContext(), staging, image);
+		if (FAILED(hr) || !image.GetImageCount()) {
+			FALogErr(L"Texture readback failed: 0x%x\n", hr);
+			return;
+		}
+		ext = filename.find_last_of(L'.');
+		if (ext == wstring::npos) {
+			DesktopAnalysis::Missing("missing texture extension");
+			return;
+		}
+		filename.replace(ext, wstring::npos, L".dds");
+		auto size = image.GetPixelsSize();
+		DesktopAnalysis::QueueWrite(size, [image = std::move(image), filename = std::move(filename), mips = G->dump_mips]() {
+			if (mips)
+				return SUCCEEDED(DirectX::SaveToDDSFile(image.GetImages(), image.GetImageCount(), image.GetMetadata(),
+					DirectX::DDS_FLAGS_NONE, filename.c_str()));
+			return SUCCEEDED(DirectX::SaveToDDSFile(*image.GetImages(), DirectX::DDS_FLAGS_NONE, filename.c_str()));
+		});
+		return;
+	}
+
 	save_filename = dedupe_tex2d_filename(staging, orig_desc, dedupe_filename, MAX_PATH, filename.c_str(), format);
 
 	ext = filename.find_last_of(L'.');
@@ -633,6 +662,20 @@ void FrameAnalysisContext::Dump2DResource(ID3D11Texture2D *resource, wchar_t
 	// reverse stereo blit). DirectXTK will notice this has been done and
 	// skip doing it again.
 	resource->GetDesc(&staging_desc);
+	if (DesktopAnalysis::Recording()) {
+		uint64_t bytes = 0;
+		for (UINT level = 0; level < staging_desc.MipLevels; ++level) {
+			size_t pitch, slice;
+			if (FAILED(DirectX::ComputePitch(staging_desc.Format, max(1u, staging_desc.Width >> level),
+					max(1u, staging_desc.Height >> level), pitch, slice))) {
+				DesktopAnalysis::Missing("unsupported texture format");
+				return;
+			}
+			bytes += slice * staging_desc.ArraySize;
+		}
+		if (!DesktopAnalysis::ReserveResource() || !DesktopAnalysis::Reserve(bytes))
+			return;
+	}
 	if ((staging_desc.Usage != D3D11_USAGE_STAGING) || !(staging_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ) || (staging_desc.Format != format)) {
 		hr = StageResource(resource, &staging_desc, &staging, format);
 		if (FAILED(hr))
@@ -1526,7 +1569,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		for (FrameAnalysisDeferredDumpBufferArgs &i : *deferred_buffers) {
 			// Process key inputs to allow user to abort long running frame analysis sessions:
 			DispatchInputEvents(GetHackerDevice());
-			if (!G->analyse_frame)
+			if (!G->analyse_frame || DesktopAnalysis::Recording())
 				break;
 
 			this->analyse_options = i.analyse_options;
@@ -1546,7 +1589,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		for (FrameAnalysisDeferredDumpTex2DArgs &i : *deferred_tex2d) {
 			// Process key inputs to allow user to abort long running frame analysis sessions:
 			DispatchInputEvents(GetHackerDevice());
-			if (!G->analyse_frame)
+			if (!G->analyse_frame || DesktopAnalysis::Recording())
 				break;
 
 			this->analyse_options = i.analyse_options;
@@ -1639,6 +1682,44 @@ void FrameAnalysisContext::DumpBufferImmediateCtx(ID3D11Buffer *staging, D3D11_B
 		return;
 	}
 
+	if (DesktopAnalysis::Recording()) {
+		using Kind = CapturedBuffer::Kind;
+		CapturedBuffer desc{Kind::Resource, idx, stride, ib_fmt};
+		desc.offset = offset;
+		if (buf_type_mask & FrameAnalysisOptions::DUMP_CB)
+			desc.kind = Kind::Constant;
+		else if ((analyse_options & FrameAnalysisOptions::FMT_BUF_TXT) && (buf_type_mask & FrameAnalysisOptions::DUMP_XB_MASK)) {
+			auto mesh = std::make_shared<CapturedMesh>();
+			mesh->topology = topology;
+			if (call_info)
+				mesh->call = *call_info;
+			if (buf_type_mask & FrameAnalysisOptions::DUMP_VB) {
+				desc.kind = Kind::Vertex;
+				determine_vb_count(&count, staged_ib_for_vb, call_info, ib_off_for_vb, ib_fmt);
+				mesh->call.VertexCount = count;
+				mesh->call.FirstVertex = first;
+				if (layout)
+					mesh->layout = std::make_unique<HackerInputLayout>(nullptr, layout->GetElements(), layout->GetElementCount(), nullptr, 0);
+			} else {
+				desc.kind = Kind::Index;
+				mesh->call.IndexCount = count;
+				mesh->call.FirstIndex = first;
+			}
+			desc.mesh = std::move(mesh);
+		}
+		ext = filename.find_last_of(L'.');
+		if (ext == wstring::npos) {
+			DesktopAnalysis::Missing("missing buffer extension");
+			GetDumpingContext()->Unmap(staging, 0);
+			return;
+		}
+		filename.resize(ext);
+		FrameCapture::QueueBuffer(std::move(filename), std::move(desc), analyse_options,
+			{static_cast<BYTE*>(map.pData), orig_desc->ByteWidth});
+		GetDumpingContext()->Unmap(staging, 0);
+		return;
+	}
+
 	dedupe_buf_filename(staging, orig_desc, &map, bin_filename, MAX_PATH);
 
 	ext = filename.find_last_of(L'.');
@@ -1659,8 +1740,11 @@ void FrameAnalysisContext::DumpBufferImmediateCtx(ID3D11Buffer *staging, D3D11_B
 				FALogErr(L"Unable to create %ls: %u\n", bin_filename, err);
 				goto out_unmap;
 			}
-			fwrite(map.pData, 1, orig_desc->ByteWidth, fd);
-			fclose(fd);
+			size_t written = fwrite(map.pData, 1, orig_desc->ByteWidth, fd);
+			if (fclose(fd) || written != orig_desc->ByteWidth) {
+				FALogErr(L"Incomplete buffer write to %ls\n", bin_filename);
+				goto out_unmap;
+			}
 		}
 		link_deduplicated_files(filename.c_str(), bin_filename);
 	}
@@ -1734,6 +1818,8 @@ void FrameAnalysisContext::DumpBuffer(ID3D11Buffer *buffer, wchar_t *filename,
 		return;
 
 	buffer->GetDesc(&desc);
+	if (DesktopAnalysis::Recording() && (!DesktopAnalysis::ReserveResource() || !DesktopAnalysis::Reserve(desc.ByteWidth)))
+		return;
 	memcpy(&orig_desc, &desc, sizeof(D3D11_BUFFER_DESC));
 
 	desc.Usage = D3D11_USAGE_STAGING;
@@ -1786,6 +1872,7 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 				FALogInfo(L"Skipped dumping Buffer (No buffer formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+			DesktopAnalysis::Missing("D3D11 Texture1D capture is unsupported");
 			FALogInfo(L"Skipped dumping Texture1D: %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
@@ -1796,6 +1883,7 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 				FALogInfo(L"Skipped dumping Texture2D (No Texture2D formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+			DesktopAnalysis::Missing("D3D11 Texture3D capture is unsupported");
 			FALogInfo(L"Skipped dumping Texture3D: %ls\n", filename);
 			break;
 		default:
@@ -2707,6 +2795,8 @@ void FrameAnalysisContext::FrameAnalysisClearUAV(ID3D11UnorderedAccessView *uav)
 
 void FrameAnalysisContext::FrameAnalysisTrigger(FrameAnalysisOptions new_options)
 {
+	if (DesktopAnalysis::Recording())
+		return;
 	if (new_options & FrameAnalysisOptions::PERSIST) {
 		G->cur_analyse_options = new_options;
 	} else {
@@ -2721,6 +2811,8 @@ void FrameAnalysisContext::FrameAnalysisTrigger(FrameAnalysisOptions new_options
 void FrameAnalysisContext::update_per_draw_analyse_options()
 {
 	analyse_options = G->cur_analyse_options;
+	if (DesktopAnalysis::Recording())
+		return;
 
 	// Log whenever new persistent options take effect, but only once:
 	if (G->cur_analyse_options & FrameAnalysisOptions::PERSIST) {
@@ -2762,6 +2854,15 @@ void FrameAnalysisContext::set_default_dump_formats(bool draw)
 
 void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *call_info)
 {
+	if (DesktopAnalysis::Recording()) {
+		const uint64_t stages[] = { mCurrentVertexShader, mCurrentHullShader, mCurrentDomainShader,
+			mCurrentGeometryShader, mCurrentPixelShader, mCurrentComputeShader };
+		if (!DesktopAnalysis::IncludesContext(this) ||
+				!DesktopAnalysis::Matches(draw_call, stages + (compute ? 5 : 0), compute ? 1 : 5)) {
+			++draw_call;
+			return;
+		}
+	}
 	update_per_draw_analyse_options();
 
 	// Update: We now have an option to allow analysis on deferred
@@ -2882,6 +2983,8 @@ void FrameAnalysisContext::FrameAnalysisAfterUpdate(ID3D11Resource *resource)
 void FrameAnalysisContext::FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset)
 {
+	if (DesktopAnalysis::Recording())
+		return;
 	wchar_t filename[MAX_PATH];
 	HRESULT hr;
 

@@ -130,7 +130,8 @@ else
     $enable_mods = 1
 endif
 """, encoding="utf-8")
-        run(folder, 7)
+        # Leave room for startup before the 1.6 s transition and a full 5 s summary.
+        run(folder, 8)
         require(log.is_file(), "Enabled spike logging did not produce a file")
         text = log.read_text(encoding="utf-8-sig")
         states = re.findall(r"observed mod state: (ON|OFF); shim ON; \$\\SpikeTest\\enable_mods=(ON|OFF)", text)
@@ -168,7 +169,7 @@ endif
         log.rename(folder / "spike-enabled.txt")
         subprocess.run([sys.executable, str(maker), str(ini), *settings,
                         "Logging.spike_log_threshold=1000", "Logging.spike_log_command_detail=1"], check=True)
-        run(folder, 7)
+        run(folder, 8)
         detail = log.read_text(encoding="utf-8-sig").rsplit("summary of 5.0s with mods on:", 1)
         require(len(detail) == 2, "No complete summary with self times was recorded")
         metric = r"\s+([\d.]+)ms \(x[\d.]+\s*\)\s+([\d.]+)ms \(x[\d.]+\s*\)\s+"

@@ -86,6 +86,9 @@ def check_capture(root, vulkan):
     pixels = texture[148:]
     if vulkan:
         assert pixels == b"\xff" * 16
+        storage, = folder.glob(f"{first}-vs-t0*-vs=*.txt")
+        with storage.open("rb") as stream:
+            assert b"buf[0].x: 0.25" in stream.read(128)
     else:
         assert len(pixels) == 64 * 64 * 4 and pixels[2:8:4] == bytes([0, 3])
     target = read("o0", "dds")
