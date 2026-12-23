@@ -137,7 +137,8 @@ std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code)
 					element.component_type == D3D_REGISTER_COMPONENT_UINT32 ? Scalar::Unsigned :
 					element.component_type == D3D_REGISTER_COMPONENT_SINT32 ? Scalar::Signed : Scalar::Unknown;
 				auto &field = (output ? features.outputs : features.inputs).emplace_back(
-					element.reg, uint8_t(element.mask), scalar, std::string(element.name), element.index);
+					element.reg, uint8_t(element.mask), scalar, std::string(element.name), element.index,
+					uint8_t(element.mask & (output ? ~element.read_write_mask : element.read_write_mask)));
 				for (char &c : field.semantic)
 					if (c >= 'A' && c <= 'Z')
 						c += 'a' - 'A';
@@ -160,7 +161,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	Features features{Format::SPIRV, stage};
 	SpirvEntry selected;
 	std::unordered_map<uint32_t, std::span<const uint32_t>> functions;
-	uint32_t root = 0, function = 0;
+	uint32_t root = 0, function = 0, glsl = 0;
+	std::unordered_set<uint32_t> precise;
 	size_t begin = 0;
 	unsigned entries = 0;
 	for (size_t pos = 5; pos < code.size();) {
@@ -168,6 +170,10 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		if (!length || length > code.size() - pos)
 			return {};
 		auto words = code.subspan(pos, length);
+		if (op == 11 && length == 6 && !memcmp(words.data() + 2, "GLSL.std.450", 13))
+			glsl = words[1];
+		if (op == 71 && length == 3 && words[2] == 42) // NoContraction
+			precise.insert(words[1]);
 		if (op == 15) { // OpEntryPoint
 			++entries;
 			if (length < 4)
@@ -215,8 +221,16 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 					return {};
 				pending.push_back(instruction[3]);
 			}
-			if (op != 8 && op != 317) // OpLine, OpNoLine
-				features.operations.push_back(op);
+			if (op == 8 || op == 317) // OpLine, OpNoLine
+				continue;
+			if (op == 12) { // OpExtInst
+				if (!glsl || instruction.size() < 5 || instruction[3] != glsl || instruction[4] > 0xffff)
+					return {};
+				features.operations.push_back(op | (instruction[4] << 16));
+			} else {
+				const bool exact = op >= 126 && op <= 148 && instruction.size() >= 3 && precise.contains(instruction[2]);
+				features.operations.push_back(op | (exact ? 0x80000000u : 0u));
+			}
 		}
 	}
 	// Prior to SPIR-V 1.4 the entry-point list only covers stage inputs and outputs.

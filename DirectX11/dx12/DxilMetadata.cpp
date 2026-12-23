@@ -773,9 +773,13 @@ struct Reader {
 		auto &scan = *rays;
 		const UINT64 result = values.size() + scan.results;
 		if (scan.operations && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
-			if (ops[0] == 2 && (ops.size() < 4 || ops[3] > 255))
-				return false;
-			scan.operations->push_back(ops[0] == 2 ? UINT(256 + ops[3]) : UINT(ops[0]));
+			if (ops[0] == 2) {
+				if (ops.size() < 4 || ops.size() > 5 || ops[3] > 255 || (ops.size() == 5 && ops[4] > 0xffff))
+					return false;
+				const auto flags = ops.size() == 5 ? UINT(ops[4]) : 0;
+				scan.operations->push_back(UINT(256 + ops[3]) | (flags << 16));
+			} else
+				scan.operations->push_back(UINT(ops[0]));
 		}
 		if (scan.library && scan.library->access) {
 			const size_t operand = ops[0] == 43 ? 4 : 2;

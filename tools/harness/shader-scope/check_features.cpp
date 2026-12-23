@@ -1,7 +1,7 @@
 #include "DirectX11/ShaderRecords.h"
-#include <thread>
-
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -9,6 +9,8 @@
 
 using namespace ShaderFingerprint;
 namespace fs = std::filesystem;
+
+static bool measure;
 
 static Features analyze(const fs::path &path, Stage stage, std::string_view entry)
 {
@@ -27,19 +29,47 @@ static Features analyze(const fs::path &path, Stage stage, std::string_view entr
 		ShaderRecords::Observe(17, bytes.data(), bytes.size());
 	if (!result || result->stage != stage)
 		throw std::runtime_error("unreadable shader or incorrect stage: " + path.string());
+	const auto token = Token(*result);
+	const auto ref = ParseToken(token);
+	const auto target = Summarize(*result);
+	if (!ref || !target || !Compare(*target, {&*ref, 1}, Mode::Strict).accepted() ||
+		ParseToken(token.substr(0, token.size() - 2)) || ParseToken(token + "00000000") ||
+		ParseToken("sfp2-" + token.substr(5)))
+		throw std::runtime_error("invalid token round trip: " + path.string());
+	if (measure) {
+		using clock = std::chrono::steady_clock;
+		const auto start = clock::now();
+		for (unsigned i = 0; i < 100; ++i) {
+			auto extracted = spirv ? AnalyzeSpirv(words, stage, entry) : AnalyzeD3D(bytes);
+			if (!extracted || !Summarize(*extracted))
+				throw std::runtime_error("inconsistent extraction");
+		}
+		const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start);
+		std::cout << path.filename().string() << '\t' << elapsed.count() / 100 << '\t' << token << '\t'
+			<< Encode({1, 0, spirv ? std::string(entry) : "", *result}) << '\n';
+	}
 	if (spirv ? AnalyzeSpirv(std::span(words).first(words.size() - 1), stage, entry) :
 			AnalyzeD3D(bytes.first(bytes.size() - 1)))
 		throw std::runtime_error("accepted truncated shader: " + path.string());
 	return std::move(*result);
 }
 
+static Fingerprint fingerprint(const Features &features)
+{
+	return ParseToken(Token(features)).value();
+}
+
 int wmain(int argc, wchar_t **argv) try
 {
-	if (argc != 2)
+	measure = argc == 3 && std::wstring_view(argv[2]) == L"--measure";
+	if (!measure && argc != 2)
 		throw std::runtime_error("expected the fingerprint_cases.py output directory");
 	fs::path root = argv[1];
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
+		const auto prop = fingerprint(analyze(root / ("prop" + suffix), Stage::Vertex, "propVS"));
+		const auto music = fingerprint(analyze(root / ("music" + suffix), Stage::Pixel, "musicPS"));
 		const auto day = analyze(root / ("day" + suffix), Stage::Pixel, "mapPS");
+		const auto map = fingerprint(day);
 		if (day.outputs.size() != 4 || day.outputs[3].location != 3 || day.outputs[3].mask != 15 ||
 				day.discards || day.samples != 0u || !day.resources_known || !day.resources.empty())
 			throw std::runtime_error("incorrect map interface " + suffix);
@@ -52,6 +82,10 @@ int wmain(int argc, wchar_t **argv) try
 			throw std::runtime_error("stripping metadata changed shader features");
 		for (const std::string variant : {"night", "update", "partial", "discard"}) {
 			const auto shader = analyze(root / (variant + suffix), Stage::Pixel, "mapPS");
+			const bool member = variant == "night" || variant == "update";
+			const auto result = Compare(fingerprint(shader), {&map, 1}, Mode::Family);
+			if (result.accepted() != member || Compare(fingerprint(shader), {&map, 1}, Mode::Strict).accepted())
+				throw std::runtime_error("wrong map family: " + variant + suffix);
 			if ((shader.discards != 0) != (variant == std::string_view("discard")) ||
 					shader.outputs.size() != 4 || shader.outputs[3].mask != (variant == std::string_view("partial") ? 7 : 15))
 				throw std::runtime_error("lost output mask or discard in " + variant + suffix);
@@ -61,18 +95,37 @@ int wmain(int argc, wchar_t **argv) try
 		for (const std::string variant : {"music", "masked", "effect"}) {
 			const auto shader = analyze(root / (variant + suffix), Stage::Pixel,
 				variant == std::string_view("effect") ? "effectPS" : "musicPS");
+			if (Compare(fingerprint(shader), {&music, 1}, Mode::Family).accepted() != (variant == "music"))
+				throw std::runtime_error("wrong music family: " + variant + suffix);
 			if (!shader.resources_known || shader.resources.size() != 3 || shader.samples != 1u ||
 					(shader.discards != 0) != (variant == std::string_view("masked")))
 				throw std::runtime_error("lost resource or sampling operation in " + variant + suffix);
 		}
 		for (const std::string variant : {"prop", "precise", "instance"}) {
 			auto shader = analyze(root / (variant + suffix), Stage::Vertex, "propVS");
+			if (Compare(fingerprint(shader), {&prop, 1}, Mode::Family).accepted() != (variant == "prop"))
+				throw std::runtime_error("wrong transform family: " + variant + suffix);
 			if (shader.resources.size() != 1 || shader.resources[0].kind != Kind::Constants)
 				throw std::runtime_error("missing transform buffer in " + variant + suffix);
 			const auto &cb = shader.resources[0];
 			if (suffix == ".spirv" && variant == std::string_view("prop") &&
 					(cb.bytes != 512 || cb.used != 64u))
 				throw std::runtime_error("declared and accessed ranges conflated");
+		}
+		for (const std::string other : {".dxbc", ".dxil", ".spirv"}) {
+			if (other == suffix)
+				continue;
+			const auto cross = fingerprint(analyze(root / ("day" + other), Stage::Pixel, "mapPS"));
+			if (Compare(cross, {&map, 1}, Mode::Strict).decision != Decision::Common)
+				throw std::runtime_error("lost portable map layout");
+			const auto alternative = fingerprint(analyze(root / ("discard" + other), Stage::Pixel, "mapPS"));
+			const Fingerprint refs[] = {map, alternative};
+			if (Compare(cross, refs, Mode::Family).accepted())
+				throw std::runtime_error("ignored failing native reference");
+			const auto ui = fingerprint(analyze(root / ("music" + other), Stage::Pixel, "musicPS"));
+			const auto effect = fingerprint(analyze(root / ("effect" + other), Stage::Pixel, "effectPS"));
+			if (!Compare(ui, {&music, 1}, Mode::Strict).accepted() || Compare(effect, {&music, 1}, Mode::Family).accepted())
+				throw std::runtime_error("wrong cross-format UI match: " + other);
 		}
 		std::cout << suffix << " passed\n";
 	}

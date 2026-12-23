@@ -22,6 +22,7 @@ struct Interface {
 	Scalar scalar;
 	std::string semantic;
 	uint32_t index;
+	uint8_t active = 0;
 	auto operator<=>(const Interface &) const = default;
 };
 

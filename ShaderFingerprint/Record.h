@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Features.h"
+#include "Match.h"
 
 namespace ShaderFingerprint {
 
@@ -15,6 +15,5 @@ constexpr size_t MaxRecordBytes = 4 * 1024 * 1024;
 
 std::string Encode(const Record &record);
 std::optional<Record> Decode(std::string_view text);
-std::string Token(const Features &features);
 
 }

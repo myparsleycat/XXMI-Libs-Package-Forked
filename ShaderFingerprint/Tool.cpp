@@ -42,7 +42,8 @@ int wmain(int argc, wchar_t **argv) try
 	std::ranges::sort(paths);
 	for (const auto &path : paths) {
 		const auto record = read_record(path);
-		std::cout << std::format("{} {:016x} {} {}\n", record.id, record.hash, record.entry, Token(record.features));
+		const auto token = Token(record.features);
+		std::cout << std::format("{} {:016x} {} {}\n", record.id, record.hash, record.entry, token.empty() ? "insufficient" : token);
 	}
 	return 0;
 } catch (const std::exception &error) {

@@ -1963,10 +1963,11 @@ static void MarkShaderEnd(HackerDevice *device, const char *long_type, const cha
 
 	if (G->marking_actions & MarkingAction::FINGERPRINT) {
 		const auto *record = ShaderRecords::Find(selected, short_type);
-		if (!record)
+		const auto token = record ? ShaderFingerprint::Token(record->features) : std::string();
+		if (token.empty())
 			LogOverlay(LOG_INFO, "> %s fingerprint unavailable or ambiguous\n", long_type);
 		else
-			LogOverlay(LOG_INFO, CopyMark(ShaderFingerprint::Token(record->features)) ?
+			LogOverlay(LOG_INFO, CopyMark(token) ?
 				"> %s fingerprint copied to clipboard\n" : "> error copying %s fingerprint\n", long_type);
 	} else if (G->marking_actions & MarkingAction::CLIPBOARD)
 		HashToClipboard(long_type, selected);

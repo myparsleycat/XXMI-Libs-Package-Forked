@@ -4,7 +4,7 @@
 
 namespace ShaderFingerprint {
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Interface, location, mask, scalar, semantic, index)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Interface, location, mask, scalar, semantic, index, active)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(Resource, kind, dimension, space, slot, bytes, used, dynamic)
 inline void from_json(const nlohmann::json &document, Resource &resource)
 {
@@ -48,7 +48,7 @@ std::optional<Record> Decode(std::string_view text)
 			if (!std::ranges::is_sorted(*fields))
 				return {};
 			for (const auto &field : *fields)
-				if (field.scalar > Scalar::Unsigned || field.mask > 15 || (!field.mask && field.scalar != Scalar::Unknown))
+				if (field.scalar > Scalar::Unsigned || field.mask > 15 || (field.active & ~field.mask) || (!field.mask && field.scalar != Scalar::Unknown))
 					return {};
 		}
 		if (!std::ranges::is_sorted(f.resources))
@@ -63,19 +63,6 @@ std::optional<Record> Decode(std::string_view text)
 	} catch (const nlohmann::json::exception &) {
 		return {};
 	}
-}
-
-std::string Token(const Features &features)
-{
-	const auto bytes = nlohmann::json::to_cbor(features);
-	std::string token = "sfc1-";
-	constexpr char hex[] = "0123456789abcdef";
-	token.reserve(token.size() + 2 * bytes.size());
-	for (auto byte : bytes) {
-		token += hex[byte >> 4];
-		token += hex[byte & 15];
-	}
-	return token;
 }
 
 }
