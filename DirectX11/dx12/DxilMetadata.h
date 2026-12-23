@@ -107,6 +107,7 @@ struct DxilVertexFetch {
 
 struct Dx12DxilResources {
 	bool complete = true;
+	bool early_depth_stencil = false;
 	std::shared_ptr<const DxilSkinCache> skin_cache;
 	std::shared_ptr<const DxilVertexFetch> vertex_fetch;
 	// Empty when the intrinsic was declared but call provenance is unresolved.

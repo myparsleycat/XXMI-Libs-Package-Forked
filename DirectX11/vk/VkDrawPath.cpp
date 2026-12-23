@@ -8997,12 +8997,12 @@ static void patch_shader_job(PatchJob &job)
 				job.entry.empty() ? NULL : job.entry.c_str(), candidates, &job.declarations, job.shader->materials, job.ini_params,
 				dump, &patched, &why);
 			patch.result = outcome == SpirvPatchOutcome::PATCHED ? "patched" :
+				outcome == SpirvPatchOutcome::MATCH_ONLY ? "matched" :
 				outcome == SpirvPatchOutcome::FAILED ? "failed" : "no match";
 		}
-		if (outcome == SpirvPatchOutcome::NO_MATCH && plan.fix) {
+		if ((outcome == SpirvPatchOutcome::NO_MATCH || outcome == SpirvPatchOutcome::MATCH_ONLY) && plan.fix) {
 			cache.reset();
 			cached = false;
-			patched = {};
 			patched.code.resize(plan.fix->code.size() / sizeof(uint32_t));
 			memcpy(patched.code.data(), plan.fix->code.data(), plan.fix->code.size());
 			job.shader->whole = true;
@@ -9031,6 +9031,8 @@ static void patch_shader_job(PatchJob &job)
 				cached ? ", as kept in the cache" : "");
 			break;
 		}
+		case SpirvPatchOutcome::MATCH_ONLY:
+			break;
 		case SpirvPatchOutcome::NO_MATCH:
 			InterlockedIncrement(&shaders_unmatched);
 			break;
@@ -9041,7 +9043,7 @@ static void patch_shader_job(PatchJob &job)
 	}
 	job.shader->patched = std::move(patched);
 	job.shader->state = outcome == SpirvPatchOutcome::PATCHED ? PATCH_READY
-		: outcome == SpirvPatchOutcome::NO_MATCH ? PATCH_NO_MATCH : PATCH_FAILED;
+		: outcome == SpirvPatchOutcome::FAILED ? PATCH_FAILED : PATCH_NO_MATCH;
 	if (cache && outcome != SpirvPatchOutcome::FAILED)
 		cache->file.save_async(cache->encode(outcome, job.shader->patched));
 }
@@ -10765,7 +10767,7 @@ static void link_shader_regex()
 		auto state = program->state.load();
 		if (state == PATCH_PENDING)
 			break;
-		link(shader, layout, state == PATCH_READY ? std::span<const std::wstring>(program->patched.groups) : std::span<const std::wstring>{});
+		link(shader, layout, state == PATCH_FAILED ? std::span<const std::wstring>{} : std::span<const std::wstring>(program->patched.groups));
 		patching.pending_links.pop_front();
 	}
 	ShaderRegexScratch scratch;

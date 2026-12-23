@@ -49,6 +49,10 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
             if fmt == "spirv":
                 args += ["-spirv"]
             variants = [(name, split, [])]
+            if fmt != "spirv" and name == "day":
+                variants.append(("early", "compatibility", ["-D", "EARLY"]))
+            if fmt != "spirv" and name == "music":
+                variants.append(("comparison", "compatibility", ["-D", "COMPARISON"]))
             if fmt == "dxbc" and name == "day":
                 variants.append(("stripped", "evaluation", ["-Qstrip_reflect"]))
             for variant, subset, flags in variants:

@@ -67,7 +67,14 @@ int wmain(int argc, wchar_t **argv) try
 	fs::path root = argv[1];
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
 		const auto prop = fingerprint(analyze(root / ("prop" + suffix), Stage::Vertex, "propVS"));
-		const auto music = fingerprint(analyze(root / ("music" + suffix), Stage::Pixel, "musicPS"));
+		const auto original = analyze(root / ("music" + suffix), Stage::Pixel, "musicPS");
+		const auto music = fingerprint(original);
+		if (suffix != ".spirv") {
+			auto comparison = analyze(root / ("comparison" + suffix), Stage::Pixel, "musicPS");
+			auto replay = Decode(Encode({1, 0, "", comparison}));
+			if (!replay || replay->features != comparison || comparison.resources == original.resources)
+				throw std::runtime_error("lost comparison sampler during extraction or replay: " + suffix);
+		}
 		const auto day = analyze(root / ("day" + suffix), Stage::Pixel, "mapPS");
 		const auto map = fingerprint(day);
 		if (suffix == ".dxbc") {

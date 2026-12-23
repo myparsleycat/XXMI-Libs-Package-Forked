@@ -79,6 +79,7 @@ struct SpirvPatched {
 
 enum class SpirvPatchOutcome {
 	PATCHED,
+	MATCH_ONLY,
 	// No group is for it, or none matched
 	NO_MATCH,
 	// One did, and what came of it is no valid shader, or the shader was

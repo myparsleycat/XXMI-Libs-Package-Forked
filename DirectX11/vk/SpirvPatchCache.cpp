@@ -84,8 +84,9 @@ bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched)
 		|| (!key.entry.empty() && memcmp(payload.data(), key.entry.data(), key.entry.size())))
 		return false;
 	payload = payload.subspan(header.entry_bytes);
-	if (header.outcome == uint32_t(SpirvPatchOutcome::NO_MATCH)) {
-		if (header.code_words || header.set_words || header.declaration_count || header.groups_bytes)
+	const bool match_only = header.outcome == uint32_t(SpirvPatchOutcome::MATCH_ONLY);
+	if (header.outcome == uint32_t(SpirvPatchOutcome::NO_MATCH) || match_only) {
+		if (header.code_words || header.set_words || header.declaration_count || bool(header.groups_bytes) != match_only)
 			return false;
 	} else if (header.outcome != uint32_t(SpirvPatchOutcome::PATCHED) || !header.code_words)
 		return false;

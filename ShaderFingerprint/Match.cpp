@@ -88,7 +88,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		}
 	}
 	mix(fp.layout, uint32_t(f.resources.size()));
-	bool texture = false, constants = false;
+	bool texture = false, constants = false, special_sampler = false;
 	for (const auto &resource : f.resources) {
 		if (resource.kind == Kind::Texture && resource.dimension == Dimension::None)
 			return {};
@@ -96,12 +96,17 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		constants |= resource.kind == Kind::Constants;
 		mix(fp.layout, resource.kind);
 		mix(fp.layout, resource.dimension);
+		if (resource.sampler_mode == ShaderSamplers::Comparison || resource.sampler_mode == ShaderSamplers::Mono) {
+			mix(fp.native, resource.sampler_mode);
+			special_sampler = true;
+		}
 		mix(fp.native, resource.bytes);
 		mix(fp.native, resource.used.value_or(UINT32_MAX));
 		mix(fp.native, uint8_t(resource.dynamic ? unsigned(*resource.dynamic) : 2));
 	}
 	fp.clamp = std::ranges::any_of(f.operations, [&](auto op) { return clamp(f.format, op); });
-	fp.portable = color_only && f.stage == Stage::Pixel && (colors >= 3 || (colors && f.samples && texture && constants && fp.clamp));
+	fp.portable = color_only && !special_sampler && f.stage == Stage::Pixel &&
+		(colors >= 3 || (colors && f.samples && texture && constants && fp.clamp));
 	index(fp, f.operations);
 	return fp;
 }

@@ -187,6 +187,8 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			if (operations) {
 				if (op >= D3D10_SB_NUM_OPCODES || DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
 					return false;
+				if (op == D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS && (token & D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL))
+					operations->early_depth_stencil = true;
 				if (op >= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED && op <= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED)
 					operations->resources_known = false;
 				if (op == D3D10_SB_OPCODE_SAMPLE || op == D3D10_SB_OPCODE_SAMPLE_B ||

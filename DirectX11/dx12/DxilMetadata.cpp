@@ -1131,14 +1131,36 @@ struct Reader {
 		return true;
 	}
 
-	// ISG1 and OSG1 list registers. DXIL instructions address a signature element
-	// by ID and a row within it, so an array can occupy several registers.
 	const MetadataEntry *entry_point()
 	{
 		auto entries = named.find("dx.entryPoints");
 		if (entries == named.end() || entries->second.size() != 1)
 			return nullptr;
 		return node(entries->second.front() + 1);
+	}
+
+	std::optional<bool> early_depth_stencil()
+	{
+		constexpr UINT shader_flags = 0, force_early_depth_stencil = 1u << 3;
+		const auto *entry = entry_point();
+		if (!entry || entry->operands.size() < 5)
+			return {};
+		if (!entry->operands[4])
+			return false;
+		const auto *properties = node(entry->operands[4]);
+		if (!properties)
+			return {};
+		for (auto pair : properties->operands | std::views::chunk(2)) {
+			UINT tag, flags;
+			if (pair.size() != 2 || !integer(pair[0], &tag))
+				return {};
+			if (tag == shader_flags) {
+				if (!integer(pair[1], &flags))
+					return {};
+				return (flags & force_early_depth_stencil) != 0;
+			}
+		}
+		return false;
 	}
 
 	UINT threads_x()
@@ -1159,6 +1181,8 @@ struct Reader {
 		return 0;
 	}
 
+	// ISG1 and OSG1 list registers. DXIL instructions address a signature element
+	// by ID and a row within it, so an array can occupy several registers.
 	const MetadataEntry *signature()
 	{
 		const auto *entry = entry_point();
@@ -1383,6 +1407,12 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	std::vector<RayCalls::SceneRange> scenes;
 	std::optional<UINT> vertex_id;
 
+	if ((load32(data.data()) >> 16) == 0) {
+		if (auto early = reader.early_depth_stencil())
+			found.early_depth_stencil = *early;
+		else
+			found.complete = false;
+	}
 	if (const auto *signature = reader.signature(); signature && signature->operands.size() >= 2) {
 		const auto *inputs = reader.node(signature->operands[0]);
 		found.input_rows = reader.input_rows(inputs);

@@ -122,8 +122,10 @@ embedded D3D root signature. Vulkan requires a single matching entry point
 and validator acceptance. The driver must accept the resulting shader or
 pipeline. Keep binding numbers fixed even if the selector tolerates changes.
 
-An explicit DX11 ShaderFixes replacement takes precedence. An active patch
-takes precedence over a whole fingerprint replacement. Among whole fixes
+An explicit DX11 ShaderFixes replacement takes precedence. A pattern that
+patches shader code takes precedence over a whole fingerprint replacement.
+A pattern that only runs commands or sets a filter can run alongside the
+whole replacement, including on Vulkan. Among whole fixes
 the priority is exact hash, Strict, then Family. Different winners at the
 same priority cancel replacement. A missing or incompatible winning binary
 leaves the game shader in place. The runtime never searches captures for
@@ -147,8 +149,16 @@ cannot safely select automatic actions. A multi-entry Vulkan module may
 produce separate capture records. Shared patch plans require a single entry.
 SPIR-V fragment shaders that write depth require native references with the
 same depth execution mode. A whole replacement must preserve that output.
-Early fragment tests and unsupported fragment outputs such as sample masks
-and stencil references are excluded from automatic selection.
+DXBC and DXIL shaders with `[earlydepthstencil]` and SPIR-V shaders with
+`EarlyFragmentTests` are excluded from automatic selection and whole
+replacement. The same restriction applies to unsupported SPIR-V fragment
+outputs such as sample masks and stencil references.
+
+DXBC and DXIL replacements must preserve each sampler's mode. Comparison
+and mono samplers require native references. Recapture those shaders if
+the original records did not distinguish sampler modes. Existing default
+sampler tokens still work.
+
 SPIR-V vertex references include position, point size, clip distances and
 cull distances, whether declared separately or in a built-in block. Recapture
 older SPIR-V references that omitted built-in outputs before using these rules.

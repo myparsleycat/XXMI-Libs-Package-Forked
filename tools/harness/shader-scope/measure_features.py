@@ -23,7 +23,8 @@ def overlap(a, b):
 
 
 def main(executable, folder):
-    rows = json.loads((folder / "cases.json").read_text())["shaders"]
+    rows = [row for row in json.loads((folder / "cases.json").read_text())["shaders"]
+            if row["split"] != "compatibility"]
     results = subprocess.check_output([executable, folder, "--measure"], text=True)
     samples = {}
     for row in results.splitlines():

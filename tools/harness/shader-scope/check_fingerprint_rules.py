@@ -121,6 +121,10 @@ post ps-t1 = ref ps-t0
             if actual[color] != 256:
                 raise AssertionError(f"expected {color} music texture, got {actual}")
             print("music", color, "restored")
+        incompatible = []
+        sampler = f"[FingerprintFixMusic]\nmatch_fingerprint = {tokens['music.dxbc']}\nreplace_dxbc = comparison.dxbc\n"
+        if render(harness, dll, shaders, sampler, "dx11-music", [corpus / "comparison.dxbc"])["red"] != 256:
+            incompatible.append("DX11 comparison sampler")
         for fmt in ("dxbc", "dxil"):
             if fmt == "dxil":
                 source = shaders / "fullscreen.hlsl"
@@ -128,6 +132,15 @@ post ps-t1 = ref ps-t0
                                   "return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1); }")
                 subprocess.run(["dxc", "-T", "vs_6_0", "-Fo", shaders / "vs.bin", source], check=True)
             for api in (["dx11", "dx12-warm"] if fmt == "dxbc" else ["dx12-warm"]):
+                shutil.copyfile(corpus / f"discard.{fmt}", shaders / "ps.bin")
+                early = (f"[FingerprintFixEarly]\nmatch_fingerprint = {tokens['discard.' + fmt]}\n"
+                         f"replace_{fmt} = early.{fmt}\n")
+                if render(harness, dll, shaders, early, api, [corpus / f"early.{fmt}"]) != manifest["dx11"]["discard"]["original"]:
+                    incompatible.append(f"{api} {fmt} early depth")
+                shutil.copyfile(corpus / f"early.{fmt}", shaders / "ps.bin")
+                skip = f"[FingerprintOverrideEarly]\nmatch_fingerprint = {tokens['discard.' + fmt]}\nhandling = skip\n"
+                if render(harness, dll, shaders, skip, api)["other"] != 128:
+                    incompatible.append(f"{api} {fmt} early depth override")
                 shutil.copyfile(corpus / f"update.{fmt}", shaders / "ps.bin")
                 fix = f"[FingerprintFixMap]\nmatch_mode = family\nmatch_fingerprint = {tokens['day.' + fmt]}\n"
                 binary = fix + f"replace_{fmt} = night.{fmt}\n"
@@ -158,6 +171,8 @@ post ps-t1 = ref ps-t0
                 if (pixels["black"] == 256) != skip:
                     raise AssertionError(f"dx12 {fmt} {name} got {pixels}")
                 print("dx12", fmt, name, pixels)
+        if incompatible:
+            raise AssertionError(f"accepted incompatible replacements: {incompatible}")
         shutil.copyfile(corpus / "day.dxil", shaders / "ps.bin")
         for reference, pattern, skip in (("day", "storeOutput", True), ("discard", "storeOutput", False), ("day", "discard", False)):
             regex = fr"""[FingerprintRegexSkip]

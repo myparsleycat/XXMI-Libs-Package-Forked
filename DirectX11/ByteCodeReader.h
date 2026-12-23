@@ -98,6 +98,7 @@ struct DxbcOperations {
 	std::vector<uint32_t> instructions;
 	uint32_t samples = 0;
 	bool resources_known = true;
+	bool early_depth_stencil = false;
 };
 
 bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBindings* out_bindings,

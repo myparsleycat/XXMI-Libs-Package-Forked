@@ -1,7 +1,6 @@
 #include "Features.h"
 #include "Container.h"
 #include "../DirectX11/ByteCodeReader.h"
-#include "../DirectX11/ShaderDeclarations.h"
 #include "../DirectX11/dx12/DxilMetadata.h"
 #include "../DirectX11/vk/Spirv.h"
 
@@ -20,7 +19,7 @@ void samplers(Features &features, const ShaderSamplers &bindings)
 {
 	for (uint32_t slot = 0; slot < bindings.slots.size(); ++slot)
 		if (bindings.slots[slot] != ShaderSamplers::None)
-			features.resources.push_back({Kind::Sampler, Dimension::None, 0, slot});
+			features.resources.push_back({Kind::Sampler, Dimension::None, 0, slot, 0, {}, {}, bindings.slots[slot]});
 }
 
 bool dxbc(std::span<const uint8_t> code, Features &features)
@@ -28,7 +27,8 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 	ShaderBindings bindings;
 	ShaderSamplers states;
 	DxbcOperations operations;
-	if (!get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &states, &operations))
+	if (!get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &states, &operations) ||
+		operations.early_depth_stencil)
 		return false;
 	features.operations = std::move(operations.instructions);
 	features.resources_known = operations.resources_known;
@@ -60,7 +60,7 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 {
 	Dx12DxilResources bindings;
 	bool fixed;
-	if (!Dx12ReadDxilResources(program, &bindings, &fixed) ||
+	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
 		!Dx12ReadDxilOperations(program, features.operations))
 		return false;
 	features.resources_known = fixed && bindings.complete;

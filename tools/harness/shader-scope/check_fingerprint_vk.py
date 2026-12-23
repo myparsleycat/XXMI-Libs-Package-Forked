@@ -60,6 +60,9 @@ OpStore
         replaced = render(fix, fix)
         print(base, skipped, replaced, flush=True)
         assert len({base, skipped, replaced}) == 3
+        filtered = fix + regex.replace("handling = skip", "filter_index = 4")
+        assert render(filtered, filtered) == replaced
+        assert render(fix + regex, fix + regex) == skipped
         assert render(strict, family) == skipped
         assert render(family, strict) == base
         assert render(regex, regex) == skipped

@@ -2,8 +2,15 @@ cbuffer Transform : register(b0) {
     float4 rows[32];
 }
 Texture2D image : register(t1);
+#ifdef COMPARISON
+SamplerComparisonState linearSampler : register(s2);
+#else
 SamplerState linearSampler : register(s2);
+#endif
 
+#ifdef EARLY
+[earlydepthstencil]
+#endif
 float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #ifdef DEPTH
              out float depth : SV_Depth,
@@ -26,7 +33,10 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #else
     light = material * 0.5;
 #endif
-#ifdef OTHER_PASS
+#ifdef EARLY
+    clip(uv.x - 0.5);
+    return float4(0, 0, 1, 1);
+#elif defined(OTHER_PASS)
     clip(uv.x - 0.5);
     return float4(0, 1, 0, 1);
 #elif defined(NIGHT)
@@ -40,6 +50,10 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 
 float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
     float2 mask = saturate((rows[0].zw - rows[0].xy - abs(uv)) * rows[1].zw);
+#ifdef COMPARISON
+    float value = image.SampleCmpLevelZero(linearSampler, uv, 0.4);
+    return float4(0, 1, value * mask.x * mask.y, 1);
+#else
     float4 color = image.Sample(linearSampler, uv);
 #ifdef OTHER_PASS
     clip(color.a - mask.y);
@@ -47,12 +61,15 @@ float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
 #else
     return color * mask.x * mask.y;
 #endif
+#endif
 }
 
+#ifndef COMPARISON
 float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {
     float4 glow = image.Sample(linearSampler, uv * 3.5);
     return lerp(glow, rows[1], step(0.998, glow.a));
 }
+#endif
 
 float4 propVS(float3 p : POSITION, uint instance : SV_InstanceID) : SV_Position {
 #ifdef INSTANCED

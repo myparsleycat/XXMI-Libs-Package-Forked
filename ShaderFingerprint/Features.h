@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../DirectX11/ShaderDeclarations.h"
+
 #include <compare>
 #include <cstdint>
 #include <optional>
@@ -33,6 +35,7 @@ struct Resource {
 	uint32_t bytes = 0;
 	std::optional<uint32_t> used;
 	std::optional<bool> dynamic;
+	ShaderSamplers::Mode sampler_mode = ShaderSamplers::None;
 	auto operator<=>(const Resource &) const = default;
 };
 
