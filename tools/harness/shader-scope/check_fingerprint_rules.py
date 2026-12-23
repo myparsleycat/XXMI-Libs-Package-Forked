@@ -41,6 +41,32 @@ endif
     with tempfile.TemporaryDirectory() as temp:
         shaders = Path(temp)
         execute(harness, ["compile", shaders], shaders)
+        shutil.copyfile(corpus / "day.dxbc", shaders / "ps.bin")
+        shutil.copyfile(corpus / "stripped.dxbc", shaders / "stripped.dxbc")
+        fix = strict.replace("OverrideA", "FixA") + "replace_dxbc = night.dxbc\n"
+        gate = strict.replace("OverrideA", "RegexA") + """shader_model = ps_5_0
+handling = skip
+[FingerprintRegexA.Pattern]
+dcl_output o1
+"""
+        skip = strict + "handling = skip"
+        partner = skip + """
+[ShaderRegexPartner]
+shader_model = vs_5_0
+if ps == 1
+    handling = skip
+endif
+"""
+        for api, rule, expected in (
+            ("dx11-early", skip, "black"), ("dx12-early", skip, "black"),
+            ("dx11-early", fix, "other"), ("dx12-early", fix, "other"),
+            ("dx11-early", gate, "black"), ("dx11-collision", partner, "red"),
+            ("dx11-collision", fix, "red"), ("dx11-collision", gate, "red"),
+            ("dx11-collision-reload", gate, "red"),
+        ):
+            pixels = render(harness, dll, shaders, rule, api, [corpus / "night.dxbc"])
+            if pixels[expected] != 256:
+                raise AssertionError(f"{api} {rule.splitlines()[0]} expected {expected}, got {pixels}")
         for key, data in captures.items():
             (shaders / (key + ".sfc")).write_bytes(data.encode())
         tool = dll.with_name("ShaderFingerprintTool.exe")

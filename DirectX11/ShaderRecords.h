@@ -29,7 +29,13 @@ void Configure(std::shared_ptr<const ShaderFingerprint::Rules> rules, size_t com
 	std::vector<Fix> replacements = {});
 std::vector<uint64_t> FixHashes();
 std::shared_ptr<const Replacement> LookupFix(uint64_t hash, std::string_view entry = {});
-std::unordered_map<uint64_t, std::vector<size_t>> Collect();
+struct Change {
+	std::vector<size_t> callbacks;
+	bool revoke_fix = false;
+	bool revoke_patterns = false;
+};
+std::unordered_map<uint64_t, Change> Collect();
+bool IsAmbiguous(uint64_t hash);
 
 void Observe(uint64_t hash, const void *code, size_t size);
 void Observe(uint64_t hash, std::span<const uint32_t> code, const char *stage, std::string_view entry);

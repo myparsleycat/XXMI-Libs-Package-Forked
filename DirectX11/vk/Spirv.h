@@ -79,6 +79,10 @@ struct SpirvInfo {
 	// The same, in the order the shader declares them
 	std::vector<SpirvBinding> bindings;
 	std::vector<SpirvVarying> in, out;
+	struct BuiltinOutput {
+		uint32_t builtin, bytes;
+	};
+	std::vector<BuiltinOutput> builtin_outputs;
 	// Which of the bindings the code samples or fetches from, in the order
 	// it first does
 	std::vector<uint32_t> sampled;

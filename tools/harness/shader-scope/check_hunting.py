@@ -75,6 +75,9 @@ def check_capture(root, vulkan):
             continue
         record = json.loads((folder / f"shader-{record_id}.sfc").read_bytes())
         assert bool(record["entry"]) == vulkan
+        if vulkan and stage == "vs":
+            semantics = {field["semantic"] for field in record["features"]["outputs"]}
+            assert {"sv_position", "psize", "sv_clipdistance", "sv_culldistance"} <= semantics, semantics
         stages[stage] = record["hash"]
     assert {"vs", "ps"} <= stages.keys(), stages
     original, = folder.glob(f"{first}-ib=*-vs=*.buf")

@@ -81,7 +81,7 @@ int wmain(int argc, wchar_t **argv) try
 			if (!ShaderRecords::Collect().empty())
 				throw std::runtime_error("stale match survived configuration change");
 			ShaderRecords::Configure(std::make_shared<Rules>(std::vector{*accepted}));
-			if (ShaderRecords::Collect().at(17) != std::vector<size_t>{0})
+			if (ShaderRecords::Collect().at(17).callbacks != std::vector<size_t>{0})
 				throw std::runtime_error("reload lost or duplicated the retained original");
 		}
 		if (day.outputs.size() != 4 || day.outputs[3].location != 3 || day.outputs[3].mask != 15 ||
@@ -104,7 +104,7 @@ int wmain(int argc, wchar_t **argv) try
 					shader.outputs.size() != 4 || shader.outputs[3].mask != (variant == std::string_view("partial") ? 7 : 15))
 				throw std::runtime_error("lost output mask or discard in " + variant + suffix);
 		}
-		if (suffix == ".dxbc" && !ShaderRecords::Collect().at(17).empty())
+		if (suffix == ".dxbc" && !ShaderRecords::Collect().at(17).callbacks.empty())
 			throw std::runtime_error("collision kept a fingerprint callback");
 		if (ShaderRecords::Find(17, "ps"))
 			throw std::runtime_error("ambiguous original selected by public hash");
@@ -119,6 +119,9 @@ int wmain(int argc, wchar_t **argv) try
 		}
 		for (const std::string variant : {"prop", "precise", "instance"}) {
 			auto shader = analyze(root / (variant + suffix), Stage::Vertex, "propVS");
+			if (suffix == ".spirv" && (shader.outputs.size() != 1 ||
+					shader.outputs.front().semantic != "sv_position" || shader.outputs.front().mask != 15))
+				throw std::runtime_error("missing SPIR-V position output");
 			if (Compare(fingerprint(shader), {&prop, 1}, Mode::Family).accepted() != (variant == "prop"))
 				throw std::runtime_error("wrong transform family: " + variant + suffix);
 			if (shader.resources.size() != 1 || shader.resources[0].kind != Kind::Constants)

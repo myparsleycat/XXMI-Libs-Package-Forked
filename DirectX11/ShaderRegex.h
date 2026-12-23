@@ -68,6 +68,7 @@ public:
 // Config reload: forgets the results of the previous ShaderRegex sections.
 // Call with G->mCriticalSection held.
 void drop_stale_shader_regex_results();
+void invalidate_shader_regex(UINT64 hash);
 
 typedef std::set<std::string> ShaderRegexTemps;
 typedef std::set<std::string> ShaderRegexModels;

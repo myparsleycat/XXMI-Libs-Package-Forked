@@ -1,7 +1,7 @@
 #include "Spirv.h"
 
 #include <algorithm>
-
+#include <unordered_map>
 #include <vector>
 
 enum {
@@ -45,6 +45,7 @@ enum {
 	DecorationArrayStride = 6,
 	DecorationRowMajor = 4,
 	DecorationMatrixStride = 7,
+	DecorationBuiltIn = 11,
 	DecorationNonWritable = 24,
 	DecorationLocation = 30,
 	DecorationComponent = 31,
@@ -77,6 +78,7 @@ struct Id {
 	std::string name;
 	uint32_t set, binding, location;
 	uint32_t component = 0;
+	uint32_t builtin = NONE;
 	uint32_t array_stride;
 	bool buffer_block, non_writable;
 	// By member, for a struct
@@ -387,6 +389,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 		VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
 	};
 	std::vector<Id> ids;
+	std::unordered_map<uint32_t, std::vector<uint32_t>> builtin_members;
 	std::vector<uint32_t> variables;
 	std::vector<const uint32_t*> chains;
 	// The variable an id was loaded from or made of
@@ -459,6 +462,8 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].location = ins[3];
 				else if (ins[2] == DecorationComponent)
 					ids[ins[1]].component = ins[3];
+				else if (ins[2] == DecorationBuiltIn)
+					ids[ins[1]].builtin = ins[3];
 				else if (ins[2] == DecorationArrayStride)
 					ids[ins[1]].array_stride = ins[3];
 				break;
@@ -467,7 +472,12 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].non_writable = true;
 				if (count < 4 || ins[1] >= ids.size() || ins[2] >= 4096)
 					break;
-				if (ins[3] == DecorationOffset && count >= 5) {
+				if (entry && ins[3] == DecorationBuiltIn && count >= 5) {
+					auto &members = builtin_members[ins[1]];
+					if (members.size() <= ins[2])
+						members.resize(ins[2] + 1, NONE);
+					members[ins[2]] = ins[4];
+				} else if (ins[3] == DecorationOffset && count >= 5) {
 					if (ids[ins[1]].offsets.size() <= ins[2])
 						ids[ins[1]].offsets.resize(ins[2] + 1, NONE);
 					ids[ins[1]].offsets[ins[2]] = ins[4];
@@ -588,6 +598,23 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 			case StorageOutput:
 				if (id->location != NONE)
 					describe_varying(ids, id, &info->out);
+				else if (entry) {
+					if (id->operands[0] >= ids.size())
+						return;
+					const auto &pointer = ids[id->operands[0]];
+					if (pointer.op != OpTypePointer || pointer.count < 2 || pointer.operands[1] >= ids.size())
+						return;
+					const auto type = pointer.operands[1];
+					// GLSL groups built-ins in gl_PerVertex. DXC emits individual variables.
+					if (auto it = builtin_members.find(type); it != builtin_members.end()) {
+						const auto &block = ids[type];
+						if (block.op != OpTypeStruct || block.count != it->second.size())
+							return;
+						for (uint32_t i = 0; i < block.count; ++i)
+							info->builtin_outputs.push_back({it->second[i], type_bytes(ids, block.operands[i], 0, 0)});
+					} else
+						info->builtin_outputs.push_back({id->builtin, type_bytes(ids, type, 0, 0)});
+				}
 				break;
 			case StorageUniformConstant:
 			case StorageUniform:

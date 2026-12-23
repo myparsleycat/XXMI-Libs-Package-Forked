@@ -162,6 +162,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	SpirvEntry selected;
 	std::unordered_map<uint32_t, std::span<const uint32_t>> functions;
 	uint32_t root = 0, function = 0, glsl = 0;
+	bool replaces_depth = false;
+	uint32_t depth_mode = 0;
 	std::unordered_set<uint32_t> precise;
 	size_t begin = 0;
 	unsigned entries = 0;
@@ -189,6 +191,20 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 				root = words[2];
 				for (auto id : words.subspan(4 + n / 4))
 					selected.variables.insert(id);
+			}
+		} else if (op == 16 && length >= 3 && words[1] == root && stage == Stage::Pixel) {
+			switch (words[2]) {
+			case 9: // EarlyFragmentTests
+			case 5027: // StencilRefReplacingEXT
+				return {};
+			case 12: // DepthReplacing
+				replaces_depth = true;
+				break;
+			case 14: // DepthGreater
+			case 15: // DepthLess
+			case 16: // DepthUnchanged
+				depth_mode = words[2];
+				break;
 			}
 		} else if (op == 54) { // OpFunction
 			if (length != 5 || function || !words[2])
@@ -239,6 +255,41 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	SpirvReflect(code.data(), code.size(), &info, nullptr, &selected);
 	if (!info.valid || features.operations.empty())
 		return {};
+	if (stage == Stage::Pixel) {
+		constexpr uint32_t FragDepth = 22;
+		if (replaces_depth) {
+			if (info.builtin_outputs.size() != 1 || info.builtin_outputs.front().builtin != FragDepth ||
+					info.builtin_outputs.front().bytes != 4)
+				return {};
+			features.outputs.push_back({UINT32_MAX, 1, Scalar::Float, "sv_depth", depth_mode, 1});
+		} else if (depth_mode || !info.builtin_outputs.empty())
+			return {};
+	} else if (stage == Stage::Vertex) {
+		for (auto [builtin, bytes] : info.builtin_outputs) {
+			switch (builtin) {
+			case 0: // Position
+				if (bytes != 16)
+					return {};
+				features.outputs.push_back({UINT32_MAX, 15, Scalar::Float, "sv_position", 0, 15});
+				break;
+			case 1: // PointSize
+				if (bytes != 4)
+					return {};
+				features.outputs.push_back({UINT32_MAX, 1, Scalar::Float, "psize", 0, 1});
+				break;
+			case 3: // ClipDistance
+			case 4: // CullDistance
+				if (!bytes || bytes % 4 || bytes > 32)
+					return {};
+				for (uint32_t i = 0; i < bytes / 4; ++i)
+					features.outputs.push_back({UINT32_MAX, 1, Scalar::Float,
+						builtin == 3 ? "sv_clipdistance" : "sv_culldistance", i, 1});
+				break;
+			default:
+				return {};
+			}
+		}
+	}
 	features.resources_known = !incomplete && !features.specialized && !info.incomplete_bindings;
 	features.discards = info.discard_count;
 	features.samples = uint32_t(std::ranges::count_if(features.operations, [](uint32_t op) { return op == 87 || op == 88; }));

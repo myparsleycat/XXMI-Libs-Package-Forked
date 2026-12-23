@@ -618,7 +618,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		hash = fnv_64_buf(bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	}
 
-	if (ShaderRecords::enabled.load(std::memory_order_relaxed))
+	const bool observed = ShaderRecords::enabled.load(std::memory_order_relaxed);
+	if (observed)
 		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	AcquireSRWLockShared(&shader_lock);
 	auto i = shaders.find(hash);
@@ -680,6 +681,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		shader_list.push_back(info);
 	ReleaseSRWLockExclusive(&shader_lock);
 
+	if (!observed && ShaderRecords::enabled.load(std::memory_order_relaxed))
+		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	if (!inserted.second) {
 		free(copy);
 		delete info;

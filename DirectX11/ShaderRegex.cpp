@@ -1514,7 +1514,10 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, cons
 				code.append_range(std::bit_cast<std::array<BYTE, sizeof(source)>>(source));
 			code.append_range(std::bit_cast<std::array<BYTE, sizeof(revision)>>(revision));
 		}
-		shader_regex_file(hash, type, data, size, candidates).save_async(std::move(code), result->match_ids);
+		auto file = shader_regex_file(hash, type, data, size, candidates);
+		// A collision during analysis may have changed the gate bits used for this key.
+		if (!candidates.fingerprints || !ShaderRecords::IsAmbiguous(hash))
+			file.save_async(std::move(code), result->match_ids);
 	}
 	return true;
 }
@@ -2169,6 +2172,20 @@ bool apply_shader_regex_to_shader(ID3D11Device *device, OriginalShaderInfo *orig
 	}
 
 	return replaced;
+}
+
+void invalidate_shader_regex(UINT64 hash)
+{
+	unlink_shader_regex_command_lists_and_filter_index(hash);
+	shader_regex_results.erase(hash);
+	auto &jobs = shader_regex_jobs();
+	std::lock_guard guard(jobs.lock);
+	if (auto job = jobs.jobs.find(hash); job != jobs.jobs.end()) {
+		// A running worker owns references and publishes only to the same job ID.
+		release_shader_regex_job(&job->second);
+		jobs.jobs.erase(job);
+		jobs.done.notify_all();
+	}
 }
 
 void drop_stale_shader_regex_results()

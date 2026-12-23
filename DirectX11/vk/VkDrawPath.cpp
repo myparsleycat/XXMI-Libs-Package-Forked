@@ -906,6 +906,23 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	}
 }
 
+void VkObserveExistingShaders()
+{
+	std::set<std::tuple<UINT64, int, std::string>> entries;
+	AcquireSRWLockShared(&registry_lock);
+	for (const auto &[handle, pipeline] : pipelines)
+		for (int stage = 0; stage < DX12_STAGE_COUNT; ++stage)
+			if (pipeline->shaders[stage] && !pipeline->entries[stage].empty())
+				entries.emplace(pipeline->shaders[stage], stage, pipeline->entries[stage]);
+	for (const auto &[handle, shader] : compute_pipelines)
+		if (shader.hash && !shader.entry.empty())
+			entries.emplace(shader.hash, DX12_STAGE_CS, shader.entry);
+	ReleaseSRWLockShared(&registry_lock);
+	for (const auto &[hash, stage, entry] : entries)
+		if (auto code = VkShaderCode(hash))
+			ShaderRecords::Observe(hash, *code, dx12_stage_names[stage], entry);
+}
+
 void VkModsForgetPipeline(VkPipeline pipeline)
 {
 	AcquireSRWLockExclusive(&registry_lock);
@@ -10667,7 +10684,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 			auto pink = pipeline_variant(pipeline, nullptr, pipeline->vb_strides, nullptr, true);
 			if (pink.pipeline)
 				bind_pipeline(pink.pipeline);
-		} else if (!hunting_only && pipeline->fix_stages && G->fix_enabled) {
+		} else if (!hunting_only && c.marking != MarkingMode::ORIGINAL && pipeline->fix_stages && G->fix_enabled) {
 			if (auto variant = fixed_pipeline(pipeline))
 				bind_pipeline(variant);
 		}

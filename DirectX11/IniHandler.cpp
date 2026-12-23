@@ -2987,15 +2987,50 @@ static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> pa
 		selectors.push_back(std::move(*selector));
 	}
 	selectors.append_range(std::move(patterns) | std::views::as_rvalue);
-	ShaderRecords::enabled = !selectors.empty() || ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
+	const bool observe = !selectors.empty() || ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
+	const bool was_enabled = ShaderRecords::enabled.exchange(observe);
 	ShaderRecords::Configure(selectors.empty() ? nullptr : std::make_shared<ShaderFingerprint::Rules>(std::move(selectors)),
 		command_count, std::move(fixes));
+	if (observe && !was_enabled) {
+		// Deferred includes can introduce the first selector after shader creation.
+		for (const auto &[handle, shader] : G->mReloadedShaders)
+			if (auto *blob = shader.byteCode)
+				ShaderRecords::Observe(shader.hash, blob->GetBufferPointer(), blob->GetBufferSize());
+		std::vector<const Dx12ShaderInfo *> shaders;
+		Dx12GetShaders(0, &shaders);
+		for (const auto *shader : shaders)
+			if (shader->bytecode)
+				ShaderRecords::Observe(shader->hash, shader->bytecode, shader->size);
+		VkObserveExistingShaders();
+	}
+}
+
+static void RestoreDeferredShader(OriginalShaderInfo &shader)
+{
+	if (shader.replacement)
+		shader.replacement->Release();
+	shader.replacement = nullptr;
+	shader.replacement_from_regex = shader.replacement_from_fingerprint = false;
+	shader.restore_original = true;
 }
 
 void ShaderRecords::LinkCommands()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
-	for (auto &[hash, ids] : Collect()) {
+	for (auto &[hash, change] : Collect()) {
+		if (!dx12_shim && (change.revoke_fix || change.revoke_patterns)) {
+			if (change.revoke_patterns)
+				invalidate_shader_regex(hash);
+			for (auto &[handle, shader] : G->mReloadedShaders) {
+				if (shader.hash != hash || !shader.deferred_replacement_candidate)
+					continue;
+				if (shader.replacement_from_fingerprint || (change.revoke_patterns && shader.replacement_from_regex))
+					RestoreDeferredShader(shader);
+				shader.deferred_replacement_processed = false;
+			}
+			++G->deferred_shader_generation;
+		}
+		auto &ids = change.callbacks;
 		if (ids.empty() && !G->mShaderOverrideMap.contains(hash)) {
 			++G->shader_override_generation;
 			continue;
@@ -3012,6 +3047,10 @@ void ShaderRecords::LinkCommands()
 					}))
 					list->program.reset();
 			}
+			// AfterDraw may still hold the post list. Keep the node until reload.
+			if (target.first_ini_section.empty() && target.filter_index == FLT_MAX &&
+					target.command_list.commands.empty() && target.post_command_list.commands.empty())
+				target.command_list.ini_section.clear();
 			continue;
 		}
 		if (target.command_list.ini_section.empty()) {
@@ -7483,13 +7522,8 @@ static void MarkAllShadersDeferredUnprocessed(HackerDevice *device)
 		// any that are loaded from disk:
 		auto &shader = i->second;
 		if (shader.replacement_from_fingerprint || (shader.replacement_from_regex &&
-				shader.replacement_regex_hash != shader_regex_hash)) {
-			if (shader.replacement)
-				shader.replacement->Release();
-			shader.replacement = nullptr;
-			shader.replacement_from_regex = shader.replacement_from_fingerprint = false;
-			shader.restore_original = true;
-		}
+				shader.replacement_regex_hash != shader_regex_hash))
+			RestoreDeferredShader(shader);
 		if (shader.deferred_replacement_processed && shader.deferred_replacement_candidate && !G->EXPORT_FIXED)
 			prewarm_shader_regex(device->GetPassThroughOrigDevice1(), shader.hash, shader.shaderType.c_str(), shader.byteCode, shader.linkage);
 		shader.deferred_replacement_processed = false;

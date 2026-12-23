@@ -75,15 +75,15 @@ def render(exe, dll, shaders, rule, api="dx11", replacements=()):
 target = {exe.name}
 require_admin = false
 [System]
-skip_early_includes_load = false
+skip_early_includes_load = {int(api.endswith("-early"))}
 check_foreground_window = 0
 [Hunting]
-reload_config = {"NO_VK_F22" if api == "dx11-reload" else "VK_F10"}
+reload_config = {"NO_VK_F22" if api.endswith("-reload") else "VK_F10"}
 [Include]
 include_recursive = Mods
 [Rendering]
 extended_rendering = true
-shader_hash = 3dmigoto
+shader_hash = {"bytecode" if api.startswith("dx11-collision") else "3dmigoto"}
 shader_regex_background = 0
 """)
         text(root / "Mods" / "case.ini", rule)

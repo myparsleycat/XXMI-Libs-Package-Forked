@@ -5,6 +5,9 @@ Texture2D image : register(t1);
 SamplerState linearSampler : register(s2);
 
 float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
+#ifdef DEPTH
+             out float depth : SV_Depth,
+#endif
              out float4 material : SV_Target2,
 #ifdef PARTIAL
              out float3 light : SV_Target3
@@ -13,6 +16,9 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #endif
 ) : SV_Target0 {
     float2 uv = pos.xy / 16;
+#ifdef DEPTH
+    depth = 0.3;
+#endif
     normal = float4(uv, 0, 1);
     material = normal.yxwz;
 #ifdef PARTIAL

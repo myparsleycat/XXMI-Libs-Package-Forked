@@ -16,7 +16,9 @@ def main(exe, dll, features, corpus):
         root = Path(temp)
         for name in ("d3d11.dll", "dxcompiler.dll", "dxil.dll", "d3dcompiler_47.dll"):
             shutil.copyfile(dll.with_name(name), root / name)
-        text(root / "d3dx.ini", f"""[Loader]
+
+        def configure(shader_hash, background):
+            text(root / "d3dx.ini", f"""[Loader]
 target = {exe.name}
 require_admin = false
 [System]
@@ -25,10 +27,12 @@ skip_early_includes_load = false
 include_recursive = Mods
 [Rendering]
 extended_rendering = true
-shader_hash = 3dmigoto
+shader_hash = {shader_hash}
 cache_shaders = 1
-shader_regex_background = 0
+shader_regex_background = {background}
 """)
+
+        configure("3dmigoto", 0)
         execute(exe, ["compile", root], root)
         shutil.copyfile(corpus / "day.dxbc", root / "ps.bin")
 
@@ -72,6 +76,18 @@ handling = skip
         result = json.loads(execute(exe, ["dx11", root / "d3d11.dll", root], root))
         if result["red"] != 256:
             raise AssertionError("empty pattern ran a command")
+        shutil.copyfile(corpus / "stripped.dxbc", root / "stripped.dxbc")
+        configure("bytecode", 2)
+        for extra, expected in (("", "red"), (r"""[ShaderRegexOriginal]
+shader_model = ps_5_0
+handling = skip
+[ShaderRegexOriginal.Pattern]
+mov o0\.xyzw, l\(1\.
+""", "black")):
+            text(root / "Mods/shader.ini", patch("day", 0) + extra)
+            result = json.loads(execute(exe, ["dx11-collision", root / "d3d11.dll", root], root))
+            if result[expected] != 256:
+                raise AssertionError(f"collision expected {expected}, got {result}")
 
 
 if __name__ == "__main__":

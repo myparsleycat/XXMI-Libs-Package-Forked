@@ -65,7 +65,8 @@ struct Configuration {
 std::shared_ptr<const Configuration> rules;
 std::unordered_map<uint64_t, std::shared_ptr<const Replacement>> selected;
 
-std::unordered_map<uint64_t, std::vector<size_t>> matched_patterns, changes;
+std::unordered_map<uint64_t, std::vector<size_t>> matched_patterns;
+std::unordered_map<uint64_t, Change> changes;
 
 bool compatible(const Record &original, const Replacement &replacement)
 {
@@ -105,21 +106,14 @@ void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const
 	if (winner && (winner->code == source.code || !compatible(*source.record, *winner)))
 		winner.reset();
 	std::lock_guard guard(registry);
-	if (snapshot != rules)
+	if (snapshot != rules || originals.count(hash) != 1 || ambiguous.contains(hash))
 		return;
-	const bool unique = originals.count(hash) == 1 && !ambiguous.contains(hash);
-	if (!unique) {
-		ids.clear();
-		selected.erase(hash);
-		matched_patterns.erase(hash);
-	} else {
+	if (!patterns.empty())
+		matched_patterns[hash] = std::move(patterns);
+	if (!ids.empty() || winner) {
 		if (winner)
 			selected[hash] = std::move(winner);
-		if (!patterns.empty())
-			matched_patterns[hash] = std::move(patterns);
-	}
-	if (!ids.empty() || !unique || selected.contains(hash)) {
-		changes[hash] = std::move(ids);
+		changes[hash].callbacks = std::move(ids);
 		pending.store(true, std::memory_order_release);
 	}
 }
@@ -140,12 +134,17 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			}
 		}
 		if (!source) {
+			const bool collision = originals.contains(hash);
+			if (collision && rules) {
+				auto &change = changes[hash];
+				change.callbacks.clear();
+				change.revoke_fix |= selected.erase(hash) != 0;
+				change.revoke_patterns |= matched_patterns.erase(hash) != 0;
+				pending.store(true, std::memory_order_release);
+			}
 			if (!reserve(sizeof(Original) + code.size() + entry.size())) {
-				if (originals.contains(hash) && ambiguous.insert(hash).second && rules) {
-					selected.erase(hash);
-					changes[hash].clear();
-					pending.store(true, std::memory_order_release);
-				}
+				if (collision)
+					ambiguous.insert(hash);
 				return;
 			}
 			source = &originals.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::tuple{})->second;
@@ -209,8 +208,11 @@ void Configure(std::shared_ptr<const Rules> selectors, size_t command_count, std
 		fixes = snapshot && !snapshot->replacements.empty();
 		selected.clear();
 		matched_patterns.clear();
-		changes.clear();
-		pending = false;
+		// Reload rebuilds callback lists but may reuse cached patches before the next draw.
+		std::erase_if(changes, [](const auto &item) {
+			return !item.second.revoke_patterns && !item.second.revoke_fix;
+		});
+		pending = !changes.empty();
 		if (snapshot)
 			for (const auto &[hash, source] : originals)
 				if (source.ready)
@@ -220,7 +222,13 @@ void Configure(std::shared_ptr<const Rules> selectors, size_t command_count, std
 		evaluate(hash, *source, snapshot);
 }
 
-std::unordered_map<uint64_t, std::vector<size_t>> Collect()
+bool IsAmbiguous(uint64_t hash)
+{
+	std::lock_guard guard(registry);
+	return ambiguous.contains(hash) || originals.count(hash) > 1;
+}
+
+std::unordered_map<uint64_t, Change> Collect()
 {
 	std::lock_guard guard(registry);
 	pending = false;

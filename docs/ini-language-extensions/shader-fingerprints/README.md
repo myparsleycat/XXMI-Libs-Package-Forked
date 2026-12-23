@@ -145,6 +145,13 @@ WARP and hardware. Validate vertex replacements on the target pipeline.
 Other stages, unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
 cannot safely select automatic actions. A multi-entry Vulkan module may
 produce separate capture records. Shared patch plans require a single entry.
+SPIR-V fragment shaders that write depth require native references with the
+same depth execution mode. A whole replacement must preserve that output.
+Early fragment tests and unsupported fragment outputs such as sample masks
+and stencil references are excluded from automatic selection.
+SPIR-V vertex references include position, point size, clip distances and
+cull distances, whether declared separately or in a built-in block. Recapture
+older SPIR-V references that omitted built-in outputs before using these rules.
 
 Native references take precedence for their format. Strict requires equal
 instruction counts by operation and at least 90% overlap of consecutive
@@ -159,10 +166,12 @@ and summary in process memory. The registry uses `shader_cache_memory_mb`
 as a separate retention limit. Zero disables new registrations. Configuration
 reload reuses retained features and re-evaluates selectors. When fingerprint
 fixes are present, `reload_fixes` also schedules a configuration reload to
-reread the binaries. Remove rules and reload to stop using them. An original
-created before observation was enabled or omitted for lack of budget may
-require recreation or a restart. For example, adding the first rule with
-F10 did not affect a retained Vulkan vertex shader created with observation
-disabled. With a reference already registered, changing and removing the
-rule took effect on reload. A changed binding, entry point or shader
-role can require new references and replacement files after an update.
+reread the binaries. Remove rules and reload to stop using them.
+
+When deferred includes or a reload first enable fingerprints, the runtime
+also scans the originals retained by the graphics backend. This includes
+shaders created before the first Present. Missing bytecode or an exhausted
+retention budget may still require recreation or a restart. If a second
+original makes a hash ambiguous, its fingerprint actions are withdrawn.
+A changed binding, entry point or shader role can require new references
+and replacement files after an update.

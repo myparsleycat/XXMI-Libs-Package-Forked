@@ -705,6 +705,12 @@ void HackerContext::UpdateDeferredShaderGeneration()
 	// whatever is bound to every stage. DeferredShaderReplacement() is
 	// still the one to decide under the lock:
 	mDeferredShaderGeneration = G->deferred_shader_generation;
+	if (ShaderRecords::enabled.load(std::memory_order_relaxed) && !IsDx12ShimContext()) {
+		if (mCurrentVertexShaderHandle && !mCurrentVertexShader)
+			mCurrentVertexShader = LookupShaderHandle(mCurrentVertexShaderHandle.Get())->hash;
+		if (mCurrentPixelShaderHandle && !mCurrentPixelShader)
+			mCurrentPixelShader = LookupShaderHandle(mCurrentPixelShaderHandle.Get())->hash;
+	}
 	mVertexShaderDeferredPending = true;
 	mHullShaderDeferredPending = true;
 	mDomainShaderDeferredPending = true;
@@ -734,7 +740,9 @@ ShaderOverride* HackerContext::LookupShaderOverride(UINT64 hash)
 	i = lookup_shaderoverride(hash);
 	entry->hash = hash;
 	entry->generation = generation;
-	entry->shader_override = (i != G->mShaderOverrideMap.end()) ? &i->second : NULL;
+	// Removing the last dynamic link must also clear the implicit partner filter.
+	entry->shader_override = i != G->mShaderOverrideMap.end() && !i->second.command_list.ini_section.empty()
+		? &i->second : nullptr;
 	return entry->shader_override;
 }
 

@@ -2740,7 +2740,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateShader(const void *pShaderBytecode
 
 	// Calculate hash
 	hash = hash_shader(pShaderBytecode, BytecodeLength);
-	if (ShaderRecords::enabled.load(std::memory_order_relaxed))
+	const bool observed = ShaderRecords::enabled.load(std::memory_order_relaxed);
+	if (observed)
 		ShaderRecords::Observe(hash, pShaderBytecode, BytecodeLength);
 
 	Profiling::Spike::Scope spike(Profiling::Spike::SHADER_CREATE, shaderType, hash);
@@ -2770,6 +2771,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateShader(const void *pShaderBytecode
 	if (hr == S_OK) {
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 			G->mShaders[*ppShader] = hash;
+			if (!observed && ShaderRecords::enabled.load(std::memory_order_relaxed))
+				ShaderRecords::Observe(hash, pShaderBytecode, BytecodeLength);
 			G->shader_handle_generation++;
 			LogDebugW(L"    %ls: handle = %p, hash = %016I64x\n", shaderType, *ppShader, hash);
 		LeaveCriticalSection(&G->mCriticalSection);
