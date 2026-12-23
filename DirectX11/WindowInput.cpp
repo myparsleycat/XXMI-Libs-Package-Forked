@@ -1,4 +1,4 @@
-#include "WindowInput.h"
+#include "MouseCapture.h"
 
 #include <atomic>
 #include <mutex>
@@ -9,6 +9,18 @@
 #include "cursor.h"
 
 using namespace DesktopProtocol;
+
+std::vector<RAWINPUTDEVICE> RegisteredRawDevices()
+{
+	std::vector<RAWINPUTDEVICE> devices;
+	UINT count = 0;
+	if (GetRegisteredRawInputDevices(NULL, &count, sizeof(RAWINPUTDEVICE)) == (UINT)-1 || !count)
+		return devices;
+	devices.resize(count);
+	UINT got = GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE));
+	devices.resize(got == (UINT)-1 ? 0 : got);
+	return devices;
+}
 
 namespace {
 
@@ -22,35 +34,20 @@ const wchar_t PROP_HOOKED[] = L"NahidaOverlayHooked";
 std::atomic<HWND> desktop_window;
 std::atomic<uint32_t> hook_generation;
 
-struct WindowInput {
-	std::vector<MouseRegion> regions;
+struct WindowInput : MouseCapture {
 	const PresentWindow *owner = nullptr;
-	UINT raw_held = 0;
-	UINT held = 0;
 
-	bool inside(unsigned index, POINT point, const RECT &client) const;
+	void detach()
+	{
+		owner = nullptr;
+		clear();
+	}
 };
 
 std::mutex input_lock;
 std::unordered_map<HWND, WindowInput> windows;
 // SetCapture and GetCapture operate on the calling thread.
 thread_local HWND mod_capture;
-
-constexpr int buttons[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
-constexpr UINT masks[] = { MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2 };
-
-bool WindowInput::inside(unsigned index, POINT point, const RECT &client) const
-{
-	if (!owner || !PtInRect(&client, point))
-		return false;
-	float x = (float)point.x / client.right;
-	float y = (float)point.y / client.bottom;
-	for (const auto &region : regions)
-		if (buttons[index] == region.button && x >= region.left && x <= region.right
-				&& y >= region.top && y <= region.bottom)
-			return true;
-	return false;
-}
 
 void capture_mouse(HWND hwnd)
 {
@@ -76,43 +73,33 @@ bool raw_mouse(HWND hwnd, LPARAM lp)
 	RAWINPUT raw;
 	UINT size = sizeof(raw);
 	if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1
-			|| raw.header.dwType != RIM_TYPEMOUSE || !raw.data.mouse.usButtonFlags)
+			|| raw.header.dwType != RIM_TYPEMOUSE)
 		return false;
-	USHORT flags = raw.data.mouse.usButtonFlags;
-	DWORD pos = GetMessagePos();
-	POINT point = {GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
-	MapWindowPoints(nullptr, hwnd, &point, 1);
-	RECT client = {};
-	CursorBypass_GetClientRect(hwnd, &client);
-
+	const auto &mouse = raw.data.mouse;
+	bool no_legacy = false;
+	if (mouse.usButtonFlags & RI_MOUSE_WHEEL) {
+		// Filter both streams but only count raw deltas when Windows suppresses legacy messages.
+		for (const auto &device : RegisteredRawDevices()) {
+			if (device.usUsagePage == 1 && device.usUsage == 2 &&
+					(device.dwFlags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY) {
+				no_legacy = true;
+				break;
+			}
+		}
+	}
 	std::lock_guard lock(input_lock);
 	auto it = windows.find(hwnd);
 	if (it == windows.end())
 		return false;
 	auto &input = it->second;
-	USHORT consumed = 0;
-	UINT pressed = 0;
-	for (unsigned i = 0; i < ARRAYSIZE(buttons); ++i) {
-		USHORT down = RI_MOUSE_BUTTON_1_DOWN << (2 * i);
-		USHORT up = RI_MOUSE_BUTTON_1_UP << (2 * i);
-		if (flags & down) {
-			input.raw_held &= ~masks[i];
-			if (input.inside(i, point, client)) {
-				pressed |= masks[i];
-				consumed |= down;
-			}
-		}
-		if ((flags & up) && ((input.raw_held | pressed) & masks[i])) {
-			input.raw_held &= ~masks[i];
-			pressed &= ~masks[i];
-			consumed |= up;
-		}
-	}
-	// Forward a mixed packet intact so the game never loses another button's release.
-	if (consumed != flags)
+	if (!mouse.usButtonFlags && !input.move && !input.raw_drag.buttons)
 		return false;
-	input.raw_held |= pressed;
-	return true;
+	DWORD pos = GetMessagePos();
+	POINT point = {GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
+	MapWindowPoints(nullptr, hwnd, &point, 1);
+	RECT client = {};
+	CursorBypass_GetClientRect(hwnd, &client);
+	return input.raw(mouse, point, client, no_legacy);
 }
 
 bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
@@ -128,15 +115,23 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 					DesktopOverlayWindowDetached();
 				}
 			} else if (auto it = windows.find(hwnd); it != windows.end()) {
-				it->second.owner = nullptr;
-				it->second.held = it->second.raw_held = 0;
+				it->second = {};
 			}
 		}
 		release_mouse(hwnd);
 		return false;
 	}
-	if (msg == WM_CAPTURECHANGED && mod_capture == hwnd)
-		mod_capture = nullptr;
+	if (msg == WM_CAPTURECHANGED) {
+		if (mod_capture == hwnd)
+			mod_capture = nullptr;
+		if ((HWND)lp && (HWND)lp != hwnd) {
+			std::lock_guard lock(input_lock);
+			if (auto it = windows.find(hwnd); it != windows.end()) {
+				it->second.drag = {};
+				it->second.raw_drag = {};
+			}
+		}
+	}
 	if (msg == WM_INPUT && GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT && raw_mouse(hwnd, lp)) {
 		result = DefWindowProcW(hwnd, msg, wp, lp);
 		return true;
@@ -144,11 +139,14 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 	if (msg < WM_MOUSEFIRST || msg > WM_MOUSELAST)
 		return false;
 
-	uint8_t button;
-	bool down;
+	uint8_t button = 0;
+	bool down = false;
 	bool button_message = MouseButtonMessage(msg, wp, &button, &down);
 	RECT client = {};
-	if (button_message && down)
+	POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+	if (msg == WM_MOUSEWHEEL)
+		MapWindowPoints(nullptr, hwnd, &point, 1);
+	if ((button_message && down) || msg == WM_MOUSEWHEEL)
 		CursorBypass_GetClientRect(hwnd, &client);
 
 	std::unique_lock lock(input_lock);
@@ -156,25 +154,42 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 	if (it == windows.end())
 		return false;
 	auto &input = it->second;
+	UINT pressed = LOWORD(wp) & MouseCapture::all_buttons;
+	// After losing capture another window may have received the release.
+	if (mod_capture != hwnd)
+		input.drag.buttons &= pressed;
 	bool consume = false;
 	if (button_message) {
 		unsigned i = button - BUTTON_LEFT;
-		UINT mask = masks[i];
-		consume = down ? input.inside(i, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, client)
-			: (input.held & mask) != 0;
+		UINT mask = MouseCapture::masks[i];
+		if (down) {
+			if (!input.drag.buttons && (pressed & ~mask))
+				input.drag = { pressed & ~mask, false };
+			input.drag.press(mask, input.move && input.hit(MouseRegion::MOVE, point, client));
+			consume = input.hit(MouseCapture::buttons[i], point, client) != nullptr;
+		} else {
+			input.drag.buttons &= ~mask;
+			consume = (input.held & mask) != 0;
+		}
 		if (down && consume)
 			input.held |= mask;
 		else
 			input.held &= ~mask;
+	} else if (msg == WM_MOUSEMOVE) {
+		if (input.drag.buttons)
+			consume = input.drag.captured;
+		else if (input.move && !pressed && CursorBypass_GetClientRect(hwnd, &client))
+			consume = input.hit(MouseRegion::MOVE, point, client) != nullptr;
+	} else if (msg == WM_MOUSEWHEEL) {
+		consume = input.wheel(point, client, GET_WHEEL_DELTA_WPARAM(wp));
 	}
-	// After losing capture, another window may have received the release.
 	if (mod_capture != hwnd)
-		input.held &= LOWORD(wp);
+		input.held &= pressed;
 	wp &= ~WPARAM(input.held);
 	bool finished = !input.held;
 	lock.unlock();
 
-	if (consume && down)
+	if (button_message && down && consume)
 		capture_mouse(hwnd);
 	else if (finished)
 		release_mouse(hwnd);
@@ -263,7 +278,9 @@ static void try_unhook(HWND hwnd)
 		DesktopOverlayWindowDetached();
 	}
 	const auto &input = it->second;
-	if (valid && (input.owner || input.held || input.raw_held))
+	// Raw motion has no held-button mask to recover a game drag when a region reopens.
+	if (valid && (input.owner || input.held || input.raw_held || input.raw_drag.buttons ||
+			(input.drag.buttons && input.drag.captured)))
 		return;
 	windows.erase(it);
 	if (!valid)
@@ -293,8 +310,11 @@ std::unique_lock<std::mutex> HookDesktopInputWindow(HWND window)
 			return {};
 		}
 	}
-	if (!hook_window(window))
+	auto input = hook_window(window);
+	if (!input)
 		return {};
+	input->pending.clear();
+	input->drag = input->raw_drag = {};
 	if (previous != window) {
 		hook_generation++;
 		desktop_window = window;
@@ -312,7 +332,8 @@ void ClearMouseRegions()
 {
 	std::lock_guard lock(input_lock);
 	for (auto it = windows.begin(); it != windows.end();) {
-		it->second.owner = nullptr;
+		it->second.detach();
+		it->second.drag = it->second.raw_drag = {};
 		try_unhook((it++)->first);
 	}
 }
@@ -324,7 +345,7 @@ void PresentWindow::clear() const
 	if (it == windows.end())
 		return;
 	if (it->second.owner == this)
-		it->second.owner = nullptr;
+		it->second.detach();
 	try_unhook(hwnd);
 }
 
@@ -336,7 +357,18 @@ void PresentWindow::publish(std::vector<MouseRegion> &next) const
 	}
 	std::lock_guard lock(input_lock);
 	if (auto input = hook_window(hwnd)) {
-		input->regions.swap(next);
+		if (input->owner != this)
+			input->pending.clear();
+		input->publish(next);
 		input->owner = this;
 	}
+}
+
+WheelDeltas PresentWindow::take_wheel() const
+{
+	std::lock_guard lock(input_lock);
+	auto it = windows.find(hwnd);
+	if (it == windows.end() || it->second.owner != this)
+		return {};
+	return std::move(it->second.pending);
 }

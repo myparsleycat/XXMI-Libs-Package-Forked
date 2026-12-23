@@ -35,6 +35,7 @@
 #include <vector>
 #include "../../../common/window.h"
 #include "../../../../../DirectX11/desktop/Protocol.h"
+#include "../../../../../DirectX11/MouseCapture.h"
 
 #pragma comment(lib, "user32.lib")
 
@@ -1409,6 +1410,55 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	DestroyWindow(other);
 }
 
+static void check_raw_mouse()
+{
+	MouseCapture capture;
+	std::vector<MouseRegion> regions = {
+		{MouseRegion::MOVE, 0, 0, 0.5f, 1},
+		{MouseRegion::WHEEL, 0, 0, 0.5f, 1, {1, 0}},
+		{VK_LBUTTON, 0, 0, 0.5f, 1}
+	};
+	capture.publish(regions);
+	RECT client = {0, 0, 100, 100};
+	POINT inside = {10, 50}, outside = {90, 50};
+	RAWMOUSE mouse = {};
+	mouse.lLastX = 1;
+	expect("a raw motion packet needs no button flags",
+		capture.raw(mouse, inside, client, false) && !capture.raw(mouse, outside, client, false));
+	mouse.lLastX = 0;
+	mouse.usButtonFlags = RI_MOUSE_WHEEL;
+	mouse.usButtonData = WHEEL_DELTA;
+	expect("legacy and raw delivery count the same wheel step once",
+		capture.raw(mouse, inside, client, false) && capture.wheel(inside, client, WHEEL_DELTA)
+		&& capture.pending.size() == 1 && capture.pending.front().delta == WHEEL_DELTA);
+	mouse.usButtonData = (USHORT)-60;
+	expect("raw-only wheel input preserves the sign and partial step",
+		capture.raw(mouse, inside, client, true) && capture.pending.size() == 1 && capture.pending.front().delta == 60);
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("the game receives a raw press outside", !capture.raw(mouse, outside, client, true));
+	mouse.lLastX = 3;
+	mouse.usButtonFlags = 0;
+	expect("the raw drag stays with the game inside", !capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_WHEEL | RI_MOUSE_LEFT_BUTTON_UP;
+	expect("a raw wheel packet cannot swallow the game's release",
+		!capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("a new raw drag starts inside", capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = 0;
+	expect("raw motion stays captured outside", capture.raw(mouse, outside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
+	expect("the mod keeps its raw release", capture.raw(mouse, outside, client, true));
+	mouse.usButtonFlags = 0;
+	expect("raw motion returns to the game after release", !capture.raw(mouse, outside, client, true));
+
+	regions = {{VK_LBUTTON, 0, 0, 0.5f, 1}, {MouseRegion::MOVE, 0.5f, 0, 1, 1}};
+	capture.publish(regions);
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("a separate MOVE region preserves a raw click with motion", capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
+	expect("the raw release with motion stays captured", capture.raw(mouse, inside, client, true));
+}
+
 static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
 {
 	IDXGISwapChain *secondary;
@@ -1468,6 +1518,59 @@ static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn crea
 	expect("the next click at the former panel reaches the game",
 		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
 		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+
+	CHECK(swap->Present(0, 0));
+	expect("motion is blocked only inside the panel",
+		SendMessageW(window, WM_MOUSEMOVE, 0, inside) == 0
+		&& SendMessageW(window, WM_MOUSEMOVE, 0, outside) == GAME_MOUSE);
+	expect("MOVE alone preserves clicks and keeps a drag outside the panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, outside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, outside) == GAME_MOUSE
+		&& SendMessageW(window, WM_MOUSEMOVE, 0, outside) == GAME_MOUSE);
+	expect("the game keeps motion across the panel until the last button goes up",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, outside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_MBUTTONDOWN, MK_LBUTTON | MK_MBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON | MK_MBUTTON)
+		&& SendMessageW(window, WM_LBUTTONUP, MK_MBUTTON, inside) == (GAME_MOUSE | MK_MBUTTON)
+		&& SendMessageW(window, WM_MOUSEMOVE, MK_MBUTTON, inside) == (GAME_MOUSE | MK_MBUTTON)
+		&& SendMessageW(window, WM_MBUTTONUP, 0, inside) == GAME_MOUSE
+		&& SendMessageW(window, WM_MOUSEMOVE, 0, inside) == 0);
+
+	POINT center = { rect.right / 2, rect.bottom / 2 }, corner = { 1, 1 };
+	ClientToScreen(window, &center);
+	ClientToScreen(window, &corner);
+	auto wheel = [&](POINT point, int delta) {
+		return SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), MAKELPARAM(point.x, point.y));
+	};
+	expect("only vertical wheel events over the panel are captured",
+		wheel(corner, 120) == GAME_MOUSE
+		&& SendMessageW(window, WM_MOUSEHWHEEL, MAKEWPARAM(0, 120), MAKELPARAM(center.x, center.y)) == GAME_MOUSE
+		&& wheel(center, 120) == 0 && wheel(center, 60) == 0 && wheel(center, -30) == 0);
+	CHECK(swap->Present(0, 0));
+	expect("the last registered panel alone receives 1.25 steps after changing order",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, outside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, outside) == 0);
+	CHECK(swap->Present(0, 0));
+	expect("an idle frame clears the wheel output",
+		SendMessageW(window, WM_MBUTTONDOWN, MK_MBUTTON, outside) == 0
+		&& SendMessageW(window, WM_MBUTTONUP, 0, outside) == 0);
+	wheel(center, -120);
+	SendMessageW(window, WM_KILLFOCUS, 0, 0);
+	CHECK(swap->Present(0, 0));
+	expect("focus loss discards unclaimed wheel input",
+		SendMessageW(window, WM_MBUTTONDOWN, MK_MBUTTON, outside) == 0
+		&& SendMessageW(window, WM_MBUTTONUP, 0, outside) == 0);
+
+	POINT bottom_right = { rect.right - 1, rect.bottom - 1 };
+	ClientToScreen(window, &bottom_right);
+	wheel(bottom_right, 120);
+	CHECK(swap->Present(0, 0));
+	std::string settings = run_folder + "\\d3dx_user.ini";
+	ULONGLONG deadline = GetTickCount64() + 2000;
+	while (GetFileAttributesA(settings.c_str()) == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline)
+		Sleep(5);
+	expect("a persistent wheel output triggers autosave",
+		GetPrivateProfileIntA("Constants", PERSIST_VARIABLE, 0, settings.c_str()) == 1);
 }
 
 static void write_mod_ini(const std::string &folder)
@@ -1482,7 +1585,16 @@ static void write_mod_ini(const std::string &folder)
 	}
 	if (mouse_test) {
 		fprintf(f, "[Constants]\nglobal $frames = 3\nglobal $x = 0.25\n"
-			"[Present]\nif $frames\nrun = CommandListPanel\n$frames = $frames - 1\nendif\n"
+			"global $id = 0\nglobal $delta = 0\nglobal $first = 0\nglobal $second = 0\nglobal persist $preview = 0\n"
+			"[Present]\nif $frames > 0\nrun = CommandListPanel\nelse if $frames < 0\n"
+			"capture_mouse = MOVE, $x, $x, 0.5, 0.5\n"
+			"capture_mouse = WHEEL, 0.75, 0.75, 0.25, 0.25, $preview\n"
+			"$id = $frames == -1\nrun = CommandListWheel\n$first = $delta\n"
+			"$id = 1 - $id\nrun = CommandListWheel\n$second = $delta\n"
+			"if $first == 1.25 && $second == 0\ncapture_mouse = VK_LBUTTON, 0, 0, $x, $x\nendif\n"
+			"if $first == 0 && $second == 0\ncapture_mouse = VK_MBUTTON, 0, 0, $x, $x\nendif\n"
+			"endif\n$frames = $frames - 1\n"
+			"[CommandListWheel]\ncapture_mouse = WHEEL, $x, $x, 0.5, 0.5, $delta, $id\n"
 			"[CommandListPanel]\ncapture_mouse = VK_LBUTTON, $x, 0.25, 1 - 2 * $x, 0.5\n"
 			"capture_mouse = VK_MBUTTON, 0, 0, $x, $x\n");
 		fclose(f);
@@ -1571,6 +1683,7 @@ int main(int argc, char **argv)
 	}
 
 	if (mouse_test) {
+		check_raw_mouse();
 		check_mouse_regions(window, swap, create);
 		client_done = true;
 	} else if (!idle_ms)

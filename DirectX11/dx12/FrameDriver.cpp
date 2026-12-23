@@ -114,6 +114,7 @@ static VariableWriteLog frame_writes;
 static PoolUndoLog frame_pools;
 static std::vector<DirectX::XMFLOAT4> params_seen;
 static CommandListFrame pre_frame, post_frame;
+static WheelDeltas frame_wheel;
 static bool present_seen_valid;
 // Post of this present is still to go to frame_writes
 static bool frame_writes_open;
@@ -174,6 +175,7 @@ struct BoundarySnapshot {
 	PoolUndoLog pools;
 	CustomResourceUndoLog resources;
 	CommandListFrame pre{}, post{};
+	WheelDeltas wheel;
 	bool presented = false;
 	bool left_buffers = false;
 };
@@ -265,6 +267,7 @@ static void take_snapshot()
 	snapshot.pools.clear();
 	ReleaseCustomResourceStates(snapshot.resources);
 	snapshot.pre = command_list_frame();
+	snapshot.wheel = presenting->window.take_wheel();
 	snapshot.number = boundary_stamp.number;
 	snapshot.generation = config_generation;
 	snapshot.presented = false;
@@ -302,7 +305,7 @@ static void boundary_pass(uint64_t ticks)
 		pool_undo_log = &snapshot.pools;
 		custom_resource_undo_log = &snapshot.resources;
 		RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
-			&snapshot.pre, CommandListPass::BOUNDARY);
+			snapshot.wheel, &snapshot.pre, CommandListPass::BOUNDARY);
 		if (!by_submission)
 			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 		snapshot.post = command_list_frame();
@@ -376,9 +379,10 @@ static void run_present_list_for_frame()
 	pool_undo_epoch++;
 	params_seen = G->iniParams;
 	pre_frame = command_list_frame();
+	frame_wheel = presenting->window.take_wheel();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
-	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, nullptr, pending_pass);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, nullptr, pending_pass);
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
 	present_seen_valid = true;
@@ -435,7 +439,7 @@ static void repeat_present_list()
 	// Post right away too: the draws of the game must not see the
 	// variables of the repeat, and the lock is let go of for the present.
 	// What it sets free of resources, such as references, is kept.
-	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, &pre);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, &pre);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post);
 
@@ -511,7 +515,7 @@ static void presentation_pass()
 	variable_keep_log = first ? &keep : NULL;
 	custom_resource_keep_log = first ? &keep_resources : NULL;
 	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
-		&pre, CommandListPass::PRESENTATION);
+		snapshot.wheel, &pre, CommandListPass::PRESENTATION);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 		&post, CommandListPass::PRESENTATION);

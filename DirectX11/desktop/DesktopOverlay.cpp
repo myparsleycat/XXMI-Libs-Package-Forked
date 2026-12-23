@@ -15,6 +15,7 @@
 #include "Channel.h"
 
 #include "../cursor.h"
+#include "../WindowInput.h"
 #include "../HackerContext.h"
 #include "../HackerDevice.h"
 #include "../HackerDXGI.h"
@@ -576,25 +577,13 @@ DWORD without_nolegacy(const RAWINPUTDEVICE &device)
 	return device.dwFlags & ~(RIDEV_NOLEGACY | (device.usUsage == 0x02 ? RIDEV_CAPTUREMOUSE : RIDEV_APPKEYS));
 }
 
-std::vector<RAWINPUTDEVICE> registered_raw_devices()
-{
-	std::vector<RAWINPUTDEVICE> devices;
-	UINT count = 0;
-	if (GetRegisteredRawInputDevices(NULL, &count, sizeof(RAWINPUTDEVICE)) == (UINT)-1 || !count)
-		return devices;
-	devices.resize(count);
-	UINT got = GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE));
-	devices.resize(got == (UINT)-1 ? 0 : got);
-	return devices;
-}
-
 // Window's thread, at the start of a capture
 void lift_nolegacy()
 {
 	raw_checked = true;
 	RAWINPUTDEVICE lifted[ARRAYSIZE(raw_saved)];
 	UINT count = 0;
-	for (const RAWINPUTDEVICE &device : registered_raw_devices()) {
+	for (const RAWINPUTDEVICE &device : RegisteredRawDevices()) {
 		if (!legacy_raw_device(device) || count == ARRAYSIZE(raw_saved))
 			continue;
 		raw_saved[count] = device;
@@ -621,7 +610,7 @@ void restore_raw_registrations(bool *keyboard, bool *mouse)
 	*keyboard = *mouse = false;
 	if (!raw_lifted.load())
 		return;
-	std::vector<RAWINPUTDEVICE> current = registered_raw_devices();
+	std::vector<RAWINPUTDEVICE> current = RegisteredRawDevices();
 	for (UINT i = 0; i < raw_saved_count; i++) {
 		const RAWINPUTDEVICE &saved = raw_saved[i];
 		// A registration the game made during the capture stays, and one whose

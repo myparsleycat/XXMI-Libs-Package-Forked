@@ -228,6 +228,7 @@
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
     <ClInclude Include="WindowInput.h" />
+    <ClInclude Include="MouseCapture.h" />
     <ClInclude Include="cursor.h" />
     <ClInclude Include="VideoTexture.h" />
     <ClInclude Include="D3D11Wrapper.h" />

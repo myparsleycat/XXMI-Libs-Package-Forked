@@ -279,7 +279,7 @@ void HackerSwapChain::RunFrameActions()
 	// a pre-present command list. We have a separate post-present command
 	// list after the present call in case we need to restore state or
 	// affect something at the start of the frame.
-	RunPresentCommandList(mHackerDevice, mHackerContext, mPresentWindow);
+	RunPresentCommandList(mHackerDevice, mHackerContext, mPresentWindow, mPresentWindow.take_wheel());
 	VideoFrameEnd(mHackerContext->GetPassThroughOrigContext1());
 
 	if (G->analyse_frame && !DesktopAnalysis::Recording()) {

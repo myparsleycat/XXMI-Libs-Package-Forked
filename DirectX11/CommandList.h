@@ -99,6 +99,12 @@ struct PixelSlotMap {
 	bool operator==(const PixelSlotMap &) const = default;
 };
 
+struct PresentInput {
+	const PresentWindow &window;
+	WheelDeltas &wheel;
+	std::vector<MouseRegion> regions;
+};
+
 class CommandListState {
 public:
 	const PixelSlotMap *pixel_slots = nullptr;
@@ -120,8 +126,7 @@ public:
 	bool post;
 	const CommandListFrame *frame = nullptr;
 	CommandListPass pass = CommandListPass::NORMAL;
-	const PresentWindow *present = nullptr;
-	std::vector<MouseRegion> mouse_regions;
+	PresentInput *present = nullptr;
 	bool aborted;
 
 	bool scissor_valid;
@@ -2869,7 +2874,7 @@ void RunCommandListInScope(HackerDevice *mHackerDevice,
 		bool post, const CommandListFrame *frame = nullptr,
 		CommandListPass pass = CommandListPass::NORMAL);
 void RunPresentCommandList(HackerDevice *device, HackerContext *context,
-		const PresentWindow &window, const CommandListFrame *frame = nullptr,
+		const PresentWindow &window, WheelDeltas wheel, const CommandListFrame *frame = nullptr,
 		CommandListPass pass = CommandListPass::NORMAL);
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,

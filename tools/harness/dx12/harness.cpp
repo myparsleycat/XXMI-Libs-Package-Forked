@@ -107,6 +107,7 @@
 #include <limits.h>
 #include "../common/crc.h"
 #include "../common/window.h"
+#include "../common/wheel.h"
 #include "../common/isolate.h"
 #include "../common/lockstep.h"
 #include "../common/watchdog.h"
@@ -1890,6 +1891,7 @@ int main(int argc, char **argv)
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	UINT sync_frame = UINT_MAX;
 	bool cycle_pipelines = false;
+	bool wheel = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1939,6 +1941,10 @@ int main(int argc, char **argv)
 		}
 		if (!strncmp(argv[a], "draw-from-after-warmup=", 23)) {
 			draw_from_after_warmup = atoi(argv[a] + 23);
+			continue;
+		}
+		if (!strcmp(argv[a], "wheel=1")) {
+			wheel = true;
 			continue;
 		}
 		if (!strcmp(argv[a], "ib-views")) {
@@ -3318,6 +3324,8 @@ int main(int argc, char **argv)
 			}
 		}
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		if (wheel && f >= GENERATED_FROM && !check_wheel(hwnd, f - GENERATED_FROM + 1))
+			return 1;
 		if (interleave)
 			deferred_generated = f >= GENERATED_FROM ? generated_presents : 0;
 		else

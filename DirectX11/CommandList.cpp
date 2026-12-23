@@ -947,7 +947,7 @@ static bool direct_shim_commands()
 static HWND CommandListWindow(const CommandListState *state)
 {
 	if (state->present)
-		return state->present->hwnd;
+		return state->present->window.hwnd;
 	return ShimNative() ? VkShimPresentWindow() : G->hWnd;
 }
 
@@ -958,7 +958,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		ID3D11Resource **resource,
 		ID3D11View *view,
 		bool post, const CommandListFrame *frame = nullptr,
-		CommandListPass pass = CommandListPass::NORMAL, const PresentWindow *present = nullptr)
+		CommandListPass pass = CommandListPass::NORMAL, PresentInput *present = nullptr)
 {
 	// Empty command lists are common (the built-in Clear* lists and shader
 	// overrides that only use the old style filters are empty unless the
@@ -967,7 +967,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	auto *list = command_list->ResolveCommandList();
 	if (list->commands.empty()) {
 		if (present && pass != CommandListPass::BOUNDARY)
-			present->clear();
+			present->window.clear();
 		return;
 	}
 	// A shader patch can require the draw even when its callbacks have no work.
@@ -1010,7 +1010,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 
 	_RunCommandList(command_list, &state);
 	if (present && pass != CommandListPass::BOUNDARY)
-		present->publish(state.mouse_regions);
+		present->window.publish(present->regions);
 	CommandListFlushState(&state);
 }
 
@@ -1046,10 +1046,11 @@ void RunCommandListInScope(HackerDevice *mHackerDevice,
 }
 
 void RunPresentCommandList(HackerDevice *device, HackerContext *context,
-		const PresentWindow &window, const CommandListFrame *frame, CommandListPass pass)
+		const PresentWindow &window, WheelDeltas wheel, const CommandListFrame *frame, CommandListPass pass)
 {
+	PresentInput input{window, wheel};
 	RunCommandListComplete(device, context, &G->present_command_list, nullptr, nullptr, nullptr,
-		false, frame, pass, &window);
+		false, frame, pass, &input);
 	EndSlotCacheScope(context);
 }
 
@@ -1924,14 +1925,42 @@ bool ParseStoreCommand(const wchar_t* section,
 	return AddCommandToList(operation.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 }
 
+static bool is_frame_state_expression(const CommandListEvaluatable *node);
+
 class CaptureMouseCommand : public CommandListCommand {
 public:
-	int button;
+	int input;
 	std::unique_ptr<CommandListExpression> bounds[4];
+	std::unique_ptr<CommandListExpression> panel;
+	CommandListVariable *output = nullptr;
+	uint32_t wheel_id = 0;
 
 	void run(CommandListState *state) override
 	{
-		if (!state->present || G->disable_input)
+		if (!state->present)
+			return;
+		WheelTarget target{wheel_id, INT_MIN};
+		if (output) {
+			float id = panel ? panel->evaluate(state) : 0;
+			constexpr float max_exact_id = 1 << FLT_MANT_DIG;
+			bool valid = std::abs(id) <= max_exact_id && std::trunc(id) == id;
+			if (valid && panel)
+				target.panel = (int)id;
+			float steps = 0;
+			if (valid && !G->disable_input) {
+				auto &wheel = state->present->wheel;
+				auto it = std::ranges::find(wheel, target, &WheelDelta::target);
+				if (it != wheel.end())
+					steps = (float)std::exchange(it->delta, 0) / WHEEL_DELTA;
+			}
+			LogVariableWrite(&output->fval);
+			if ((output->flags & VariableFlags::PERSIST) && output->fval != steps)
+				G->user_config_dirty = true;
+			output->fval = steps;
+			if (!valid)
+				return;
+		}
+		if (state->pass == CommandListPass::BOUNDARY || G->disable_input)
 			return;
 		float x = bounds[0]->evaluate(state);
 		float y = bounds[1]->evaluate(state);
@@ -1939,7 +1968,7 @@ public:
 		float bottom = y + bounds[3]->evaluate(state);
 		if (std::isfinite(x) && std::isfinite(y) && std::isfinite(right) && std::isfinite(bottom)
 				&& right > x && bottom > y)
-			state->mouse_regions.push_back({button, x, y, right, bottom});
+			state->present->regions.push_back({input, x, y, right, bottom, target});
 	}
 };
 
@@ -1955,13 +1984,32 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		if (!args.GetToken(&name))
 			return args.Fail();
 		auto command = std::make_unique<CaptureMouseCommand>();
-		command->button = ParseVKey(name.c_str());
-		if (command->button != VK_LBUTTON && command->button != VK_RBUTTON && command->button != VK_MBUTTON
-				&& command->button != VK_XBUTTON1 && command->button != VK_XBUTTON2)
-			return false;
+		if (!_wcsicmp(name.c_str(), L"move"))
+			command->input = MouseRegion::MOVE;
+		else if (!_wcsicmp(name.c_str(), L"wheel"))
+			command->input = MouseRegion::WHEEL;
+		else {
+			int button = ParseVKey(name.c_str());
+			if (button != VK_LBUTTON && button != VK_RBUTTON && button != VK_MBUTTON
+					&& button != VK_XBUTTON1 && button != VK_XBUTTON2)
+				return false;
+			command->input = button;
+		}
 		for (auto &bound : command->bounds) {
 			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&bound))
 				return args.Fail();
+		}
+		if (command->input == MouseRegion::WHEEL) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetVariable(command->output, false))
+				return args.Fail();
+			if (!args.Finished()) {
+				if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&command->panel))
+					return args.Fail();
+				if (!is_frame_state_expression(command->panel->evaluatable.get()))
+					return false;
+			}
+			static std::atomic<uint32_t> next_id{0};
+			command->wheel_id = ++next_id;
 		}
 		if (!args.Finished())
 			return args.Fail();
@@ -18053,8 +18101,6 @@ static bool expression_reads_pipeline(CommandListEvaluatable *node)
 	return false;
 }
 
-static bool is_frame_state_expression(const CommandListEvaluatable *node);
-
 // Reading what is in a resource waits for the GPU or depends on the draws of
 // the game, which a boundary pass must not
 static bool reads_resource_contents(ResourceCopyTargetEvaluationMode mode)
@@ -18113,6 +18159,8 @@ static bool is_frame_state_expression(const CommandListEvaluatable *node)
 // post lists of a section, and those it calls into are judged on their own
 static bool command_is_frame_state(CommandListCommand *command)
 {
+	if (auto capture = dynamic_cast<CaptureMouseCommand *>(command))
+		return capture->output != nullptr;
 	if (auto branch = dynamic_cast<IfCommand *>(command))
 		return is_frame_state_expression(branch->expression.evaluatable.get());
 	if (dynamic_cast<RunExplicitCommandList *>(command) || dynamic_cast<RunLinkedCommandList *>(command)
@@ -18157,7 +18205,8 @@ static bool is_frame_state_list(CommandList *list, unsigned depth, std::unordere
 		return entry->second;
 
 	for (const auto &command : list->commands) {
-		if (!command->frame_state) {
+		// WHEEL writes at the boundary but still needs the presentation pass to publish its region.
+		if (!command->frame_state || dynamic_cast<CaptureMouseCommand *>(command.get())) {
 			if (first_other && !*first_other)
 				*first_other = command.get();
 			return false;

@@ -189,6 +189,9 @@
   <ItemGroup>
     <ClInclude Include="Globals.h" />
     <ClInclude Include="..\version.h" />
+    <ClInclude Include="MouseCapture.h">
+      <Filter>Input</Filter>
+    </ClInclude>
     <ClInclude Include="WindowInput.h">
       <Filter>Input</Filter>
     </ClInclude>

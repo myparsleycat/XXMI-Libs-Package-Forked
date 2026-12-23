@@ -29,6 +29,9 @@ result=$?
 [ $result = 0 ] || status=$result
 [ $result = 0 ] || echo "log: $dir/d3d11_log.txt"
 
-python ../../common/make_ini.py "$dir/d3dx.ini" Loader.target=channel.exe Desktop.channel=0 System.config_initialization_delay=-1 || exit 1
+dir=bin/channel-mouse-run
+rm -rf "$dir"
+../../common/install_dll.sh "$dir" ${1:+"$1"} || exit 1
+python ../../common/make_ini.py "$dir/d3dx.ini" Loader.target=channel.exe Desktop.channel=0 System.config_initialization_delay=-1 System.settings_auto_save_interval=0 || exit 1
 ./bin/channel.exe "$(cygpath -aw "$dir")" mouse || status=2
 exit $status

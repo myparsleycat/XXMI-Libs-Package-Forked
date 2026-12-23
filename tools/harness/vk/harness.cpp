@@ -51,6 +51,7 @@
 #include <functional>
 #include <dbghelp.h>
 #include "../common/window.h"
+#include "../common/wheel.h"
 #include "../common/isolate.h"
 #include "../common/lockstep.h"
 #include "../common/watchdog.h"
@@ -184,6 +185,7 @@ int main(int argc, char **argv)
 	// Presents between those of the frames drawn, each with a submission
 	// that draws nothing, as frame generation makes them
 	int generated = 0;
+	bool wheel = false;
 	// --overlay: those presents are made by a thread of their own, as frame
 	// generation's pacer does, and their submissions draw 3 indices with the
 	// game's pipeline, as an overlay over every picture presented does
@@ -408,6 +410,8 @@ int main(int argc, char **argv)
 			submits = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--markers"))
 			markers = true;
+		else if (!strcmp(argv[i], "--wheel"))
+			wheel = true;
 		else if (!strcmp(argv[i], "--rotate"))
 			rotate = true;
 		else if (!strcmp(argv[i], "--unsignalled-parts"))
@@ -2128,6 +2132,8 @@ int main(int argc, char **argv)
 			++image_presents[image];
 		}
 		CHECK(vk.QueueWaitIdle(queue));
+		if (wheel && frames >= 10 && !check_wheel(window, frames - 9))
+			return 1;
 		pacer_job = [&]() {
 			for (int n = 0; n < generated; n++) {
 				CHECK(vk.AcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &image));

@@ -451,6 +451,12 @@ wait against controlled frame numbers and a deadline with part of its budget
 already spent. Pass an earlier `VideoTexture.cpp` path to `build_state.bat`
 to run the same assertions against it.
 
+### Mouse capture
+
+After building the DLL and the DX12 and Vulkan harnesses, run `bash tools/harness/common/check_wheel.sh` from the repository root. It checks the INI wheel delta and running total with 0, 1 and 5 generated presents on DX12 and both Vulkan backends. The INI moves a click region for each expected result. The harness probes that region before sending the next wheel event so the driver's presentation thread can finish.
+
+The desktop check below covers DX11 region priority, panel IDs, drag ownership, focus changes, mixed raw mouse packets and autosave of persistent wheel outputs. These tests use window messages and synthetic mouse data, without changing system input settings.
+
 ### cpu/dx11/desktop
 
 Run `cpu/dx11/build.bat`, then `bash cpu/dx11/desktop/check.sh`. It checks
