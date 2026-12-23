@@ -19291,12 +19291,14 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_CHECK_BATCH);
 	HackerContext *context = state->mHackerContext;
-	if (!dx12_shim && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
-			&& context->AllTextureChecksMissed(checks, state->call_info))
-		return;
 	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
 	ShimContext *shim = dx12_shim && mOrigContext1 == dx12_shim->shim_context && !VkInDrawScope()
 		? dx12_shim->shim_context : NULL;
+	// Material remapping and native skin weights can change which binding a check reads.
+	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
+			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch())
+			&& context->AllTextureChecksMissed(checks, state->call_info))
+		return;
 	CheckTextureOverrideBatchBindings bindings(fetches);
 	const bool track_regions = G->track_region_hashes;
 	bool matched = false;
