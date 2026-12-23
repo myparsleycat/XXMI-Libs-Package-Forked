@@ -26,7 +26,9 @@ public:
 	bool usable() const override { return !chain->Resizing(); }
 	bool select_buffer(bool post) override;
 	bool resolution(UINT &width, UINT &height) override;
-	uint64_t submitted_draws() override { return chain->mQueue->mDevice->mSubmittedDraws.load(std::memory_order_relaxed); }
+	SubmittedDraws take_submitted_draws() override {
+		return chain->mQueue->mDevice->mSubmittedDraws.exchange({}, std::memory_order_relaxed);
+	}
 	ID3D11Resource *back_buffer() override;
 	bool buffer_usable(const ShimResource *resource) const override;
 	bool buffer_used() const override;

@@ -528,7 +528,7 @@ run_submits() {
 }
 
 run_queues() {
-	local want got variant background dir readback draws
+	local want got variant background dir readback
 	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
 	want=$(picture --pool --frames 32 --min-seconds 0)
 	background=$(picture --pool --frames 32 --min-seconds 0 --nodll)
@@ -539,7 +539,6 @@ run_queues() {
 	bash "$here/setup.sh" "${CHECK_DIR:-run}/queue-present" "$PWD/d3d11.dll" Rendering.vk_backend=native Logging.log_level=debug || return 1
 	for variant in --aux-queue --aux-queue2 --split-present --extra-signal --relay-signal; do
 		dir=.
-		draws=1
 		if [[ "$variant" != --aux-queue* ]]; then
 			dir=queue-present
 			cp ../case/tests/test_texture.ini "$dir/Mods/test.ini" || return 1
@@ -558,13 +557,10 @@ if $enable_mods == 2
 endif
 INI
 		elif [ "$variant" = --split-present ]; then
-			# With one game draw, a single overlay draw can make the next
-			# frame look like a generated frame. Count two draws per render.
 			# Only the delayed present follows two renders without a reset.
-			draws=2
 			cat >> "$dir/Mods/test.ini" <<'INI'
 
-$enable_mods = $enable_mods - 0.5
+$enable_mods = $enable_mods - 1
 
 [Present]
 if $enable_mods == 0
@@ -582,7 +578,7 @@ store = $sample, ResourceConfigRW, 0
 local $check_readback = $sample
 INI
 		fi
-		got=$(cd "$dir" && picture --pool --frames 32 --min-seconds 0 --draws "$draws" "$variant")
+		got=$(cd "$dir" && picture --pool --frames 32 --min-seconds 0 "$variant")
 		if [ "$variant" = --split-present ]; then
 			readback=$(awk '/^3DMigoto .*local \$check_readback =/ { sample=1; next }
 				sample && /^3DMigoto += / { print $3 + 0; sample=0 }' "$dir/d3d11_log.txt")

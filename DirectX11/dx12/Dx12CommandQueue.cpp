@@ -439,7 +439,14 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	}
 	if (draws) {
 		ShaderStats::game_draws.add(draws);
-		mDevice->mSubmittedDraws.fetch_add(draws, std::memory_order_relaxed);
+		const DWORD thread = GetCurrentThreadId();
+		auto &pending = mDevice->mSubmittedDraws;
+		auto previous = pending.load(std::memory_order_relaxed);
+		SubmittedDraws next;
+		do {
+			next = previous;
+			next.Add(draws, thread);
+		} while (!pending.compare_exchange_weak(previous, next, std::memory_order_relaxed));
 	}
 	if (upload_context)
 		Dx12UploadHashesSubmitted(mOrig, upload_context);

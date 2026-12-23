@@ -7,7 +7,6 @@
 #include "DeviceRemoved.h"
 #include "DrawPath.h"
 #include "FrameBoundary.h"
-#include "PresentTimeline.h"
 #include "ShimContext.h"
 #include "ShimDevice.h"
 #include "ShimObjects.h"
@@ -659,8 +658,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 		const bool by_submission = !ShimNative() && VkModsFramesBySubmission(ticks);
 		const RenderFrameStamp boundary = external_boundary(ticks);
 		const bool external = boundary.number != 0;
-		const uint64_t draws = swap_chain->submitted_draws();
-		const PresentFrame frame = timeline.Classify(ticks, draws, boundary);
+		const PresentFrame frame = timeline.Classify(ticks, swap_chain->take_submitted_draws(), GetCurrentThreadId(), boundary);
 		const bool new_frame = frame != PresentFrame::Repeat;
 		// The presentation pass runs post together with [Present]
 		pending_post = new_frame && !external;

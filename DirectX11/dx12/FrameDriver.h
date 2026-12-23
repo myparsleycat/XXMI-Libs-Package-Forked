@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PresentPass.h"
+#include "PresentTimeline.h"
 #include "../WindowInput.h"
 
 class FramePresenter {
@@ -10,7 +11,7 @@ public:
 	virtual bool usable() const = 0;
 	virtual bool select_buffer(bool post) = 0;
 	virtual bool resolution(UINT &width, UINT &height) = 0;
-	virtual uint64_t submitted_draws() = 0;
+	virtual SubmittedDraws take_submitted_draws() = 0;
 	virtual ID3D11Resource *back_buffer() = 0;
 	virtual bool buffer_usable(const ShimResource *resource) const = 0;
 	virtual bool buffer_used() const = 0;

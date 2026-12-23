@@ -3,11 +3,11 @@
 #include "../../ShaderStats.h"
 #include "../../dx12/FrameBoundary.h"
 #include "../../dx12/FrameDriver.h"
-#include "../../dx12/PresentTimeline.h"
 #include "util.h"
 
 #include <algorithm>
 #include <map>
+#include <utility>
 
 namespace {
 struct Image {
@@ -39,7 +39,7 @@ struct Presenter final : FramePresenter {
 		height = extent.height;
 		return true;
 	}
-	uint64_t submitted_draws() override;
+	SubmittedDraws take_submitted_draws() override;
 	ID3D11Resource *back_buffer() override;
 	bool buffer_usable(const ShimResource *r) const override {
 		return phase_buffer < images.size() && images[phase_buffer].texture && &images[phase_buffer].texture->r == r;
@@ -55,7 +55,7 @@ std::map<VkSurfaceKHR, HWND> windows;
 std::map<std::pair<VkDevice, VkSwapchainKHR>, Presenter> chains;
 Presenter *active;
 
-uint64_t game_draws;
+SubmittedDraws game_draws;
 // The thread that submits the game's frames, and the draws of its frame so
 // far and of the frame before
 SRWLOCK owner_lock = SRWLOCK_INIT;
@@ -64,14 +64,14 @@ uint64_t owner_ticks, owner_frame_draws, owner_last_frame_draws;
 
 uint64_t last_signalled_draw;
 
-uint64_t Presenter::submitted_draws()
+SubmittedDraws Presenter::take_submitted_draws()
 {
 	AcquireSRWLockExclusive(&owner_lock);
 	if (owner_frame_draws) {
 		owner_last_frame_draws = owner_frame_draws;
 		owner_frame_draws = 0;
 	}
-	const uint64_t draws = game_draws;
+	const auto draws = std::exchange(game_draws, {});
 	ReleaseSRWLockExclusive(&owner_lock);
 	return draws;
 }
@@ -274,7 +274,7 @@ void VkShimSubmitDraws(unsigned draws, bool signals_or_shown)
 		if (signals_or_shown)
 			last_signalled_draw = now;
 		if (signals_or_shown || !last_signalled_draw || !PresentTimeline::IsRecent(now, last_signalled_draw))
-			game_draws += draws;
+			game_draws.Add(draws, thread);
 	}
 	ReleaseSRWLockExclusive(&owner_lock);
 }

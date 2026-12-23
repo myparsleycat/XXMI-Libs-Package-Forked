@@ -5,6 +5,7 @@
 #include <shared_mutex>
 
 #include "Dx12Common.h"
+#include "PresentTimeline.h"
 #include "RayMesh.h"
 
 namespace Dx12Ray {
@@ -47,8 +48,8 @@ public:
 	volatile LONG mRef;
 	// Lives as long as the original, see Dx12WrapDevice
 	bool mTied;
-	// Draws of the game's lists executed on any queue of the device
-	std::atomic<uint64_t> mSubmittedDraws{0};
+	// Draws since the last present, across all queues of the device.
+	std::atomic<SubmittedDraws> mSubmittedDraws{};
 	// Independent descriptor writes may overlap. Ray table snapshots need
 	// the shadow metadata and the CPU mirror from the same publication.
 	Dx12Ray::DescriptorLock mRayDescriptors;

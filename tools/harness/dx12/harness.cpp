@@ -24,6 +24,7 @@
 //   dump=file.bmp  the last frame as a picture and its checksum
 //   draw-from=K    only the meshes from index K on are drawn, for a scene of
 //                  a few draws a frame
+//   draw-from-after-warmup=K  change the first mesh to K after warmup
 //   capture=N,...  report pictures at these zero-based frames without BMP files
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
 //   sync=N      signal the test runner before frame N and wait for input
@@ -1871,6 +1872,7 @@ static void report_appearances()
 int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
+	UINT draw_from_after_warmup = UINT_MAX;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	UINT sync_frame = UINT_MAX;
 	bool cycle_pipelines = false;
@@ -1919,6 +1921,10 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "pipelines=", 10)) {
 			pipelines.resize(max(1, atoi(argv[a] + 10)));
 			cycle_pipelines = true;
+			continue;
+		}
+		if (!strncmp(argv[a], "draw-from-after-warmup=", 23)) {
+			draw_from_after_warmup = atoi(argv[a] + 23);
 			continue;
 		}
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
@@ -2418,6 +2424,8 @@ int main(int argc, char **argv)
 	const UINT first_list_passes = interleave ? (passes + 1) / 2 : 1;
 	QueryPerformanceCounter(&previous_end);
 	for (f = 0; f < frame_count; f++) {
+		if (f == warmup && draw_from_after_warmup != UINT_MAX)
+			draw_from = draw_from_after_warmup;
 		if (f + 1 == frame_count && previous_end.QuadPart - start.QuadPart < freq.QuadPart * min_ms / 1000)
 			frame_count++;
 		if (f >= warmup && lockstep.on()) {

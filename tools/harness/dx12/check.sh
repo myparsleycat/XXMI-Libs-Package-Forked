@@ -1198,7 +1198,7 @@ present_counts() {
 }
 
 run_present() {
-	local frames=400 fail="" s0 s1 s5 snext l0 lnext b0 b1 b5 v0 v1 v5 vnext vmarkers skips reruns bskips breruns
+	local frames=400 fail="" s0 s1 s5 snext l0 lnext drop b0 b1 b5 v0 v1 v5 vnext vmarkers skips reruns bskips breruns
 	present_prepare || { present_restore 2>/dev/null; echo "present: FAILED to prepare the mod"; ok=0; return; }
 
 	# The mesh shows how often the compute shaders ran
@@ -1210,6 +1210,7 @@ run_present() {
 	# Two draws a frame, the mod's mesh among them: every present is a frame
 	l0=$(present_picture low frames=$frames meshes=101 draw-from=99 passes=1)
 	lnext=$(present_picture lownext frames=$((frames + 1)) meshes=101 draw-from=99 passes=1)
+	drop=$(present_picture drop frames=$frames meshes=101 draw-from-after-warmup=99 passes=1)
 	# Long enough for the report of the first 5 s
 	present_picture long frames=4000 min-ms=6000 generated=1 >/dev/null
 	read skips reruns <<< "$(present_counts long)"
@@ -1233,11 +1234,12 @@ run_present() {
 
 	present_restore
 
-	for sum in "$s0" "$s1" "$s5" "$snext" "$l0" "$lnext" "$b0" "$b1" "$b5" "$v0" "$v1" "$v5" "$vnext" "$vmarkers"; do
+	for sum in "$s0" "$s1" "$s5" "$snext" "$l0" "$lnext" "$drop" "$b0" "$b1" "$b5" "$v0" "$v1" "$v5" "$vnext" "$vmarkers"; do
 		case $sum in ""|exit*) fail="$fail a run failed ($sum);" ;; esac
 	done
 	[ "$s0" != "$snext" ] || fail="$fail the picture does not show one frame more;"
 	[ "$l0" != "$lnext" ] || fail="$fail with two draws a frame the picture does not show one frame more;"
+	[ "$l0" = "$drop" ] || fail="$fail dropping from 101 draws to two changed the [Present] count;"
 	[ "$v0" != "$vnext" ] || fail="$fail the custom shader count did not advance one frame;"
 	[ "$s0" = "$s1" ] && [ "$s0" = "$s5" ] || fail="$fail repeats ran the compute shaders again;"
 	[ "$b0" = "$b1" ] && [ "$b0" = "$b5" ] || fail="$fail repeats that ran [Present] again changed what the frame left;"
