@@ -94,6 +94,9 @@ int main(int argc, char **argv)
 			CASE(VarsReply, "VarsReply");
 			CASE(SetVars, "SetVars");
 			CASE(VarsApplied, "VarsApplied");
+			CASE(BeginTrial, "BeginTrial");
+			CASE(EndTrial, "EndTrial");
+			CASE(TrialState, "TrialState");
 			CASE(Event, "Event");
 			CASE(GetToggleLocks, "GetToggleLocks");
 			CASE(ToggleLocks, "ToggleLocks");

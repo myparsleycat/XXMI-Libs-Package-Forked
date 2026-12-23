@@ -28,6 +28,9 @@ enum class MessageType : uint16_t {
 	VarsReply   = 0x0011,
 	SetVars     = 0x0012,
 	VarsApplied = 0x0013,
+	BeginTrial  = 0x0014,
+	EndTrial    = 0x0015,
+	TrialState  = 0x0016,
 	Event       = 0x0020,
 	GetToggleLocks    = 0x0030,
 	ToggleLocks       = 0x0031,
@@ -70,6 +73,8 @@ const uint64_t CAPABILITY_TOGGLE_LOCK  = 1ull << 3;
 const uint64_t CAPABILITY_ACTIVE_MODS  = 1ull << 4;
 const uint64_t CAPABILITY_KEY_BINDINGS = 1ull << 5;
 const uint64_t CAPABILITY_RELOAD       = 1ull << 6;
+const uint64_t CAPABILITY_TRIAL        = 1ull << 7;
+const uint64_t CAPABILITY_SHARED_WATCH = 1ull << 8;
 
 enum KeyBindingKind : uint8_t {
 	KEY_ACTIVATE = 1,
@@ -82,11 +87,14 @@ enum WatchVarsMode : uint8_t {
 	WATCH_OFF       = 0,
 	WATCH_KEY_BOUND = 1,
 	WATCH_EXPLICIT  = 2,
+	WATCH_ADDITIONAL = 3,
+	WATCH_CLEAR_ADDITIONAL = 4,
 };
 
 enum VarChangeSource : uint8_t {
 	VAR_CHANGE_KEY    = 1,
 	VAR_CHANGE_SCRIPT = 2,
+	VAR_CHANGE_DESKTOP = 3,
 };
 
 const uint8_t RELOAD_FLAG_WIPE_USER_CONFIG = 1 << 0;
@@ -102,6 +110,8 @@ enum EventKind : uint16_t {
 	EVENT_RELOADED            = 1,
 	EVENT_SHUTDOWN            = 2,
 	EVENT_TOGGLE_LOCK_BLOCKED = 3,
+	EVENT_QUEUE_OVERFLOW       = 4,
+	EVENT_TRIAL_ENDED          = 5,
 };
 
 const uint8_t TRIGGER_DESKTOP = 1;
@@ -210,6 +220,27 @@ struct Assign {
 };
 
 struct SetVars { std::vector<Assign> vars; };
+
+struct BeginTrial : SetVars {
+	uint64_t id = 0;
+	uint32_t duration_ms = 0;
+};
+
+struct EndTrial { uint64_t id = 0; };
+
+enum TrialStatus : uint8_t {
+	TRIAL_ACTIVE = 1,
+	TRIAL_ENDED = 2,
+	TRIAL_EXPIRED = 3,
+	TRIAL_RELOADED = 4,
+};
+
+struct TrialState {
+	uint64_t id = 0;
+	uint64_t frame = 0;
+	uint8_t status = 0;
+	std::vector<std::string> preserved;
+};
 
 struct GetToggleLocks {};
 struct ToggleLocks { std::vector<std::string> directories; };
@@ -775,6 +806,23 @@ template <class S> void Serialize(S &s, SetVars &m)
 			s.f32("value", v.value);
 		});
 	});
+}
+
+template <class S> void Serialize(S &s, BeginTrial &m)
+{
+	s.u64("id", m.id);
+	s.u32("durationMs", m.duration_ms);
+	Serialize(s, static_cast<SetVars&>(m));
+}
+
+template <class S> void Serialize(S &s, EndTrial &m) { s.u64("id", m.id); }
+
+template <class S> void Serialize(S &s, TrialState &m)
+{
+	s.u64("id", m.id);
+	s.u64("frame", m.frame);
+	s.u8("status", m.status);
+	s.list("preserved", 2, 2, m.preserved, [&](std::string &name) { s.str(NULL, name); });
 }
 
 template <class S> void Serialize(S &s, VarsApplied &m)

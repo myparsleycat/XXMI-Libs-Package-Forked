@@ -47,6 +47,8 @@ typedef HRESULT (WINAPI *CreateFn)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT
 
 static const UINT WIDTH = 320, HEIGHT = 180;
 static const char *TEST_VARIABLE = "$\\Mods\\channel\\mod.ini\\test";
+static const char *PERSIST_VARIABLE = "$\\Mods\\channel\\mod.ini\\preview";
+static const char *OTHER_VARIABLE = "$\\Mods\\channel\\mod.ini\\other";
 static volatile LONG failures;
 static bool mouse_test;
 static constexpr LRESULT GAME_MOUSE = 0x10000;
@@ -218,6 +220,99 @@ static void check_variable_limits(HANDLE h)
 	ok = send(h, MessageType::SetVars, 106, set) && receive_as(h, MessageType::VarsApplied, 106, &applied);
 	expect("SetVars accepts a response of exactly 4 MiB", ok && applied.values.size() == set.vars.size()
 		&& applied.values[0].exists && applied.values[0].value == 9 && applied.values.back().name == set.vars.back().name);
+}
+
+static bool wait_count(volatile LONG *count, LONG above);
+
+static void check_trials(HANDLE h)
+{
+	BeginTrial begin;
+	begin.id = 41;
+	begin.duration_ms = 10000;
+	begin.vars = { { PERSIST_VARIABLE, 7 }, { "$missing", 8 } };
+	TrialState state;
+	GetVars get;
+	get.names = { PERSIST_VARIABLE, OTHER_VARIABLE };
+	VarsReply vars;
+	auto read_values = [&](float preview, float other) {
+		return send(h, MessageType::GetVars, 111, get) && receive_as(h, MessageType::VarsReply, 111, &vars)
+			&& vars.values.size() == 2 && vars.values[0].exists && vars.values[1].exists
+			&& vars.values[0].value == preview && vars.values[1].value == other;
+	};
+	auto start = [&]() {
+		return send(h, MessageType::BeginTrial, 112, begin) && receive_as(h, MessageType::TrialState, 112, &state)
+			&& state.id == begin.id && state.status == TRIAL_ACTIVE;
+	};
+	auto stop = [&](uint8_t status) {
+		return send(h, MessageType::EndTrial, 113, EndTrial{ begin.id }) && receive_as(h, MessageType::TrialState, 113, &state)
+			&& state.id == begin.id && state.status == status;
+	};
+	expect("a rejected preview changes no variables", send(h, MessageType::BeginTrial, 110, begin)
+		&& error_reply(h, 110, "INVALID_VARIABLE") && read_values(3, 1));
+	begin.vars.resize(1);
+	expect("a preview is visible", start() && read_values(7, 1));
+	expect("a second preview cannot replace the first", send(h, MessageType::BeginTrial, 114, begin)
+		&& error_reply(h, 114, "BUSY"));
+	expect("a different owner cannot restore a preview", send(h, MessageType::EndTrial, 115, EndTrial{ 42 })
+		&& error_reply(h, 115, "UNKNOWN_TRIAL") && read_values(7, 1));
+	expect("explicit restore is idempotent", stop(TRIAL_ENDED) && state.preserved.empty() && stop(TRIAL_ENDED) && read_values(3, 1));
+	begin.id++;
+	VarsApplied applied;
+	SetVars set;
+	set.vars = { { OTHER_VARIABLE, 6 } };
+	ReloadQueued queued;
+	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied)
+		&& send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) && receive_as(h, MessageType::ReloadQueued, 117, &queued);
+	Received r;
+	Event event;
+	while (ok && (ok = receive(h, &r))) {
+		if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
+				&& event.kind == EVENT_RELOADED)
+			break;
+	}
+	expect("reload saves unrelated persistent edits without the preview", ok && stop(TRIAL_RELOADED) && read_values(3, 6));
+	begin.id++;
+	begin.duration_ms = 150;
+	expect("a bounded preview starts", start());
+	Sleep(220);
+	expect("expiry restores the original value", stop(TRIAL_EXPIRED) && read_values(3, 6));
+	InterlockedExchange(&present_held, 0);
+	InterlockedExchange(&hold_present, 1);
+	begin.id++;
+	Pong pong;
+	ok = wait_count(&present_held, 0) && send(h, MessageType::BeginTrial, 122, begin)
+		&& send(h, MessageType::Ping, 123, Ping{}) && receive_as(h, MessageType::Pong, 123, &pong);
+	Sleep(220);
+	InterlockedExchange(&hold_present, 0);
+	expect("a preview queued while Present is stopped cannot apply after its deadline",
+		ok && error_reply(h, 122, "EXPIRED") && read_values(3, 6));
+	begin.id++;
+	begin.duration_ms = 10000;
+	set.vars = begin.vars;
+	expect("a permanent write of the previewed value takes priority", start() && send(h, MessageType::SetVars, 118, set)
+		&& receive_as(h, MessageType::VarsApplied, 118, &applied) && stop(TRIAL_ENDED)
+		&& state.preserved.size() == 1 && !_stricmp(state.preserved.front().c_str(), PERSIST_VARIABLE) && read_values(7, 6));
+	WatchVarsReply watch;
+	auto configure = [&](WatchVars request, uint32_t count) {
+		return send(h, MessageType::WatchVars, 119, request) && receive_as(h, MessageType::WatchVarsReply, 119, &watch)
+			&& watch.mode == request.mode && watch.watched_count == count;
+	};
+	expect("additional watches merge with the base watch", configure({ WATCH_EXPLICIT, { TEST_VARIABLE } }, 1)
+		&& configure({ WATCH_ADDITIONAL, { PERSIST_VARIABLE, TEST_VARIABLE } }, 2)
+		&& configure({ WATCH_KEY_BOUND, {} }, 2));
+	begin.id++;
+	begin.vars = { { TEST_VARIABLE, 9 } };
+	VarChanged change;
+	expect("the shared watch reports a Desktop write", send(h, MessageType::BeginTrial, 120, begin)
+		&& receive_as(h, MessageType::VarChanged, 0, &change) && change.source == VAR_CHANGE_DESKTOP
+		&& change.changes.size() == 1 && change.changes.front().old_value == 2 && change.changes.front().new_value == 9
+		&& receive_as(h, MessageType::TrialState, 120, &state));
+	expect("clearing the shared watch retains the base", configure({ WATCH_EXPLICIT, { TEST_VARIABLE } }, 2)
+		&& configure({ WATCH_CLEAR_ADDITIONAL, {} }, 1) && stop(TRIAL_ENDED));
+	set.vars = { { TEST_VARIABLE, 5 } };
+	begin.id++;
+	expect("leave a preview active for the reconnect test", send(h, MessageType::SetVars, 121, set)
+		&& receive_as(h, MessageType::VarsApplied, 121, &applied) && start());
 }
 
 static void check_reconnect(HANDLE *connection)
@@ -1150,6 +1245,7 @@ static DWORD WINAPI client(LPVOID)
 	arm.x = arm.y = 0.5f;
 	expect("PickArm is refused as UNSUPPORTED", send(h, MessageType::PickArm, 6, arm) && error_reply(h, 6, "UNSUPPORTED"));
 
+	check_trials(h);
 	check_reconnect(&h);
 	check_reply_backpressure(h);
 	check_variable_limits(h);
@@ -1246,7 +1342,7 @@ static void write_mod_ini(const std::string &folder)
 		fclose(f);
 		return;
 	}
-	fprintf(f, "[Constants]\nglobal $test = 2\n");
+	fprintf(f, "[Constants]\nglobal $test = 2\nglobal persist $preview = 3\nglobal persist $other = 1\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
 	fclose(f);
