@@ -1040,6 +1040,7 @@ public:
 
 	size_t GetElementIndex(float id, bool use_ring_index, bool is_assignment);
 	CustomResource* GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
+	CustomResource* GetLocalResource(float id, bool use_ring_index, bool is_assignment);
 	uint32_t GetSlotKey(size_t slot) const;
 	CommandListVariable* GetVariable(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	size_t GetPoolSize();

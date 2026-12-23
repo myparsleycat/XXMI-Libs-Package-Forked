@@ -1185,6 +1185,12 @@ present_picture() {
 	sed -n 's/^picture checksum //p' run/present-$1.out
 }
 
+present_markers_delivered() {
+	local out=run/present-$1.out frames=$2
+	grep -q "^  markers: $frames PRESENT_START markers of $frames frames reached " "$out" &&
+		! grep -q '^NvAPI_D3D_SetLatencyMarker at frame ' "$out"
+}
+
 present_counts() {
 	# present_counts <name>: the presents frame generation added that left
 	# [Present] out and that ran it again, from the report of the first 5 s
@@ -1192,7 +1198,7 @@ present_counts() {
 }
 
 run_present() {
-	local frames=400 fail="" s0 s1 s5 snext l0 lnext b0 b1 b5 v0 v1 v5 vmarkers skips reruns bskips breruns
+	local frames=400 fail="" s0 s1 s5 snext l0 lnext b0 b1 b5 v0 v1 v5 vnext vmarkers skips reruns bskips breruns
 	present_prepare || { present_restore 2>/dev/null; echo "present: FAILED to prepare the mod"; ok=0; return; }
 
 	# The mesh shows how often the compute shaders ran
@@ -1221,15 +1227,18 @@ run_present() {
 	v0=$(present_picture var0 frames=$frames)
 	v1=$(present_picture var1 frames=$frames generated=1)
 	v5=$(present_picture var5 frames=$frames generated=5)
+	vnext=$(present_picture varnext frames=$((frames + 1)))
 	vmarkers=$(present_picture var-markers frames=$frames markers=1)
+	present_markers_delivered var-markers "$frames" || fail="$fail marker delivery failed (see present-var-markers.out);"
 
 	present_restore
 
-	for sum in "$s0" "$s1" "$s5" "$snext" "$l0" "$lnext" "$b0" "$b1" "$b5" "$v0" "$v1" "$v5"; do
+	for sum in "$s0" "$s1" "$s5" "$snext" "$l0" "$lnext" "$b0" "$b1" "$b5" "$v0" "$v1" "$v5" "$vnext" "$vmarkers"; do
 		case $sum in ""|exit*) fail="$fail a run failed ($sum);" ;; esac
 	done
 	[ "$s0" != "$snext" ] || fail="$fail the picture does not show one frame more;"
 	[ "$l0" != "$lnext" ] || fail="$fail with two draws a frame the picture does not show one frame more;"
+	[ "$v0" != "$vnext" ] || fail="$fail the custom shader count did not advance one frame;"
 	[ "$s0" = "$s1" ] && [ "$s0" = "$s5" ] || fail="$fail repeats ran the compute shaders again;"
 	[ "$b0" = "$b1" ] && [ "$b0" = "$b5" ] || fail="$fail repeats that ran [Present] again changed what the frame left;"
 	[ "$v0" = "$v1" ] && [ "$v0" = "$v5" ] || fail="$fail repeats that ran [Present] again changed a variable of its custom shader section;"
@@ -1285,6 +1294,9 @@ run_present_fg() {
 			args=()
 			for part in ${option//+/ }; do args+=("$part=1"); done
 			sum=$(present_picture $name frames=$frames generated=$g "${args[@]}")
+			if [[ $option == *markers* ]] && ! present_markers_delivered "$name" "$frames"; then
+				fail="$fail $option generated=$g marker delivery failed (see present-$name.out);"
+			fi
 			case $sum in
 			""|exit*) fail="$fail $option generated=$g failed ($sum);" ;;
 			"$base") ;;
@@ -1292,9 +1304,6 @@ run_present_fg() {
 			esac
 			grep -q '^frame .* drew to back buffer' run/present-$name.out &&
 				fail="$fail $option generated=$g presented another buffer than it drew to;"
-			if [[ $option == *markers* ]] && ! grep -q "^  markers: $frames PRESENT_START markers of $frames frames reached" run/present-$name.out; then
-				fail="$fail markers=1 generated=$g: $(sed -n 's/^  markers: //p' run/present-$name.out | head -1);"
-			fi
 		done
 	done
 	present_restore

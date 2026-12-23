@@ -93,10 +93,9 @@ CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource
 
 CustomResource *PresentationResource::Resolve() const
 {
-	// Undo restores physical slots. A committed copy belongs to its logical
-	// key, whose slot can change when the live pool is restored.
+	// Undo can restore a proxy. The key still belongs to the pool that accepted the write.
 	return pool_key == UINT32_MAX ? resource
-		: resource->pool->GetResource(BitCastToFloat(pool_key), false, false, true);
+		: resource->pool->GetLocalResource(BitCastToFloat(pool_key), false, true);
 }
 
 static void save_custom_resource_for_undo(CustomResource *custom_resource)
@@ -10256,6 +10255,11 @@ CustomResource* CustomResourcePool::GetResource(float id, bool template_lookup, 
 	if (template_lookup)
 		return resource_template;
 
+	return GetLocalResource(id, use_ring_index, is_assignment);
+}
+
+CustomResource* CustomResourcePool::GetLocalResource(float id, bool use_ring_index, bool is_assignment)
+{
 	size_t pool_index = GetElementIndex(id, use_ring_index, is_assignment);
 
 	if (pool_index == SIZE_MAX)
