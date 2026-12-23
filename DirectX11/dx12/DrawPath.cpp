@@ -5356,6 +5356,9 @@ Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource)
 
 Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderStage index)
 {
+	// A Vulkan draw can dispatch through the D3D12 shim without a D3D12 game list.
+	if (!scope)
+		return nullptr;
 	if (auto *list = Dx12ScopeGameList())
 		return list;
 	const auto &stage = state.stages[index];
