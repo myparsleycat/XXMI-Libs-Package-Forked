@@ -2927,7 +2927,7 @@ static std::shared_ptr<const ShaderRecords::Replacement> LoadFingerprintFix(
 	return fix;
 }
 
-static void ParseFingerprintSections()
+static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> patterns)
 {
 	const wstring prefix = L"FingerprintOverride";
 	fingerprint_callbacks.clear();
@@ -2986,6 +2986,7 @@ static void ParseFingerprintSections()
 		}
 		selectors.push_back(std::move(*selector));
 	}
+	selectors.append_range(std::move(patterns) | std::views::as_rvalue);
 	ShaderRecords::enabled = !selectors.empty() || ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
 	ShaderRecords::Configure(selectors.empty() ? nullptr : std::make_shared<ShaderFingerprint::Rules>(std::move(selectors)),
 		command_count, std::move(fixes));
@@ -3263,7 +3264,8 @@ static bool parse_shader_regex_header(const std::wstring *section_id, ShaderRege
 	return true;
 }
 
-static bool parse_shader_regex_section_main(const std::wstring *section_id, ShaderRegexGroup *regex_group)
+static bool parse_shader_regex_section_main(const std::wstring *section_id, ShaderRegexGroup *regex_group,
+		std::vector<ShaderFingerprint::Selector> &fingerprints)
 {
 	if (!parse_shader_regex_header(section_id, regex_group))
 		return false;
@@ -3275,7 +3277,8 @@ static bool parse_shader_regex_section_main(const std::wstring *section_id, Shad
 		auto selector = ParseFingerprintSelector(section_id->c_str(), ini_sections.at(*section_id));
 		if (!selector)
 			return false;
-		regex_group->fingerprint = std::make_shared<ShaderFingerprint::Selector>(std::move(*selector));
+		regex_group->fingerprint = fingerprints.size();
+		fingerprints.push_back(std::move(*selector));
 		combined.assign(std::begin(ShaderRegexIniKeys), std::end(ShaderRegexIniKeys) - 1);
 		combined.insert(combined.end(), std::begin(FingerprintKeys), std::end(FingerprintKeys));
 		keys = combined.data();
@@ -3608,7 +3611,8 @@ static bool parse_projection_provider(ShaderRegexGroup &group, bool unified_shad
 	return true;
 }
 
-static uint32_t ParseShaderRegexSections(bool unified_shader, ShaderRegexGroup::CandidatePolicy policy)
+static uint32_t ParseShaderRegexSections(bool unified_shader, ShaderRegexGroup::CandidatePolicy policy,
+		std::vector<ShaderFingerprint::Selector> &fingerprints)
 {
 	const std::wstring *section_id;
 	std::wstring section_prefix, section_suffix;
@@ -3662,7 +3666,7 @@ static uint32_t ParseShaderRegexSections(bool unified_shader, ShaderRegexGroup::
 
 		switch (subsection_names.size()) {
 			case 1:
-				if (parse_shader_regex_section_main(section_id, regex_group))
+				if (parse_shader_regex_section_main(section_id, regex_group, fingerprints))
 					continue;
 				break;
 			case 2:
@@ -7068,10 +7072,9 @@ void LoadConfigFile(bool parallel_shaders)
 	ParseExplicitCommandListSections();
 
 	ParseShaderOverrideSections();
-	ParseFingerprintSections();
-	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader, candidate_policy);
-	if (std::ranges::any_of(shader_regex_groups, [](const auto &item) { return !!item.second.fingerprint; }))
-		ShaderRecords::enabled = true;
+	std::vector<ShaderFingerprint::Selector> fingerprints;
+	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader, candidate_policy, fingerprints);
+	ParseFingerprintSections(std::move(fingerprints));
 	ParseTextureOverrideSections();
 
 	LogInfo("[Present]\n");

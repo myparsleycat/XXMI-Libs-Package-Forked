@@ -37,7 +37,7 @@ dcl_output o3\.xyzw\n
 """
 
 
-def compile_cases(output, fxc, dxc):
+def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
         for name, entry, define, family, split in CASES:
@@ -53,8 +53,11 @@ def compile_cases(output, fxc, dxc):
                 variants.append(("stripped", "evaluation", ["-Qstrip_reflect"]))
             for variant, subset, flags in variants:
                 path = output / f"{variant}.{fmt}"
-                subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name("fingerprint.hlsl")],
-                               check=True, stdout=subprocess.DEVNULL)
+                if fmt == "spirv" and spirv_fixtures:
+                    shutil.copyfile(spirv_fixtures / path.name, path)
+                else:
+                    subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name("fingerprint.hlsl")],
+                                   check=True, stdout=subprocess.DEVNULL)
                 records.append(dict(file=path.name, format=fmt, stage=stage,
                                     entry=entry if fmt == "spirv" else None,
                                     hash=fnv64(path.read_bytes()), family=family,
@@ -120,9 +123,10 @@ if __name__ == "__main__":
     parser.add_argument("--dll", required=True, type=Path)
     parser.add_argument("--fxc", default="fxc")
     parser.add_argument("--dxc", default="dxc")
+    parser.add_argument("--spirv-fixtures", type=Path, help="use precompiled SPIR-V with the Windows SDK DXC")
     options = parser.parse_args()
     options.output.mkdir(parents=True, exist_ok=False)
-    cases = compile_cases(options.output, options.fxc, options.dxc)
+    cases = compile_cases(options.output, options.fxc, options.dxc, options.spirv_fixtures)
     pixels = baseline(options.output, options.exe.resolve(), options.dll.resolve())
     text(options.output / "cases.json", json.dumps(
         dict(source="synthetic", dll_sha256=hashlib.sha256(options.dll.read_bytes()).hexdigest(),

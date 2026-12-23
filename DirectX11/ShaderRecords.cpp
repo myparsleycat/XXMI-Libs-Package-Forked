@@ -30,6 +30,33 @@ std::mutex registry;
 std::unordered_multimap<uint64_t, Original> originals;
 std::unordered_set<uint64_t> ambiguous;
 size_t retained = 0;
+
+bool reserve(size_t bytes)
+{
+	const auto budget = ShaderCache::memory_budget.load(std::memory_order_relaxed);
+	if (bytes > budget || retained > budget - bytes) {
+		++ShaderCache::dropped;
+		return false;
+	}
+	retained += bytes;
+	return true;
+}
+
+size_t analysis_bytes(const Original &source)
+{
+	const auto &f = source.record->features;
+	size_t size = source.record->entry.size() + f.operations.capacity() * sizeof(uint32_t)
+		+ f.resources.capacity() * sizeof(Resource);
+	for (const auto *fields : {&f.inputs, &f.outputs}) {
+		size += fields->capacity() * sizeof(Interface);
+		for (const auto &field : *fields)
+			size += field.semantic.size();
+	}
+	if (const auto &fp = source.fingerprint)
+		size += fp->distribution.capacity() * sizeof(uint32_t) + fp->triples.capacity() * sizeof(uint64_t);
+	return size;
+}
+
 struct Configuration {
 	std::shared_ptr<const Rules> selectors;
 	size_t command_count;
@@ -38,7 +65,9 @@ struct Configuration {
 std::shared_ptr<const Configuration> rules;
 std::unordered_map<uint64_t, std::shared_ptr<const Replacement>> selected;
 
-static bool compatible(const Record &original, const Replacement &replacement)
+std::unordered_map<uint64_t, std::vector<size_t>> matched_patterns, changes;
+
+bool compatible(const Record &original, const Replacement &replacement)
 {
 	const auto &a = original.features;
 	const auto &b = replacement.features;
@@ -46,17 +75,22 @@ static bool compatible(const Record &original, const Replacement &replacement)
 		a.resources_known && b.resources_known && !a.specialized && !b.specialized &&
 		a.inputs == b.inputs && a.outputs == b.outputs && a.resources == b.resources;
 }
-std::unordered_map<uint64_t, std::vector<size_t>> changes;
 
 void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const Configuration> &snapshot)
 {
 	std::vector<size_t> ids;
 	if (source.fingerprint)
 		ids = snapshot->selectors->match(*source.record, *source.fingerprint);
+	// One index covers callbacks, fixes and pattern gates, in that order.
+	const auto offset = snapshot->command_count + snapshot->replacements.size();
 	auto first = std::ranges::lower_bound(ids, snapshot->command_count);
+	auto last = std::lower_bound(first, ids.end(), offset);
+	std::vector<size_t> patterns(last, ids.end());
+	for (auto &pattern : patterns)
+		pattern -= offset;
 	std::shared_ptr<const Replacement> winner;
 	int priority = 0;
-	for (auto id = first; id != ids.end(); ++id) {
+	for (auto id = first; id != last; ++id) {
 		const auto &fix = snapshot->replacements[*id - snapshot->command_count];
 		const int rank = fix.hash == hash ? 3 : fix.mode == Mode::Strict ? 2 : 1;
 		const auto &binary = fix.binaries[size_t(source.record->features.format)];
@@ -77,8 +111,12 @@ void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const
 	if (!unique) {
 		ids.clear();
 		selected.erase(hash);
-	} else if (winner) {
-		selected[hash] = std::move(winner);
+		matched_patterns.erase(hash);
+	} else {
+		if (winner)
+			selected[hash] = std::move(winner);
+		if (!patterns.empty())
+			matched_patterns[hash] = std::move(patterns);
 	}
 	if (!ids.empty() || !unique || selected.contains(hash)) {
 		changes[hash] = std::move(ids);
@@ -102,22 +140,18 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			}
 		}
 		if (!source) {
-			const size_t size = sizeof(Original) + code.size() + entry.size();
-			const auto budget = ShaderCache::memory_budget.load(std::memory_order_relaxed);
-			if (size > budget || retained > budget - size) {
+			if (!reserve(sizeof(Original) + code.size() + entry.size())) {
 				if (originals.contains(hash) && ambiguous.insert(hash).second && rules) {
 					selected.erase(hash);
 					changes[hash].clear();
 					pending.store(true, std::memory_order_release);
 				}
-				++ShaderCache::dropped;
 				return;
 			}
 			source = &originals.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::tuple{})->second;
 			source->stage = stage;
 			source->entry = entry;
 			source->code.assign(code.begin(), code.end());
-			retained += size;
 		}
 	}
 	std::call_once(source->once, [&] {
@@ -128,9 +162,14 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			source->fingerprint = Summarize(*features);
 			source->record.emplace(next.fetch_add(1), hash, std::string(entry), std::move(*features));
 		}
+		const auto bytes = source->record ? analysis_bytes(*source) : 0;
 		std::shared_ptr<const Configuration> snapshot;
 		{
 			std::lock_guard guard(registry);
+			if (bytes && !reserve(bytes)) {
+				source->record.reset();
+				source->fingerprint.reset();
+			}
 			source->ready = true;
 			snapshot = rules;
 		}
@@ -169,6 +208,7 @@ void Configure(std::shared_ptr<const Rules> selectors, size_t command_count, std
 		rules = snapshot;
 		fixes = snapshot && !snapshot->replacements.empty();
 		selected.clear();
+		matched_patterns.clear();
 		changes.clear();
 		pending = false;
 		if (snapshot)
@@ -227,10 +267,14 @@ const Record *Find(uint64_t hash, std::string_view stage, std::string_view entry
 	return source ? &*source->record : nullptr;
 }
 
-bool Matches(uint64_t hash, const Selector &selector, std::string_view entry)
+bool Matches(uint64_t hash, size_t pattern, std::string_view entry)
 {
-	auto source = lookup(hash, names[size_t(selector.references.front().stage)], entry);
-	return source && source->fingerprint && selector.matches(*source->record, *source->fingerprint);
+	std::lock_guard guard(registry);
+	auto found = matched_patterns.find(hash);
+	if (found == matched_patterns.end() || ambiguous.contains(hash) || originals.count(hash) != 1)
+		return false;
+	return (entry.empty() || originals.find(hash)->second.entry == entry) &&
+		std::ranges::binary_search(found->second, pattern);
 }
 
 namespace {

@@ -11,7 +11,7 @@ extern std::atomic<bool> enabled;
 extern std::atomic<bool> capture;
 extern std::atomic<bool> pending;
 void LinkCommands();
-bool Matches(uint64_t hash, const ShaderFingerprint::Selector &selector, std::string_view entry = {});
+bool Matches(uint64_t hash, size_t pattern, std::string_view entry = {});
 struct Replacement {
 	std::vector<uint8_t> code;
 	ShaderFingerprint::Features features;

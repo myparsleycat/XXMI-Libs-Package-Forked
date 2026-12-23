@@ -255,12 +255,10 @@ struct VertexSource {
 	bool operator==(const VertexSource &) const = default;
 };
 
-namespace ShaderFingerprint { struct Selector; }
-
 class ShaderRegexGroup {
 public:
 	std::wstring ini_section;
-	std::shared_ptr<const ShaderFingerprint::Selector> fingerprint;
+	std::optional<size_t> fingerprint;
 
 	ShaderRegexPatterns patterns;
 

@@ -110,10 +110,10 @@ jobs:
       with:
         vs-version: '[18.12,19.0)'
 
-    - name: Build d3d11.dll and 3dmloader.dll
+    - name: Build runtime libraries and the standalone fingerprint tool
       run: >
         msbuild StereovisionHacks.sln
-        '-target:DirectX11:Rebuild;InjectorLib:Rebuild'
+        '-target:DirectX11:Rebuild;InjectorLib:Rebuild;ShaderFingerprintTool'
         -maxCpuCount
         -property:Configuration=Release
         -property:Platform=x64
@@ -125,9 +125,9 @@ jobs:
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        $assets = @(./tools/release-assets.ps1)
+        $assets = @(./tools/release-assets.ps1) + 'x64/Release/ShaderFingerprintTool.exe'
         New-Item -ItemType Directory release | Out-Null
-        Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb')) -Destination release
+        Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb', 'x64/Release/ShaderFingerprintTool.pdb')) -Destination release
 
     - name: Upload release files and symbols
       id: upload
