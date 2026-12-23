@@ -2658,6 +2658,27 @@ fnv:
 	return hash;
 }
 
+void forget_replacement_srv_slots(ID3D11DeviceChild* shader)
+{
+	EnterCriticalSectionPretty(&G->mShaderBindingsLock);
+	G->mReplacementBufferSrvSlots.erase(shader);
+	LeaveCriticalSection(&G->mShaderBindingsLock);
+}
+
+void note_replacement_srv_slots(ID3D11DeviceChild* shader, const void* bytecode, size_t size)
+{
+	ShaderBindings bindings{};
+	if (!get_shader_bindings_from_bytecode(bytecode, size, &bindings)) {
+		forget_replacement_srv_slots(shader);
+		return;
+	}
+	uint64_t slots[2];
+	get_buffer_srv_slots(bindings, slots);
+	EnterCriticalSectionPretty(&G->mShaderBindingsLock);
+	G->mReplacementBufferSrvSlots[shader] = { slots[0], slots[1] };
+	LeaveCriticalSection(&G->mShaderBindingsLock);
+}
+
 static void CacheShaderBindings(uint64_t hash, const void* pShaderBytecode, SIZE_T BytecodeLength)
 {
 	{

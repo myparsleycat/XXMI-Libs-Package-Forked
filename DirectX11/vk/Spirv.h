@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "VkCommon.h"
@@ -33,6 +34,7 @@ struct SpirvBinding {
 	// Of an image: the Dim of its type, and whether it is an array
 	uint32_t dim;
 	bool arrayed;
+	bool multisampled;
 	// Of a ubo: how many bytes from its start the shader reads up to, and
 	// whether it indexes an array in it with something that is no constant.
 	// What the assembly of a D3D11 shader says of a constant buffer.
@@ -52,6 +54,8 @@ struct SpirvVarying {
 	uint32_t location;
 	// 1 to 4
 	uint32_t components;
+	uint32_t component = 0;
+	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned } scalar = Unknown;
 };
 
 struct SpirvInfo {
@@ -96,4 +100,9 @@ struct SpirvBufferAccess {
 	bool row_major = false;
 };
 
-void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses = nullptr);
+struct SpirvEntry {
+	std::unordered_set<uint32_t> functions, variables;
+};
+
+void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses = nullptr,
+		const SpirvEntry *entry = nullptr);

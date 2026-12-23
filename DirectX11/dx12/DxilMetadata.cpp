@@ -461,6 +461,7 @@ struct PrimitiveAccess {
 };
 
 struct RayCalls {
+	std::vector<uint32_t> *operations = nullptr;
 	SkinAccess *skin = nullptr;
 	struct Section {
 		UINT64 pos, end;
@@ -681,6 +682,8 @@ struct Reader {
 		}
 		// DXC writes [record code, module value ID, name bytes...].
 		auto name = std::span(ops).subspan(2);
+		if (rays && rays->operations && std::ranges::starts_with(name, std::string_view("dx.op.")))
+			rays->intrinsics.insert(ops[1]);
 		if (rays && rays->library) {
 			if (rays->functions.contains(ops[1])) {
 				auto &symbol = rays->library->symbols[ops[1]];
@@ -769,6 +772,11 @@ struct Reader {
 	{
 		auto &scan = *rays;
 		const UINT64 result = values.size() + scan.results;
+		if (scan.operations && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
+			if (ops[0] == 2 && (ops.size() < 4 || ops[3] > 255))
+				return false;
+			scan.operations->push_back(ops[0] == 2 ? UINT(256 + ops[3]) : UINT(ops[0]));
+		}
 		if (scan.library && scan.library->access) {
 			const size_t operand = ops[0] == 43 ? 4 : 2;
 			scan.library->access->instruction(result, ops, ops.size() > operand && ops[operand] <= result ?
@@ -803,6 +811,15 @@ struct Reader {
 			return false;
 		if (sig->second.result != scan.void_type)
 			++scan.results;
+		if (scan.operations) {
+			if (!scan.intrinsics.contains(fn->first) || args.empty() || !args.front() || args.front() > result)
+				return false;
+			auto op = constant(result - args.front());
+			if (!op || *op > 0xffff)
+				return false;
+			scan.operations->push_back(512 + *op);
+			return true;
+		}
 		if (!scan.intrinsics.contains(fn->first)) {
 			if (scan.library && scan.library->access && sig->second.result != scan.void_type &&
 					!args.empty() && std::ranges::all_of(args, [result](UINT64 delta) { return delta && delta <= result; })) {
@@ -1257,6 +1274,15 @@ static bool read_module(std::span<const BYTE> data, Reader &reader)
 	return reader.block(~0u, 2, 0);
 }
 
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations)
+{
+	RayCalls calls;
+	calls.operations = &operations;
+	Reader reader = {};
+	reader.rays = &calls;
+	return read_module(program, reader) && reader.read_entry();
+}
+
 std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, bool mesh)
 {
 	RayCalls::Library library;
@@ -1401,8 +1427,12 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			    reader.integer(sampler->operands[3], &space) && !space &&
 			    reader.integer(sampler->operands[4], &first) &&
 			    reader.integer(sampler->operands[5], &count) &&
-			    reader.integer(sampler->operands[6], &kind))
+			    reader.integer(sampler->operands[6], &kind)) {
 				found.samplers.declare(first, count, kind);
+				if (first >= found.samplers.slots.size() || !count || count > found.samplers.slots.size() - first || kind > 2)
+					found.complete = false;
+			} else
+				found.complete = false;
 		}
 	}
 
@@ -1421,8 +1451,10 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			    !reader.integer(buffer->operands[3], &binding.space) ||
 			    !reader.integer(buffer->operands[4], &binding.reg) ||
 			    !reader.integer(buffer->operands[5], &binding.count) ||
-			    !reader.integer(buffer->operands[6], &kind))
+			    !reader.integer(buffer->operands[6], &kind)) {
+				found.complete = false;
 				continue;
+			}
 			if (kind != DXIL_STRUCTURED_BUFFER) {
 				if (reader.inline_query && !i && kind == DXIL_ACCELERATION_STRUCTURE && binding.count && binding.count != UINT_MAX &&
 						binding.reg <= UINT_MAX - (binding.count - 1)) {
@@ -1436,16 +1468,20 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 					D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
 					D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_SRV_DIMENSION_BUFFER };
 				if (!i && !binding.space && kind < ARRAYSIZE(dimensions)) {
+					if (!kind || !binding.count || binding.reg >= found.srv_dimensions.size() ||
+							binding.count > found.srv_dimensions.size() - binding.reg)
+						found.complete = false;
 					for (UINT slot = binding.reg; slot < found.srv_dimensions.size() && slot - binding.reg < binding.count; ++slot)
 						found.srv_dimensions[slot] = dimensions[kind];
-				}
+				} else
+					found.complete = false;
 				continue;
 			}
-			if (buffer->operands.size() <= tag_list)
+			const MetadataEntry *tags = buffer->operands.size() > tag_list ? reader.node(buffer->operands[tag_list]) : nullptr;
+			if (!tags) {
+				found.complete = false;
 				continue;
-			const MetadataEntry *tags = reader.node(buffer->operands[tag_list]);
-			if (!tags)
-				continue;
+			}
 			for (auto pair : tags->operands | std::views::chunk(2)) {
 				if (pair.size() != 2)
 					break;
@@ -1457,6 +1493,8 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 					break;
 				}
 			}
+			if (!binding.stride)
+				found.complete = false;
 		}
 	}
 	const UINT threads = reader.buffer_store && !reader.inline_query && found.cbuffers.size() == 1 &&

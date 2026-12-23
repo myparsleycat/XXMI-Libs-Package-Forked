@@ -1,0 +1,97 @@
+#include "ShaderFingerprint/Features.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+using namespace ShaderFingerprint;
+namespace fs = std::filesystem;
+
+static Features analyze(const fs::path &path, Stage stage, std::string_view entry)
+{
+	std::ifstream file(path, std::ios::binary | std::ios::ate);
+	const std::streamoff size = file.tellg();
+	if (size <= 0 || size % 4 != 0)
+		throw std::runtime_error(path.string());
+	std::vector<uint32_t> words(size_t(size) / 4);
+	file.seekg(0);
+	if (!file.read(reinterpret_cast<char *>(words.data()), size))
+		throw std::runtime_error("read failed");
+	const std::span bytes(reinterpret_cast<const uint8_t *>(words.data()), size_t(size));
+	bool spirv = path.extension() == ".spirv";
+	auto result = spirv ? AnalyzeSpirv(words, stage, entry) : AnalyzeD3D(bytes);
+	if (!result || result->stage != stage)
+		throw std::runtime_error("unreadable shader or incorrect stage: " + path.string());
+	if (spirv ? AnalyzeSpirv(std::span(words).first(words.size() - 1), stage, entry) :
+			AnalyzeD3D(bytes.first(bytes.size() - 1)))
+		throw std::runtime_error("accepted truncated shader: " + path.string());
+	return std::move(*result);
+}
+
+int wmain(int argc, wchar_t **argv) try
+{
+	if (argc != 2)
+		throw std::runtime_error("expected the fingerprint_cases.py output directory");
+	fs::path root = argv[1];
+	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
+		const auto day = analyze(root / ("day" + suffix), Stage::Pixel, "mapPS");
+		if (day.outputs.size() != 4 || day.outputs[3].location != 3 || day.outputs[3].mask != 15 ||
+				day.discards || day.samples != 0u || !day.resources_known || !day.resources.empty())
+			throw std::runtime_error("incorrect map interface " + suffix);
+		if (suffix == ".dxbc" && day != analyze(root / "stripped.dxbc", Stage::Pixel, "mapPS"))
+			throw std::runtime_error("stripping metadata changed shader features");
+		for (const std::string variant : {"night", "update", "partial", "discard"}) {
+			const auto shader = analyze(root / (variant + suffix), Stage::Pixel, "mapPS");
+			if ((shader.discards != 0) != (variant == std::string_view("discard")) ||
+					shader.outputs.size() != 4 || shader.outputs[3].mask != (variant == std::string_view("partial") ? 7 : 15))
+				throw std::runtime_error("lost output mask or discard in " + variant + suffix);
+		}
+		for (const std::string variant : {"music", "masked", "effect"}) {
+			const auto shader = analyze(root / (variant + suffix), Stage::Pixel,
+				variant == std::string_view("effect") ? "effectPS" : "musicPS");
+			if (!shader.resources_known || shader.resources.size() != 3 || shader.samples != 1u ||
+					(shader.discards != 0) != (variant == std::string_view("masked")))
+				throw std::runtime_error("lost resource or sampling operation in " + variant + suffix);
+		}
+		for (const std::string variant : {"prop", "precise", "instance"}) {
+			auto shader = analyze(root / (variant + suffix), Stage::Vertex, "propVS");
+			if (shader.resources.size() != 1 || shader.resources[0].kind != Kind::Constants)
+				throw std::runtime_error("missing transform buffer in " + variant + suffix);
+			const auto &cb = shader.resources[0];
+			if (suffix == ".spirv" && variant == std::string_view("prop") &&
+					(cb.bytes != 512 || cb.used != 64u))
+				throw std::runtime_error("declared and accessed ranges conflated");
+		}
+		std::cout << suffix << " passed\n";
+	}
+
+	// Two fragment entries with different output locations in a single module.
+	const uint32_t module[] = {
+		0x07230203, 0x10000, 0, 13, 0,
+		0x20011, 1, 0x3000e, 0, 1,
+		0x5000f, 4, 7, 'a', 5, 0x5000f, 4, 9, 'b', 6,
+		0x30010, 7, 7, 0x30010, 9, 7,
+		0x40047, 5, 30, 0, 0x40047, 6, 30, 1,
+		0x20013, 1, 0x30021, 2, 1, 0x30016, 3, 32, 0x40020, 4, 3, 3,
+		0x4003b, 4, 5, 3, 0x4003b, 4, 6, 3, 0x4002b, 3, 11, 0,
+		0x50036, 1, 7, 0, 2, 0x200f8, 8, 0x3003e, 5, 11, 0x100fd, 0x10038,
+		0x50036, 1, 9, 0, 2, 0x200f8, 10, 0x3003e, 6, 11, 0x100fd, 0x10038,
+	};
+	const auto a = AnalyzeSpirv(module, Stage::Pixel, "a");
+	const auto b = AnalyzeSpirv(module, Stage::Pixel, "b");
+	if (!a || !b || a->outputs.size() != 1 || b->outputs.size() != 1 ||
+			a->outputs[0].location != 0 || b->outputs[0].location != 1 ||
+			AnalyzeSpirv(module, Stage::Pixel, "missing") || AnalyzeSpirv(module, Stage::Vertex, "a"))
+		throw std::runtime_error("wrong SPIR-V entry point");
+	std::vector<uint32_t> specialized(std::begin(module), std::end(module));
+	*std::ranges::find(specialized, 0x4002bu) = 0x40032u; // OpSpecConstant
+	auto variant = AnalyzeSpirv(specialized, Stage::Pixel, "a");
+	if (!variant || !variant->specialized || variant->resources_known)
+		throw std::runtime_error("specialization treated as a fixed resource layout");
+	return 0;
+} catch (const std::exception &e) {
+	std::cerr << e.what() << '\n';
+	return 1;
+}

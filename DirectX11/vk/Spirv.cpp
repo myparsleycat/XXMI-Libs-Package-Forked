@@ -47,6 +47,7 @@ enum {
 	DecorationMatrixStride = 7,
 	DecorationNonWritable = 24,
 	DecorationLocation = 30,
+	DecorationComponent = 31,
 	DecorationBinding = 33,
 	DecorationDescriptorSet = 34,
 	DecorationOffset = 35,
@@ -75,6 +76,7 @@ struct Id {
 
 	std::string name;
 	uint32_t set, binding, location;
+	uint32_t component = 0;
 	uint32_t array_stride;
 	bool buffer_block, non_writable;
 	// By member, for a struct
@@ -229,6 +231,7 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	if (image && image->count >= 4) {
 		binding.dim = image->operands[1];
 		binding.arrayed = !!image->operands[3];
+		binding.multisampled = image->count >= 5 && image->operands[4];
 	}
 
 	if (variable->set == NONE || variable->binding == NONE)
@@ -356,16 +359,25 @@ static void describe_varying(const std::vector<Id> &ids, const Id *variable, std
 	if (type->op != OpTypePointer || type->count < 2 || type->operands[1] >= ids.size())
 		return;
 	type = &ids[type->operands[1]];
-	if (type->op == OpTypeVector && type->count >= 2)
+	varying.component = variable->component;
+	if (type->op == OpTypeVector && type->count >= 2 && type->operands[0] < ids.size()) {
 		varying.components = type->operands[1];
-	else if (type->op == OpTypeInt || type->op == OpTypeFloat || type->op == OpTypeBool)
+		type = &ids[type->operands[0]];
+	} else if (type->op == OpTypeInt || type->op == OpTypeFloat || type->op == OpTypeBool)
 		varying.components = 1;
+	if (type->count && type->operands[0] == 32) {
+		if (type->op == OpTypeFloat)
+			varying.scalar = SpirvVarying::Float;
+		else if (type->op == OpTypeInt && type->count >= 2)
+			varying.scalar = type->operands[1] ? SpirvVarying::Signed : SpirvVarying::Unsigned;
+	}
 	if (varying.components < 1 || varying.components > 4)
 		varying.components = 4;
 	list->push_back(varying);
 }
 
-void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses)
+void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses,
+		const SpirvEntry *entry)
 {
 	static const uint32_t stages[] = {
 		VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
@@ -394,6 +406,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 	for (Id &id : ids)
 		id.set = id.binding = id.location = id.described = NONE;
 
+	bool skip_function = false;
 	for (pos = 5; pos < words;) {
 		const uint32_t *ins = &code[pos];
 		uint32_t count = ins[0] >> 16, op = ins[0] & 0xffff;
@@ -402,6 +415,14 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 		if (!count || pos + count > words)
 			return;
 		pos += count;
+		if (entry) {
+			if (op == 54 && count >= 3) // OpFunction
+				skip_function = !entry->functions.contains(ins[2]);
+			else if (op == 56) // OpFunctionEnd
+				skip_function = false;
+			if (skip_function)
+				continue;
+		}
 
 		// Keep gaps for control flow and image operations that reflection
 		// may discard. Only adjacent lookups can form a projected pair.
@@ -434,6 +455,8 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].binding = ins[3];
 				else if (ins[2] == DecorationLocation)
 					ids[ins[1]].location = ins[3];
+				else if (ins[2] == DecorationComponent)
+					ids[ins[1]].component = ins[3];
 				else if (ins[2] == DecorationArrayStride)
 					ids[ins[1]].array_stride = ins[3];
 				break;
@@ -548,6 +571,9 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 		Id *id = &ids[variable];
 		// Type, result id, storage class
 		uint32_t storage = id->count >= 3 ? id->operands[2] : NONE;
+		if (entry && (code[1] >= 0x10400 || storage == StorageInput || storage == StorageOutput) &&
+				!entry->variables.contains(variable))
+			continue;
 
 		switch (storage) {
 			case StorageInput:

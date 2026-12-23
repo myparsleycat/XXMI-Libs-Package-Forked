@@ -24,7 +24,9 @@ function Get-ShaderSource([string]$Path, [string]$Region) {
 $regex = (Get-ShaderSource 'DirectX11/IniHandler.cpp' Regex) +
     (Get-ShaderSource 'DirectX11/ShaderRegex.cpp' Regex) +
     (Get-ShaderSource 'DirectX11/ShaderRegex.cpp' Inference) +
-    (Get-ShaderSource 'DirectX11/ShaderRegex.h') + (Get-ShaderSource 'vcpkg.json')
+    (Get-ShaderSource 'DirectX11/ShaderRegex.h') + (Get-ShaderSource 'DirectX11/ByteCodeReader.h') +
+    (Get-ShaderSource 'DirectX11/ByteCodeReader.cpp') + (Get-ShaderSource 'ShaderFingerprint/Container.h') +
+    (Get-ShaderSource 'vcpkg.json')
 $translation = (Get-ShaderSource 'DirectX11/ShaderPatch.cpp') + (Get-ShaderSource 'DirectX11/ShaderPatch.h') +
     (Get-ShaderSource 'DirectX11/DxbcAssembly.h') + (Get-ShaderSource 'DirectX11/ShaderControlFlow.h') +
     (Get-ShaderSource 'DirectX11/vk/SpirvDeclaration.h')

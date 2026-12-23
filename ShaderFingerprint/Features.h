@@ -1,0 +1,54 @@
+#pragma once
+
+#include <compare>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ShaderFingerprint {
+
+enum class Format : uint8_t { DXBC, DXIL, SPIRV };
+enum class Stage : uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute };
+enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
+enum class Kind : uint8_t { Constants, Sampler, Texture, Structured, Raw, Storage };
+enum class Dimension : uint8_t { None, Buffer, D1, D1Array, D2, D2Array, D2MS, D2MSArray, D3, Cube, CubeArray };
+
+struct Interface {
+	uint32_t location;
+	uint8_t mask;
+	Scalar scalar;
+	std::string semantic;
+	uint32_t index;
+	auto operator<=>(const Interface &) const = default;
+};
+
+struct Resource {
+	Kind kind;
+	Dimension dimension;
+	uint32_t space, slot;
+	uint32_t bytes = 0;
+	std::optional<uint32_t> used;
+	std::optional<bool> dynamic;
+	auto operator<=>(const Resource &) const = default;
+};
+
+struct Features {
+	Format format;
+	Stage stage;
+	std::vector<Interface> inputs, outputs;
+	std::vector<Resource> resources;
+	std::vector<uint32_t> operations;
+	std::optional<uint32_t> samples;
+	uint32_t discards = 0;
+	bool resources_known = true;
+	bool specialized = false;
+	bool operator==(const Features &) const = default;
+};
+
+std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code);
+std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage, std::string_view entry);
+
+}

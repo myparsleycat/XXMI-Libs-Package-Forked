@@ -492,10 +492,13 @@ Use a new output directory for each run.
 
 ```bat
 python -B tools\harness\shader-scope\fingerprint_cases.py --exe tools\harness\shader-scope\bin\harness.exe --dll x64\Release\d3d11.dll --output C:\temp\shader-cases
+tools\harness\shader-scope\check_features.bat C:\temp\shader-cases
 ```
 
 The corpus contains DXBC, DXIL and SPIR-V versions of the same HLSL entry
-points. The DX11 WARP baseline draws each map variant with no override, the
+points. The CPU check links the same library as the DLL and checks interfaces,
+resource ranges, stripped binaries, truncation and SPIR-V entry selection.
+The DX11 WARP baseline draws each map variant with no override, the
 reference hash and a declaration pattern. A skipped draw produces a black
 target. Removing reflection changes the hash. The pattern accepts a cutout
 pass with the same outputs and rejects a pass missing one channel.
