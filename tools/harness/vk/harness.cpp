@@ -5,7 +5,7 @@
 // d3d11.dll without a game.
 //
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
-//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
+//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
 //               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal | --relay-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
@@ -123,7 +123,8 @@ static std::vector<uint32_t> load(const char *name)
 static VkPhysicalDeviceMemoryProperties memory_properties;
 static VkDevice device;
 
-static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkDeviceMemory *memory)
+static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkDeviceMemory *memory,
+		const void *next = nullptr)
 {
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -131,6 +132,7 @@ static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemor
 	VkBuffer buffer;
 	uint32_t i;
 
+	info.pNext = next;
 	info.size = size;
 	info.usage = usage;
 	CHECK(vk.CreateBuffer(device, &info, NULL, &buffer));
@@ -253,6 +255,7 @@ int main(int argc, char **argv)
 	// The red and green channels on separate pages identify the frame each SRV read.
 	bool bonetick = false;
 	bool pool_transfer = false;
+	bool pool_no_transfer = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -306,6 +309,8 @@ int main(int argc, char **argv)
 			bonetick = true;
 		else if (!strcmp(argv[i], "--pool-transfer"))
 			pool_transfer = true;
+		else if (!strcmp(argv[i], "--pool-no-transfer"))
+			pool_no_transfer = true;
 		else if (!strcmp(argv[i], "--reset-sets") && i + 1 < argc)
 			reset_sets = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cbring") && i + 1 < argc)
@@ -1173,10 +1178,13 @@ int main(int argc, char **argv)
 	// mapped: no copy for Vulkan to see, and the index buffer followed by
 	// the vertices after some padding
 	VkDeviceMemory pool_memory;
+	// An empty external-memory declaration keeps Hunting from adding TRANSFER_SRC
+	// to the non-transfer pool. Both upload paths must be exercised.
+	VkExternalMemoryBufferCreateInfo pool_external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory);
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_no_transfer ? &pool_external : nullptr);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;
 	void *pool_mapped;
 	// A white texture of two by two, so that a draw is the colour it was

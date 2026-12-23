@@ -5,6 +5,9 @@
 #include "globals.h"
 #include "dx12/Bridge.h"
 #include "WaitTiming.h"
+#include "desktop/Profile.h"
+#include "desktop/Channel.h"
+#include <mutex>
 
 #include <algorithm>
 #include <atomic>
@@ -633,8 +636,8 @@ void Profiling::clear()
 
 namespace Profiling {
 	namespace Spike {
-		INT64 threshold;
-		bool command_detail;
+		std::atomic<INT64> threshold;
+		std::atomic<bool> command_detail;
 		const wchar_t *reason_names[NUM_REASONS];
 		volatile LONG reason_counts[NUM_REASONS];
 		thread_local UINT32 sample_state;
@@ -737,6 +740,11 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 	L"waiting on a swap chain's frame latency object",
 	L"other waits on the render thread within the 3DMigoto times above (Present included)",
 	L"other waits on the render thread outside 3DMigoto (by caller below)",
+	L"preparing compute dispatches",
+	L"checking texture overrides and running matches",
+	L"querying texture dHashes and fingerprints",
+	L"D3D12: resolving skinning resources",
+	L"frame boundary and presentation passes (including command lists)",
 	L"command list self time: interpreter, conditions, other commands",
 	L"command list self time: checktextureoverride batches",
 	L"command list self time: resource copy commands",
@@ -1007,10 +1015,367 @@ bool Profiling::Spike::on_render_thread()
 	return GetCurrentThreadId() == spike_present_thread.load(std::memory_order_relaxed);
 }
 
-void Profiling::Spike::d3d11_frame_actions_gpu(double ms)
+namespace DesktopProfile {
+using namespace DesktopProtocol;
+using namespace Profiling::Spike;
+
+namespace {
+struct Total {
+	uint64_t count = 0, ticks = 0, bytes = 0;
+};
+
+struct Queue {
+	UINT64 key;
+	GpuApi api;
+	const wchar_t *kind;
+	uint64_t frames = 0;
+	double busy = 0, mods = 0, wait = 0;
+};
+
+struct Measurement {
+	Profile request;
+	Category draw_category;
+	uint32_t connection;
+	ProfileState result;
+	LARGE_INTEGER frequency, start, last;
+	ULONGLONG deadline;
+	DWORD thread;
+	uint64_t cpu_start;
+	unsigned first = 0, end = 0;
+	unsigned drain = 0;
+	bool primed = false, armed = false, previous_detail = false;
+	Total totals[NUM_CATEGORIES][2];
+	uint64_t counters[ARRAYSIZE(spike_counters)]{};
+	uint64_t reasons[NUM_REASONS]{};
+	uint64_t shader_memory = 0, shader_disk = 0;
+	bool shader_stats = false;
+	std::unordered_map<wstring, Total> sections;
+	vector<Queue> queues;
+	Total actions;
+	ProfileFrame pending;
+
+	uint64_t ns(INT64 ticks) const {
+		return uint64_t(double(ticks) * 1e9 / frequency.QuadPart + 0.5);
+	}
+
+	bool includes(unsigned frame) const {
+		return (result.phase == PROFILE_RECORDING || result.phase == PROFILE_DRAINING)
+			&& frame >= first && (result.phase != PROFILE_DRAINING || frame < end);
+	}
+
+	void arm();
+	void restore();
+	void start_window(LARGE_INTEGER now);
+	void stop_window();
+	void metrics(vector<ProfileMetric> &out);
+};
+
+std::mutex guard;
+std::unique_ptr<Measurement> job;
+std::atomic<bool> active, standalone;
+
+bool thread_time(uint64_t &value)
+{
+	FILETIME created, exited, kernel, user;
+	if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+		return false;
+	value = ((uint64_t(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime)
+		+ ((uint64_t(user.dwHighDateTime) << 32) | user.dwLowDateTime);
+	return true;
+}
+
+void Measurement::arm()
+{
+	if (!(request.flags & PROFILE_DETAIL))
+		return;
+	previous_detail = command_detail.load();
+	if (!threshold) {
+		spike_freq = frequency.QuadPart;
+		spike_event_min = INT64_MAX;
+		spike_last_present = 0;
+		standalone = true;
+		threshold = INT64_MAX;
+	}
+	command_detail = true;
+	armed = true;
+}
+
+void Measurement::restore()
+{
+	if (armed) {
+		command_detail = previous_detail;
+		if (standalone) {
+			threshold = 0;
+			standalone = false;
+		}
+		armed = false;
+	}
+}
+
+void Measurement::start_window(LARGE_INTEGER now)
+{
+	start = last = now;
+	first = G->frame_no;
+	thread = GetCurrentThreadId();
+	result.cpu_valid = (request.flags & PROFILE_THREAD_CPU) && thread_time(cpu_start);
+	shader_stats = ShaderStats::enabled && armed;
+	shader_memory = ShaderStats::memory_hits.count.load();
+	shader_disk = ShaderStats::disk_hits.count.load();
+	result.phase = PROFILE_RECORDING;
+}
+
+void Measurement::stop_window()
+{
+	if (shader_stats) {
+		shader_stats = ShaderStats::enabled;
+		shader_memory = ShaderStats::memory_hits.count.load() - shader_memory;
+		shader_disk = ShaderStats::disk_hits.count.load() - shader_disk;
+	}
+	end = G->frame_no;
+	uint64_t cpu;
+	if (result.cpu_valid && thread_time(cpu) && cpu >= cpu_start)
+		result.cpu_ns = (cpu - cpu_start) * 100;
+	else
+		result.cpu_valid = false;
+	if (armed && result.recorded) {
+		result.phase = PROFILE_DRAINING;
+		drain = 8;
+	} else {
+		result.phase = PROFILE_COMPLETE;
+		restore();
+		active = false;
+	}
+}
+
+void Measurement::metrics(vector<ProfileMetric> &out)
+{
+	for (unsigned i = 0; i < NUM_CATEGORIES; ++i) {
+		for (uint8_t lane = 0; lane < 2; ++lane) {
+			const auto &value = totals[i][lane];
+			if (value.count)
+				out.push_back({lane, uint16_t(i+1), DesktopUtf8(spike_category_names[i]), value.count, ns(value.ticks), value.bytes});
+		}
+	}
+	for (unsigned i = 0; i < ARRAYSIZE(counters); ++i)
+		if (counters[i])
+			out.push_back({2, 0, DesktopUtf8(spike_counters[i].name), counters[i]});
+	for (unsigned i = 0; i < NUM_REASONS; ++i)
+		if (reasons[i] && reason_names[i])
+			out.push_back({2, 0, DesktopUtf8(reason_names[i]), reasons[i]});
+	if (shader_stats) {
+		out.push_back({2, 0, "shader cache memory hits", shader_memory});
+		out.push_back({2, 0, "shader cache disk hits", shader_disk});
+	}
+	for (auto &[name, value] : sections)
+		out.push_back({3, 0, DesktopUtf8(name.c_str()), value.count, ns(value.ticks)});
+	if (actions.count)
+		out.push_back({4, 0, "D3D11 frame actions before Present", actions.count, actions.ticks});
+	for (size_t i = 0; i < queues.size(); ++i) {
+		auto &q = queues[i];
+		auto name = DesktopUtf8(spike_gpu_api_names[q.api]) + " " + DesktopUtf8(q.kind) + " queue " + std::to_string(i+1);
+		out.push_back({4, 0, name + " busy", q.frames, uint64_t(q.busy * 1e6)});
+		out.push_back({4, 0, name + " mod submissions", q.frames, uint64_t(q.mods * 1e6)});
+		out.push_back({5, 0, name + " idle after waits", q.frames, uint64_t(q.wait * 1e6)});
+	}
+}
+
+void finish(uint8_t phase)
+{
+	job->restore();
+	job->result.phase = phase;
+	active = false;
+}
+}
+
+void BeforeReload()
+{
+	if (active) {
+		std::lock_guard lock(guard);
+		if (active)
+			job->restore();
+	}
+}
+
+void AfterReload()
+{
+	if (!active)
+		return;
+	std::lock_guard lock(guard);
+	if (active) {
+		if (!desktop_channel_enabled)
+			finish(PROFILE_CANCELLED);
+		else
+			job->arm();
+	}
+}
+
+void Advance(uint32_t connection)
+{
+	if (!active)
+		return;
+	std::lock_guard lock(guard);
+	if (!active)
+		return;
+	auto &m = *job;
+	auto &r = m.result;
+	if (m.connection != connection || GetTickCount64() >= m.deadline) {
+		finish(PROFILE_EXPIRED);
+		return;
+	}
+	if (r.phase == PROFILE_DRAINING) {
+		if (!--m.drain)
+			finish(PROFILE_COMPLETE);
+		return;
+	}
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	if (r.phase == PROFILE_WARMUP) {
+		if (m.primed)
+			++r.warmed;
+		m.primed = true;
+		if (r.warmed >= m.request.warmup)
+			m.start_window(now);
+		return;
+	}
+	if (GetCurrentThreadId() != m.thread)
+		r.cpu_valid = false;
+	m.pending.frame = G->frame_no;
+	m.pending.interval_ns = m.ns(now.QuadPart - m.last.QuadPart);
+	m.last = now;
+	r.samples.push_back(m.pending);
+	m.pending = {};
+	++r.recorded;
+	if (r.recorded >= m.request.frames || (m.request.duration_ms &&
+			m.ns(now.QuadPart - m.start.QuadPart) >= m.request.duration_ms * 1000000ull)) {
+		m.stop_window();
+	}
+}
+
+const char *Request(const Profile &cmd, ProfileState &reply, uint32_t connection, uint8_t api)
+{
+	std::lock_guard lock(guard);
+	if (cmd.action == PROFILE_BEGIN) {
+		if (active)
+			return "BUSY";
+		if (!cmd.frames || cmd.frames > 8192 || cmd.warmup > 4096 || cmd.duration_ms > 120000 ||
+				(cmd.flags & ~(PROFILE_THREAD_CPU | PROFILE_DETAIL)))
+			return "INVALID_ARGUMENT";
+		job = std::make_unique<Measurement>();
+		if (!QueryPerformanceFrequency(&job->frequency))
+			return "NO_CLOCK";
+		job->request = cmd;
+		job->draw_category = api == RENDER_D3D11 ? DRAW_PRE : api == RENDER_VULKAN ? VK_DRAW : DX12_DRAW;
+		job->connection = connection;
+		job->deadline = GetTickCount64() + 180000;
+		job->result.flags = cmd.flags;
+		job->result.phase = PROFILE_WARMUP;
+		job->result.samples.reserve(cmd.frames);
+		job->arm();
+		active = true;
+	} else if (!job || job->connection != connection || job->request.id != cmd.id) {
+		return "UNKNOWN_PROFILE";
+	} else if (active && cmd.action == PROFILE_CANCEL) {
+		finish(PROFILE_CANCELLED);
+	} else if (active && cmd.action == PROFILE_STOP && job->result.phase != PROFILE_DRAINING) {
+		job->stop_window();
+	}
+	auto &r = job->result;
+	reply.phase = r.phase;
+	reply.flags = r.flags;
+	reply.warmed = r.warmed;
+	reply.recorded = r.recorded;
+	reply.cpu_valid = r.cpu_valid;
+	reply.cpu_ns = r.cpu_ns;
+	reply.truncated = r.truncated;
+	reply.incomplete_gpu = r.incomplete_gpu;
+	reply.offset = cmd.offset;
+	if (cmd.limit && r.phase == PROFILE_COMPLETE) {
+		if (cmd.offset > r.recorded)
+			return "INVALID_ARGUMENT";
+		reply.samples.assign(r.samples.begin()+cmd.offset, r.samples.begin()+(std::min)(int(r.recorded), cmd.offset+cmd.limit));
+		if (!cmd.offset && (r.flags & PROFILE_DETAIL))
+			job->metrics(reply.metrics);
+	}
+	return nullptr;
+}
+
+static void actions_gpu(double ms, unsigned frame)
+{
+	if (!active)
+		return;
+	std::lock_guard lock(guard);
+	if (active && job->armed && job->includes(frame)) {
+		++job->actions.count;
+		job->actions.ticks += uint64_t(ms * 1e6);
+	}
+}
+
+static void collect(INT64 ticks[][2], unsigned count[][2], UINT64 bytes[][2], unsigned *counters, LONG *reasons,
+		const std::unordered_map<UINT_PTR, SpikeSection> &sections, const vector<SpikeGpuQueueFrames> &frames)
+{
+	std::lock_guard lock(guard);
+	if (!active || !job->armed)
+		return;
+	auto &m = *job;
+	for (auto &frame : frames) {
+		if (!m.includes(frame.frame_no))
+			continue;
+		if (!frame.complete)
+			++m.result.incomplete_gpu;
+		for (auto &q : frame.queues) {
+			auto pos = std::find_if(m.queues.begin(), m.queues.end(), [&](auto &entry) {
+				return entry.key == q.queue && entry.api == frame.api;
+			});
+			if (pos == m.queues.end()) {
+				if (m.queues.size() == 16) {
+					m.result.truncated = true;
+					continue;
+				}
+				m.queues.push_back({q.queue, frame.api, q.kind});
+				pos = m.queues.end()-1;
+			}
+			++pos->frames;
+			pos->busy += q.busy_ms;
+			pos->mods += q.ours_ms;
+			pos->wait += q.mod_wait_ms + q.game_wait_ms;
+		}
+	}
+	if (m.result.phase != PROFILE_RECORDING)
+		return;
+	for (unsigned i = 0; i < NUM_CATEGORIES; ++i) {
+		for (int lane = 0; lane < 2; ++lane) {
+			auto &total = m.totals[i][lane];
+			total.ticks += ticks[i][lane];
+			total.count += count[i][lane];
+			total.bytes += bytes[i][lane];
+		}
+		if (ticks[i][0] > 0 && m.ns(ticks[i][0]) > m.pending.main_ns) {
+			m.pending.main_category = uint16_t(i+1);
+			m.pending.main_ns = m.ns(ticks[i][0]);
+		}
+	}
+	m.pending.draws += count[m.draw_category][0] + count[m.draw_category][1];
+	for (unsigned i = 0; i < ARRAYSIZE(m.counters); ++i)
+		m.counters[i] += counters[i];
+	for (unsigned i = 0; i < NUM_REASONS; ++i)
+		m.reasons[i] += reasons[i];
+	for (auto &[key, section] : sections) {
+		if (section.name.size() > 256 || (m.sections.size() >= 128 && !m.sections.contains(section.name))) {
+			m.result.truncated = true;
+			continue;
+		}
+		auto &sum = m.sections[section.name];
+		sum.count += section.time.count;
+		sum.ticks += section.time.ticks;
+	}
+}
+}
+
+void Profiling::Spike::d3d11_frame_actions_gpu(double ms, unsigned frame)
 {
 	if (!threshold)
 		return;
+	DesktopProfile::actions_gpu(ms, frame);
 	AcquireSRWLockExclusive(&spike_events_lock);
 	spike_d3d11_actions_gpu_ms += ms;
 	spike_d3d11_actions_gpu_frames++;
@@ -1439,6 +1804,7 @@ void Profiling::Spike::frame(bool mods_disabled)
 
 	if (!threshold)
 		return;
+	const bool desktop_only = DesktopProfile::standalone;
 	bool shim_disabled = mods_disabled;
 	int mod_state = spike_observed_mod_state.load(std::memory_order_relaxed);
 	mods_disabled |= mod_state == 0;
@@ -1474,17 +1840,24 @@ void Profiling::Spike::frame(bool mods_disabled)
 	gpu_queue_frames.swap(spike_gpu_queue_frames);
 	lines_timed.swap(spike_gpu_lines);
 	sections.swap(spike_sections);
-	for (const auto &entry : spike_wait_callers) {
-		SpikeWaitCaller &sum = spike_window_wait_callers[entry.first];
-		sum.ticks += entry.second.ticks;
-		sum.count += entry.second.count;
+	if (!desktop_only) {
+		for (const auto &entry : spike_wait_callers) {
+			SpikeWaitCaller &sum = spike_window_wait_callers[entry.first];
+			sum.ticks += entry.second.ticks;
+			sum.count += entry.second.count;
+		}
+		spike_window_d3d11_actions_gpu_ms += spike_d3d11_actions_gpu_ms;
+		spike_window_d3d11_actions_gpu_frames += spike_d3d11_actions_gpu_frames;
 	}
 	spike_wait_callers.clear();
-	spike_window_d3d11_actions_gpu_ms += spike_d3d11_actions_gpu_ms;
-	spike_window_d3d11_actions_gpu_frames += spike_d3d11_actions_gpu_frames;
 	spike_d3d11_actions_gpu_ms = 0;
 	spike_d3d11_actions_gpu_frames = 0;
 	ReleaseSRWLockExclusive(&spike_events_lock);
+
+	if (DesktopProfile::active)
+		DesktopProfile::collect(ticks, count, bytes, counters, reasons, sections, gpu_queue_frames);
+	if (desktop_only || !spike_log)
+		return;
 
 	for (const auto &entry : sections) {
 		SpikeSectionTime &sum = spike_window_sections[entry.second.name];

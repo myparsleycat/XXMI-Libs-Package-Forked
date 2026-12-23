@@ -1,4 +1,6 @@
 #include "Channel.h"
+#include "Analysis.h"
+#include "Profile.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -46,6 +48,13 @@ struct Inbound {
 	uint32_t request_id;
 	GetVars get_vars;
 	SetVars set_vars;
+	BeginTrial begin_trial;
+	EndTrial end_trial;
+	ULONGLONG trial_deadline = 0;
+	Hunt hunt;
+	Analyse analyse;
+	Profile profile;
+	ULONGLONG control_deadline = 0;
 	SetToggleLock set_toggle_lock;
 	GetActiveMods get_active_mods;
 	GetKeyBindings get_key_bindings;
@@ -73,6 +82,7 @@ struct Queued {
 // event is not overtaken by replies to requests carried out after it
 std::deque<Queued> out_queue;
 size_t queued_events;
+bool lost_events;
 size_t queued_inputs;
 uint32_t queue_connection;
 // The connection that captures input. Checked when an input is queued, so that
@@ -104,6 +114,8 @@ struct Outbound {
 	uint32_t connection;
 };
 std::vector<Outbound> pending;
+size_t pending_events;
+uint32_t pending_overflow;
 
 struct DirectoryLess {
 	bool operator()(const std::wstring &left, const std::wstring &right) const
@@ -190,6 +202,8 @@ struct WatchedVarEntry {
 };
 uint8_t watch_mode = WATCH_OFF;
 std::vector<std::string> watch_explicit_names;
+bool additional_watch;
+std::vector<std::string> additional_names;
 std::vector<WatchedVarEntry> watched_vars;
 uint64_t config_generation = 0;
 uint64_t watch_built_generation = 0;
@@ -199,22 +213,26 @@ uint64_t watch_built_generation = 0;
 // next time
 void flush_pending(bool wait = false)
 {
-	if (pending.empty())
+	if (pending.empty() && !pending_overflow)
 		return;
 	if (wait)
 		AcquireSRWLockExclusive(&queue_lock);
 	else if (!TryAcquireSRWLockExclusive(&queue_lock))
 		return;
 	if (queue_connection && connection_id.load() == queue_connection) {
+		if (pending_overflow == queue_connection)
+			lost_events = true;
 		for (auto &p : pending) {
 			if (p.connection != queue_connection)
 				continue;
 			if (p.kind == DesktopSend::EVENT) {
 				if (queued_events < MAX_EVENTS)
 					queued_events++;
-				else
+				else {
+					lost_events = true;
 					out_queue.erase(std::find_if(out_queue.begin(), out_queue.end(),
 						[](const Queued &q) { return q.kind == DesktopSend::EVENT; }));
+				}
 			} else if (p.kind == DesktopSend::INPUT) {
 				queued_inputs++;
 			}
@@ -224,6 +242,8 @@ void flush_pending(bool wait = false)
 	}
 	ReleaseSRWLockExclusive(&queue_lock);
 	pending.clear();
+	pending_events = 0;
+	pending_overflow = 0;
 	SetEvent(wake_event);
 }
 
@@ -253,8 +273,97 @@ void get_vars(const Inbound &in)
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::VarsReply, in.request_id, reply, in.connection);
 }
 
+struct TrialValue {
+	float original;
+	float assigned;
+	bool superseded = false;
+};
+
+TrialState trial;
+uint32_t trial_connection;
+std::unordered_map<CommandListVariable*, TrialValue> trial_values;
+ULONGLONG trial_deadline;
+
+void desktop_write(CommandListVariable *var, float value, VarChanged &changes)
+{
+	LogVariableWrite(&var->fval);
+	var->fval = value;
+	for (auto &w : watched_vars) {
+		if (w.var == var) {
+			if (additional_watch && w.last_value != value)
+				changes.changes.push_back({ w.name, w.last_value, value });
+			w.last_value = value;
+			break;
+		}
+	}
+}
+
+void notify_writes(VarChanged &changes, uint32_t connection)
+{
+	if (connection && !changes.changes.empty())
+		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::VarChanged, 0, changes, connection);
+}
+
+void finish_trial(uint8_t status, uint32_t connection)
+{
+	if (trial.status != TRIAL_ACTIVE)
+		return;
+	VarChanged changes{ G->frame_no, VAR_CHANGE_DESKTOP };
+	for (auto &[var, value] : trial_values) {
+		if (value.superseded || var->fval != value.assigned || CurrentTransition.vars.count(var))
+			trial.preserved.push_back(DesktopUtf8(var->name.c_str(), var->name.size()));
+		else
+			desktop_write(var, value.original, changes);
+	}
+	trial_values.clear();
+	trial.status = status;
+	trial.frame = G->frame_no;
+	if (connection) {
+		notify_writes(changes, connection);
+		Event event{ EVENT_TRIAL_ENDED, trial.frame };
+		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, event, connection);
+	}
+}
+
+void begin_trial(const Inbound &in)
+{
+	auto &request = in.begin_trial;
+	if (trial.status == TRIAL_ACTIVE || G->gReloadConfigPending)
+		return DesktopChannelQueueError(in.request_id, "BUSY", "variable trial or reload", in.connection);
+	if (GetTickCount64() >= in.trial_deadline)
+		return DesktopChannelQueueError(in.request_id, "EXPIRED", "trial deadline", in.connection);
+
+	// Resolve the entire batch before the first write. No partial preview is observable.
+	for (auto &a : request.vars) {
+		auto *var = find_variable(a.name);
+		if (!var || (var->flags & VariableFlags::LOCKED) || CurrentTransition.vars.count(var) || OverrideSave.vars.count(var)
+				|| !std::isfinite(a.value) || !std::isfinite(var->fval)
+				|| !trial_values.emplace(var, TrialValue{ var->fval, a.value }).second) {
+			trial_values.clear();
+			return DesktopChannelQueueError(in.request_id, "INVALID_VARIABLE", a.name, in.connection);
+		}
+	}
+	trial = { request.id, G->frame_no, TRIAL_ACTIVE };
+	trial_connection = in.connection;
+	trial_deadline = in.trial_deadline;
+	VarChanged changes{ G->frame_no, VAR_CHANGE_DESKTOP };
+	for (auto &[var, value] : trial_values)
+		desktop_write(var, value.assigned, changes);
+	notify_writes(changes, in.connection);
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::TrialState, in.request_id, trial, in.connection);
+}
+
+void end_trial(const Inbound &in)
+{
+	if (!trial.id || in.end_trial.id != trial.id)
+		return DesktopChannelQueueError(in.request_id, "UNKNOWN_TRIAL", "", in.connection);
+	finish_trial(TRIAL_ENDED, in.connection);
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::TrialState, in.request_id, trial, in.connection);
+}
+
 void set_vars(const Inbound &in)
 {
+	VarChanged changes{ G->frame_no, VAR_CHANGE_DESKTOP };
 	VarsApplied applied;
 	applied.frame = G->frame_no;
 	for (const Assign &a : in.set_vars.vars) {
@@ -262,21 +371,20 @@ void set_vars(const Inbound &in)
 		v.name = a.name;
 		if (CommandListVariable *var = find_variable(a.name)) {
 			// A locked variable is not assigned to from an ini either
-			if (!(var->flags & VariableFlags::LOCKED) && var->fval != a.value) {
-				LogVariableWrite(&var->fval);
-				var->fval = a.value;
+			auto preview = trial_values.find(var);
+			if (!(var->flags & VariableFlags::LOCKED) && (var->fval != a.value || preview != trial_values.end())) {
+				if (preview != trial_values.end())
+					preview->second.superseded = true;
+				desktop_write(var, a.value, changes);
 				if (var->flags & VariableFlags::PERSIST)
 					G->user_config_dirty = true;
-				for (WatchedVarEntry &w : watched_vars) {
-					if (w.var == var)
-						w.last_value = var->fval;
-				}
 			}
 			v.exists = true;
 			v.value = var->fval;
 		}
 		applied.values.push_back(v);
 	}
+	notify_writes(changes, in.connection);
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::VarsApplied, in.request_id, applied, in.connection);
 }
 
@@ -291,7 +399,7 @@ void rebuild_watched_vars()
 {
 	watched_vars.clear();
 	watch_built_generation = config_generation;
-	if (watch_mode == WATCH_OFF)
+	if (watch_mode == WATCH_OFF && !additional_watch)
 		return;
 	std::unordered_map<CommandListVariable*, bool> seen;
 	auto add_var = [&](CommandListVariable *var, const std::string &name) {
@@ -299,7 +407,7 @@ void rebuild_watched_vars()
 			return;
 		watched_vars.push_back({ var, name, var->fval });
 	};
-	if (watch_mode == WATCH_KEY_BOUND) {
+	if (watch_mode == WATCH_KEY_BOUND || additional_watch) {
 		std::vector<std::shared_ptr<KeyOverrideBase>> listeners;
 		AcquireSRWLockShared(&state_lock);
 		listeners.reserve(key_binding_entries.size());
@@ -317,17 +425,20 @@ void rebuild_watched_vars()
 					add_var(var, DesktopUtf8(var->name.c_str(), var->name.size()));
 			}
 		}
-	} else if (watch_mode == WATCH_EXPLICIT) {
+	}
+	if (watch_mode == WATCH_EXPLICIT) {
 		for (const std::string &name : watch_explicit_names) {
 			if (CommandListVariable *var = find_variable(name))
 				add_var(var, name);
 		}
 	}
+	for (const std::string &name : additional_names)
+		add_var(find_variable(name), name);
 }
 
 void check_watched_vars(uint32_t connection)
 {
-	if (!connection || watch_mode == WATCH_OFF)
+	if (!connection || (watch_mode == WATCH_OFF && !additional_watch))
 		return;
 	if (config_generation != watch_built_generation) {
 		rebuild_watched_vars();
@@ -490,16 +601,18 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 
 void handle_watch_vars(const Inbound &in)
 {
-	if (in.watch_vars.mode > WATCH_EXPLICIT) {
-		DesktopChannelQueueError(in.request_id, "MALFORMED", "invalid watch mode", in.connection);
-		return;
+	check_watched_vars(in.connection);
+	if (in.watch_vars.mode == WATCH_ADDITIONAL || in.watch_vars.mode == WATCH_CLEAR_ADDITIONAL) {
+		additional_watch = in.watch_vars.mode == WATCH_ADDITIONAL;
+		additional_names = in.watch_vars.names;
+	} else {
+		watch_mode = in.watch_vars.mode;
+		watch_explicit_names = in.watch_vars.names;
 	}
-	watch_mode = in.watch_vars.mode;
-	watch_explicit_names = in.watch_vars.names;
 	completed_key_transitions.clear();
 	rebuild_watched_vars();
 	WatchVarsReply reply;
-	reply.mode = watch_mode;
+	reply.mode = in.watch_vars.mode;
 	reply.watched_count = (uint32_t)watched_vars.size();
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::WatchVarsReply, in.request_id, reply, in.connection);
 }
@@ -726,6 +839,38 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 		if (HEADER_SIZE + h.payload_size + 8 + in.set_vars.vars.size() > MAX_FRAME_SIZE)
 			return write_error(h.request_id, "RESPONSE_TOO_LARGE", "request fewer variables");
 		break;
+	case MessageType::BeginTrial: {
+		auto &trial_request = in.begin_trial;
+		if (!decode(h, payload, &trial_request) || !trial_request.id || trial_request.vars.empty()
+				|| trial_request.vars.size() > 128 || trial_request.duration_ms < 100 || trial_request.duration_ms > 300000
+				|| std::any_of(trial_request.vars.begin(), trial_request.vars.end(),
+					[](const Assign &a) { return a.name.empty() || a.name.size() > 1024; }))
+			return write_error(h.request_id, "MALFORMED", "BeginTrial");
+		in.trial_deadline = GetTickCount64() + trial_request.duration_ms;
+		break;
+	}
+	case MessageType::EndTrial:
+		if (!decode(h, payload, &in.end_trial))
+			return write_error(h.request_id, "MALFORMED", "EndTrial");
+		break;
+	case MessageType::Hunt:
+		if (!decode(h, payload, &in.hunt) || in.hunt.action > HUNT_CLEAR || in.hunt.kind > HUNT_RT
+				|| in.hunt.limit > 256 || (in.hunt.action != HUNT_QUERY && !in.hunt.id))
+			return write_error(h.request_id, "MALFORMED", "Hunt");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
+	case MessageType::Profile:
+		if (!decode(h, payload, &in.profile) || in.profile.action > PROFILE_CANCEL
+				|| !in.profile.id || in.profile.limit > 512)
+			return write_error(h.request_id, "MALFORMED", "Profile");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
+	case MessageType::Analyse:
+		if (!decode(h, payload, &in.analyse) || in.analyse.action > ANALYSIS_CANCEL
+				|| (in.analyse.action != ANALYSIS_QUERY && !in.analyse.id))
+			return write_error(h.request_id, "MALFORMED", "Analyse");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
 	case MessageType::GetToggleLocks: {
 		GetToggleLocks request;
 		if (!decode(h, payload, &request)) {
@@ -753,7 +898,11 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 		}
 		break;
 	case MessageType::WatchVars:
-		if (!decode(h, payload, &in.watch_vars) || in.watch_vars.mode > WATCH_EXPLICIT) {
+		if (!decode(h, payload, &in.watch_vars) || in.watch_vars.mode > WATCH_CLEAR_ADDITIONAL
+				|| (in.watch_vars.mode == WATCH_ADDITIONAL && (in.watch_vars.names.size() > 512
+					|| std::any_of(in.watch_vars.names.begin(), in.watch_vars.names.end(),
+						[](const std::string &name) { return name.empty() || name.size() > 1024; })))
+				|| (in.watch_vars.mode == WATCH_CLEAR_ADDITIONAL && !in.watch_vars.names.empty())) {
 			write_error(h.request_id, "MALFORMED", "WatchVars");
 			return false;
 		}
@@ -839,6 +988,7 @@ bool send_queued(bool hello_done)
 
 	AcquireSRWLockExclusive(&queue_lock);
 	reserved_replies -= out_queue.size() - queued_events - queued_inputs;
+	bool overflow = std::exchange(lost_events, false);
 	queued_events = 0;
 	queued_inputs = 0;
 	out.swap(out_queue);
@@ -846,6 +996,11 @@ bool send_queued(bool hello_done)
 
 	if (!hello_done)
 		return true;
+	if (overflow) {
+		Event e{ EVENT_QUEUE_OVERFLOW, 0 };
+		if (!write_message(MessageType::Event, 0, e))
+			return false;
+	}
 	for (auto &q : out) {
 		if (!write_frame(q.frame))
 			return false;
@@ -858,6 +1013,7 @@ void clear_queues(uint32_t connection)
 	AcquireSRWLockExclusive(&queue_lock);
 	inbound.clear();
 	out_queue.clear();
+	lost_events = false;
 	queued_events = 0;
 	queued_inputs = 0;
 	reserved_replies = 0;
@@ -1012,7 +1168,9 @@ void start(uint8_t render_api)
 	hello_info.importer_folder = DesktopUtf8(directory.c_str(), directory.empty() ? 0 : directory.size() - 1);
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
-		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
+		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
+		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
+		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
 	wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 	read_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -1065,6 +1223,14 @@ void ParseDesktopSection()
 	loaded = true;
 }
 
+static void release_driving_swap_chain()
+{
+	if (DesktopAnalysis::Recording())
+		DesktopAnalysis::CancelAnalysis();
+	driving_swap_chain = nullptr;
+	DesktopOverlaySwapChainReleased(connection_id.load());
+}
+
 void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, uint8_t render_api,
 	HackerSwapChain *swap_chain)
 {
@@ -1081,10 +1247,11 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 			if (++other_presents < TAKEOVER_PRESENTS)
 				return;
 			LogInfo("Desktop channel: swap chain %p takes over from %p\n", swap_chain, driving_swap_chain);
-			DesktopOverlaySwapChainReleased(connection_id.load());
+			release_driving_swap_chain();
 		}
 		other_presents = 0;
 		driving_swap_chain = swap_chain;
+		DesktopAnalysis::Advance();
 	}
 	if (!started)
 		start(render_api);
@@ -1099,6 +1266,10 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 	uint32_t connection = connection_id.load();
 	static uint32_t last_frame_connection = 0;
 	if (connection != last_frame_connection) {
+		finish_trial(TRIAL_ENDED, 0);
+		trial = {};
+		additional_watch = false;
+		additional_names.clear();
 		watch_mode = WATCH_OFF;
 		watch_explicit_names.clear();
 		watched_vars.clear();
@@ -1106,6 +1277,17 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 		last_frame_connection = connection;
 	}
 
+	if (trial.status == TRIAL_ACTIVE) {
+		for (auto &[var, value] : trial_values)
+			if (var->fval != value.assigned)
+				value.superseded = true;
+		if (GetTickCount64() >= trial_deadline)
+			finish_trial(TRIAL_EXPIRED, connection);
+	}
+
+	DesktopAnalysis::UpdateAnalysis(connection);
+	DesktopAnalysis::UpdateHunting(connection);
+	DesktopProfile::Advance(connection);
 	bool overlay = render_api == RENDER_D3D11 && device && hacker_context;
 	if (overlay)
 		DesktopOverlayBegin(device, hacker_context, swap_chain, connection);
@@ -1120,6 +1302,42 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 		case MessageType::SetVars:
 			set_vars(in);
 			break;
+		case MessageType::BeginTrial:
+			begin_trial(in);
+			break;
+		case MessageType::EndTrial:
+			end_trial(in);
+			break;
+		case MessageType::Hunt: {
+			HuntState reply;
+			const char *error = GetTickCount64() > in.control_deadline && in.hunt.action != HUNT_END
+				? "EXPIRED" : DesktopAnalysis::Hunting(device, in.hunt, reply, in.connection);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "Hunt", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::HuntState, in.request_id, reply, in.connection);
+			break;
+		}
+		case MessageType::Profile: {
+			ProfileState reply;
+			const char *error = GetTickCount64() > in.control_deadline && in.profile.action == PROFILE_BEGIN
+				? "EXPIRED" : DesktopProfile::Request(in.profile, reply, in.connection, render_api);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "Profile", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::ProfileState, in.request_id, reply, in.connection);
+			break;
+		}
+		case MessageType::Analyse: {
+			AnalysisState reply;
+			const char *error = GetTickCount64() > in.control_deadline && in.analyse.action == ANALYSIS_BEGIN
+				? "EXPIRED" : DesktopAnalysis::Analysis(device, in.analyse, reply, in.connection);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "Analyse", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::AnalysisState, in.request_id, reply, in.connection);
+			break;
+		}
 		case MessageType::GetToggleLocks:
 			get_toggle_locks(in);
 			break;
@@ -1168,11 +1386,11 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 
 void DesktopChannelSwapChainReleased(HackerSwapChain *swap_chain)
 {
+	CriticalSectionGuard(&G->mCriticalSection);
 	std::lock_guard<std::mutex> lock(frame_lock);
 	if (!swap_chain || swap_chain != driving_swap_chain)
 		return;
-	driving_swap_chain = NULL;
-	DesktopOverlaySwapChainReleased(connection_id.load());
+	release_driving_swap_chain();
 	flush_pending();
 }
 
@@ -1185,10 +1403,15 @@ void DesktopChannelReloaded()
 	AcquireSRWLockExclusive(&state_lock);
 	diagnostics_reload_frame = G->frame_no;
 	ReleaseSRWLockExclusive(&state_lock);
-	if (watch_mode != WATCH_OFF)
+	if (watch_mode != WATCH_OFF || additional_watch)
 		rebuild_watched_vars();
 	if (!started)
 		return;
+	if (trial.status == TRIAL_RELOADED && trial_connection) {
+		Event ended{ EVENT_TRIAL_ENDED, G->frame_no };
+		DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, ended, trial_connection);
+		trial_connection = 0;
+	}
 	Event e;
 	e.kind = EVENT_RELOADED;
 	e.frame = G->frame_no;
@@ -1196,8 +1419,22 @@ void DesktopChannelReloaded()
 	flush_pending();
 }
 
+float DesktopPersistentValue(CommandListVariable *var)
+{
+	if (trial.status == TRIAL_ACTIVE) {
+		auto it = trial_values.find(var);
+		if (it != trial_values.end() && !it->second.superseded && var->fval == it->second.assigned)
+			return it->second.original;
+	}
+	return var->fval;
+}
+
 void DesktopChannelBeginConfigLoad()
 {
+	DesktopProfile::BeforeReload();
+	DesktopAnalysis::CancelAnalysis();
+	DesktopAnalysis::EndHunting();
+	finish_trial(TRIAL_RELOADED, 0);
 	AcquireSRWLockExclusive(&state_lock);
 	config_load_start_ms = GetTickCount64();
 	diagnostics_list.clear();
@@ -1218,6 +1455,7 @@ void DesktopChannelBeginConfigLoad()
 
 void DesktopChannelEndConfigLoad(uint32_t loaded_inis)
 {
+	DesktopProfile::AfterReload();
 	capturing_diagnostics = false;
 	ULONGLONG elapsed = GetTickCount64() - config_load_start_ms;
 	AcquireSRWLockExclusive(&state_lock);
@@ -1471,7 +1709,14 @@ void DesktopChannelRegisterKeyBinding(const std::wstring &section, const std::ws
 
 void DesktopChannelNoteKeyTransition(CommandListVariable *var, const std::shared_ptr<const DesktopKeySource> &key)
 {
-	if (!desktop_channel_enabled || watch_mode == WATCH_OFF)
+	if (!desktop_channel_enabled)
+		return;
+	if (auto it = trial_values.find(var); it != trial_values.end()) {
+		it->second.superseded = true;
+		if (var->flags & VariableFlags::PERSIST)
+			G->user_config_dirty = true;
+	}
+	if (watch_mode == WATCH_OFF && !additional_watch)
 		return;
 	if (key)
 		completed_key_transitions[var] = key;
@@ -1534,12 +1779,22 @@ uint32_t DesktopChannelConnection()
 
 void DesktopChannelQueue(DesktopSend kind, std::vector<uint8_t> &&frame, uint32_t connection)
 {
+	if (kind == DesktopSend::EVENT) {
+		if (pending_events >= MAX_EVENTS) {
+			pending_overflow = connection;
+			flush_pending();
+			return;
+		}
+		pending_events++;
+	}
 	pending.push_back({ kind, std::move(frame), connection });
 	flush_pending();
 }
 
 void DesktopChannelEncodeFailed(MessageType type)
 {
+	if (type == MessageType::VarChanged)
+		pending_overflow = DesktopChannelConnection();
 	LogInfo("Desktop channel: message 0x%04x does not encode\n", (unsigned)type);
 }
 

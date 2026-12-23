@@ -94,6 +94,9 @@ int main(int argc, char **argv)
 			CASE(VarsReply, "VarsReply");
 			CASE(SetVars, "SetVars");
 			CASE(VarsApplied, "VarsApplied");
+			CASE(BeginTrial, "BeginTrial");
+			CASE(EndTrial, "EndTrial");
+			CASE(TrialState, "TrialState");
 			CASE(Event, "Event");
 			CASE(GetToggleLocks, "GetToggleLocks");
 			CASE(ToggleLocks, "ToggleLocks");
@@ -110,6 +113,12 @@ int main(int argc, char **argv)
 			CASE(ReloadQueued, "ReloadQueued");
 			CASE(GetDiagnostics, "GetDiagnostics");
 			CASE(DiagnosticsReply, "DiagnosticsReply");
+			CASE(Hunt, "Hunt");
+			CASE(HuntState, "HuntState");
+			CASE(Analyse, "Analyse");
+			CASE(AnalysisState, "AnalysisState");
+			CASE(Profile, "Profile");
+			CASE(ProfileState, "ProfileState");
 			CASE(PickArm, "PickArm");
 			CASE(PickArmed, "PickArmed");
 			CASE(PickResult, "PickResult");

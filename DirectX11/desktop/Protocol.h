@@ -28,6 +28,9 @@ enum class MessageType : uint16_t {
 	VarsReply   = 0x0011,
 	SetVars     = 0x0012,
 	VarsApplied = 0x0013,
+	BeginTrial  = 0x0014,
+	EndTrial    = 0x0015,
+	TrialState  = 0x0016,
 	Event       = 0x0020,
 	GetToggleLocks    = 0x0030,
 	ToggleLocks       = 0x0031,
@@ -44,6 +47,12 @@ enum class MessageType : uint16_t {
 	ReloadQueued      = 0x0061,
 	GetDiagnostics    = 0x0062,
 	DiagnosticsReply  = 0x0063,
+	Hunt              = 0x0070,
+	HuntState         = 0x0071,
+	Analyse           = 0x0072,
+	AnalysisState     = 0x0073,
+	Profile           = 0x0074,
+	ProfileState      = 0x0075,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -70,6 +79,11 @@ const uint64_t CAPABILITY_TOGGLE_LOCK  = 1ull << 3;
 const uint64_t CAPABILITY_ACTIVE_MODS  = 1ull << 4;
 const uint64_t CAPABILITY_KEY_BINDINGS = 1ull << 5;
 const uint64_t CAPABILITY_RELOAD       = 1ull << 6;
+const uint64_t CAPABILITY_TRIAL        = 1ull << 7;
+const uint64_t CAPABILITY_SHARED_WATCH = 1ull << 8;
+const uint64_t CAPABILITY_HUNTING      = 1ull << 9;
+const uint64_t CAPABILITY_ANALYSIS     = 1ull << 10;
+const uint64_t CAPABILITY_PROFILE      = 1ull << 11;
 
 enum KeyBindingKind : uint8_t {
 	KEY_ACTIVATE = 1,
@@ -82,11 +96,14 @@ enum WatchVarsMode : uint8_t {
 	WATCH_OFF       = 0,
 	WATCH_KEY_BOUND = 1,
 	WATCH_EXPLICIT  = 2,
+	WATCH_ADDITIONAL = 3,
+	WATCH_CLEAR_ADDITIONAL = 4,
 };
 
 enum VarChangeSource : uint8_t {
 	VAR_CHANGE_KEY    = 1,
 	VAR_CHANGE_SCRIPT = 2,
+	VAR_CHANGE_DESKTOP = 3,
 };
 
 const uint8_t RELOAD_FLAG_WIPE_USER_CONFIG = 1 << 0;
@@ -102,6 +119,10 @@ enum EventKind : uint16_t {
 	EVENT_RELOADED            = 1,
 	EVENT_SHUTDOWN            = 2,
 	EVENT_TOGGLE_LOCK_BLOCKED = 3,
+	EVENT_QUEUE_OVERFLOW       = 4,
+	EVENT_TRIAL_ENDED          = 5,
+	EVENT_HUNTING_CHANGED      = 6,
+	EVENT_ANALYSIS_CHANGED     = 7,
 };
 
 const uint8_t TRIGGER_DESKTOP = 1;
@@ -211,6 +232,27 @@ struct Assign {
 
 struct SetVars { std::vector<Assign> vars; };
 
+struct BeginTrial : SetVars {
+	uint64_t id = 0;
+	uint32_t duration_ms = 0;
+};
+
+struct EndTrial { uint64_t id = 0; };
+
+enum TrialStatus : uint8_t {
+	TRIAL_ACTIVE = 1,
+	TRIAL_ENDED = 2,
+	TRIAL_EXPIRED = 3,
+	TRIAL_RELOADED = 4,
+};
+
+struct TrialState {
+	uint64_t id = 0;
+	uint64_t frame = 0;
+	uint8_t status = 0;
+	std::vector<std::string> preserved;
+};
+
 struct GetToggleLocks {};
 struct ToggleLocks { std::vector<std::string> directories; };
 struct SetToggleLock { std::string directory; bool locked; };
@@ -319,6 +361,124 @@ struct VarsApplied {
 struct Event {
 	uint16_t kind = 0;
 	uint64_t frame = 0;
+};
+
+enum HuntAction : uint8_t {
+	HUNT_QUERY, HUNT_BEGIN, HUNT_ENABLE, HUNT_DISABLE, HUNT_NEXT, HUNT_PREVIOUS,
+	HUNT_SELECT, HUNT_MARK, HUNT_MODE, HUNT_END, HUNT_CLEAR,
+};
+
+enum HuntKind : uint8_t {
+	HUNT_ALL, HUNT_VS, HUNT_HS, HUNT_DS, HUNT_GS, HUNT_PS, HUNT_CS, HUNT_IB, HUNT_VB, HUNT_RT,
+};
+
+enum AnalysisAction : uint8_t { ANALYSIS_QUERY, ANALYSIS_BEGIN, ANALYSIS_CANCEL };
+enum AnalysisPhase : uint8_t {
+	ANALYSIS_IDLE, ANALYSIS_RECORDING, ANALYSIS_SAVING, ANALYSIS_COMPLETE,
+	ANALYSIS_PARTIAL, ANALYSIS_FAILED, ANALYSIS_CANCELLED, ANALYSIS_EXTERNAL,
+};
+
+struct HuntTarget {
+	uint8_t kind = 0;
+	uint64_t value = 0;
+};
+
+struct Hunt {
+	uint8_t action = 0;
+	uint8_t kind = 0;
+	uint8_t mode = 0;
+	uint64_t id = 0;
+	uint64_t target = 0;
+	uint32_t offset = 0;
+	uint16_t limit = 0;
+};
+
+struct HuntState {
+	uint64_t frame = 0;
+	bool enabled = false;
+	bool busy = false;
+	uint8_t mode = 0;
+	uint16_t supported = 0;
+	uint32_t total = 0;
+	std::vector<HuntTarget> selected;
+	std::vector<HuntTarget> visited;
+	std::vector<HuntTarget> related;
+	bool truncated = false;
+};
+
+struct Analyse {
+	uint8_t action = 0;
+	uint64_t id = 0;
+	uint16_t frames = 0;
+	uint32_t options = 0;
+	uint32_t first_draw = 0;
+	uint32_t last_draw = 0;
+	uint64_t shader = 0;
+	uint16_t max_resources = 0;
+	uint16_t readback_mb = 0;
+};
+
+struct AnalysisState {
+	uint64_t frame = 0;
+	bool ready = false;
+	uint8_t phase = 0;
+	uint32_t options = 0;
+	uint16_t requested = 0;
+	uint16_t recorded = 0;
+	uint32_t draws = 0;
+	uint32_t matched = 0;
+	uint32_t resources = 0;
+	uint32_t missing = 0;
+	uint64_t reserved_bytes = 0;
+	std::string directory;
+	std::string detail;
+};
+
+enum ProfileAction : uint8_t { PROFILE_QUERY, PROFILE_BEGIN, PROFILE_STOP, PROFILE_CANCEL };
+enum ProfilePhase : uint8_t { PROFILE_IDLE, PROFILE_WARMUP, PROFILE_RECORDING, PROFILE_DRAINING,
+	PROFILE_COMPLETE, PROFILE_CANCELLED, PROFILE_EXPIRED };
+enum ProfileOptions : uint8_t { PROFILE_THREAD_CPU = 1, PROFILE_DETAIL = 2 };
+
+struct Profile {
+	uint8_t action = 0;
+	uint64_t id = 0;
+	uint16_t frames = 0;
+	uint16_t warmup = 0;
+	uint32_t duration_ms = 0;
+	uint8_t flags = 0;
+	uint16_t offset = 0;
+	uint16_t limit = 0;
+};
+
+struct ProfileFrame {
+	uint64_t frame = 0;
+	uint64_t interval_ns = 0;
+	uint32_t draws = 0;
+	uint16_t main_category = 0;
+	uint64_t main_ns = 0;
+};
+
+struct ProfileMetric {
+	uint8_t kind = 0;
+	uint16_t category = 0;
+	std::string name;
+	uint64_t calls = 0;
+	uint64_t total_ns = 0;
+	uint64_t bytes = 0;
+};
+
+struct ProfileState {
+	uint8_t phase = 0;
+	uint8_t flags = 0;
+	uint16_t warmed = 0;
+	uint16_t recorded = 0;
+	uint64_t cpu_ns = 0;
+	bool cpu_valid = false;
+	bool truncated = false;
+	uint32_t incomplete_gpu = 0;
+	uint16_t offset = 0;
+	std::vector<ProfileFrame> samples;
+	std::vector<ProfileMetric> metrics;
 };
 
 struct PickArm {
@@ -754,6 +914,121 @@ template <class S> void Serialize(S &s, DiagnosticsReply &m)
 	});
 }
 
+template <class S> void SerializeHuntTargets(S &s, const char *name, std::vector<HuntTarget> &targets)
+{
+	s.list(name, 2, 9, targets, [&](HuntTarget &target) {
+		s.object(NULL, [&] {
+			s.u8("kind", target.kind);
+			s.u64("value", target.value);
+		});
+	});
+}
+
+template <class S> void Serialize(S &s, Hunt &m)
+{
+	s.u8("action", m.action);
+	s.u8("kind", m.kind);
+	s.u8("mode", m.mode);
+	s.u64("id", m.id);
+	s.u64("target", m.target);
+	s.u32("offset", m.offset);
+	s.u16("limit", m.limit);
+}
+
+template <class S> void Serialize(S &s, HuntState &m)
+{
+	s.u64("frame", m.frame);
+	s.boolean("enabled", m.enabled);
+	s.boolean("busy", m.busy);
+	s.u8("mode", m.mode);
+	s.u16("supported", m.supported);
+	s.u32("total", m.total);
+	SerializeHuntTargets(s, "selected", m.selected);
+	SerializeHuntTargets(s, "visited", m.visited);
+	SerializeHuntTargets(s, "related", m.related);
+	s.boolean("truncated", m.truncated);
+}
+
+template <class S> void Serialize(S &s, Analyse &m)
+{
+	s.u8("action", m.action);
+	s.u64("id", m.id);
+	s.u16("frames", m.frames);
+	s.u32("options", m.options);
+	s.u32("firstDraw", m.first_draw);
+	s.u32("lastDraw", m.last_draw);
+	s.u64("shader", m.shader);
+	s.u16("maxResources", m.max_resources);
+	s.u16("readbackMB", m.readback_mb);
+}
+
+template <class S> void Serialize(S &s, AnalysisState &m)
+{
+	s.u64("frame", m.frame);
+	s.boolean("ready", m.ready);
+	s.u8("phase", m.phase);
+	s.u32("options", m.options);
+	s.u16("requested", m.requested);
+	s.u16("recorded", m.recorded);
+	s.u32("draws", m.draws);
+	s.u32("matched", m.matched);
+	s.u32("resources", m.resources);
+	s.u32("missing", m.missing);
+	s.u64("reservedBytes", m.reserved_bytes);
+	s.str("directory", m.directory);
+	s.str("detail", m.detail);
+}
+
+template <class S> void Serialize(S &s, Profile &m)
+{
+	s.u8("action", m.action);
+	s.u64("id", m.id);
+	s.u16("frames", m.frames);
+	s.u16("warmup", m.warmup);
+	s.u32("durationMS", m.duration_ms);
+	s.u8("flags", m.flags);
+	s.u16("offset", m.offset);
+	s.u16("limit", m.limit);
+}
+
+template <class S> void Serialize(S &s, ProfileFrame &m)
+{
+	s.u64("frame", m.frame);
+	s.u64("intervalNS", m.interval_ns);
+	s.u32("draws", m.draws);
+	s.u16("mainCategory", m.main_category);
+	s.u64("mainNS", m.main_ns);
+}
+
+template <class S> void Serialize(S &s, ProfileMetric &m)
+{
+	s.u8("kind", m.kind);
+	s.u16("category", m.category);
+	s.str("name", m.name);
+	s.u64("calls", m.calls);
+	s.u64("totalNS", m.total_ns);
+	s.u64("bytes", m.bytes);
+}
+
+template <class S> void Serialize(S &s, ProfileState &m)
+{
+	s.u8("phase", m.phase);
+	s.u8("flags", m.flags);
+	s.u16("warmed", m.warmed);
+	s.u16("recorded", m.recorded);
+	s.u64("cpuNS", m.cpu_ns);
+	s.boolean("cpuValid", m.cpu_valid);
+	s.boolean("truncated", m.truncated);
+	s.u32("incompleteGPU", m.incomplete_gpu);
+	s.u16("offset", m.offset);
+	s.list("samples", 2, 30, m.samples, [&](ProfileFrame &item) {
+		s.object(NULL, [&] { Serialize(s, item); });
+	});
+	s.list("metrics", 2, 29, m.metrics, [&](ProfileMetric &item) {
+		s.object(NULL, [&] { Serialize(s, item); });
+	});
+}
+
 template <class S> void SerializeVars(S &s, std::vector<Var> &values)
 {
 	s.list("values", 2, 7, values, [&](Var &v) {
@@ -775,6 +1050,23 @@ template <class S> void Serialize(S &s, SetVars &m)
 			s.f32("value", v.value);
 		});
 	});
+}
+
+template <class S> void Serialize(S &s, BeginTrial &m)
+{
+	s.u64("id", m.id);
+	s.u32("durationMs", m.duration_ms);
+	Serialize(s, static_cast<SetVars&>(m));
+}
+
+template <class S> void Serialize(S &s, EndTrial &m) { s.u64("id", m.id); }
+
+template <class S> void Serialize(S &s, TrialState &m)
+{
+	s.u64("id", m.id);
+	s.u64("frame", m.frame);
+	s.u8("status", m.status);
+	s.list("preserved", 2, 2, m.preserved, [&](std::string &name) { s.str(NULL, name); });
 }
 
 template <class S> void Serialize(S &s, VarsApplied &m)

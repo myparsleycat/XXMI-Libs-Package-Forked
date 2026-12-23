@@ -4603,6 +4603,7 @@ static bool skin_view(const Dx12DescriptorSlot *view, UINT count, UINT64 *va, UI
 static bool resolve_skin(Dx12GraphicsCommandList *list, const Dx12RootSignatureInfo *signature, UINT x, UINT y, UINT z,
 		SkinDispatch *skin)
 {
+	Profiling::Spike::Scope skin_timing(Profiling::Spike::SKIN_RESOLVE);
 	const Dx12CmdState *state = &list->mState;
 	Dx12DescriptorSlot source, weights, output;
 	Dx12RegisterLocation location;
@@ -5364,6 +5365,9 @@ Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource)
 
 Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderStage index)
 {
+	// Vulkan dispatches through the shim without a D3D12 game command list.
+	if (!scope)
+		return nullptr;
 	if (auto *list = Dx12ScopeGameList())
 		return list;
 	const auto &stage = state.stages[index];

@@ -924,7 +924,7 @@ void OverrideGlobalSave::Save(HackerDevice *wrapper, Override *preset)
 		if (transition != CurrentTransition.vars.end() && transition->second.time != -1)
 			val = transition->second.target;
 		else
-			val = j->first->fval;
+			val = DesktopPersistentValue(j->first);
 
 		preset->mSavedVars[j->first] = val;
 		vars[j->first].Save(val);

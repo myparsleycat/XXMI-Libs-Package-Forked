@@ -26,6 +26,7 @@ struct CapturedBuffer {
 	UINT stride = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	std::shared_ptr<CapturedMesh> mesh;
+	UINT offset = 0;
 };
 
 struct CapturedImage {
@@ -48,6 +49,8 @@ public:
 
 class FrameCapture {
 public:
+	static void QueueBuffer(std::wstring stem, CapturedBuffer desc, FrameAnalysisOptions formats, std::span<BYTE> data);
+	static void QueueImage(std::wstring stem, CapturedImage image, std::span<BYTE> data, std::vector<std::wstring> links = {});
 	static void Snapshot(const wchar_t *filename);
 	static void BeforeOverlay();
 	static void Advance();

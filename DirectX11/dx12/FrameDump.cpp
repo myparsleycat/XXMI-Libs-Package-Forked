@@ -1,4 +1,5 @@
 #include "FrameDump.h"
+#include "../desktop/Analysis.h"
 #include "../FrameCapture.h"
 #include <bit>
 #include <DirectXTex.h>
@@ -75,9 +76,13 @@ void Dx12FinishCaptureLog(bool allow_pending)
 	});
 	if (allow_pending && !pending_hashes.empty() && ++hash_presents < CAPTURE_WAIT_PRESENTS)
 		return;
+	if (!pending_hashes.empty())
+		DesktopAnalysis::Missing("texture fingerprints did not complete");
 	pending_hashes.clear();
-	fclose(log_file);
+	bool saved = !ferror(log_file);
+	saved = fclose(log_file) == 0 && saved;
 	log_file = nullptr;
+	DesktopAnalysis::LogClosed(saved);
 }
 
 void Dx12EndCaptureLog(FILE *file)
@@ -334,6 +339,8 @@ static void capture_view(FrameCapture &session, Dx12GraphicsCommandList *list, c
 	if (!stride || !view.size || !info.va || view.offset >= info.desc.Width / stride ||
 			view.size > info.desc.Width / stride - view.offset)
 		return session.Missing(name, "unknown buffer view range");
+	if (!DesktopAnalysis::ReserveResource())
+		return;
 	session.Buffer(name, {Kind::Resource, -1, stride}, copy_buffer(list, info.va + view.offset * stride,
 		UINT64(view.size) * stride, usage));
 }
@@ -399,7 +406,7 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 			if (session.options & Options::FMT_BUF_MASK)
 				capture_view(session, list, name, info, view, shader->srv_buffer[reg], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 		} else if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.desc.SampleDesc.Count == 1) {
-			if (!copy_image(session, list, ShimViewOf(srv)->resource11, (DXGI_FORMAT)view.format, name))
+			if (DesktopAnalysis::ReserveResource() && !copy_image(session, list, ShimViewOf(srv)->resource11, (DXGI_FORMAT)view.format, name))
 				remember(view.resource, hash, (DXGI_FORMAT)view.format, (name + L".dds").c_str());
 		} else
 			session.Missing(name, "unsupported SRV dimension or sample count");
@@ -442,7 +449,8 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 			for (auto slots = shader->cbv; slots; slots &= slots - 1) {
 				int slot = std::countr_zero(slots);
 				Dx12DescriptorSlot view{};
-				if (!Dx12ResolveRegister(&state, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view))
+				if (!Dx12ResolveRegister(&state, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view)
+						|| !DesktopAnalysis::ReserveResource())
 					continue;
 				UINT bytes = slot < DX12_CB_SIZES ? shader->cb_bytes[slot] : 0;
 				if (!bytes || (view.size && view.size < bytes))
@@ -463,7 +471,7 @@ void Dx12FrameDumpOutputs(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 	if (!session)
 		return;
 	auto target = [&](ID3D11View *view, const std::wstring &binding) {
-		if (!view)
+		if (!view || !DesktopAnalysis::ReserveResource())
 			return;
 		auto *v = ShimViewOf(view);
 		auto name = session->Name(binding, hash_of(v->resource11));
@@ -513,6 +521,7 @@ static DXGI_FORMAT plane_format(DXGI_FORMAT format)
 
 static void note(const DumpedTexture *texture, const char *text)
 {
+	DesktopAnalysis::Missing(text);
 	if (log_file)
 		fprintf(log_file, "%08x at 0x%p not written: %s\n", texture->hash, texture->resource, text);
 	textures_failed++;
@@ -549,6 +558,8 @@ static UINT64 record_copy(size_t index, TextureCopy *copy)
 		return 0;
 	}
 
+	if (!DesktopAnalysis::Reserve(bytes))
+		return 0;
 	if (!allocate_readback(bytes, &copy->readback)) {
 		note(texture, "no memory to copy it to");
 		return 0;
@@ -660,6 +671,7 @@ static void link_names(const DumpedTexture *texture, const std::wstring &base)
 		if (!links_failed && log_file)
 			fprintf(log_file, "Unable to link %S to %S (error %lu): the files are in the deduped folder alone\n",
 				link.c_str(), target.c_str(), GetLastError());
+		DesktopAnalysis::Missing("texture link failed");
 		links_failed = true;
 		return;
 	}
@@ -690,7 +702,23 @@ static void write_batch(std::vector<TextureCopy> *batch, const FrameCapture &ses
 		if (session.frame)
 			name = std::format(L"{}.{}", session.frame, name);
 		auto base = session.path + L"\\deduped\\" + name;
-		if (write_dds((base + L".dds").c_str(), &copy)) {
+		if (DesktopAnalysis::Active()) {
+			const auto &footprint = copy.footprint.Footprint;
+			const auto offset = copy.footprint.Offset;
+			const size_t bytes = size_t(footprint.RowPitch) * (copy.rows - 1) + copy.row_bytes;
+			D3D12_RANGE range{size_t(offset), size_t(offset) + bytes}, nothing{};
+			void *data;
+			if (SUCCEEDED(copy.readback->Map(0, &range, &data))) {
+				auto &names = textures[copy.texture].names;
+				for (auto &entry : names)
+					entry = session.path + L"\\" + entry;
+				FrameCapture::QueueImage(base, {copy.format, footprint.Width, footprint.Height, footprint.RowPitch},
+					{static_cast<BYTE*>(data) + offset, bytes}, std::move(names));
+				copy.readback->Unmap(0, &nothing);
+			} else {
+				note(texture, "texture readback failed");
+			}
+		} else if (write_dds((base + L".dds").c_str(), &copy)) {
 			textures_written++;
 			if (log_file) {
 				fprintf(log_file, "%08x at 0x%p: deduped\\%S.dds, %ux%u format=%u, read by %Iu draws\n",
@@ -742,7 +770,7 @@ void Dx12FlushCapture(FrameCapture &session)
 	textures.clear();
 	texture_index.clear();
 
-	if (log_file)
+	if (log_file && !DesktopAnalysis::Active())
 		fprintf(log_file, "%u textures written at presentation, %u unavailable\n", textures_written, textures_failed);
 	log_file = nullptr;
 }

@@ -25,6 +25,14 @@ The capture directory contains `log.txt` and the requested files. The numeric pr
 * Image capture covers a single 2D subresource. Multisample resolve, complete mip chains, arrays, stencil data and arbitrary bindless indexing are outside this path. A depth file contains the depth plane.
 * `mono_snapshot` saves the presented image as JPEG before the wrapper overlay when the back buffer is readable. Pink highlighting requires a compatible pixel shader variant. A pipeline whose creation data was retired can still be visited without rebuilding it.
 
+## Desktop-controlled captures
+
+Use a DLL advertising [HUNTING and ANALYSIS](desktop-channel.md#hunting-and-frame-analysis) with `[Desktop] channel=1`. Start with `[Hunting] hunting=1` for startup tracking. A D3D11 device created without a frame analysis context requires a restart. D3D12 and both Vulkan paths use the shared capture queue. Selection and Mark reuse the runtime hunting functions. Desktop Mark excludes clipboard and screenshot actions.
+
+Start with a log-only frame to locate a shader or draw, then request just the relevant bindings. Each job has a separate folder under the importer. The limits cover capture attempts and readback reservations. Text formatting, deduplication, log files and existing driver allocations can make disk and memory use differ from the readback budget. Avoid captures during timing measurements.
+
+The initial reply confirms recording has started. Wait through saving for GPU work, deferred hashes and log closure before opening files. D3D11 collects immediate-context draws. Binding availability on D3D12 and Vulkan depends on tracked views and descriptor layouts. A matching draw with a missing descriptor may produce a partial capture. Check the detail and log before interpreting missing files. A capture with no draws fails. Cancelling does not delete files already written.
+
 ## Verification
 
 Build the x64 Release DLL, then build both GPU harnesses and run the following checks from the repository root.

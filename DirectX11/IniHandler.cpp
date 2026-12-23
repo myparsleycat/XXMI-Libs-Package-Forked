@@ -6986,7 +6986,7 @@ static std::string FormatPersistentSettings()
 		"[Constants]\n";
 
 	for (auto global : persistent_variables)
-		FormatPersistentSetting(&text, persistent_variable_save_name(global), global->fval);
+		FormatPersistentSetting(&text, persistent_variable_save_name(global), DesktopPersistentValue(global));
 
 	return text;
 }
