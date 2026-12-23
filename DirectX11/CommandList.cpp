@@ -4629,8 +4629,9 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 		case ResourceCopyTargetEvaluationMode::RESOURCE_MIPS:
 			return texture_filter_target.GetResourceMips(state);
 
+		case ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE:
 		case ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE:
-			return texture_filter_target.GetResourceHammingDistance(state);
+			return texture_filter_target.GetResourceTextureDistance(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS:
 			return (float)texture_filter_target.GetResourceBindFlags(state);
@@ -8694,6 +8695,8 @@ void ResourceFilter::CopyMetadataFrom(const ResourceFilter& src)
 {
 	is_empty = src.is_empty;
 
+	match_fingerprint = src.match_fingerprint;
+	match_distance = src.match_distance;
 	match_dhash = src.match_dhash;
 	match_format = src.match_format;
 	match_confidence = src.match_confidence;
@@ -11058,11 +11061,15 @@ IniParserResult ResourceCopyTarget::ParseTargetMember(
 		{ L"->hammingdistance", 17, ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE, {{
 			MemberArg::Type::Filter,  // Dhash Filter
 		}} },
+		{ L"->fingerprintdistance", 21, ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE, {{
+			MemberArg::Type::Filter,
+		}} },
 	};
 
 	IniParserResult ret = SyntaxTarget::ParseTargetMember(members, target, length, temp_target, evaluation_mode, ini_namespace, scope);
 
-	if (ret == IniParserResult::TOKEN_FOUND && evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE)
+	if (ret == IniParserResult::TOKEN_FOUND && (evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE ||
+		evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE))
 		G->track_texture_subresources = true;
 
 	return ret;
@@ -11713,18 +11720,8 @@ InitialTexturesSnapshot::~InitialTexturesSnapshot()
 
 void InitialTexturesSnapshot::ResetMatches()
 {
-	if (!active)
-		return;
-
-	for (UINT slot = first_srv_slot; slot <= last_srv_slot; ++slot)
-	{
-		if (initial_textures[slot])
-		{
-			// Reset the best accepted Hamming distance for this slot.
-			// 65 indicates that no matching filter has been accepted.
-			hamming_distance[slot] = 65;
-		}
-	}
+	if (active)
+		std::fill(accepted.begin() + first_srv_slot, accepted.begin() + last_srv_slot + 1, Match{});
 }
 
 // Release the references acquired by the most recent snapshot and reset its state.
@@ -11741,11 +11738,9 @@ void InitialTexturesSnapshot::Clear()
 			// Release the reference acquired by PSGetShaderResources.
 			initial_textures[slot]->Release();
 			initial_textures[slot] = nullptr;
-			dhash_state[slot] = SlotDhash::UNKNOWN;
-
-			// Reset the best accepted Hamming distance for this slot.
-			// 65 indicates that no matching filter has been accepted.
-			hamming_distance[slot] = 65;
+			srv_format[slot] = DXGI_FORMAT_UNKNOWN;
+			if (dhashes) (*dhashes)[slot].view = nullptr;
+			if (fingerprints) (*fingerprints)[slot].view = nullptr;
 		}
 	}
 
@@ -11843,14 +11838,8 @@ void InitialTexturesSnapshot::SnapshotInitialTextures(CommandListState* state)
 		// These references are retained by the cache until next SnapshotInitialTextures or Clear.
 		GetCommandListSrvs(state, L'p', first, count, initial_textures.data() + first);
 
-		// Initialize the best Hamming distance for each captured, non-null initial SRV.
-		// A value of 65 means no filter has matched yet.
-		for (UINT i = first; i < first + count; ++i)
-		{
-			if (initial_textures[i])
-				hamming_distance[i] = 65;
-		}
 	}
+	ResetMatches();
 }
 
 // Capture the initial pixel-shader SRV references for the current draw.
@@ -11937,109 +11926,81 @@ void RestoreInitialTexturesOperation::run(CommandListState* state)
 	snapshot.ResetMatches();
 }
 
-// Calculate the Hamming distance between a filter and each captured
-// initial SRV whose format matches the filter.
-// Returns the smallest valid distance, or 65 if no comparison succeeds.
-unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter* slot_filter, std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>& distances)
+static unsigned texture_distance(const ResourceFilter &filter, const TextureHash &hash)
 {
-	// Initialize every slot as having no valid comparison.
-	// This also excludes undeclared slots and slots without initial SRVs.
-	distances.fill(65);
+	if (filter.match_fingerprint)
+		return filter.match_fingerprint->distance(std::get<TextureFingerprint>(hash.value));
+	return HammingDistance(filter.match_dhash, std::get<uint64_t>(hash.value));
+}
 
-	InitialTexturesSnapshot& snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
-	using SlotDhash = InitialTexturesSnapshot::SlotDhash;
+static unsigned find_best_texture(CommandListState *state, const ResourceFilter &filter,
+	std::array<unsigned, InitialTexturesSnapshot::SLOT_COUNT> &distances)
+{
+	auto &snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
+	const bool fingerprint = filter.match_fingerprint.has_value();
+	auto &cache = fingerprint ? snapshot.fingerprints : snapshot.dhashes;
+	if (!cache)
+		cache = std::make_unique<InitialTexturesSnapshot::Queries>();
 
-	unsigned best_distance = 65;
+	std::array<TextureHashQuery*, InitialTexturesSnapshot::SLOT_COUNT> requests;
+	UINT count = 0;
+	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
+		auto *srv = snapshot.initial_textures[slot];
+		if (!srv)
+			continue;
+		auto &format = snapshot.srv_format[slot];
+		if (format == DXGI_FORMAT_UNKNOWN) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+			srv->GetDesc(&desc);
+			format = desc.Format;
+		}
+		if (filter.match_format != DXGI_FORMAT_UNKNOWN && format != filter.match_format)
+			continue;
+		auto &query = (*cache)[slot];
+		if (query.view)
+			continue;
+		query = {};
+		query.view = srv;
+		if (fingerprint)
+			query.hash.value = TextureFingerprint{};
+		srv->GetResource(&query.resource);
+		if (query.resource)
+			requests[count++] = &query;
+	}
+	if (count) {
+		GetTextureHashes(state->mHackerContext, {requests.data(), count});
+		for (UINT i = 0; i < count; ++i)
+			requests[i]->resource->Release();
+	}
+
+	distances.fill(UINT_MAX);
+	unsigned best = UINT_MAX, second = UINT_MAX;
+	UINT winner = 0;
 	bool pending = false;
-
-	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot)
-	{
-		ID3D11ShaderResourceView* initial_srv = snapshot.initial_textures[slot];
-
-		// Only slots containing an initial SRV can participate in matching.
-		if (!initial_srv)
+	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
+		auto &query = (*cache)[slot];
+		if (!query.view || (filter.match_format != DXGI_FORMAT_UNKNOWN && snapshot.srv_format[slot] != filter.match_format))
 			continue;
-
-		if (snapshot.dhash_state[slot] == SlotDhash::UNKNOWN)
-		{
-			D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-			initial_srv->GetDesc(&srv_desc);
-			snapshot.srv_format[slot] = srv_desc.Format;
-			snapshot.dhash_state[slot] = SlotDhash::FORMAT_ONLY;
+		pending |= query.pending;
+		if (!query.known)
+			continue;
+		const unsigned distance = texture_distance(filter, query.hash);
+		distances[slot] = distance;
+		if (distance < best) {
+			second = best;
+			best = distance;
+			winner = slot;
+		} else if (fingerprint && distance < second && (distance != best ||
+			query.sample != (*cache)[winner].sample)) {
+			second = distance;
 		}
-
-		// If match_format is provided, only compare textures with the same SRV format as the filter.
-		if (slot_filter->match_format != DXGI_FORMAT_UNKNOWN && snapshot.srv_format[slot] != slot_filter->match_format)
-			continue;
-
-		if (snapshot.dhash_state[slot] == SlotDhash::FORMAT_ONLY)
-		{
-			// Retrieve the initial resource so its dHash can be calculated.
-			ID3D11Resource* initial_resource = nullptr;
-			initial_srv->GetResource(&initial_resource);
-
-			bool has_dhash = false, waiting = false;
-			if (initial_resource)
-			{
-				has_dhash = GetDhash(state->mHackerContext, initial_resource, G->dhash_mip_size, G->dhash_allow_rehash, snapshot.dhash[slot], initial_srv, &waiting);
-				initial_resource->Release();
-			}
-
-			snapshot.dhash_state[slot] = has_dhash ? SlotDhash::KNOWN : waiting ? SlotDhash::PENDING : SlotDhash::NONE;
-		}
-
-		pending |= snapshot.dhash_state[slot] == SlotDhash::PENDING;
-		// A failed dHash calculation makes this slot ineligible for matching.
-		if (snapshot.dhash_state[slot] != SlotDhash::KNOWN)
-			continue;
-
-		// Store this filter's distance for the slot.
-		const unsigned distance = HammingDistance(slot_filter->match_dhash, snapshot.dhash[slot]);
-
-		// Keep track of the smallest valid distance across all eligible slots.
-		distances[slot] = static_cast<uint8_t>(distance);
-
-		if (distance < best_distance)
-			best_distance = distance;
 	}
-
-	return pending && best_distance != 0 ? 65 : best_distance;
+	if (!fingerprint)
+		return pending && best != 0 ? UINT_MAX : best;
+	// Repeated bindings of one sample may tie. Distinct samples must have a clear winner.
+	return pending || best == UINT_MAX || 2 * best >= second ? UINT_MAX : best;
 }
 
-// Replace the initial SRVs whose distance equals the best distance found for the current filter,
-// provided that distance is no worse than the best distance accepted for each slot.
-void SlotFilterOperation::ReplaceBestMatchingTextures(
-	CommandListState* state, const ResourceCopyInfo& source_info, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance
-)
-{
-	InitialTexturesSnapshot& snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
-
-	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot)
-	{
-		// Only slots with a captured initial SRV are eligible for replacement.
-		if (!snapshot.initial_textures[slot])
-			continue;
-
-		const uint8_t distance = distances[slot];
-
-		// Replace only slots tied at this filter's global best distance.
-		if (distance != best_distance || distance > snapshot.hamming_distance[slot])
-			continue;
-
-		// Configure the inherited destination to target this pixel-shader slot.
-		dst.slot = slot;
-
-		// Use the base resource-copy operation to create and bind the compatible SRV reference in the destination slot.
-		CopyResourceToResource(state, source_info);
-
-		// A less accurate filter cannot replace this match later in the draw.
-		snapshot.hamming_distance[slot] = distance;
-	}
-}
-
-// Find the best matching initial texture slots for this filter and replace
-// every slot tied at the best distance when the match is within the confidence
-// threshold and at least as close as that slot's previously accepted match.
 void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 {
 	if (!state || !state->mHackerContext || !dst.slot_filter)
@@ -12064,19 +12025,14 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 
 	ResourceFilter* slot_filter = dst.GetSlotFilter();
 
-	// Convert confidence into the maximum acceptable Hamming distance.
-	// For example, 0.75 confidence permits a distance of 16.
-	// The comparison below is inclusive: a distance equal to this limit is accepted.
-	const unsigned max_distance = static_cast<unsigned>((1.0f - slot_filter->match_confidence) * 64.0f);
-
-	std::array<uint8_t, SLOT_COUNT> distances;
-
-	// Pass 1: calculate the filter's distance against every eligible
-	// initial SRV in the shared snapshot and identify the global best distance.
-	const unsigned best_distance = FindBestMatchingTextureDistance(state, slot_filter, distances);
-
-	// Reject the filter if no valid match was found within the threshold.
-	if (best_distance > max_distance)
+	if (slot_filter->match_distance < 0)
+		return;
+	const bool fingerprint = slot_filter->match_fingerprint.has_value();
+	const unsigned limit = fingerprint ? unsigned(slot_filter->match_distance) :
+		static_cast<unsigned>((1.0f - slot_filter->match_confidence) * 64.0f);
+	std::array<unsigned, SLOT_COUNT> distances;
+	const unsigned best = find_best_texture(state, *slot_filter, distances);
+	if (best > limit)
 		return;
 
 	ResourceCopyInfo source_info;
@@ -12088,7 +12044,15 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	if (!source_info.resource && src.type != ResourceCopyTargetType::EMPTY)
 		return;
 
-	ReplaceBestMatchingTextures(state, source_info, distances, best_distance);
+	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
+		auto &previous = snapshot.accepted[slot];
+		// An accepted fingerprint takes precedence across metrics, regardless of command order.
+		if (distances[slot] != best || (previous.fingerprint == fingerprint ? best > previous.distance : previous.fingerprint))
+			continue;
+		dst.slot = slot;
+		if (CopyResourceToResource(state, source_info))
+			previous = {best, fingerprint};
+	}
 }
 
 void SlotFilterOperation::run(CommandListState* state)
@@ -14525,50 +14489,28 @@ float ResourceCopyTarget::GetResourceMips(CommandListState* state)
 	}, custom_resource);
 }
 
-float ResourceCopyTarget::GetResourceHammingDistance(CommandListState* state)
+float ResourceCopyTarget::GetResourceTextureDistance(CommandListState* state)
 {
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	uint64_t resource_dhash = 0;
-	bool has_resource_dhash = false;
+	auto *target = member_args[0].filter.get();
+	auto *filter = target ? target->GetFilter() : nullptr;
+	const bool fingerprint = evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE;
+	if (!filter || filter->match_distance < 0 || filter->match_fingerprint.has_value() != fingerprint)
+		return ResourcePropertyResult::UNKNOWN;
 
 	ResourceCopyInfo info;
-	ID3D11Resource* resource = GetResource(state, &info);
-	ID3D11View* view = info.view;
-
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	resource.Attach(GetResource(state, &info));
+	Microsoft::WRL::ComPtr<ID3D11View> view;
+	view.Attach(info.view);
 	if (!resource)
-	{
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		goto cleanup;
-	}
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	has_resource_dhash = GetDhash(state->mHackerContext, resource, G->dhash_mip_size, G->dhash_allow_rehash, resource_dhash, view);
-
-	if (has_resource_dhash)
-	{
-		auto* target_ptr = member_args[0].filter.get();
-
-		if (target_ptr)
-		{
-			ResourceFilter* resource_filter = target_ptr->GetFilter();
-
-			if (resource_filter)
-			{
-				const uint64_t reference_dhash = resource_filter->match_dhash;
-				ret = static_cast<float>(HammingDistance(reference_dhash, resource_dhash));
-			}
-		}
-	}
-
-cleanup:
-
-	if (resource)
-		resource->Release();
-
-	if (view)
-		view->Release();
-
-	return ret;
+	TextureHashQuery query{resource.Get(), view.Get()};
+	if (fingerprint)
+		query.hash.value = TextureFingerprint{};
+	auto *request = &query;
+	GetTextureHashes(state->mHackerContext, {&request, 1});
+	return query.known ? float(texture_distance(*filter, query.hash)) : ResourcePropertyResult::UNKNOWN;
 }
 
 // Returns the D3D11_BIND_FLAGs of a resource.
@@ -16010,7 +15952,7 @@ void ClearViewCommand::clear_unknown_view(ID3D11View *view, CommandListState *st
 			COMMAND_LIST_LOG(state, "  clearing UAV (float)\n");
 			state->mOrigContext1->ClearUnorderedAccessViewFloat(uav, fval);
 		}
-		state->mHackerContext->InvalidateViewBuffer(uav);
+		state->mHackerContext->InvalidateViewWrite(uav);
 		Profiling::views_cleared++;
 	}
 
@@ -16228,12 +16170,12 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 // the cache's by this operation, or by the custom resource being copied to.
 // Nothing in between takes one of its own:
 // SetResource() and the batches AddRef() what they are handed.
-void ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
 {
-	CopyResourceToTarget(state, dst, src_info, deferred);
+	return CopyResourceToTarget(state, dst, src_info, deferred);
 }
 
-void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
 {
 	if (!src_info.resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
@@ -16244,13 +16186,14 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
 			SetOrDeferResource(state, dst_target, ResourceCopyInfo(), deferred);
+			return true;
 		}
-		return;
+		return false;
 	}
 
 	ResourceCopyCache cache;
 	if (!PrepareDestination(state, dst_target, &src_info, &cache))
-		return;
+		return false;
 
 	cache.source_dimension = FillInMissingInfo(src.type, src_info.resource, &src_info, &cache.view_byte_count);
 
@@ -16289,7 +16232,7 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 
 	if (have_destination) {
 		dst_info.TakeLayoutFrom(src_info);
-		BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
+		have_destination = BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
 	}
 
 	// A cached view holds a reference on its resource until the next run.
@@ -16300,6 +16243,7 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 		(*cache.view)->Release();
 		*cache.view = NULL;
 	}
+	return have_destination;
 }
 
 // Settles where this copy caches what it creates,
@@ -16509,7 +16453,7 @@ void ResourceCopyOperation::ReferenceSource(CommandListState* state, ResourceCop
 	}
 }
 
-void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
 {
 	if (cache.video_destination && !dst_info->view) {
 		auto video_lock = cache.custom_resource->LockVideo();
@@ -16547,9 +16491,9 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 						dst_info->stride, dst_info->offset, dst_info->format, src_info.size, options);
 			}
 		}
-		// Not checking for NULL return as view's are not applicable to
-		// all types. Legitimate failures are logged.
 		*cache.view = dst_info->view;
+		if (!dst_info->view && dst_target.slot_filter)
+			return false;
 	}
 
 	// SetResource supports branching to SetConstantBuffers1 when a buffer range is specified.
@@ -16572,6 +16516,7 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 		SetOrDeferResource(state, dst_target, *dst_info, deferred);
 	if ((options & ResourceCopyOptions::SET_VIEWPORT) && dst_info->resource)
 		SetViewportFromResource(state, dst_info->resource);
+	return true;
 }
 
 void ResourceCopyOperation::CopyResourceToPool(
@@ -18072,7 +18017,8 @@ static bool reads_resource_contents(ResourceCopyTargetEvaluationMode mode)
 	using Mode = ResourceCopyTargetEvaluationMode;
 	const unsigned contents = (unsigned)Mode::RESOURCE_UINT | (unsigned)Mode::RESOURCE_FLOAT
 		| (unsigned)Mode::RESOURCE_REGION | (unsigned)Mode::RESOURCE_REGION_HASH
-		| (unsigned)Mode::RESOURCE_SPATIAL_HASH | (unsigned)Mode::RESOURCE_HAMMING_DISTANCE;
+		| (unsigned)Mode::RESOURCE_SPATIAL_HASH | (unsigned)Mode::RESOURCE_HAMMING_DISTANCE
+		| (unsigned)Mode::RESOURCE_FINGERPRINT_DISTANCE;
 	return ((unsigned)mode & contents) != 0;
 }
 

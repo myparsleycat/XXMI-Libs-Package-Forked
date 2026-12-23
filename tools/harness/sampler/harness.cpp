@@ -16,7 +16,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include "../common/window.h"
-#include <d3d11.h>
+#include <d3d11_1.h>
+#include "../common/dhash_fixture.h"
 #include <wrl/client.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
@@ -492,7 +493,9 @@ static ID3D11PixelShader *filter_game_shader()
 	static const char source[] =
 		"Texture2D<float4> a : register(t2);\n"
 		"Texture2D<float4> b : register(t3);\n"
-		"float4 main(float4 pos : SV_Position) : SV_Target0 { return a.Load(int3(0, 0, 0)) + b.Load(int3(0, 0, 0)); }\n";
+		"Texture2D<float4> views[4] : register(t4);\n"
+		"float4 main(float4 pos : SV_Position) : SV_Target0 { int3 p = 0;\n"
+		"return a.Load(p) + b.Load(p) + views[0].Load(p) + views[1].Load(p) + views[2].Load(p) + views[3].Load(p); }\n";
 	auto code = compile_shader(source, "ps_5_0");
 	ID3D11PixelShader *shader;
 	CHECK(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &shader));
@@ -549,7 +552,7 @@ int main(int argc, char **argv)
 		printf("harness.exe <run folder> [frames] [warp|hash|hash-warp]\n");
 		return 1;
 	}
-	int frames = argc > 2 ? atoi(argv[2]) : 2;
+	int frames = argc > 2 ? atoi(argv[2]) : 7;
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	char dll[MAX_PATH];
@@ -618,7 +621,7 @@ int main(int argc, char **argv)
 	CHECK(dev->CreateTexture2D(&td, NULL, &rt_staging));
 
 	D3D11_BUFFER_DESC bd = {};
-	bd.ByteWidth = 16 * 16;
+	bd.ByteWidth = 17 * 16;
 	bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
 	ID3D11Buffer *buf, *buf_staging;
 	CHECK(dev->CreateBuffer(&bd, NULL, &buf));
@@ -629,7 +632,7 @@ int main(int argc, char **argv)
 	D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
 	ud.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 	ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-	ud.Buffer.NumElements = 16;
+	ud.Buffer.NumElements = 17;
 	ID3D11UnorderedAccessView *uav;
 	CHECK(dev->CreateUnorderedAccessView(buf, &ud, &uav));
 
@@ -677,6 +680,7 @@ int main(int argc, char **argv)
 	td.Width = td.Height = 2;
 	td.MipLevels = 2;
 	td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+	td.MiscFlags = D3D11_RESOURCE_MISC_RESOURCE_CLAMP;
 	const UINT grey[] = { 0xff808080, 0xff808080, 0xff808080, 0xff808080 }, black = 0xff000000;
 	D3D11_SUBRESOURCE_DATA mips[] = { { grey, 8, 0 }, { &black, 4, 0 } };
 	ID3D11Texture2D *mip_texture;
@@ -694,9 +698,64 @@ int main(int argc, char **argv)
 	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &mip_views[2]));
 	view.Texture2D = { 0, UINT_MAX };
 	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &mip_views[3]));
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> streamed;
+	streamed.Attach(mip_texture);
+	td.MiscFlags = 0;
+	CHECK(dev->CreateTexture2D(&td, mips, &mip_texture));
+	ID3D11ShaderResourceView *other;
+	CHECK(dev->CreateShaderResourceView(mip_texture, &view, &other));
 	mip_texture->Release();
+	ID3D11ShaderResourceView *bindings[] = { mip_views[0], mip_views[0], mip_views[2], other };
 
+	Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1;
+	CHECK(ctx->QueryInterface(IID_PPV_ARGS(&context1)));
+	const UINT dark[] = { black, black, black, black };
+	td.MipLevels = 1;
+	td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	D3D11_SUBRESOURCE_DATA initial{ dark, 8 };
+	ID3D11Texture2D *updated;
+	ID3D11ShaderResourceView *checks[3];
+	CHECK(dev->CreateTexture2D(&td, &initial, &updated));
+	CHECK(dev->CreateShaderResourceView(updated, nullptr, &checks[0]));
+	td.Width = td.Height = 4;
+	for (int i = 0; i < 2; ++i) {
+		td.Format = i ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC5_UNORM;
+		unsigned char bytes[16];
+		fill_dhash_block(bytes, i != 0, 1);
+		D3D11_SUBRESOURCE_DATA data{ bytes, 16 };
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+		CHECK(dev->CreateTexture2D(&td, &data, &texture));
+		CHECK(dev->CreateShaderResourceView(texture.Get(), nullptr, &checks[i + 1]));
+	}
+
+	Microsoft::WRL::ComPtr<ID3D11DeviceContext> deferred;
+	Microsoft::WRL::ComPtr<ID3D11CommandList> upload;
+	CHECK(dev->CreateDeferredContext(0, &deferred));
 	for (int frame = 0; frame < frames; frame++) {
+		const bool clamped = frame == 5 && frame + 1 < frames;
+		ctx->SetResourceMinLOD(streamed.Get(), clamped ? 1.0f : 0.0f);
+		const bool discard_view = (frame == 1 || frame == 2) && frame + 1 < frames;
+		if (discard_view && frame == 1)
+			context1->DiscardView(mip_views[2]);
+		else if (discard_view)
+			context1->DiscardView1(mip_views[2], nullptr, 0);
+		if (frame == 1) {
+			context1->DiscardResource(updated);
+		} else if (frame == 2) {
+			D3D11_BOX part{ 0, 0, 0, 1, 1, 1 };
+			ctx->UpdateSubresource(updated, 0, &part, grey, 8, 0);
+		} else if (frame == 3) {
+			ctx->CopySubresourceRegion(updated, 0, 0, 0, 0, streamed.Get(), 0, nullptr);
+			deferred->UpdateSubresource(updated, 0, nullptr, dark, 8, 0);
+			CHECK(deferred->FinishCommandList(FALSE, &upload));
+		} else if (frame == 4 || frame == 6) {
+			ctx->ExecuteCommandList(upload.Get(), TRUE);
+		} else if (frame == 5) {
+			context1->DiscardResource(updated);
+			D3D11_BOX full{ 0, 0, 0, 2, 2, 1 };
+			ctx->UpdateSubresource(updated, 0, &full, grey, 8, 0);
+		}
+		ctx->CSSetShaderResources(16, ARRAYSIZE(checks), checks);
 		ID3D11SamplerState *games[16];
 		for (int i = 0; i < 16; i++)
 			games[i] = game;
@@ -712,6 +771,7 @@ int main(int argc, char **argv)
 		ctx->RSSetViewports(1, &vp);
 		ctx->PSSetShaderResources(0, 1, &srv);
 		ctx->PSSetShaderResources(2, 2, filter_srvs);
+		ctx->PSSetShaderResources(4, ARRAYSIZE(bindings), bindings);
 		ctx->PSSetShader(filter_game, NULL, 0);
 		ctx->CSSetShaderResources(0, 1, &srv);
 		ctx->CSSetShaderResources(8, ARRAYSIZE(mip_views), mip_views);
@@ -728,7 +788,7 @@ int main(int argc, char **argv)
 		ctx->CopyResource(rt_staging, rt);
 		ctx->CopyResource(buf_staging, buf);
 		D3D11_MAPPED_SUBRESOURCE map;
-		float px[8][4], cs[16][4];
+		float px[8][4], cs[17][4];
 		CHECK(ctx->Map(rt_staging, 0, D3D11_MAP_READ, 0, &map));
 		memcpy(px, map.pData, sizeof(px));
 		ctx->Unmap(rt_staging, 0);
@@ -748,7 +808,23 @@ int main(int argc, char **argv)
 		describe(5, 0, game); describe(0, 1, game); describe(1, 0, game); describe(2, 0, game);
 		describe(3, 15, game);
 
+		printf("  tracked: %g %g %g %g\n", cs[16][0], cs[16][1], cs[16][2], cs[16][3]);
+		expect("the first mip is unavailable only while clamped", cs[14][0] == (clamped ? -1 : 6144));
+		if (discard_view) {
+			expect("discarding mip 1 leaves mip 0 available to the full view", cs[14][2] == -1 && cs[14][3] == 6144);
+			ctx->UpdateSubresource(streamed.Get(), 0, nullptr, grey, 8, 0);
+			ctx->UpdateSubresource(streamed.Get(), 1, nullptr, &black, 4, 0);
+		}
+		if (frame < 4)
+			expect("discard and partial upload stay unknown until the full copy, before deferred execution",
+				cs[16][0] == (frame == 0 ? 0 : frame < 3 ? -1 : 6144));
+		else if (frame == 5)
+			expect("a full destination box initializes the discarded mip", cs[16][0] == 6144);
+		else
+			expect("each command list execution refreshes the fingerprint", cs[16][0] == 0);
 		if (frame == frames - 1) {
+			expect("BC5 and sRGB BC7 match the shared v1 samples", cs[16][1] == 0 && cs[16][2] == 0);
+			expect("a dHash reference has no RGBA distance", cs[16][3] == -1);
 			ID3D11ShaderResourceView *before_guard[3] = {};
 			ctx->CSGetShaderResources(20, 3, before_guard);
 			expect("range and batch bind the marker before dispatch",
@@ -801,6 +877,13 @@ int main(int argc, char **argv)
 			expect("dHash of mip 0 through sRGB", cs[13][1] == 39);
 			expect("dHash of a view starting at mip 1", cs[13][2] == 48);
 			expect("dHash prefers the 1x1 mip when both mips are visible", cs[13][3] == 48);
+			printf("  fingerprint: %g %g %g %g | %g %g %g %g\n", cs[14][0], cs[14][1], cs[14][2], cs[14][3],
+				cs[15][0], cs[15][1], cs[15][2], cs[15][3]);
+			expect("RGBA distance uses the SRV transfer function", cs[14][0] == 6144 && cs[14][1] == 2640);
+			expect("RGBA distance respects the view and preferred mip", cs[14][2] == 0 && cs[14][3] == 0);
+			expect("rejected filters and a failed SRV preserve the original and allow dHash", cs[15][0] == 29);
+			expect("distance one accepts both bindings of the same view", cs[15][1] == 9 && cs[15][2] == 9);
+			expect("distinct exact matches stay bound and restore resets the winner", cs[15][3] == 222);
 			// Only meaningful when the filter lines ran, as the replacement of ps-t3 shows
 			expect("ps-t2 is kept: FilterFar is over its confidence, FilterWrongFormat has another format",
 				close_to(cs[10][1], 1.0f) && close_to(cs[10][0], 68 / 255.0f));

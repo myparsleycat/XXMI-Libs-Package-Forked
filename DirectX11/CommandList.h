@@ -382,14 +382,13 @@ struct InitialTexturesSnapshot
 	// Non-null means that the slot is eligible for matching.
 	std::array<ID3D11ShaderResourceView*, SLOT_COUNT> initial_textures{};
 
-	// Hamming distance accepted for each slot during this draw.
-	std::array<uint8_t, SLOT_COUNT> hamming_distance{};
-
-	// What the filters of this draw compare, looked up once per slot: the
-	// format first, the dHash only once a filter's format lets it count.
-	enum class SlotDhash : uint8_t { UNKNOWN, FORMAT_ONLY, NONE, PENDING, KNOWN };
-	std::array<SlotDhash, SLOT_COUNT> dhash_state{};
-	std::array<uint64_t, SLOT_COUNT> dhash{};
+	struct Match {
+		unsigned distance = UINT_MAX;
+		bool fingerprint = false;
+	};
+	std::array<Match, SLOT_COUNT> accepted{};
+	using Queries = std::array<TextureHashQuery, SLOT_COUNT>;
+	std::unique_ptr<Queries> dhashes, fingerprints;
 	std::array<DXGI_FORMAT, SLOT_COUNT> srv_format{};
 
 	bool active = false;
@@ -398,11 +397,6 @@ struct InitialTexturesSnapshot
 
 	UINT first_srv_slot = 0;
 	UINT last_srv_slot = 0;
-
-	InitialTexturesSnapshot()
-	{
-		hamming_distance.fill(65);
-	}
 
 	~InitialTexturesSnapshot();
 	void Clear();
@@ -771,6 +765,8 @@ public:
 	uint64_t match_dhash = 0;
 	DXGI_FORMAT match_format = DXGI_FORMAT_UNKNOWN;
 	float match_confidence = 0.75f;
+	std::optional<TextureFingerprint> match_fingerprint;
+	int match_distance = 0;
 
 	ResourceFilter* ResolveFilter();
 	bool SetSource(ResourceFilter* source);
@@ -1248,7 +1244,8 @@ enum class ResourceCopyTargetEvaluationMode : uint32_t {
 	RESOURCE_UINT             = 0b00000000000000001000000000000000,
 	RESOURCE_HAMMING_DISTANCE = 0b00000000000000010000000000000000,
 	RESOURCE_FLOAT            = 0b00000000000000100000000000000000,
-	RESOURCE_MASK             = 0b00000000000000111111111111111111,
+	RESOURCE_FINGERPRINT_DISTANCE = 1u << 30,
+	RESOURCE_MASK             = 0b01000000000000111111111111111111,
 
 	// POOL
 	POOL_IDENTITY             = 0b00000000000001000000000000000000,
@@ -1287,6 +1284,7 @@ static EnumName_t<const wchar_t*, ResourceCopyTargetEvaluationMode> ResourceCopy
 	{L"ResourceHeight", ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT},
 	{L"ResourceArray", ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY},
 	{L"ResourceMips", ResourceCopyTargetEvaluationMode::RESOURCE_MIPS},
+	{L"ResourceFingerprintDistance", ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE},
 	{L"ResourceHammingDistance", ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE},
 	{L"ResourceBindFlags", ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS},
 	{L"ResourceUint", ResourceCopyTargetEvaluationMode::RESOURCE_UINT},
@@ -1683,7 +1681,7 @@ public:
 	float GetResourceHeight(CommandListState* state);
 	float GetResourceArray(CommandListState* state);
 	float GetResourceMips(CommandListState* state);
-	float GetResourceHammingDistance(CommandListState* state);
+	float GetResourceTextureDistance(CommandListState* state);
 	D3D11_BIND_FLAG GetResourceBindFlags(CommandListState *state);
 	float GetPoolElementLastFrame(CommandListState* state);
 
@@ -1906,7 +1904,7 @@ public:
 	~ResourceCopyOperation();
 	CustomResource *StaticFileReference() const;
 
-	void CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
+	bool CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
 	void CopyResourceToPool(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
 	// Copies a resolved source to the destination,
 	// then releases what the caller got from GetResource():
@@ -1925,7 +1923,7 @@ public:
 
 private:
 	// src_info by value: each destination refines its own copy of it.
-	void CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred);
+	bool CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred);
 
 	// The stages of CopyResourceToTarget(), in the order it runs them:
 	bool PrepareDestination(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, ResourceCopyCache* cache);
@@ -1933,7 +1931,7 @@ private:
 	void LogBindFlags(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyCache& cache, const ResourceCopyInfo& src_info);
 	bool CopyToCachedResource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
 	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
-	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
+	bool BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
 	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
 	bool TryBindReference(CommandListState *state, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
@@ -2097,8 +2095,6 @@ class SlotFilterOperation : public ResourceCopyOperation
 {
 public:
 	static constexpr UINT SLOT_COUNT = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-
-	void ReplaceBestMatchingTextures(CommandListState* state, const ResourceCopyInfo& source_info, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance);
 
 	void OverrideMatchingTextures(CommandListState* state);
 

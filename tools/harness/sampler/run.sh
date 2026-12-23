@@ -22,7 +22,7 @@ rm -rf "$dir"
 mkdir -p "$dir"
 cp case/* "$dir"/ || exit 1
 cp "$dll" "$dir"/d3d11.dll || exit 1
-./bin/harness.exe "$(cygpath -aw "$dir")" "${2:-2}" "${3:-}"
+./bin/harness.exe "$(cygpath -aw "$dir")" "${2:-7}" "${3:-}"
 status=$?
 # Every line of [CommandListBad] and every bad key of [ResourceBadKeys] has a
 # warning of its own (the configuration is loaded twice, so each comes twice)
@@ -40,6 +40,29 @@ if [ $which != stock ] && [ $which != old ]; then
 			status=2
 		fi
 	done
+	python -I - "$dir" "$3" <<'EOF' || status=2
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+source = Path(sys.argv[1])
+with tempfile.TemporaryDirectory(dir=source) as tmp:
+    root = Path(tmp).resolve()
+    for path in Path("case").iterdir():
+        if path.is_file():
+            shutil.copyfile(path, root / path.name)
+    shutil.copyfile(source / "d3d11.dll", root / "d3d11.dll")
+    config = root / "d3dx.ini"
+    ini = config.read_text().replace("hunting = 0", "hunting = 1\nanalyse_frame = NO_VK_F24")
+    ini = ini.replace("[System]", "[System]\ncheck_foreground_window = 0")
+    config.write_text(ini.replace("[Rendering]", "[Rendering]\nanalyse_fingerprints = 1"))
+    subprocess.run(["bin/harness.exe", root, "5", sys.argv[2]], check=True, stdout=subprocess.DEVNULL, timeout=60)
+    fields = "dhash=00ff00ff00ffffff fingerprint=v1:" + "808080ff"*16 + " fp_mip=00 fp_format=28"
+    assert any(fields in log.read_text(errors="replace") for log in root.glob("FrameAnalysis-*/log.txt")), fields
+    print("PASS frame analysis of the UNORM view")
+EOF
 	for tracking in 0 1; do
 		hashdir="$dir/hash-$tracking"
 		mkdir -p "$hashdir" || exit 1

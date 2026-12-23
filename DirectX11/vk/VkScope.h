@@ -1,5 +1,7 @@
 #pragma once
 
+struct TextureHashQuery;
+
 #include <stdint.h>
 
 #include <memory>
@@ -98,4 +100,4 @@ std::shared_ptr<const std::vector<uint32_t>> VkShaderCode(UINT64 hash);
 // hash is the engine's to work out.
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash);
 
-bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending);
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, TextureHashQuery &query);

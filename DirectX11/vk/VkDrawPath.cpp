@@ -7601,7 +7601,7 @@ bool VkDHashBindingMatches(VkDescriptorSet handle, UINT binding, VkImageView vie
 	return matches;
 }
 
-bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending)
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, TextureHashQuery &query)
 {
 	if (!scope || !view)
 		return false;
@@ -7615,9 +7615,9 @@ bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t
 	for (UINT slot = 0; shader && slot < shader->views.size() && slot < SCOPE_SRVS; ++slot) {
 		const auto &v = shader->views[slot];
 		if (scope->srvs[DX12_STAGE_PS][slot] == srv.Get() && v.set < MAX_SETS)
-			return VkDHashQuery(binding, scope->cmd, scope->state.sets[v.set], v.binding, preferred, rehash, hash, pending);
+			return VkDHashQuery(binding, scope->cmd, scope->state.sets[v.set], v.binding, preferred, rehash, query);
 	}
-	return VkDHashQuery(binding, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, preferred, rehash, hash, pending);
+	return VkDHashQuery(binding, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, preferred, rehash, query);
 }
 
 static GameImage* original_texture(VkImageView bound)
@@ -10418,6 +10418,24 @@ static void capture_draw(DrawCallInfo &call)
 	const auto &state = scope->state;
 	auto *pipeline = state.pipeline;
 	auto &session = FrameCapture::Begin("Vulkan", cmd, call, pipeline->shaders);
+	if (G->analyse_fingerprints && session.log) {
+		auto *shader = pipeline->layouts[DX12_STAGE_PS];
+		for (UINT slot = 0; shader && slot < shader->views.size(); ++slot) {
+			auto &view = shader->views[slot];
+			if (view.set >= MAX_SETS)
+				continue;
+			auto set = state.sets[view.set];
+			auto image = game_texture_view(&view);
+			if (!image) continue;
+			DXGI_FORMAT format;
+			auto data = VkCaptureFingerprint(cmd, set, view.binding, image, G->dhash_mip_size, format);
+			if (data) {
+				fprintf(session.log, "       ps-t%u format=%u", slot, format);
+				session.Fingerprint(std::move(data));
+				fputc('\n', session.log);
+			}
+		}
+	}
 	auto options = session.options;
 	if (!(options & Options::DUMP_XB_MASK) && !(options & Options::DUMP_SRV) &&
 			!(options & Options::DUMP_RT) && !(options & Options::DUMP_DEPTH))

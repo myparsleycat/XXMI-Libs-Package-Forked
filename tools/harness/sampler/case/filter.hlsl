@@ -11,6 +11,9 @@ void main()
 {
 	output[11] = IniParams.Load(int2(2, 0));
 	output[12] = IniParams.Load(int2(3, 0));
+	output[16] = IniParams.Load(int2(8, 0));
+	output[14] = IniParams.Load(int2(6, 0));
+	output[15] = IniParams.Load(int2(7, 0));
 	output[13] = IniParams.Load(int2(5, 0));
 	output[8] = IniParams.Load(int2(0, 0));
 	output[9] = IniParams.Load(int2(1, 0));

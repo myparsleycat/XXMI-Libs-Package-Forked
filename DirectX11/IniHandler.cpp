@@ -2345,6 +2345,30 @@ static ResourceFilter* ParseFilterSection(const wchar_t* section_name)
 		}
 	}
 
+	const auto *fingerprint = GetIniWstring(section_name, L"match_fingerprint");
+	const auto *distance = GetIniWstring(section_name, L"match_distance");
+	if (fingerprint || distance) {
+		if (fingerprint)
+			filter->match_fingerprint = TextureFingerprint::parse(*fingerprint);
+		if (distance) {
+			if (distance->empty() || distance->find_first_not_of(L"0123456789") != wstring::npos)
+				filter->match_distance = -1;
+			else
+				filter->match_distance = int(wcstol(distance->c_str(), nullptr, 10));
+		} else if (filter->match_fingerprint) {
+			filter->match_distance = filter->match_fingerprint->default_distance();
+		}
+		if (!filter->match_fingerprint || filter->match_distance < 0 ||
+			filter->match_distance > int(TextureFingerprint::max_distance) ||
+			GetIniWstring(section_name, L"match_dhash") || GetIniWstring(section_name, L"match_confidence") ||
+			filter->match_format == DXGI_FORMAT(-1)) {
+			IniWarningW(L"Invalid fingerprint filter or incompatible dHash settings\n - [%ls]\n", section_name);
+			filter->match_distance = -1;
+		}
+		filter->is_empty = false;
+		return filter;
+	}
+
 	bool found = false;
 	filter->match_dhash = GetIniHash(section_name, L"match_dhash", 0, &found);
 	if (found)
@@ -6517,6 +6541,7 @@ void LoadConfigFile(bool parallel_shaders)
 	// 2 defers every upload, for testing the deferred path where uploads read fast
 	G->dx12_defer_upload_hash = min(max(0, GetIniInt(L"Rendering", L"dx12_defer_upload_hash", 1, NULL)), 2);
 
+	G->analyse_fingerprints = GetIniBool(L"Rendering", L"analyse_fingerprints", false, NULL);
 	G->dhash_mip_size = GetIniInt(L"Rendering", L"dhash_mip_size", 256, NULL);
 	G->dhash_allow_rehash = GetIniBool(L"Rendering", L"dhash_allow_rehash", false, NULL);
 

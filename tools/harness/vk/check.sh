@@ -360,6 +360,34 @@ run_filter() {
 				echo "filter: FAILED, $fixture: want [$leak], got [$got]"; ok=0
 			fi
 		done
+		for fixture in bc5-mip bc7-mip bc5-refresh bc5-submit2 bc5-block-copy bc5-mip-order; do
+			local fp=$(printf 'ff4000ffdf4000ff204000ff004000ff%.0s' {1..4})
+			case "$fixture" in
+				bc7-mip) fp=$(printf '370d04fe%.0s' {1..16}) ;;
+				bc5-refresh) fp=$(printf '000000ff%.0s' {1..16}) ;;
+			esac
+			sed -e "s/match_dhash = 1042084108210420/match_fingerprint = v1:$fp/" \
+			    -e 's/^    ps-t0 = ResourceTex$/    if ps-t0->FingerprintDistance(FilterTest) == 0\n        ps-t[FilterTest] = ref ResourceTex\n    endif/' \
+			    ../case/tests/filter_leak.ini > Mods/test.ini
+			got=$(picture --pool "--$fixture")
+			if [ "$got" = "$leak" ]; then
+				echo "filter: OK (v1 $fixture)"
+			else
+				echo "filter: FAILED, v1 $fixture want [$leak], got [$got]"; ok=0
+			fi
+		done
+		fp=$(printf '000000ff%.0s' {1..16})
+		# The command buffer rewrites the mip before every draw after frame 20.
+		# Neither the first image nor the last completed image can identify it.
+		sed -e "s/match_dhash = 1042084108210420/match_fingerprint = v1:$fp/" \
+		    -e 's/^    ps-t0 = ResourceTex$/    if ps-t0->FingerprintDistance(FilterTest) == -1\n        ps-t0 = ResourceTex\n    endif/' \
+		    ../case/tests/filter_leak.ini > Mods/test.ini
+		got=$(picture --pool --bc5-inline)
+		if [ "$got" = "$leak" ]; then
+			echo "filter: OK (v1 unavailable during inline writes)"
+		else
+			echo "filter: FAILED, v1 inline writes want [$leak], got [$got]"; ok=0
+		fi
 		mv d3dx.ini.dhash d3dx.ini
 		for name in filter_restore filter_identity; do
 			cp ../case/tests/$name.ini Mods/test.ini
@@ -371,6 +399,34 @@ run_filter() {
 				ok=0
 			fi
 		done
+		python -I - <<'EOF' || ok=0
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    for pattern in ("harness.exe", "*.dll", "*.spv"):
+        for file in Path.cwd().glob(pattern):
+            shutil.copyfile(file, root / file.name)
+    (root / "d3dx.ini").write_text("""[Loader]
+target = harness.exe
+[System]
+check_foreground_window = 0
+[Rendering]
+analyse_fingerprints = 1
+[Hunting]
+hunting = 1
+analyse_frame = NO_VK_F24
+""")
+    subprocess.run([root / "harness.exe", "--pool", "--bc5-mip", "--submits", "2", "--record-ahead",
+                    "--frames", "30", "--min-seconds", "0"],
+                   cwd=root, check=True, timeout=60)
+    expected = "ps-t0 format=83 fingerprint=v1:" + "ff4000ffdf4000ff204000ff004000ff"*4 + " fp_mip=01"
+    assert any(log.read_text().count(expected) == 2 for log in root.glob("FrameAnalysis-*/log.txt")), expected
+    print("filter: OK (frame analysis of the BC5 view)")
+EOF
 	fi
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }

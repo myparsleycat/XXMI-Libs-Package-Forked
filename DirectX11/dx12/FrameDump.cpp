@@ -62,12 +62,14 @@ void Dx12FinishCaptureLog(bool allow_pending)
 	if (!log_file)
 		return;
 	std::erase_if(pending_hashes, [](const auto &entry) {
-		uint64_t value;
+		TextureHash value;
 		bool pending;
-		if (Dx12ReadTextureDHash(*entry.first, value, pending)) {
+		UINT mip;
+		if (Dx12ReadTextureDHash(*entry.first, value, pending, mip)) {
+			auto field = value.log_field(mip);
 			for (const auto &pos : entry.second)
 				if (fsetpos(log_file, &pos) == 0)
-					fprintf(log_file, " dhash=%016llx", value);
+					fputs(field.c_str(), log_file);
 		}
 		return !pending;
 	});
@@ -369,18 +371,20 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 				fprintf(log_file, "       %s-t%u=%08x %llux%u format=%u mips=%u%s", dx12_stage_names[stage], reg, hash,
 					info.desc.Width, info.desc.Height, view.format ? view.format : info.desc.Format, info.desc.MipLevels,
 					info.has_data_hash ? "" : " (hash of the description alone)");
-				uint64_t value;
-				bool pending = false;
-				std::shared_ptr<Dx12DHashResult> capture;
-				if (Dx12GetTextureDHash(ShimViewOf(srv)->resource11, srv, G->dhash_mip_size, G->dhash_allow_rehash,
-					value, pending, &capture)) {
-					fprintf(log_file, " dhash=%016llx", value);
-				} else if (capture) {
-					// Reserve the field until the GPU has executed this draw's list.
-					fpos_t pos;
-					if (fgetpos(log_file, &pos) == 0) {
-						pending_hashes[capture].push_back(pos);
-						fprintf(log_file, "%*s", int(sizeof(" dhash=0000000000000000") - 1), "");
+				for (int kind = 0; kind <= int(G->analyse_fingerprints); ++kind) {
+					TextureHashQuery query{ShimViewOf(srv)->resource11, srv};
+					if (kind)
+						query.hash.value = TextureFingerprint{};
+					std::shared_ptr<Dx12DHashResult> capture;
+					if (Dx12GetTextureDHash(query, G->dhash_mip_size, G->dhash_allow_rehash, &capture)) {
+						fputs(query.hash.log_field(query.sample.mip).c_str(), log_file);
+					} else if (capture) {
+						// Reserve the field until the GPU has executed this draw's list.
+						fpos_t pos;
+						if (fgetpos(log_file, &pos) == 0) {
+							pending_hashes[capture].push_back(pos);
+							fprintf(log_file, "%*s", kind ? TextureHash::fingerprint_field_size : int(sizeof(" dhash=0000000000000000") - 1), "");
+						}
 					}
 				}
 				fputc('\n', log_file);

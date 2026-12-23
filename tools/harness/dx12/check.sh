@@ -1386,6 +1386,7 @@ run_filter() {
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0; return
 	fi
 	local direct original mode fixture
+	local fp40=083f17ff083f47ff083f77ff083fa7ff086f17ff086f47ff086f77ff086fa7ff089f17ff089f47ff089f77ff089fa7ff08cf17ff08cf47ff08cf77ff08cfa7ff
 	for mode in "" queue2=1; do
 		direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
 " 240 "$mode")
@@ -1398,6 +1399,18 @@ endif
 			echo "filter: OK (matched texture 40, ${mode:-single queue})"
 		else
 			echo "filter: FAILED, texture 40 $mode: want [$direct], got [$got]"; ok=0
+		fi
+		got=$(filter_picture fingerprint "ps-t[FilterTextureV1] = ref ResourceFilterTex
+
+[FilterTextureV1]
+match_format = R8G8B8A8_UNORM
+match_fingerprint = v1:$fp40
+match_distance = 0
+" 240 "$mode")
+		if [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$original" ]; then
+			echo "filter: OK (v1 texture 40, ${mode:-single queue})"
+		else
+			echo "filter: FAILED, v1 texture 40 $mode: want [$direct], got [$got]"; ok=0
 		fi
 	done
 	local ini=run/d3dx.ini
@@ -1426,6 +1439,30 @@ match_dhash = $digest
 			echo "filter: FAILED, $fixture original [$original], want [$replaced], got [$matched]"; ok=0
 		fi
 	done
+	for fixture in bc5-mip bc7-mip bc5-clamp bc5-streamed bc5-refresh bc5-other-mip dhash-rt dhash-uav-mip bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
+		local fp=$(printf 'ff4000ffdf4000ff204000ff004000ff%.0s' {1..4})
+		local expected=0
+		case "$fixture" in
+			bc7-mip) fp=$(printf '370d04fe%.0s' {1..16}) ;;
+			bc5-refresh|bc5-other-mip) fp=$(printf '000000ff%.0s' {1..16}) ;;
+			dhash-*) fp=$(printf 'ff0000ff%.0s' {1..16}) ;;
+			bc5-copy-partial|bc5-split|bc5-alias|bc5-overwrite) expected=-1 ;;
+		esac
+		got=$(filter_picture "$fixture-fp" "if ps-t1->FingerprintDistance(FilterExpected) == $expected
+    ps-t0 = ResourceFilterTex
+endif
+
+[FilterExpected]
+match_fingerprint = v1:$fp
+" 240 "$fixture")
+		local want=$(filter_picture "$fixture-direct" "ps-t0 = ResourceFilterTex
+" 240 "$fixture")
+		if [ -n "$want" ] && [ "$got" = "$want" ]; then
+			echo "filter: OK (v1 $fixture)"
+		else
+			echo "filter: FAILED, v1 $fixture want [$want], got [$got]"; ok=0
+		fi
+	done
 	for fixture in bc5-region-partial bc5-partial bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
 		local partial=$(filter_picture partial "if ps-t1->HammingDistance(FilterTest) == -1
     ps-t0 = ResourceFilterTex
@@ -1440,10 +1477,11 @@ endif
 		fi
 	done
 	mv "$ini.dhash" "$ini"
-	python -I - <<'EOF' || ok=0
+	python -I - "$fp40" <<'EOF' || ok=0
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 with tempfile.TemporaryDirectory(dir="run") as folder:
@@ -1452,6 +1490,8 @@ with tempfile.TemporaryDirectory(dir="run") as folder:
         shutil.copyfile(Path("run") / file, root / file)
     (root / "d3dx.ini").write_text("""[System]
 check_foreground_window = 0
+[Rendering]
+analyse_fingerprints = 1
 [Hunting]
 hunting = 1
 analyse_frame = NO_VK_F24
@@ -1463,10 +1503,13 @@ analyse_frame = NO_VK_F24
     for log in logs:
         lines = log.read_text().splitlines()
         assert any("ps-t0=b090e28e " in line and "dhash=000100ff003fffff" in line for line in lines), "texture 40 dHash"
+        assert any("ps-t0=b090e28e " in line and "fingerprint=v1:" + sys.argv[1] + " fp_mip=00" in line
+                   for line in lines), "texture 40 v1"
         before, after, next_list_t1, next_list_t0 = [line for line in lines if "8x8 format=83 " in line]
-        assert "ps-t1=" in before and "dhash=" not in before, before
+        assert "ps-t1=" in before and "dhash=" not in before and "fingerprint=" not in before, before
         for line in (after, next_list_t1, next_list_t0):
             assert "dhash=000000000000ffff" in line, line
+            assert "fingerprint=v1:" + "000000ff"*16 + " fp_mip=01" in line, line
     print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
 EOF
 	got=$(filter_picture restore "run = SnapshotInitialTextures

@@ -32,6 +32,12 @@
     <ClCompile Include="HookedDXGI.cpp">
       <Filter>Hooking</Filter>
     </ClCompile>
+    <ClCompile Include="TextureFingerprint.cpp">
+      <Filter>Shader Handling</Filter>
+    </ClCompile>
+    <FxCompile Include="Fingerprint.hlsl">
+      <Filter>Shader Handling</Filter>
+    </FxCompile>
     <ClCompile Include="DHash64Gpu.cpp">
       <Filter>Shader Handling</Filter>
     </ClCompile>
@@ -213,6 +219,9 @@
     <ClInclude Include="D3D11GpuTiming.h" />
     <ClInclude Include="HookedDXGI.h">
       <Filter>Hooking</Filter>
+    </ClInclude>
+    <ClInclude Include="TextureFingerprint.h">
+      <Filter>Shader Handling</Filter>
     </ClInclude>
     <ClInclude Include="DHash64Gpu.h">
       <Filter>Shader Handling</Filter>

@@ -1,4 +1,6 @@
 #include "VkTextureDHash.h"
+#include "../TextureFingerprint.h"
+#include <DirectXTex.h>
 #include "../FrameCapture.h"
 #include "VkPipelineCache.h"
 #include "../TextureDHash.h"
@@ -53,22 +55,64 @@ struct HashImage {
 	}
 };
 
+namespace { struct Job; }
+
+struct VkHashResult {
+	unsigned completed_mip = 0;
+	Job *requested = nullptr;
+	uint64_t completed = 0, completed_upload = 0;
+	TextureHash value;
+};
+
 struct VkDHashView {
 	std::shared_ptr<HashImage> image;
 	VkImageView handle{};
 	VkImageSubresourceRange range{};
 	DXGI_FORMAT format{};
 	Microsoft::WRL::ComPtr<ShimShaderResourceView> published;
-	unsigned completed_mip = 0;
-	uint64_t requested = 0, completed = 0, completed_upload = 0, value = 0;
+	unsigned mapping = 0;
+	VkHashResult dhash;
+	std::unique_ptr<VkHashResult> fingerprint;
+
+	VkHashResult &result(bool spatial) {
+		if (!spatial) return dhash;
+		if (!fingerprint) {
+			fingerprint = std::make_unique<VkHashResult>();
+			fingerprint->value.value = TextureFingerprint{};
+		}
+		return *fingerprint;
+	}
 };
 
 namespace {
+struct FingerprintSlice final : FingerprintReadback {
+	std::string field;
+	std::string LogField() override;
+};
+struct FingerprintCaptures {
+	std::vector<std::weak_ptr<FingerprintSlice>> slices;
+
+	std::shared_ptr<FingerprintSlice> first() const {
+		for (const auto &weak : slices)
+			if (auto slice = weak.lock())
+				return slice;
+		return {};
+	}
+	void append(const FingerprintCaptures &other) {
+		slices.insert(slices.end(), other.slices.begin(), other.slices.end());
+	}
+	void publish(const std::string &field) const {
+		for (const auto &weak : slices)
+			if (auto slice = weak.lock())
+				slice->field = field;
+	}
+};
 struct Use {
 	std::weak_ptr<VkDHashView> view;
 	VkDescriptorSet set;
 	unsigned binding, preferred;
 	bool rehash;
+	FingerprintCaptures captures;
 };
 struct ImageWrite {
 	std::weak_ptr<HashImage> image, source;
@@ -137,7 +181,7 @@ struct Commands {
 	CapturePages captures;
 	std::unordered_map<HashImage*, uint32_t> touched;
 	std::vector<ImageWrite> writes;
-	std::unordered_map<VkDHashView*, Use> uses;
+	std::unordered_map<VkHashResult*, Use> uses;
 
 	static uint32_t mip_mask(unsigned first, unsigned count) {
 		if (first >= 16) return 0;
@@ -158,13 +202,21 @@ struct Commands {
 		for (auto [key, mask] : other.touched)
 			invalidate(key, mask);
 		writes.insert(writes.end(), other.writes.begin(), other.writes.end());
-		for (const auto &[key, use] : other.uses)
-			uses[key] = use;
+		for (const auto &[key, use] : other.uses) {
+			auto &slot = uses[key];
+			if (slot.view.expired() || !slot.captures.first()) {
+				slot = use;
+			} else if (use.captures.first()) {
+				slot.captures.append(use.captures);
+			}
+		}
 	}
 };
 
 struct Job {
 	std::shared_ptr<VkDHashView> view;
+	VkHashResult *result;
+	FingerprintCaptures captures;
 	uint64_t generation;
 	uint32_t lod;
 	VkImageLayout layout;
@@ -186,6 +238,7 @@ struct Submission {
 	CapturePages captures;
 	std::vector<ImageWrite> writes;
 	Histories projected;
+	std::vector<std::pair<FingerprintCaptures, std::string>> cached;
 
 	void project(const Commands &batch, VkQueue queue);
 	std::vector<std::unique_ptr<Batch>> batches;
@@ -217,10 +270,11 @@ std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> pooled_co
 std::vector<std::unique_ptr<Batch>> inflight;
 VkDescriptorSetLayout layout;
 VkPipelineLayout pipeline_layout;
-VkPipeline pipeline;
+VkPipeline pipelines[2];
 VkSampler sampler;
 VkDeviceSize alignment;
-bool tried_pipeline;
+bool tried_layout;
+bool tried_pipeline[2];
 uint64_t next_generation;
 
 void Submission::project(const Commands &batch, VkQueue queue)
@@ -243,11 +297,11 @@ void Submission::project(const Commands &batch, VkQueue queue)
 	}
 }
 
-bool ready()
+bool layout_ready()
 {
-	if (tried_pipeline)
-		return pipeline != VK_NULL_HANDLE;
-	tried_pipeline = true;
+	if (tried_layout)
+		return pipeline_layout != VK_NULL_HANDLE;
+	tried_layout = true;
 	VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 	si.magFilter = si.minFilter = VK_FILTER_LINEAR;
 	si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -270,11 +324,19 @@ bool ready()
 	pi.pSetLayouts = &layout;
 	pi.pushConstantRangeCount = 1;
 	pi.pPushConstantRanges = &range;
-	if (api.CreatePipelineLayout(device, &pi, nullptr, &pipeline_layout) != VK_SUCCESS)
+	return api.CreatePipelineLayout(device, &pi, nullptr, &pipeline_layout) == VK_SUCCESS;
+}
+
+bool ready(bool fingerprint)
+{
+	if (tried_pipeline[fingerprint])
+		return pipelines[fingerprint] != VK_NULL_HANDLE;
+	tried_pipeline[fingerprint] = true;
+	if (!layout_ready())
 		return false;
 	VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-	mi.codeSize = sizeof(dhash_spirv);
-	mi.pCode = dhash_spirv;
+	mi.codeSize = fingerprint ? sizeof(fingerprint_spirv) : sizeof(dhash_spirv);
+	mi.pCode = fingerprint ? fingerprint_spirv : dhash_spirv;
 	VkShaderModule module;
 	if (api.CreateShaderModule(device, &mi, nullptr, &module) != VK_SUCCESS)
 		return false;
@@ -284,7 +346,7 @@ bool ready()
 	ci.stage.module = module;
 	ci.stage.pName = "main";
 	ci.layout = pipeline_layout;
-	auto result = vk_mod_pipeline_cache.create(create_compute, device, ci, &pipeline);
+	auto result = vk_mod_pipeline_cache.create(create_compute, device, ci, &pipelines[fingerprint]);
 	api.DestroyShaderModule(device, module, nullptr);
 	return result == VK_SUCCESS;
 }
@@ -303,8 +365,8 @@ void release(Batch &b)
 	b.destroy();
 	if (b.fence) api.DestroyFence(device, b.fence, nullptr);
 	for (auto &job : b.jobs)
-		if (job.view->requested == job.generation)
-			job.view->requested = 0;
+		if (job.result->requested == &job)
+			job.result->requested = nullptr;
 }
 
 bool finished(Batch &batch, VkQueue queue, bool idle)
@@ -339,10 +401,14 @@ void collect(VkQueue queue, bool idle = false)
 			const Job &job = b.jobs[i];
 			unsigned mip = job.view->range.baseMipLevel + job.lod;
 			if (job.view->image->mips.written[mip] == job.generation) {
-				memcpy(&job.view->value, static_cast<const char*>(b.mapped) + i * b.stride, 8);
-				job.view->completed = job.generation;
-				job.view->completed_upload = job.upload_version;
-				job.view->completed_mip = mip;
+				auto &result = *job.result;
+				auto *data = static_cast<const BYTE*>(b.mapped) + i * b.stride;
+				result.value.read(data);
+				result.completed = job.generation;
+				result.completed_upload = job.upload_version;
+				result.completed_mip = mip;
+				if (job.captures.first())
+					job.captures.publish(result.value.log_field(mip));
 			}
 		}
 		for (auto &page : b.captures) {
@@ -359,17 +425,41 @@ void collect(VkQueue queue, bool idle = false)
 	}
 }
 
+void finish_captures(std::unique_lock<std::mutex> &guard)
+{
+	const ULONGLONG deadline = GetTickCount64() + 5000;
+	for (;;) {
+		collect(VK_NULL_HANDLE);
+		bool pending = false;
+		bool timeout = GetTickCount64() >= deadline;
+		for (auto &batch : inflight) {
+			if (batch->fence && !batch->retry_fence_on && !batch->waited &&
+				(!batch->captures.empty() || std::ranges::any_of(batch->jobs, [](const Job &job) { return job.captures.first() != nullptr; }))) {
+				batch->waited = timeout;
+				pending = true;
+			}
+		}
+		if (timeout || !pending)
+			return;
+		guard.unlock();
+		Sleep(1);
+		guard.lock();
+	}
+}
+
+std::string FingerprintSlice::LogField()
+{
+	std::unique_lock guard(dhash_mutex);
+	if (field.empty())
+		finish_captures(guard);
+	return field;
+}
+
 std::span<BYTE> CaptureSlice::Map()
 {
-	std::lock_guard guard(dhash_mutex);
-	if (bytes.empty()) {
-		for (auto &batch : inflight)
-			if (!batch->captures.empty() && batch->fence && !batch->retry_fence_on && !batch->waited) {
-				batch->waited = true;
-				api.WaitForFences(device, 1, &batch->fence, VK_TRUE, 5000000000ull);
-			}
-		collect(VK_NULL_HANDLE);
-	}
+	std::unique_lock guard(dhash_mutex);
+	if (bytes.empty())
+		finish_captures(guard);
 	return bytes;
 }
 
@@ -401,7 +491,9 @@ bool HostBuffer::allocate(VkDeviceSize size, VkBufferUsageFlags usage)
 bool record(Batch &b, uint32_t family)
 {
 	uint32_t count = static_cast<uint32_t>(b.jobs.size());
-	b.stride = (std::max)(VkDeviceSize(8), alignment);
+	b.stride = alignment;
+	for (auto &job : b.jobs)
+		b.stride = (std::max)(b.stride, VkDeviceSize(job.result->value.size()));
 	if (!b.allocate(b.stride * count, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
 		return false;
 	VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,count}, {VK_DESCRIPTOR_TYPE_SAMPLER,count},
@@ -431,9 +523,14 @@ bool record(Batch &b, uint32_t family)
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	api.CmdPipelineBarrier(b.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		0, 1, &barrier, 0, nullptr, 0, nullptr);
-	api.CmdBindPipeline(b.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+	VkPipeline bound = VK_NULL_HANDLE;
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto &job = b.jobs[i];
+		auto pipeline = pipelines[job.result->value.is_fingerprint()];
+		if (bound != pipeline) {
+			api.CmdBindPipeline(b.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+			bound = pipeline;
+		}
 		VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
 		ai.descriptorPool = b.descriptors;
 		ai.descriptorSetCount = 1;
@@ -442,7 +539,7 @@ bool record(Batch &b, uint32_t family)
 		if (api.AllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS)
 			return false;
 		VkDescriptorImageInfo image{VK_NULL_HANDLE, job.view->handle, job.layout};
-		VkDescriptorBufferInfo buf{b.buffer, i * b.stride, 8};
+		VkDescriptorBufferInfo buf{b.buffer, i * b.stride, job.result->value.size()};
 		VkWriteDescriptorSet writes[2]{};
 		for (auto &w : writes) {
 			w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -478,38 +575,55 @@ VkCommandBuffer prepare(VkQueue queue, const Commands &last)
 {
 	Submission &pending = submitting();
 	auto family = queues.find(queue);
-	if (family == queues.end() || last.uses.empty() || std::count_if(inflight.begin(), inflight.end(), [](const auto &b) { return !b->jobs.empty(); }) + pending.batches.size() >= 8)
+	if (family == queues.end() || last.uses.empty())
 		return VK_NULL_HANDLE;
+	const bool full = std::count_if(inflight.begin(), inflight.end(), [](const auto &b) { return !b->jobs.empty(); }) + pending.batches.size() >= 8;
 	auto batch = std::make_unique<Batch>();
 	for (const auto &[key, use] : last.uses) {
 		auto v = use.view.lock();
-		if (!v || !v->handle || v->requested)
+		const bool capture = use.captures.first() != nullptr;
+		if (!v || !v->handle || ((full || key->requested) && !capture))
 			continue;
 		const auto &im = *v->image;
 		auto projected = pending.projected.find(v->image.get());
 		const auto &mips = projected == pending.projected.end() ? im.mips : projected->second;
-		auto completed = mips.invalidated[v->completed_mip] > v->completed ? 0 : v->completed;
-		if (completed && !use.rehash)
+		const bool fingerprint = key->value.is_fingerprint();
+		auto completed = mips.invalidated[key->completed_mip] > key->completed ? 0 : key->completed;
+		if (!fingerprint && completed && !use.rehash)
 			continue;
-		int mip = mips.select(im.width, im.height, im.levels, use.preferred, completed ? v->completed_upload : 0, v->range.baseMipLevel, v->range.levelCount);
+		int mip = mips.select(im.width, im.height, im.levels, use.preferred,
+			!fingerprint && completed ? key->completed_upload : 0, v->range.baseMipLevel, v->range.levelCount);
+		if (fingerprint && mip < 0 && use.preferred)
+			mip = mips.select(im.width, im.height, im.levels, 0, 0, v->range.baseMipLevel, v->range.levelCount);
 		if (mip < 0 || unsigned(mip) < v->range.baseMipLevel || has_foreign_writer(im, mip, queue))
 			continue;
 		uint32_t lod = mip - v->range.baseMipLevel;
 		VkImageLayout il;
 		if (lod >= v->range.levelCount || !readable_binding(use, *v, il))
 			continue;
-		batch->jobs.push_back({v, mips.written[mip], lod, il, mips.generation});
-		if (batch->jobs.size() == 32)
-			break;
+		if (auto *job = key->requested) {
+			if (job->generation == mips.written[mip] && job->lod == lod)
+				job->captures.append(use.captures);
+			continue;
+		}
+		if (fingerprint && completed && unsigned(mip) == key->completed_mip && mips.written[mip] == completed) {
+			if (capture)
+				pending.cached.emplace_back(use.captures, key->value.log_field(mip));
+			continue;
+		}
+		if (full || (batch->jobs.size() >= 32 && !capture) || !ready(fingerprint))
+			continue;
+		batch->jobs.push_back({v, key, use.captures, mips.written[mip], lod, il, mips.generation});
 	}
-	if (batch->jobs.empty() || !ready())
+	if (batch->jobs.empty())
 		return VK_NULL_HANDLE;
 	if (!record(*batch, family->second)) {
 		release(*batch);
 		return VK_NULL_HANDLE;
 	}
-	for (const auto &job : batch->jobs)
-		job.view->requested = job.generation;
+	// Batch owns the jobs without resizing until release clears these pointers.
+	for (auto &job : batch->jobs)
+		job.result->requested = &job;
 	auto cmd = batch->cmd;
 	pending.batches.push_back(std::move(batch));
 	return cmd;
@@ -579,7 +693,10 @@ void VkDHashForgetDevice(VkDevice d)
 	for (auto &b : inflight)
 		release(*b);
 	inflight.clear();
-	if (pipeline) api.DestroyPipeline(device, pipeline, nullptr);
+	for (auto &pipeline : pipelines) {
+		if (pipeline) api.DestroyPipeline(device, pipeline, nullptr);
+		pipeline = VK_NULL_HANDLE;
+	}
 	if (pipeline_layout) api.DestroyPipelineLayout(device, pipeline_layout, nullptr);
 	if (layout) api.DestroyDescriptorSetLayout(device, layout, nullptr);
 	if (sampler) api.DestroySampler(device, sampler, nullptr);
@@ -591,11 +708,10 @@ void VkDHashForgetDevice(VkDevice d)
 	recordings.clear();
 	pooled_commands.clear();
 	device = VK_NULL_HANDLE;
-	pipeline = VK_NULL_HANDLE;
 	pipeline_layout = VK_NULL_HANDLE;
 	layout = VK_NULL_HANDLE;
 	sampler = VK_NULL_HANDLE;
-	tried_pipeline = false;
+	tried_layout = tried_pipeline[0] = tried_pipeline[1] = false;
 }
 
 void VkDHashIdle(VkDevice d, VkQueue queue)
@@ -652,6 +768,11 @@ void VkDHashViewCreated(VkImageView handle, const VkImageViewCreateInfo &ci, DXG
 	v->range = ci.subresourceRange;
 	v->handle = handle;
 	v->format = format;
+	const VkComponentSwizzle channels[] = {ci.components.r, ci.components.g, ci.components.b, ci.components.a};
+	for (unsigned i = 0; i < 4; ++i) {
+		unsigned channel = channels[i] == VK_COMPONENT_SWIZZLE_IDENTITY ? VK_COMPONENT_SWIZZLE_R + i : channels[i];
+		v->mapping |= channel << (4 * i);
+	}
 }
 
 void VkDHashForgetView(VkImageView view)
@@ -692,38 +813,71 @@ void VkDHashPublishViews(uint32_t slots, const VkImageView *native, ID3D11Shader
 }
 
 bool VkDHashQuery(const std::shared_ptr<VkDHashView> &view, VkCommandBuffer cmd, VkDescriptorSet set,
-	UINT binding, UINT preferred, bool rehash, uint64_t &hash, bool &pending)
+	UINT binding, UINT preferred, bool rehash, TextureHashQuery &query)
 {
 	std::lock_guard guard(dhash_mutex);
-	if (!view->handle)
+	const bool fingerprint = query.hash.is_fingerprint();
+	if (!view->handle || (fingerprint && DirectX::FormatDataType(view->format) != DirectX::FORMAT_TYPE_UNORM))
 		return false;
 	auto &im = *view->image;
-	if (im.mips.invalidated[view->completed_mip] > view->completed)
-		view->completed = 0;
-	auto completed = view->completed;
-	hash = view->value;
-	VkImageLayout bound_layout;
+	auto &result = view->result(fingerprint);
+	const auto *mips = &im.mips;
+	Histories projected;
 	Use use{view, set, binding, preferred, rehash};
+	VkImageLayout bound_layout;
+	Commands *commands = nullptr;
 	if (cmd && readable_binding(use, *view, bound_layout)) {
-		auto &commands = recordings[cmd];
-		const DHashMipHistory *mips = &im.mips;
-		Histories projected;
-		if (commands.touched.contains(&im) && !commands.writes.empty()) {
+		commands = &recordings[cmd];
+		if (commands->touched.contains(&im) && !commands->writes.empty()) {
 			auto version = next_generation;
-			for (const auto &write : commands.writes)
+			for (const auto &write : commands->writes)
 				apply(write, &projected, ++version);
 			auto it = projected.find(&im);
 			if (it != projected.end())
 				mips = &it->second;
 		}
-		if (mips->invalidated[view->completed_mip] > completed)
-			completed = 0;
-		if (!completed || rehash)
-			commands.uses[view.get()] = use;
-		if (!completed)
-			pending = view->requested != 0;
 	}
-	return completed != 0;
+	bool known = result.completed && mips->invalidated[result.completed_mip] <= result.completed;
+	if (fingerprint) {
+		if (!commands) return false;
+		int mip = mips->select(im.width, im.height, im.levels, preferred, 0, view->range.baseMipLevel, view->range.levelCount);
+		if (mip < 0 && preferred)
+			mip = mips->select(im.width, im.height, im.levels, 0, 0, view->range.baseMipLevel, view->range.levelCount);
+		known = known && mip >= 0 && unsigned(mip) == result.completed_mip && mips->written[mip] == result.completed;
+		if (known)
+			query.sample = {view->image.get(), result.completed_mip, view->mapping, view->format};
+		else
+			query.pending = mip >= 0 || result.requested;
+	}
+	if (commands && (!known || (!fingerprint && rehash))) {
+		auto &slot = commands->uses[&result];
+		if (!slot.view.expired())
+			use.captures = std::move(slot.captures);
+		slot = std::move(use);
+		if (!fingerprint && !known)
+			query.pending = result.requested != 0;
+	}
+	if (known) query.hash = result.value;
+	return known;
+}
+
+std::shared_ptr<FingerprintReadback> VkCaptureFingerprint(VkCommandBuffer cmd, VkDescriptorSet set, UINT binding,
+	VkImageView handle, UINT preferred, DXGI_FORMAT &format)
+{
+	std::lock_guard guard(dhash_mutex);
+	auto it = views.find(handle);
+	if (it == views.end() || DirectX::FormatDataType(it->second->format) != DirectX::FORMAT_TYPE_UNORM)
+		return {};
+	auto &view = it->second;
+	format = view->format;
+	auto &use = recordings[cmd].uses[&view->result(true)];
+	if (!use.view.expired())
+		if (auto previous = use.captures.first())
+			return previous;
+	auto capture = std::make_shared<FingerprintSlice>();
+	use = {view, set, binding, preferred, true};
+	use.captures.slices.emplace_back(capture);
+	return capture;
 }
 
 void VkDHashAllocated(VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds)
@@ -886,9 +1040,15 @@ const VkSubmitInfo2 *VkDHashSubmit2(VkQueue queue, uint32_t count, const VkSubmi
 void VkDHashSubmitted(VkQueue queue, VkResult result)
 {
 	Submission &pending = submitting();
-	if (pending.writes.empty() && pending.batches.empty() && pending.captures.empty())
+	if (pending.writes.empty() && pending.batches.empty() && pending.captures.empty() && pending.cached.empty())
 		return;
 	std::lock_guard guard(dhash_mutex);
+	if (result == VK_SUCCESS)
+		for (const auto &[captures, field] : pending.cached)
+			captures.publish(field);
+	pending.cached.clear();
+	if (pending.writes.empty() && pending.batches.empty() && pending.captures.empty())
+		return;
 	if (result == VK_SUCCESS) {
 		for (const auto &change : pending.writes)
 			apply(change, nullptr, change.version, queue);

@@ -1,7 +1,9 @@
 #include "ResourceHash.h"
+#include "HackerContext.h"
 #include "TextureDHash.h"
 
 #include <bit>
+#include <cmath>
 #include <type_traits>
 #include <wrl/implements.h>
 
@@ -1066,45 +1068,47 @@ static bool IsTexture2D(ID3D11Resource* resource)
 	return dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D;
 }
 
-void UpdateTextureSubresourceState(ID3D11Resource* resource, UINT subresource, bool fullSubresource, bool discard)
+template<typename Action>
+void HackerContext::TrackTextureWrite(ID3D11Resource *destination, ID3D11Resource *source, Action action)
 {
-	if (!G->track_texture_subresources)
+	if (!G->track_texture_subresources || !destination || !IsTexture2D(destination))
 		return;
 
-	if (!resource || !IsTexture2D(resource))
+	if (!mImmediateContext) {
+		mDeferredWriteSet.insert(destination);
+		mDeferredTextureWrites.push_back({destination, source, std::move(action)});
 		return;
-
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
-
-		ResourceHandleInfo* info = FindTrackedTexture2DNoLock(resource);
-
-		if (!info)
-			return;
-
-		info->ProcessSubresourceUpdate(subresource, fullSubresource, discard);
 	}
+
+	CriticalSectionGuard(&G->mResourcesLock);
+	if (auto *dst = FindTrackedTexture2DNoLock(destination))
+		action(*dst, FindTrackedTexture2DNoLock(source));
 }
 
-void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource)
+void HackerContext::ApplyTextureWrites(std::span<const DeferredTextureWrite> writes)
 {
-	if (!G->track_texture_subresources)
+	if (writes.empty())
 		return;
 
-	if (!dstResource || !IsTexture2D(dstResource))
-		return;
+	// Copies depend on the source contents at execution, including earlier writes in this list.
+	CriticalSectionGuard(&G->mResourcesLock);
+	for (const auto &write : writes)
+		if (auto *dst = FindTrackedTexture2DNoLock(write.destination.Get()))
+			write.apply(*dst, FindTrackedTexture2DNoLock(write.source.Get()));
+}
 
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
+void HackerContext::DiscardTexture(ID3D11Resource *resource)
+{
+	TrackTextureWrite(resource, nullptr, [](ResourceHandleInfo &dst, const ResourceHandleInfo*) {
+		dst.ProcessSubresourceUpdate(0, false, true);
+	});
+}
 
-		ResourceHandleInfo* dstInfo = FindTrackedTexture2DNoLock(dstResource);
-
-		if (!dstInfo)
-			return;
-
-		ResourceHandleInfo* srcInfo = srcResource ? FindTrackedTexture2DNoLock(srcResource) : nullptr;
-		dstInfo->ProcessResourceCopy(srcInfo);
-	}
+void HackerContext::UpdateTextureResourceStateFromCopy(ID3D11Resource *destination, ID3D11Resource *source)
+{
+	TrackTextureWrite(destination, source, [](ResourceHandleInfo &dst, const ResourceHandleInfo *src) {
+		dst.ProcessResourceCopy(src);
+	});
 }
 
 struct Texture2DViewRange
@@ -1168,7 +1172,72 @@ bool GetTexture2DViewRange(const D3D11_SHADER_RESOURCE_VIEW_DESC& desc, Texture2
 	}
 }
 
-void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView)
+static Texture2DViewRange GetTexture2DViewRange(ID3D11View *view)
+{
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+	Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+	Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv)))) {
+		D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+		srv->GetDesc(&desc);
+		Texture2DViewRange range;
+		GetTexture2DViewRange(desc, range);
+		return range;
+	}
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&rtv)))) {
+		D3D11_RENDER_TARGET_VIEW_DESC desc;
+		rtv->GetDesc(&desc);
+		switch (desc.ViewDimension) {
+		case D3D11_RTV_DIMENSION_TEXTURE2D: return {desc.Texture2D.MipSlice, 1, 0, 1};
+		case D3D11_RTV_DIMENSION_TEXTURE2DARRAY: return {desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize};
+		case D3D11_RTV_DIMENSION_TEXTURE2DMS: return {0, 1, 0, 1};
+		case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY: return {0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize};
+		default: return {};
+		}
+	}
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&dsv)))) {
+		D3D11_DEPTH_STENCIL_VIEW_DESC desc;
+		dsv->GetDesc(&desc);
+		switch (desc.ViewDimension) {
+		case D3D11_DSV_DIMENSION_TEXTURE2D: return {desc.Texture2D.MipSlice, 1, 0, 1};
+		case D3D11_DSV_DIMENSION_TEXTURE2DARRAY: return {desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize};
+		case D3D11_DSV_DIMENSION_TEXTURE2DMS: return {0, 1, 0, 1};
+		case D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY: return {0, 1, desc.Texture2DMSArray.FirstArraySlice, desc.Texture2DMSArray.ArraySize};
+		default: return {};
+		}
+	}
+	if (SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&uav)))) {
+		D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
+		uav->GetDesc(&desc);
+		if (desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2D)
+			return {desc.Texture2D.MipSlice, 1, 0, 1};
+		if (desc.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY)
+			return {desc.Texture2DArray.MipSlice, 1, desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize};
+	}
+	return {};
+}
+
+void HackerContext::DiscardTextureView(ID3D11Resource *resource, ID3D11View *view)
+{
+	const auto range = GetTexture2DViewRange(view);
+	if (!range.mipLevels || !range.arraySize)
+		return;
+
+	TrackTextureWrite(resource, nullptr, [range](ResourceHandleInfo &dst, const ResourceHandleInfo*) {
+		if (range.mostDetailedMip >= dst.mip_levels || range.firstArraySlice >= dst.array_size)
+			return;
+		const UINT mips = (std::min)(range.mipLevels, dst.mip_levels - range.mostDetailedMip);
+		const UINT slices = (std::min)(range.arraySize, dst.array_size - range.firstArraySlice);
+		++dst.resource_generation;
+		for (UINT i = 0; i < slices; ++i) {
+			const UINT first = D3D11CalcSubresource(range.mostDetailedMip, range.firstArraySlice + i, dst.mip_levels);
+			std::fill_n(dst.subresource_generations.begin() + first, mips, 0);
+		}
+	});
+}
+
+void HackerContext::UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView)
 {
 	if (!G->track_texture_subresources)
 		return;
@@ -1184,47 +1253,19 @@ void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceVie
 	if (!GetTexture2DViewRange(srvDesc, range))
 		return;
 
-	ID3D11Resource* resource = nullptr;
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
 	pShaderResourceView->GetResource(&resource);
-
-	if (!resource)
-		return;
-
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
-
-		ResourceHandleInfo* info = FindTrackedTexture2DNoLock(resource);
-
-		if (info)
-			info->ProcessGenerateMips(range.mostDetailedMip, range.mipLevels, range.firstArraySlice, range.arraySize);
-	}
-
-	resource->Release();
+	TrackTextureWrite(resource.Get(), nullptr, [range](ResourceHandleInfo &dst, const ResourceHandleInfo*) {
+		dst.ProcessGenerateMips(range.mostDetailedMip, range.mipLevels, range.firstArraySlice, range.arraySize);
+	});
 }
 
-void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource)
+void HackerContext::UpdateTextureSubresourceStateFromResolve(ID3D11Resource *destination, UINT dstIndex,
+	ID3D11Resource *source, UINT srcIndex)
 {
-	if (!G->track_texture_subresources)
-		return;
-
-	if (!pDstResource || !pSrcResource || !IsTexture2D(pDstResource))
-		return;
-
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
-
-		ResourceHandleInfo* dstInfo = FindTrackedTexture2DNoLock(pDstResource);
-
-		if (!dstInfo)
-			return;
-
-		ResourceHandleInfo* srcInfo = FindTrackedTexture2DNoLock(pSrcResource);
-
-		const bool sourceInitialized = srcInfo && srcInfo->IsSubresourceUploaded(SrcSubresource);
-
-		// Resolve always replaces the entire destination subresource.
-		dstInfo->ProcessSubresourceCopy(DstSubresource, sourceInitialized, true, false);
-	}
+	TrackTextureWrite(destination, source, [dstIndex, srcIndex](ResourceHandleInfo &dst, const ResourceHandleInfo *src) {
+		dst.ProcessSubresourceCopy(dstIndex, src && src->IsSubresourceUploaded(srcIndex), true);
+	});
 }
 
 static UINT GetMipDimension(UINT dimension, UINT mip)
@@ -1233,6 +1274,23 @@ static UINT GetMipDimension(UINT dimension, UINT mip)
 		dimension >>= 1;
 
 	return (std::max)(1u, dimension);
+}
+
+void HackerContext::TrackTextureUpload(ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box, bool discard)
+{
+	if (!G->track_texture_subresources)
+		return;
+
+	bool fullSubresource = !box;
+	if (box && !box->left && !box->top && !box->front && box->back == 1 && IsTexture2D(resource)) {
+		D3D11_TEXTURE2D_DESC desc;
+		static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+		const UINT mip = subresource % desc.MipLevels;
+		fullSubresource = box->right == GetMipDimension(desc.Width, mip) && box->bottom == GetMipDimension(desc.Height, mip);
+	}
+	TrackTextureWrite(resource, nullptr, [subresource, fullSubresource, discard](ResourceHandleInfo &dst, const ResourceHandleInfo*) {
+		dst.ProcessSubresourceUpdate(subresource, fullSubresource, discard);
+	});
 }
 
 static bool IsFullTexture2DCopy(
@@ -1285,7 +1343,7 @@ static bool IsFullTexture2DCopy(
 	return copyWidth == dstWidth && copyHeight == dstHeight;
 }
 
-void UpdateTextureSubresourceStateFromCopy(
+void HackerContext::UpdateTextureSubresourceStateFromCopy(
 	ID3D11Resource* pDstResource,
 	UINT DstSubresource,
 	UINT DstX,
@@ -1299,36 +1357,16 @@ void UpdateTextureSubresourceStateFromCopy(
 	if (!G->track_texture_subresources)
 		return;
 
-	if (!pDstResource || !pSrcResource || !IsTexture2D(pDstResource))
-		return;
-
-	// Empty source boxes are no-op copies.
-	if (pSrcBox &&
-		(pSrcBox->left >= pSrcBox->right ||
-			pSrcBox->top >= pSrcBox->bottom ||
-			pSrcBox->front >= pSrcBox->back))
+	if (!pSrcResource || (pSrcBox && (pSrcBox->left >= pSrcBox->right ||
+		pSrcBox->top >= pSrcBox->bottom || pSrcBox->front >= pSrcBox->back)))
 		return;
 
 	const bool discard = (CopyFlags & D3D11_COPY_DISCARD) != 0;
-
-	{
-		CriticalSectionGuard(&G->mResourcesLock);
-
-		ResourceHandleInfo* dstInfo = FindTrackedTexture2DNoLock(pDstResource);
-
-		if (!dstInfo)
-			return;
-
-		ResourceHandleInfo* srcInfo = FindTrackedTexture2DNoLock(pSrcResource);
-
-		// Read source state before modifying destination state.
-		const bool sourceInitialized = srcInfo && srcInfo->IsSubresourceUploaded(SrcSubresource);
-
-		const bool fullDestinationSubresource =
-			IsFullTexture2DCopy(dstInfo, DstSubresource, DstX, DstY, DstZ, srcInfo, SrcSubresource, pSrcBox);
-
-		dstInfo->ProcessSubresourceCopy(DstSubresource, sourceInitialized, fullDestinationSubresource, discard);
-	}
+	const auto box = pSrcBox ? std::optional(*pSrcBox) : std::nullopt;
+	TrackTextureWrite(pDstResource, pSrcResource, [=](ResourceHandleInfo &dst, const ResourceHandleInfo *src) {
+		const bool full = IsFullTexture2DCopy(&dst, DstSubresource, DstX, DstY, DstZ, src, SrcSubresource, box ? &*box : nullptr);
+		dst.ProcessSubresourceCopy(DstSubresource, src && src->IsSubresourceUploaded(SrcSubresource), full, discard);
+	});
 }
 
 uint32_t CalcTexture1DDataHash(
@@ -3473,7 +3511,7 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 			return CacheRegionHash(info, level_2_cache_key);
 		}
 		// The global cache holds the bytes from before this list
-		if (context->DeferredBufferWritten(buffer))
+		if (context->DeferredResourceWritten(buffer))
 			return 0;
 	}
 
@@ -3720,7 +3758,7 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 		note_deferred_buffer_hash();
 		if (auto *info = context->GetDeferredBufferData(buffer))
 			return ReadSpatialHash(info, base_offset, offset_x, offset_y, offset_z, required_size, cell_size);
-		if (context->DeferredBufferWritten(buffer))
+		if (context->DeferredResourceWritten(buffer))
 			return 0;
 	}
 
@@ -3756,105 +3794,157 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 	return hash;
 }
 
-// A failed refresh can still serve the last successful hash of the same view.
-bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_size, bool rehash_updated_mip, uint64_t& out_hash, ID3D11View* view, bool *pending)
+void GetTextureHashes(HackerContext *context, std::span<TextureHashQuery*> queries)
 {
-	out_hash = 0;
-	if (pending)
-		*pending = false;
-	if (!context || !resource)
-		return false;
+	const UINT preferred = G->dhash_mip_size;
+	const bool fingerprint = queries.front()->hash.is_fingerprint();
 	if (context->IsDx12ShimContext()) {
-		bool waiting = false;
-		bool known = VkInDrawScope() ? VkScopeTextureDHash(view, prefer_mip_size, rehash_updated_mip, out_hash, waiting)
-			: Dx12GetTextureDHash(resource, view, prefer_mip_size, rehash_updated_mip, out_hash, waiting);
-		if (pending)
-			*pending = waiting;
-		return known;
-	}
-
-	D3D11_RESOURCE_DIMENSION dimension;
-	resource->GetType(&dimension);
-
-	if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
-		return false;
-
-	auto* texture = static_cast<ID3D11Texture2D*>(resource);
-
-	D3D11_TEXTURE2D_DESC desc{};
-	texture->GetDesc(&desc);
-
-	if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
-		return false;
-
-	DHashView key{desc.Format, 0, desc.MipLevels, prefer_mip_size};
-	// Frame analysis and ->HammingDistance can also pass non-SRV views.
-	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-	if (view && SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&srv)))) {
-		D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
-		srv->GetDesc(&srv_desc);
-		key.format = srv_desc.Format;
-		if (srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
-			key.first_mip = srv_desc.Texture2D.MostDetailedMip;
-			key.mip_count = srv_desc.Texture2D.MipLevels;
-		} else if (srv_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
-			key.first_mip = srv_desc.Texture2DArray.MostDetailedMip;
-			key.mip_count = srv_desc.Texture2DArray.MipLevels;
-		} else {
-			return false;
+		for (auto *q : queries) {
+			q->known = VkInDrawScope() ? VkScopeTextureDHash(q->view, preferred, G->dhash_allow_rehash, *q)
+				: Dx12GetTextureDHash(*q, preferred, G->dhash_allow_rehash);
 		}
-		if (key.first_mip >= desc.MipLevels)
-			return false;
-		key.mip_count = (std::min)(key.mip_count, desc.MipLevels - key.first_mip);
+		return;
 	}
 
-	int mip;
-	uint64_t generation;
-	{
+	struct Miss {
+		TextureHashQuery *query;
+		DHashView key;
+		uint64_t generation;
+		UINT job;
+	};
+	constexpr UINT capacity = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+	std::array<Miss, capacity> misses;
+	std::array<DHash64Gpu::Job, capacity> jobs;
+	UINT count = 0, job_count = 0;
+	for (auto *q : queries) {
+		D3D11_RESOURCE_DIMENSION dimension;
+		q->resource->GetType(&dimension);
+		if (dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+			continue;
+		auto *texture = static_cast<ID3D11Texture2D*>(q->resource);
+		D3D11_TEXTURE2D_DESC desc;
+		texture->GetDesc(&desc);
+		if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+			continue;
+		if (fingerprint && (desc.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_DEPTH_STENCIL)))
+			continue;
+		ID3D11ShaderResourceView *base_view = nullptr;
+		DHashView key{desc.Format, 0, desc.MipLevels, preferred, fingerprint};
+		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+		if (q->view && SUCCEEDED(q->view->QueryInterface(IID_PPV_ARGS(&srv)))) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC view;
+			srv->GetDesc(&view);
+			key.format = view.Format;
+			if (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+				if (srv.Get() == q->view)
+					base_view = srv.Get();
+				key.first_mip = view.Texture2D.MostDetailedMip;
+				key.mip_count = view.Texture2D.MipLevels;
+			} else if (view.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY) {
+				key.first_mip = view.Texture2DArray.MostDetailedMip;
+				key.mip_count = view.Texture2DArray.MipLevels;
+			} else {
+				continue;
+			}
+			if (key.first_mip >= desc.MipLevels)
+				continue;
+			key.mip_count = (std::min)(key.mip_count, desc.MipLevels - key.first_mip);
+		}
+		if (fingerprint && DirectX::FormatDataType(key.format) != DirectX::FORMAT_TYPE_UNORM)
+			continue;
+
+		const bool clamped = (desc.MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP) != 0;
+		if (!context->IsImmediateContext() && (clamped || context->DeferredResourceWritten(texture))) {
+			q->pending = true;
+			continue;
+		}
+		if (clamped) {
+			const float lod = context->GetPassThroughOrigContext1()->GetResourceMinLOD(texture);
+			const UINT end = key.first_mip + key.mip_count;
+			if (lod >= end)
+				continue;
+			if (lod > key.first_mip) {
+				key.first_mip = UINT(std::ceil(lod));
+				key.mip_count = end - key.first_mip;
+				base_view = nullptr;
+			}
+		}
+
 		CriticalSectionGuard(&G->mResourcesLock);
-		auto *info = FindTrackedTexture2DNoLock(resource);
+		auto *info = FindTrackedTexture2DNoLock(texture);
 		if (!info)
-			return false;
-
+			continue;
+		const unsigned untracked = GetUntrackedCommandGeneration();
+		if (info->untracked_generation != untracked) {
+			info->dhashes.clear();
+			info->untracked_generation = untracked;
+		}
 		auto &entry = info->GetDHashEntry(key);
-		generation = info->resource_generation;
-		out_hash = entry.hash;
-		if (entry.generation && (entry.generation == generation || !rehash_updated_mip))
-			return true;
+		const uint64_t generation = info->resource_generation;
+		// Legacy filters may keep an older result during a refresh. A fingerprint
+		// must describe the currently selected, fully initialized mip.
+		if (entry.generation && (!fingerprint || generation == entry.generation)) {
+			q->hash = entry.hash;
+			q->sample = {texture, entry.mip, 0, key.format};
+			q->known = true;
+			if (generation == entry.generation || !G->dhash_allow_rehash)
+				continue;
+		}
 		if (entry.failed_generation == generation)
-			return entry.generation != 0;
-
-		mip = SelectDHashMip(info->subresource_generations, desc.Width, desc.Height,
-			key.preferred_size, entry.generation, key.first_mip, key.mip_count);
+			continue;
+		int mip = SelectDHashMip(info->subresource_generations, desc.Width, desc.Height,
+			preferred, fingerprint ? 0 : entry.generation, key.first_mip, key.mip_count);
+		if (mip < 0 && fingerprint && preferred)
+			mip = SelectDHashMip(info->subresource_generations, desc.Width, desc.Height,
+				0, 0, key.first_mip, key.mip_count);
 		if (mip < 0) {
 			entry.failed_generation = generation;
-			return entry.generation != 0;
+			continue;
 		}
-	}
-
-	// Dispatch and readback must run outside the resource lock.
-	uint64_t computed = 0;
-	HRESULT hr = context->ComputeDHash(texture, mip, key.format, computed);
-
-	CriticalSectionGuard(&G->mResourcesLock);
-	auto *info = FindTrackedTexture2DNoLock(resource);
-	if (!info)
-		return false;
-
-	auto &entry = info->GetDHashEntry(key);
-	if (generation == info->resource_generation) {
-		if (SUCCEEDED(hr)) {
-			entry.hash = computed;
+		if (fingerprint && entry.generation && entry.mip == UINT(mip) &&
+			info->subresource_generations[mip] <= entry.generation) {
 			entry.generation = generation;
-		} else if (hr != E_NOTIMPL && hr != E_PENDING) {
-			// Deferred contexts and conflicting output bindings can fail transiently.
-			LogInfo("DHash calculation failed: resource=%p mip=%d format=%u hr=0x%08X\n", resource, mip, (UINT)key.format, (UINT)hr);
+			q->hash = entry.hash;
+			q->sample = {texture, UINT(mip), 0, key.format};
+			q->known = true;
+			continue;
+		}
+		UINT job = 0;
+		while (job < job_count && (jobs[job].texture != texture || jobs[job].mip != UINT(mip) || jobs[job].format != key.format))
+			++job;
+		if (job == job_count)
+			jobs[job_count++] = {texture, UINT(mip) == key.first_mip ? base_view : nullptr,
+				key.format, UINT(mip), &q->hash, E_PENDING};
+		misses[count++] = {q, key, generation, job};
+	}
+	if (!count)
+		return;
+
+	HRESULT hr = context->ComputeTextureHashes({jobs.data(), job_count});
+	CriticalSectionGuard(&G->mResourcesLock);
+	for (UINT i = 0; i < count; ++i) {
+		auto &[query, key, generation, index] = misses[i];
+		auto &job = jobs[index];
+		auto *info = FindTrackedTexture2DNoLock(job.texture);
+		if (!info || generation != info->resource_generation) {
+			query->known = false;
+			continue;
+		}
+		auto &entry = info->GetDHashEntry(key);
+		HRESULT status = FAILED(hr) ? hr : job.status;
+		if (SUCCEEDED(status)) {
+			entry.hash = *job.result;
+			entry.mip = job.mip;
+			entry.generation = generation;
+			query->hash = entry.hash;
+			query->sample = {job.texture, job.mip, 0, key.format};
+			query->known = true;
+		} else if (status != E_NOTIMPL && status != E_PENDING) {
 			entry.failed_generation = generation;
+		} else if (fingerprint) {
+			query->pending = true;
 		}
 	}
-
-	out_hash = entry.hash;
-	return entry.generation != 0;
 }
 
 unsigned HammingDistance(uint64_t a, uint64_t b)
