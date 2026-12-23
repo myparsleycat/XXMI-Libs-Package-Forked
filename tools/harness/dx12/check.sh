@@ -1192,7 +1192,7 @@ present_counts() {
 }
 
 run_present() {
-	local frames=400 fail="" s0 s1 s5 snext l0 lnext b0 b1 b5 v0 v1 v5 skips reruns bskips breruns
+	local frames=400 fail="" s0 s1 s5 snext l0 lnext b0 b1 b5 v0 v1 v5 vmarkers skips reruns bskips breruns
 	present_prepare || { present_restore 2>/dev/null; echo "present: FAILED to prepare the mod"; ok=0; return; }
 
 	# The mesh shows how often the compute shaders ran
@@ -1221,6 +1221,7 @@ run_present() {
 	v0=$(present_picture var0 frames=$frames)
 	v1=$(present_picture var1 frames=$frames generated=1)
 	v5=$(present_picture var5 frames=$frames generated=5)
+	vmarkers=$(present_picture var-markers frames=$frames markers=1)
 
 	present_restore
 
@@ -1232,6 +1233,7 @@ run_present() {
 	[ "$s0" = "$s1" ] && [ "$s0" = "$s5" ] || fail="$fail repeats ran the compute shaders again;"
 	[ "$b0" = "$b1" ] && [ "$b0" = "$b5" ] || fail="$fail repeats that ran [Present] again changed what the frame left;"
 	[ "$v0" = "$v1" ] && [ "$v0" = "$v5" ] || fail="$fail repeats that ran [Present] again changed a variable of its custom shader section;"
+	[ "$v0" = "$vmarkers" ] || fail="$fail the previous frame's pool bindings differ with Reflex markers;"
 	if [ -z "$skips" ] || [ "$skips" -lt 100 ] || [ "$reruns" -gt 0 ]; then
 		fail="$fail without bb: left out ${skips:-?}, ran again ${reruns:-?};"
 	fi
