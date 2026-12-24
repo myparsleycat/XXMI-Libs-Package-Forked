@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../DirectX11/ShaderDeclarations.h"
+#include "../DirectX11/vk/SpirvLayout.h"
 
 #include <compare>
 #include <cstdint>
@@ -44,8 +45,14 @@ struct Resource {
 	Scalar texture_type = Scalar::Unknown;
 	uint8_t sample_count = 0;
 	bool has_counter = false;
+	bool globally_coherent = false;
+	bool rasterizer_ordered = false;
+	bool depth = false;
+	Scalar element_type = Scalar::Unknown;
+	uint8_t element_bits = 0, element_components = 0;
 	uint32_t array_offset = 0;
 	uint32_t array_count = 0; // Zero denotes a runtime array for SPIR-V storage buffers.
+	std::vector<SpirvMatrix> matrices;
 	bool multisampled() const { return dimension == Dimension::D2MS || dimension == Dimension::D2MSArray; }
 	auto operator<=>(const Resource &) const = default;
 };

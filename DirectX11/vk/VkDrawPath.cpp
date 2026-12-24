@@ -10071,7 +10071,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 			supplied[slot] = kind;
 			const bool cube = declaration.kind == SpirvDeclarationKind::TEXTURECUBE;
 			const bool array = declaration.kind == SpirvDeclarationKind::TEXTURE2DARRAY;
-			const SpirvBinding texture_slot = { 0, 0, SPIRV_TEXTURE, 0, 0, true, cube ? 3u : 1u, array };
+			const SpirvBinding texture_slot{.kind = SPIRV_TEXTURE, .read_only = true, .dim = cube ? 3u : 1u, .arrayed = array};
 			if (view && (cube || array) && view->desc12.srv.ViewDimension !=
 			    (cube ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2DARRAY)) {
 				stats.patch_impossible += draw->draw_count;

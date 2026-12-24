@@ -2,6 +2,9 @@
 #include "../ThirdPartyLibs/nlohmann/json.hpp"
 #include <algorithm>
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvMatrix::Array, count, stride)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvMatrix, offset, stride, rows, columns, bits, row_major, arrays)
+
 namespace ShaderFingerprint {
 
 inline void to_json(nlohmann::json &document, const Interface &field)
@@ -35,6 +38,19 @@ inline void to_json(nlohmann::json &document, const Resource &resource)
 		document["sample_count"] = resource.sample_count;
 	if (resource.has_counter)
 		document["has_counter"] = true;
+	if (resource.globally_coherent)
+		document["globally_coherent"] = true;
+	if (resource.rasterizer_ordered)
+		document["rasterizer_ordered"] = true;
+	if (resource.depth)
+		document["depth"] = true;
+	if (resource.element_type != Scalar::Unknown) {
+		document["element_type"] = resource.element_type;
+		document["element_bits"] = resource.element_bits;
+		document["element_components"] = resource.element_components;
+	}
+	if (!resource.matrices.empty())
+		document["matrices"] = resource.matrices;
 	if (resource.array_offset)
 		document["array_offset"] = resource.array_offset;
 	if (resource.array_count)
@@ -52,6 +68,14 @@ inline void from_json(const nlohmann::json &document, Resource &resource)
 	resource.texture_type = document.value("texture_type", Scalar::Unknown);
 	resource.sample_count = document.value("sample_count", uint8_t{});
 	resource.has_counter = document.value("has_counter", false);
+	resource.globally_coherent = document.value("globally_coherent", false);
+	resource.rasterizer_ordered = document.value("rasterizer_ordered", false);
+	resource.depth = document.value("depth", false);
+	resource.element_type = document.value("element_type", Scalar::Unknown);
+	resource.element_bits = document.value("element_bits", uint8_t{});
+	resource.element_components = document.value("element_components", uint8_t{});
+	if (document.contains("matrices"))
+		document.at("matrices").get_to(resource.matrices);
 	resource.array_offset = document.value("array_offset", 0u);
 	resource.array_count = document.value("array_count", 0u);
 	if (!document.at("used").is_null())
@@ -101,11 +125,18 @@ std::optional<Record> Decode(std::string_view text)
 				resource.sampler_mode > ShaderSamplers::Mono ||
 				resource.texture_type > Scalar::Unsigned ||
 				(resource.sample_count && (f.format == Format::SPIRV || resource.kind != Kind::Texture || !resource.multisampled())) ||
-				(resource.has_counter && (f.format != Format::DXIL || resource.kind != Kind::Storage)) ||
-				((resource.array_offset || resource.array_count) && (f.format != Format::SPIRV ||
+				((resource.has_counter || resource.globally_coherent || resource.rasterizer_ordered) &&
+					(f.format != Format::DXIL || resource.kind != Kind::Storage)) ||
+				(resource.depth && (f.format != Format::SPIRV || resource.kind != Kind::Texture)) ||
+				(!resource.matrices.empty() && (f.format != Format::SPIRV || resource.kind != Kind::Constants)) ||
+				(resource.element_type != Scalar::Unknown && (resource.element_type > Scalar::Unsigned ||
+					resource.element_components < 1 || resource.element_components > 4 ||
+					(resource.element_bits != 8 && resource.element_bits != 16 && resource.element_bits != 32 && resource.element_bits != 64))) ||
+				((resource.array_offset || resource.array_count || resource.element_type != Scalar::Unknown) && (f.format != Format::SPIRV ||
 					(resource.kind != Kind::Storage && resource.kind != Kind::Structured))) ||
 				(resource.texture_type != Scalar::Unknown && resource.kind != Kind::Texture) ||
-				(resource.sampler_mode != ShaderSamplers::None && (resource.kind != Kind::Sampler || f.format == Format::SPIRV)))
+				(resource.sampler_mode != ShaderSamplers::None && (resource.kind != Kind::Sampler ||
+					(f.format == Format::SPIRV && resource.sampler_mode != ShaderSamplers::Comparison))))
 				return {};
 		// The JSON decoder accepts narrowing numeric conversions and duplicate keys.
 		if (Encode(record) != text)

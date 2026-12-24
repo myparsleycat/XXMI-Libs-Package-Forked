@@ -284,6 +284,7 @@
     <ClInclude Include="dx12\ShimObjects.h" />
     <ClInclude Include="dx12\ShimPipeline.h" />
     <ClInclude Include="vk\Spirv.h" />
+    <ClInclude Include="vk\SpirvLayout.h" />
     <ClInclude Include="vk\SpirvConvert.h" />
     <ClInclude Include="vk\SpirvDeclaration.h" />
     <ClInclude Include="vk\SpirvPatch.h" />

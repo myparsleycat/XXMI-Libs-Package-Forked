@@ -88,17 +88,23 @@ int wmain(int argc, wchar_t **argv) try
 			if (a.resources == b.resources || Compare(fingerprint(b), {&ref, 1}, Mode::Family).accepted())
 				incompatible += " " + std::string(second) + suffix;
 		};
+		auto comparison = analyze(root / ("comparison" + suffix), Stage::Pixel, "musicPS");
+		if (comparison.resources == original.resources)
+			incompatible += " comparison sampler" + suffix;
 		if (suffix != ".spirv") {
-			auto comparison = analyze(root / ("comparison" + suffix), Stage::Pixel, "musicPS");
-			if (comparison.resources == original.resources)
-				throw std::runtime_error("lost comparison sampler: " + suffix);
 			check_resource("msaa2", "msaa4", "msaaPS");
 			if (suffix == ".dxil")
-				check_resource("storage", "counter", "storagePS");
+				for (auto name : {"counter", "ordered", "coherent"})
+					check_resource("storage", name, "storagePS");
 		} else {
 			check_resource("ssbo-runtime", "ssbo-offset", "main");
 			check_resource("ssbo-runtime", "ssbo-one", "main");
 			check_resource("ssbo-one", "ssbo-four", "main");
+			check_resource("ssbo-one", "ssbo-vec3", "main");
+			check_resource("ubo-column", "ubo-row", "main");
+			const auto row = analyze(root / "ubo-row.spirv", Stage::Pixel, "main");
+			if (row.resources.at(0).bytes != 64 || row.resources[0].used != 64u)
+				incompatible += " row-major access range";
 			const auto secondary = analyze(root / "secondary.spirv", Stage::Pixel, "musicPS");
 			const auto output = fingerprint(secondary);
 			if (secondary.outputs == original.outputs || output.portable || Compare(output, {&music, 1}, Mode::Family).accepted())

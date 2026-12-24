@@ -22,12 +22,13 @@ void samplers(Features &features, const ShaderSamplers &bindings)
 			features.resources.push_back({Kind::Sampler, Dimension::None, 0, slot, 0, {}, {}, bindings.slots[slot]});
 }
 
-void texture(Features &features, Dimension dim, uint32_t space, uint32_t slot, Scalar type, uint8_t sample_count)
+Resource &texture(Features &features, Dimension dim, uint32_t space, uint32_t slot, Scalar type, uint8_t sample_count)
 {
 	features.resources_known &= type != Scalar::Unknown && dim != Dimension::None;
 	auto &resource = features.resources.emplace_back(Kind::Texture, dim, space, slot);
 	resource.texture_type = type;
 	resource.sample_count = sample_count;
+	return resource;
 }
 
 bool read_interpolation(Features &features, auto mode_for_register)
@@ -101,8 +102,11 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	}
 	for (auto &buffer : bindings.structured) {
 		features.resources_known &= buffer.count == 1;
-		features.resources.emplace_back(buffer.uav ? Kind::Storage : Kind::Structured, Dimension::Buffer,
-			buffer.space, buffer.reg, buffer.stride).has_counter = buffer.has_counter;
+		auto &resource = features.resources.emplace_back(buffer.uav ? Kind::Storage : Kind::Structured,
+			Dimension::Buffer, buffer.space, buffer.reg, buffer.stride);
+		resource.has_counter = buffer.has_counter;
+		resource.globally_coherent = buffer.globally_coherent;
+		resource.rasterizer_ordered = buffer.rasterizer_ordered;
 	}
 	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i) {
 		if (auto d = bindings.srv_dimensions[i]) {
@@ -358,28 +362,32 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			(output ? features.outputs : features.inputs).push_back(std::move(slot));
 		}
 	}
-	for (const auto &b : info.bindings) {
+	for (auto &b : info.bindings) {
 		switch (b.kind) {
 		case SPIRV_UBO:
-			features.resources.push_back({Kind::Constants, Dimension::None, b.set, b.binding, b.bytes,
-				b.used ? std::optional(b.used) : std::nullopt, b.dynamic});
+			features.resources.emplace_back(Kind::Constants, Dimension::None, b.set, b.binding, b.bytes,
+				b.used ? std::optional(b.used) : std::nullopt, b.dynamic).matrices = std::move(b.matrices);
 			break;
 		case SPIRV_SSBO: {
 			auto &resource = features.resources.emplace_back(b.read_only ? Kind::Structured : Kind::Storage,
 				Dimension::Buffer, b.set, b.binding, b.stride);
 			resource.array_offset = b.array_offset;
 			resource.array_count = b.array_count;
+			resource.element_type = Scalar(b.element_type);
+			resource.element_bits = b.element_bits;
+			resource.element_components = b.element_components;
 			break;
 		}
 		case SPIRV_TEXTURE_SAMPLER:
 		case SPIRV_TEXTURE:
 		case SPIRV_TEXEL_BUFFER:
-			texture(features, dimension(b), b.set, b.binding, Scalar(b.sampled_type), 0);
+			texture(features, dimension(b), b.set, b.binding, Scalar(b.sampled_type), 0).depth = b.depth;
 			if (b.kind != SPIRV_TEXTURE_SAMPLER)
 				break;
 			[[fallthrough]];
 		case SPIRV_SAMPLER:
-			features.resources.push_back({Kind::Sampler, Dimension::None, b.set, b.binding});
+			features.resources.emplace_back(Kind::Sampler, Dimension::None, b.set, b.binding).sampler_mode =
+				b.comparison ? ShaderSamplers::Comparison : ShaderSamplers::None;
 			break;
 		default:
 			features.resources_known = false;

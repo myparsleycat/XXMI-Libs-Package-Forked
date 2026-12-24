@@ -29,12 +29,21 @@ enum {
 	OpSampledImage = 86,
 	OpImageSampleImplicitLod = 87,
 	OpImageSampleExplicitLod = 88,
+	OpImageSampleDrefImplicitLod = 89,
+	OpImageSampleDrefExplicitLod = 90,
+	OpImageSampleProjDrefImplicitLod = 93,
+	OpImageSampleProjDrefExplicitLod = 94,
 	OpImageDrefGather = 97,
 	OpImage = 100,
 	OpDecorate = 71,
 	OpMemberDecorate = 72,
 	OpLabel = 248,
 	OpKill = 252,
+	OpImageSparseSampleDrefImplicitLod = 307,
+	OpImageSparseSampleDrefExplicitLod = 308,
+	OpImageSparseSampleProjDrefImplicitLod = 311,
+	OpImageSparseSampleProjDrefExplicitLod = 312,
+	OpImageSparseDrefGather = 315,
 	OpTerminateInvocation = 4416,
 	OpDemoteToHelperInvocation = 5380,
 	OpTypeAccelerationStructureKHR = 5341,
@@ -88,6 +97,7 @@ struct Id {
 	bool flat = false, no_perspective = false, centroid = false, sample = false;
 	uint32_t array_stride;
 	bool buffer_block, non_writable;
+	bool depth_image = false, comparison_sampler = false;
 	// By member, for a struct
 	std::vector<uint32_t> offsets;
 	struct MatrixLayout {
@@ -99,9 +109,14 @@ struct Id {
 	uint32_t described;
 };
 
-static SpirvVarying::Scalar scalar_type(const Id &type)
+static SpirvVarying::Scalar scalar_type(const Id &type, uint8_t *bits = nullptr)
 {
-	if (type.count && type.operands[0] == 32) {
+	if (type.count) {
+		const auto width = type.operands[0];
+		if (width != 32 && (!bits || (width != 8 && width != 16 && width != 64)))
+			return SpirvVarying::Unknown;
+		if (bits)
+			*bits = uint8_t(width);
 		if (type.op == OpTypeFloat)
 			return SpirvVarying::Float;
 		if (type.op == OpTypeInt && type.count >= 2)
@@ -124,7 +139,8 @@ static std::string literal_string(const uint32_t *words, uint32_t count)
 	return text;
 }
 
-static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, uint32_t matrix_stride, int depth)
+static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, Id::MatrixLayout matrix, int depth,
+		std::vector<SpirvMatrix> *matrices = nullptr, uint32_t offset = 0)
 {
 	const Id *id;
 	uint32_t bytes = 0, member, end, i;
@@ -140,25 +156,39 @@ static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, uint32_t m
 		case OpTypeFloat:
 			return id->count >= 1 ? id->operands[0] / 8 : 0;
 		case OpTypeVector:
-			return id->count >= 2 ? id->operands[1] * type_bytes(ids, id->operands[0], 0, depth + 1) : 0;
-		case OpTypeMatrix:
-			if (id->count < 2)
+			return id->count >= 2 ? id->operands[1] * type_bytes(ids, id->operands[0], {}, depth + 1) : 0;
+		case OpTypeMatrix: {
+			if (id->count < 2 || id->operands[0] >= ids.size())
 				return 0;
-			if (matrix_stride)
-				return id->operands[1] * matrix_stride;
-			return id->operands[1] * type_bytes(ids, id->operands[0], 0, depth + 1);
-		case OpTypeArray:
+			const auto &column = ids[id->operands[0]];
+			if (column.op != OpTypeVector || column.count < 2)
+				return 0;
+			const auto rows = column.operands[1], columns = id->operands[1];
+			const auto scalar = type_bytes(ids, column.operands[0], {}, depth + 1);
+			if (matrices)
+				matrices->push_back({offset, matrix.stride, rows, columns, scalar * 8, matrix.row_major});
+			return matrix.stride ? (matrix.row_major ? rows : columns) * matrix.stride : rows * columns * scalar;
+		}
+		case OpTypeArray: {
 			if (id->count < 2 || id->operands[1] >= ids.size())
 				return 0;
-			if (id->array_stride)
-				return ids[id->operands[1]].value * id->array_stride;
-			return ids[id->operands[1]].value * type_bytes(ids, id->operands[0], matrix_stride, depth + 1);
+			const auto count = ids[id->operands[1]].value;
+			if (id->array_stride && !matrices)
+				return count * id->array_stride;
+			const auto begin = matrices ? matrices->size() : 0;
+			const auto element = type_bytes(ids, id->operands[0], matrix, depth + 1, matrices, offset);
+			const auto stride = id->array_stride ? id->array_stride : element;
+			if (matrices)
+				for (size_t j = begin; j < matrices->size(); ++j)
+					(*matrices)[j].arrays.push_back({count, stride});
+			return count * stride;
+		}
 		case OpTypeStruct:
 			for (i = 0; i < id->count; i++) {
 				if (i >= id->offsets.size() || id->offsets[i] == NONE)
 					continue;
 				member = type_bytes(ids, id->operands[i],
-					i < id->matrices.size() ? id->matrices[i].stride : 0, depth + 1);
+					i < id->matrices.size() ? id->matrices[i] : Id::MatrixLayout{}, depth + 1, matrices, offset + id->offsets[i]);
 				end = id->offsets[i] + member;
 				if (end > bytes)
 					bytes = end;
@@ -169,7 +199,7 @@ static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, uint32_t m
 	return 0;
 }
 
-static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t storage, SpirvInfo *info)
+static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t storage, SpirvInfo *info, bool fingerprint)
 {
 	static const char *const kinds[] = { "ubo", "ssbo", "tex", "samp", "texsamp", "img", "tbuf", "itbuf", "as" };
 	const Id *pointer, *type = NULL, *image = NULL;
@@ -202,7 +232,8 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 
 	switch (type->op) {
 		case OpTypeStruct:
-			bytes = type_bytes(ids, type_id, 0, 0);
+			bytes = type_bytes(ids, type_id, {}, 0, fingerprint && storage == StorageUniform && !type->buffer_block ?
+				&binding.matrices : nullptr);
 			if (storage == StoragePushConstant) {
 				_snprintf_s(text, _TRUNCATE, "pc:%u ", bytes);
 				info->resources += text;
@@ -225,8 +256,19 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 					break;
 				}
 				binding.array_offset = type->offsets[0];
-				const auto element = ids[array.operands[0]].op;
-				if (element != OpTypeFloat && element != OpTypeInt && element != OpTypeVector)
+				const auto *element = &ids[array.operands[0]];
+				binding.element_components = 1;
+				if (element->op == OpTypeVector) {
+					if (element->count != 2 || element->operands[0] >= ids.size() ||
+							element->operands[1] < 2 || element->operands[1] > 4) {
+						info->incomplete_bindings = true;
+						break;
+					}
+					binding.element_components = uint8_t(element->operands[1]);
+					element = &ids[element->operands[0]];
+				}
+				binding.element_type = scalar_type(*element, &binding.element_bits);
+				if (binding.element_type == SpirvVarying::Unknown)
 					info->incomplete_bindings = true;
 				if (array.op == OpTypeArray) {
 					const auto length = array.count >= 2 ? array.operands[1] : NONE;
@@ -273,6 +315,7 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 		if (image->operands[0] < ids.size())
 			binding.sampled_type = scalar_type(ids[image->operands[0]]);
 		binding.dim = image->operands[1];
+		binding.depth = image->operands[2] == 1 || variable->depth_image;
 		binding.arrayed = !!image->operands[3];
 		binding.multisampled = image->count >= 5 && image->operands[4];
 	}
@@ -288,7 +331,7 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	binding.set = variable->set;
 	binding.binding = variable->binding;
 	variable->described = (uint32_t)info->bindings.size();
-	info->bindings.push_back(binding);
+	binding.comparison = variable->comparison_sampler;
 
 	_snprintf_s(text, _TRUNCATE, "s%ub%u:%s", variable->set, variable->binding, kinds[binding.kind]);
 	info->resources += text;
@@ -299,6 +342,7 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	if (!name->empty())
 		info->resources += ":" + *name;
 	info->resources += " ";
+	info->bindings.push_back(std::move(binding));
 }
 
 // Base, then the indexes: how far into its ubo an access chain reaches
@@ -350,12 +394,12 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 					array_remaining = length.value - index->value;
 			}
 			offset += index->value * (type->array_stride ? type->array_stride
-				: type_bytes(ids, type->operands[0], matrix.stride, 0));
+				: type_bytes(ids, type->operands[0], matrix, 0));
 			type_id = type->operands[0];
 		} else {
 			// Declaration sizes count the whole vector even for a scalar load.
 			if (type->op == OpTypeVector && type->count >= 2 && i + 1 == count && index->op == OpConstant &&
-			    index->value < type->operands[1] && type_bytes(ids, type->operands[0], 0, 0) == sizeof(float)) {
+			    index->value < type->operands[1] && type_bytes(ids, type->operands[0], {}, 0) == sizeof(float)) {
 				component = index->value;
 				scalar_in_vec4 = type->operands[1] == 4;
 				++i;
@@ -364,7 +408,7 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 		}
 	}
 
-	end = offset + type_bytes(ids, type_id, matrix.stride, 0);
+	end = offset + type_bytes(ids, type_id, matrix, 0);
 	if (end > binding->used)
 		binding->used = end;
 	if (accesses && i + 1 == count && type_id < ids.size() && ids[type_id].op == OpTypeMatrix &&
@@ -383,7 +427,7 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 	if (value.op == OpTypeMatrix && matrix.stride == 16 && value.count == 2 && value.operands[1] == 4 && value.operands[0] < ids.size()) {
 		const auto &column = ids[value.operands[0]];
 		if (column.op == OpTypeVector && column.count == 2 && column.operands[1] == 4 &&
-		    type_bytes(ids, column.operands[0], 0, 0) == 4) {
+		    type_bytes(ids, column.operands[0], {}, 0) == 4) {
 			access.matrix_type = type_id;
 			access.row_major = matrix.row_major;
 		}
@@ -591,6 +635,30 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 			case OpDemoteToHelperInvocation:
 				++info->discard_count;
 				break;
+			case OpImageSampleDrefImplicitLod:
+			case OpImageSampleDrefExplicitLod:
+			case OpImageSampleProjDrefImplicitLod:
+			case OpImageSampleProjDrefExplicitLod:
+			case OpImageDrefGather:
+			case OpImageSparseSampleDrefImplicitLod:
+			case OpImageSparseSampleDrefExplicitLod:
+			case OpImageSparseSampleProjDrefImplicitLod:
+			case OpImageSparseSampleProjDrefExplicitLod:
+			case OpImageSparseDrefGather:
+				if (entry) {
+					// DXC can declare Depth as unknown even for comparison sampling.
+					if (count < 4 || ins[3] >= ids.size())
+						return;
+					const auto &image = ids[ins[3]];
+					const auto sampler = image.op == OpSampledImage ? image.operands[1] : ins[3];
+					if (origins[ins[3]] == NONE || sampler >= origins.size() || origins[sampler] == NONE)
+						info->incomplete_bindings = true;
+					else {
+						ids[origins[ins[3]]].depth_image = true;
+						ids[origins[sampler]].comparison_sampler = true;
+					}
+				}
+				[[fallthrough]];
 			default:
 				// Type, result id, the image, the coordinate
 				if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
@@ -662,9 +730,9 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 						if (block.op != OpTypeStruct || block.count != it->second.size())
 							return;
 						for (uint32_t i = 0; i < block.count; ++i)
-							info->builtin_outputs.push_back({it->second[i], type_bytes(ids, block.operands[i], 0, 0)});
+							info->builtin_outputs.push_back({it->second[i], type_bytes(ids, block.operands[i], {}, 0)});
 					} else
-						info->builtin_outputs.push_back({id->builtin, type_bytes(ids, type, 0, 0)});
+						info->builtin_outputs.push_back({id->builtin, type_bytes(ids, type, {}, 0)});
 				}
 				break;
 			case StorageUniformConstant:
@@ -672,7 +740,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 			case StorageStorageBuffer:
 			case StoragePushConstant: {
 				const auto before = info->bindings.size();
-				describe_resource(ids, id, storage, info);
+				describe_resource(ids, id, storage, info, entry != nullptr);
 				if (info->bindings.size() == before)
 					info->incomplete_bindings = true;
 				break;

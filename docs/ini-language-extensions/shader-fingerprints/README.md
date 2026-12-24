@@ -169,16 +169,26 @@ reference predates these checks.
 DXBC and DXIL distinguish the declared sample count of `Texture2DMS` and
 `Texture2DMSArray`. An unspecified count matches only another unspecified
 count. SPIR-V multisampled images require native references. DXIL structured
-UAV replacements must preserve the counter requirement.
+UAV replacements must preserve counter, global coherence and rasterizer
+ordering requirements. A UAV with any of these flags needs a native reference.
+
+SPIR-V depth images and comparison samplers require native references.
+The runtime tracks depth comparisons for both combined and separate
+samplers. An unresolved comparison binding prevents automatic selection
+and whole replacement.
+
+SPIR-V uniform buffers containing matrices require native references.
+Replacements must preserve matrix offsets, dimensions, precision, storage
+order, strides and enclosing array layouts.
 
 SPIR-V storage buffers support a single array of scalars or vectors with
-a known offset and stride. A fixed array must retain its length. A runtime
-array must remain a runtime array. Other block layouts prevent automatic
+a known offset and stride. They require native references with the same
+element type, bit width and component count. A fixed array must retain its
+length. A runtime array must remain a runtime array. Other block layouts prevent automatic
 selection and replacement. Fragment outputs preserve the dual-source
 blending index. Secondary outputs require native references.
 
-Recapture shaders with multisampled textures, counter UAVs, storage
-buffers or secondary outputs if the reference predates these checks.
+Recapture affected shaders if the reference predates these checks.
 
 SPIR-V input references include the type and identity of `VertexIndex`,
 `InstanceIndex` and `FragCoord`. Other built-in inputs prevent automatic

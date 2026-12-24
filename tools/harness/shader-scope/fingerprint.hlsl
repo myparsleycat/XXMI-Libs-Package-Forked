@@ -88,9 +88,15 @@ float4 msaaPS(float4 p : SV_Position) : SV_Target {
 #endif
 
 #ifdef STORAGE
+#if STORAGE == 2
+RasterizerOrderedStructuredBuffer<float4> data : register(u1);
+#elif STORAGE == 3
+globallycoherent RWStructuredBuffer<float4> data : register(u1);
+#else
 RWStructuredBuffer<float4> data : register(u1);
+#endif
 float4 storagePS(float4 p : SV_Position) : SV_Target {
-#if STORAGE
+#if STORAGE == 1
     data[data.IncrementCounter()] = p;
 #else
     data[0] = p;

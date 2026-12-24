@@ -23,6 +23,8 @@ struct Dx12DxilStructuredBuffer {
 	UINT space, reg, count, stride;
 	bool uav;
 	bool has_counter;
+	bool globally_coherent;
+	bool rasterizer_ordered;
 };
 
 using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT>;

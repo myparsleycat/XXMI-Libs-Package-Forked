@@ -1540,11 +1540,15 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			}
 			binding.uav = i != 0;
 			if (binding.uav) {
-				UINT counter;
-				if (buffer->operands.size() <= 8 || !reader.integer(buffer->operands[8], &counter))
+				UINT coherent, counter, ordered;
+				if (!reader.integer(buffer->operands[7], &coherent) || !reader.integer(buffer->operands[8], &counter) ||
+						!reader.integer(buffer->operands[9], &ordered))
 					found.complete = false;
-				else
+				else {
+					binding.globally_coherent = coherent != 0;
 					binding.has_counter = counter != 0;
+					binding.rasterizer_ordered = ordered != 0;
+				}
 			}
 			found.structured.push_back(binding);
 		}

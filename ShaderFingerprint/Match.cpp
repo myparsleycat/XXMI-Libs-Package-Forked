@@ -106,13 +106,39 @@ std::optional<Fingerprint> Summarize(const Features &f)
 			mix(fp.layout, resource.sample_count);
 			native_only |= f.format == Format::SPIRV;
 		}
-		if (resource.has_counter) {
-			mix(fp.native, resource.has_counter);
+		const uint8_t uav_flags = (resource.has_counter ? 1 : 0) | (resource.globally_coherent ? 2 : 0) |
+			(resource.rasterizer_ordered ? 4 : 0);
+		if (uav_flags) {
+			mix(fp.native, uav_flags);
 			native_only = true;
 		}
-		if (resource.array_offset || resource.array_count) {
+		if (resource.depth) {
+			mix(fp.native, resource.depth);
+			native_only = true;
+		}
+		if (resource.element_type != Scalar::Unknown || resource.array_offset || resource.array_count) {
 			mix(fp.native, resource.array_offset);
 			mix(fp.native, resource.array_count);
+			mix(fp.native, resource.element_type);
+			mix(fp.native, resource.element_bits);
+			mix(fp.native, resource.element_components);
+			native_only = true;
+		}
+		if (!resource.matrices.empty()) {
+			mix(fp.native, uint32_t(resource.matrices.size()));
+			for (const auto &matrix : resource.matrices) {
+				mix(fp.native, matrix.offset);
+				mix(fp.native, matrix.stride);
+				mix(fp.native, matrix.rows);
+				mix(fp.native, matrix.columns);
+				mix(fp.native, matrix.bits);
+				mix(fp.native, matrix.row_major);
+				mix(fp.native, uint32_t(matrix.arrays.size()));
+				for (auto array : matrix.arrays) {
+					mix(fp.native, array.count);
+					mix(fp.native, array.stride);
+				}
+			}
 			native_only = true;
 		}
 		if (resource.sampler_mode == ShaderSamplers::Comparison || resource.sampler_mode == ShaderSamplers::Mono) {

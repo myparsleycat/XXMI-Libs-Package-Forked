@@ -51,6 +51,7 @@ $domains = [ordered]@{
     Vulkan = '1' + $regex + $translation + (Get-ShaderSource 'DirectX11/vk/SpirvPatch.cpp') +
         (Get-ShaderSource 'DirectX11/vk/SpirvPatch.h') + (Get-ShaderSource 'DirectX11/vk/SpirvPatchCache.cpp') +
         (Get-ShaderSource 'DirectX11/vk/Spirv.cpp') + (Get-ShaderSource 'DirectX11/vk/Spirv.h') +
+        (Get-ShaderSource 'DirectX11/vk/SpirvLayout.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvConvert.cpp') + (Get-ShaderSource 'DirectX11/vk/SpirvConvert.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvTools.cpp') + (Get-ShaderSource 'DirectX11/vk/SpirvTools.h')
     DXBC = '1' + $compile

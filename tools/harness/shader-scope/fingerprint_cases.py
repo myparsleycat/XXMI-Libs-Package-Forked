@@ -45,8 +45,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         if fmt != "spirv":
             cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))
         if fmt == "dxil":
-            cases.extend([("storage", "storagePS", "STORAGE=0", "storage", "compatibility"),
-                          ("counter", "storagePS", "STORAGE=1", "storage", "compatibility")])
+            cases.extend((name, "storagePS", f"STORAGE={mode}", "storage", "compatibility")
+                         for mode, name in enumerate(("storage", "counter", "ordered", "coherent")))
         for name, entry, define, family, split in cases:
             stage = entry[-2:].lower()
             profile = stage + ("_5_0" if fmt == "dxbc" else "_6_0")
@@ -68,7 +68,7 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                     variants.append(("flat-blue", split, ["-D", "INTERPOLATION=nointerpolation", "-D", "BLUE"]))
             if fmt != "spirv" and name == "day":
                 variants.append(("early", "compatibility", ["-D", "EARLY"]))
-            if fmt != "spirv" and name == "music":
+            if name == "music":
                 variants.append(("comparison", "compatibility", ["-D", "COMPARISON"]))
             if fmt == "dxbc" and name == "day":
                 variants.append(("stripped", "evaluation", ["-Qstrip_reflect"]))
@@ -83,15 +83,20 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                                     entry=entry if fmt == "spirv" else None,
                                     hash=fnv64(path.read_bytes()), family=family,
                                     split=subset))
-    for variant, offset, count in (("runtime", 0, ""), ("offset", 16, ""), ("one", 0, 1), ("four", 0, 4)):
-        path = output / f"ssbo-{variant}.spirv"
+    for variant, flags in (
+        ("ssbo-runtime", ["-DOFFSET=0", "-DCOUNT="]), ("ssbo-offset", ["-DOFFSET=16", "-DCOUNT="]),
+        ("ssbo-one", ["-DOFFSET=0", "-DCOUNT=1"]), ("ssbo-four", ["-DOFFSET=0", "-DCOUNT=4"]),
+        ("ssbo-vec3", ["-DOFFSET=0", "-DCOUNT=1", "-DTHREE"]),
+        ("ubo-column", ["-DMAJOR=column_major"]), ("ubo-row", ["-DMAJOR=row_major"]),
+    ):
+        path = output / f"{variant}.spirv"
         if spirv_fixtures:
             shutil.copyfile(spirv_fixtures / path.name, path)
         else:
-            subprocess.run(["glslangValidator", "-V", f"-DOFFSET={offset}", f"-DCOUNT={count}", "-o", path,
+            subprocess.run(["glslangValidator", "-V", *flags, "-o", path,
                             Path(__file__).with_name("fingerprint.frag")], check=True, stdout=subprocess.DEVNULL)
         records.append(dict(file=path.name, format="spirv", stage="ps", entry="main",
-                            hash=fnv64(path.read_bytes()), family="ssbo", split="compatibility"))
+                            hash=fnv64(path.read_bytes()), family=variant.partition("-")[0], split="compatibility"))
     return records
 
 

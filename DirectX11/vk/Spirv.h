@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "VkCommon.h"
+#include "SpirvLayout.h"
 
 // What can be read out of a SPIR-V module without executing anything: which
 // stage it is for and what it expects to be bound where. Vulkan has no
@@ -41,17 +42,21 @@ struct SpirvBinding {
 	// it
 	uint32_t stride;
 	uint32_t array_offset, array_count;
+	SpirvVarying::Scalar element_type;
+	uint8_t element_bits, element_components;
 	bool read_only;
 	// Of an image: the Dim of its type, and whether it is an array
 	uint32_t dim;
 	bool arrayed;
 	bool multisampled;
 	SpirvVarying::Scalar sampled_type;
+	bool depth, comparison;
 	// Of a ubo: how many bytes from its start the shader reads up to, and
 	// whether it indexes an array in it with something that is no constant.
 	// What the assembly of a D3D11 shader says of a constant buffer.
 	uint32_t used;
 	bool dynamic;
+	std::vector<SpirvMatrix> matrices;
 	uint32_t sampler_variable;
 
 	bool is_view() const {
