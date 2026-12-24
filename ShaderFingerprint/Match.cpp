@@ -81,6 +81,8 @@ std::optional<Fingerprint> Summarize(const Features &f)
 				mix(fp.layout, field.interpolation);
 			fp.native = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.native);
 			if (field.semantic.starts_with("sv_") && field.semantic != "sv_target") {
+				if (!output && field.semantic == "sv_sampleindex")
+					fp.layout = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.layout);
 				mix(fp.native, field.mask);
 				mix(fp.native, field.scalar);
 				continue;

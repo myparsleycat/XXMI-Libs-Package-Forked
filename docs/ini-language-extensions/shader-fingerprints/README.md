@@ -99,6 +99,7 @@ dcl_output o1\.xyzw\n
 ```
 
 The original must satisfy the selector and the active pattern must match.
+The selector also applies when a DX12 projection uses the group as a provider.
 Keep the usual `Pattern.Replace`, [DXIL](../dxil-shader-regex/README.md)
 or [SPIR-V](../spirv-shader-regex/README.md) sub-sections for the target
 backend. Supply a native pattern when the backend needs one. A fingerprint
@@ -163,8 +164,9 @@ Texture declarations must have a known 32-bit float, signed integer or
 unsigned integer return type. Mixed or unknown return types prevent automatic
 selection and whole replacement. Pixel inputs distinguish flat, linear and
 non-perspective interpolation, including centroid and sample qualifiers.
-Recapture integer textures and inputs with non-default interpolation if the
-reference predates these checks.
+Cross-format matching distinguishes pixel shaders that read `SV_SampleIndex`.
+Recapture shaders with integer textures, non-default interpolation or
+`SV_SampleIndex` if the reference predates these checks.
 
 DXBC and DXIL distinguish the declared sample count of `Texture2DMS` and
 `Texture2DMSArray`. An unspecified count matches only another unspecified
@@ -217,7 +219,9 @@ reread the binaries. Remove rules and reload to stop using them.
 When deferred includes or a reload first enable fingerprints, the runtime
 also scans the originals retained by the graphics backend. This includes
 shaders created before the first Present. Missing bytecode or an exhausted
-retention budget may still require recreation or a restart. If a second
-original makes a hash ambiguous, its fingerprint actions are withdrawn.
+retention budget may still require recreation or a restart. If an original
+cannot be retained, its public hash is excluded from automatic selection
+until restart. If a second original makes a hash ambiguous, its fingerprint
+actions are withdrawn.
 A changed binding, entry point or shader role can require new references
 and replacement files after an update.

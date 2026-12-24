@@ -180,6 +180,26 @@ post ps-t1 = ref ps-t0
         if incompatible:
             raise AssertionError(f"accepted incompatible replacements: {incompatible}")
         shutil.copyfile(corpus / "day.dxil", shaders / "ps.bin")
+        for textures, color in ((0, "green"), (1, "red")):
+            projection = fr"""[ShaderRegexMap]
+shader_model = ps_5_0
+dx12_match_render_targets = >=1
+dx12_projection = mov r4.xyz, r8.xyzx
+[ShaderRegexMap.DxilPattern]
+define void @mapPS\(\)
+[FingerprintRegexColor]
+shader_model = ps_5_0
+match_fingerprint = {tokens['day.dxil']}
+match_resources = texture={textures}
+[FingerprintRegexColor.Pattern]
+(?<normal>mov r\d+\.xyz, r\d+\.xyzx\n)ret\n
+[FingerprintRegexColor.Pattern.Replace]
+${{normal}}mov o0.xyzw, l(0.000000, 1.000000, 0.000000, 1.000000)\n
+ret\n
+"""
+            pixels = render(harness, dll, shaders, projection, "dx12-warm")
+            if pixels[color] != 256:
+                raise AssertionError(f"DXIL projection texture={textures} expected {color}, got {pixels}")
         for reference, pattern, skip in (("day", "storeOutput", True), ("discard", "storeOutput", False), ("day", "discard", False)):
             regex = fr"""[FingerprintRegexSkip]
 shader_model = ps_6_0

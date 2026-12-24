@@ -817,16 +817,10 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		shaders[stage] = stage_hash(created);
 
 		if (shaders[stage]) {
-			UINT *stages = &seen_stages[shaders[stage]];
 			auto layout = shader_layouts.find(shaders[stage]);
 
 			if (layout != shader_layouts.end())
 				layouts[stage] = layout->second;
-
-			if (!(*stages & 1u << stage)) {
-				*stages |= 1u << stage;
-				seen_shaders.push_back({ shaders[stage], stage });
-			}
 		}
 	}
 
@@ -897,13 +891,24 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	entry->wanted = false;
 	pipelines[pipeline] = entry;
 
-	ReleaseSRWLockExclusive(&registry_lock);
 	if (ShaderRecords::enabled.load(std::memory_order_relaxed)) {
+		ReleaseSRWLockExclusive(&registry_lock);
 		for (int index = 0; index < DX12_STAGE_COUNT; ++index)
-			if (shaders[index] && !entry->entries[index].empty())
-				if (auto code = VkShaderCode(shaders[index]))
-					ShaderRecords::Observe(shaders[index], *code, dx12_stage_names[index], entry->entries[index]);
+			if (layouts[index] && layouts[index]->code && !entry->entries[index].empty())
+				ShaderRecords::Observe(shaders[index], *layouts[index]->code, dx12_stage_names[index], entry->entries[index]);
+		AcquireSRWLockExclusive(&registry_lock);
 	}
+	// Present consumes each hash and stage once, including negative matches.
+	for (int index = 0; index < DX12_STAGE_COUNT; ++index) {
+		if (!shaders[index])
+			continue;
+		auto &stages = seen_stages[shaders[index]];
+		if (!(stages & (1u << index))) {
+			stages |= 1u << index;
+			seen_shaders.push_back({ shaders[index], index });
+		}
+	}
+	ReleaseSRWLockExclusive(&registry_lock);
 }
 
 void VkObserveExistingShaders()

@@ -3225,8 +3225,15 @@ static std::shared_ptr<const ShaderPatch> compile_vertex_insertion(const ShaderR
 	return program;
 }
 
-std::vector<ProjectedPatch> CompileShaderProjections(const std::string &declarations, const ShaderRegexGroup::Projection &projection,
-	std::span<const ShaderRegexGroup *const> applied, int ini, ShaderRegexScratch &scratch)
+struct ProjectedPatch {
+	size_t provider;
+	std::shared_ptr<const ShaderPatch> program;
+	std::vector<size_t> dependencies;
+};
+
+static std::vector<ProjectedPatch> CompileShaderProjections(const std::string &declarations, const ShaderRegexGroup::Projection &projection,
+	std::span<const ShaderRegexGroup *const> providers, std::span<const ShaderRegexGroup *const> applied,
+	int ini, ShaderRegexScratch &scratch)
 {
 	std::vector<ProjectedPatch> programs;
 	auto source = declarations;
@@ -3248,8 +3255,8 @@ std::vector<ProjectedPatch> CompileShaderProjections(const std::string &declarat
 	const bool vertex = !operands.empty();
 	const ProjectionFlow original;
 	ProjectionFlow flow;
-	for (size_t index = 0; index < projection.providers.size(); ++index) {
-		const auto *provider = projection.providers[index];
+	for (size_t index = 0; index < providers.size(); ++index) {
+		const auto *provider = providers[index];
 		if (std::ranges::contains(applied, provider) || provider->shader_models.contains("vs_5_0") != vertex)
 			continue;
 		// A shared mapping must supply an instruction the provider needs.
@@ -3299,7 +3306,7 @@ std::vector<ProjectedPatch> CompileShaderProjections(const std::string &declarat
 					PatchBindings used(values);
 					used.raw_reads &= ~stores;
 					program->inherited_samplers |= used.samplers;
-					for (auto resource : projection.providers[owner]->spirv_declarations)
+					for (auto resource : providers[owner]->spirv_declarations)
 						if (used.uses(resource))
 							program->resources.push_back(resource);
 				}
@@ -3323,13 +3330,14 @@ std::vector<ProjectedPatch> CompileShaderProjections(const std::string &declarat
 }
 
 bool ApplyShaderProjections(const std::string &declarations, const ShaderRegexGroup &mapping,
+	std::span<const ShaderRegexGroup *const> providers,
 	std::vector<const ShaderRegexGroup *> &applied, int ini, ShaderRegexScratch &scratch,
 	const std::function<bool(const ShaderPatch &)> &emit)
 {
 	const auto &projection = *mapping.projection;
-	std::vector<bool> used(projection.providers.size());
+	std::vector<bool> used(providers.size());
 	bool matched = false;
-	for (const auto &patch : CompileShaderProjections(declarations, projection, applied, ini, scratch)) {
+	for (const auto &patch : CompileShaderProjections(declarations, projection, providers, applied, ini, scratch)) {
 		if (!emit(*patch.program))
 			continue;
 		matched = true;
@@ -3343,7 +3351,7 @@ bool ApplyShaderProjections(const std::string &declarations, const ShaderRegexGr
 	if (projection.shared)
 		for (size_t i = 0; i < used.size(); ++i)
 			if (used[i])
-				applied.push_back(projection.providers[i]);
+				applied.push_back(providers[i]);
 	return true;
 }
 

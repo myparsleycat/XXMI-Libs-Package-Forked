@@ -2176,7 +2176,8 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 				inputs.normal = *inferred_normal;
 			}
 			const auto prefix = "%zz" + std::to_string(candidate.ordinal) + "_";
-			applied = ApplyShaderProjections(*shader_declarations, *candidate.group, applied_groups, G->IniParamsReg, scratch,
+			applied = ApplyShaderProjections(*shader_declarations, *candidate.group, candidate.group->projection->providers,
+					applied_groups, G->IniParamsReg, scratch,
 					[&](const ShaderPatch &program) {
 				if (program.reads_sample && !outputs->color_sample(program.colors.begin()->first, inputs))
 					return false;

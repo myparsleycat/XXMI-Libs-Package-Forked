@@ -148,8 +148,8 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 				pending.store(true, std::memory_order_release);
 			}
 			if (!reserve(sizeof(Original) + code.size() + entry.size())) {
-				if (collision)
-					ambiguous.insert(hash);
+				// A later, smaller binary can share this public hash.
+				ambiguous.insert(hash);
 				return;
 			}
 			source = &originals.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::tuple{})->second;

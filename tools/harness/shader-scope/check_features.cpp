@@ -1,4 +1,5 @@
 #include "DirectX11/ShaderRecords.h"
+#include "DirectX11/ShaderCache.h"
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -69,6 +70,17 @@ int wmain(int argc, wchar_t **argv) try
 		throw std::runtime_error("expected the fingerprint_cases.py output directory");
 	fs::path root = argv[1];
 	std::string incompatible;
+	auto observe = [&](const char *name) {
+		std::ifstream file(root / name, std::ios::binary);
+		std::vector<uint8_t> code(std::istreambuf_iterator<char>(file), {});
+		ShaderRecords::Observe(18, code.data(), code.size());
+	};
+	const auto budget = ShaderCache::memory_budget.exchange(0);
+	observe("day.dxbc");
+	ShaderCache::memory_budget = budget;
+	observe("stripped.dxbc");
+	if (!ShaderRecords::IsAmbiguous(18) || ShaderRecords::Find(18, "ps"))
+		incompatible += " dropped original";
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
 		const auto load = analyze(root / ("load" + suffix), Stage::Pixel, "loadPS");
 		const auto integer = analyze(root / ("uint-load" + suffix), Stage::Pixel, "loadPS");
@@ -113,6 +125,9 @@ int wmain(int argc, wchar_t **argv) try
 		const auto day = analyze(root / ("day" + suffix), Stage::Pixel, "mapPS");
 		const auto map = fingerprint(day);
 		if (suffix == ".dxbc") {
+			const auto sample = fingerprint(analyze(root / "sample.dxil", Stage::Pixel, "mapPS"));
+			if (Compare(sample, {&map, 1}, Mode::Strict).accepted())
+				incompatible += " sample-frequency input";
 			const std::string tokens[] = {Token(day), Token(day)};
 			auto accepted = ParseSelector(tokens, "strict", "o3.xyzw", "", "", "", 17);
 			auto rejected = ParseSelector(tokens, "strict", "o3.xyz", "", "", "", 17);

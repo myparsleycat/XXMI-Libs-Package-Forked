@@ -2923,9 +2923,14 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 		text.swap(trial);
 		return true;
 	});
-	for (const ShaderRegexGroup *group : groups) {
-		// Projection providers are cache candidates in their mapping's order.
-		if (!group->dxil() || colors.queue(*group))
+	while (!groups.empty()) {
+		const auto *group = groups.front();
+		groups = groups.subspan(1);
+		// Only legacy providers follow their mapping in the explicit cache candidates.
+		const auto providers = groups.first(group->projection ?
+			std::ranges::find_if(groups, &ShaderRegexGroup::dxil) - groups.begin() : 0);
+		groups = groups.subspan(providers.size());
+		if (colors.queue(*group))
 			continue;
 		const bool emission = group->pixel_map && group->pixel_map->kind == PixelMapPatch::Kind::Emission;
 		if (emission && emission_patched)
@@ -2979,7 +2984,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 				continue;
 			}
 			auto ordinal = patched->groups.size();
-			match = ApplyShaderProjections(*shader->declarations, *group, patched->groups, G->IniParamsReg, scratch,
+			match = ApplyShaderProjections(*shader->declarations, *group, providers, patched->groups, G->IniParamsReg, scratch,
 					[&](const ShaderPatch &program) {
 				DxilProjectionInputs inputs;
 				if (half_normal)
@@ -3522,8 +3527,13 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 				inferred.push_back(group);
 			else
 				candidates.push_back(group);
-			if (group->projection)
-				candidates.insert(candidates.end(), group->projection->providers.begin(), group->projection->providers.end());
+			if (group->projection) {
+				for (auto *provider : group->projection->providers)
+					if (!provider->fingerprint || ShaderRecords::Matches(shader->hash, *provider->fingerprint))
+						candidates.push_back(provider);
+				if (candidates.back() == group)
+					candidates.pop_back();
+			}
 		}
 		// Disk cache matches are a subsequence of this candidate list.
 		const auto explicit_count = candidates.size();

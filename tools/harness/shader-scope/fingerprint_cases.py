@@ -68,6 +68,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                     variants.append(("flat-blue", split, ["-D", "INTERPOLATION=nointerpolation", "-D", "BLUE"]))
             if fmt != "spirv" and name == "day":
                 variants.append(("early", "compatibility", ["-D", "EARLY"]))
+                if fmt == "dxil":
+                    variants.append(("sample", "compatibility", ["-D", "SAMPLE_INDEX"]))
             if name == "music":
                 variants.append(("comparison", "compatibility", ["-D", "COMPARISON"]))
             if fmt == "dxbc" and name == "day":

@@ -12,6 +12,9 @@ SamplerState linearSampler : register(s2);
 [earlydepthstencil]
 #endif
 float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
+#ifdef SAMPLE_INDEX
+             uint sampleIndex : SV_SampleIndex,
+#endif
 #ifdef DEPTH
              out float depth : SV_Depth,
 #endif
@@ -39,6 +42,8 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #elif defined(OTHER_PASS)
     clip(uv.x - 0.5);
     return float4(0, 1, 0, 1);
+#elif defined(SAMPLE_INDEX)
+    return float4(sampleIndex + 1, 0, 0, 1);
 #elif defined(NIGHT)
     return float4(0, 0, saturate(uv.x * 0.75 + 0.25), 1);
 #elif defined(UPDATE)
