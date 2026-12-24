@@ -981,12 +981,6 @@ void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT c
 		D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
 		const auto vertex_id = Dx12BufferSerial(vertices.BufferLocation, &flags);
 		const bool writable = vertex_id && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-		// A skin producer writes a UAV. Keep the first other surface as a
-		// boundary for consumers that require a draw-free command prefix.
-		if (!capture && !writable && has_static_surface && scene) {
-			advance(*this);
-			return;
-		}
 		if (writable && (capture || raster))
 			raster_inputs(capture ? &event : nullptr, list, {DrawCall::DrawIndexedInstanced, 0, count, instances, UINT(base), start, first, nullptr, 0}, vertex_id);
 		const bool fetched = !vertex_fetches.empty() && vertex_fetches.back().ordinal == ordinal + 1;
@@ -1000,7 +994,6 @@ void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT c
 		auto index_id = Dx12BufferSerial(indices.BufferLocation);
 		const Dx12Ray::Draw draw{vertices, indices, start, count, base};
 		if (auto key = draw.Key(vertex_id, index_id)) {
-			has_static_surface |= !writable;
 			meshes.commands.push_back({ordinal + 1, Dx12Ray::Surface{*key, UINT(list->mDraws + 1), {},
 				instances != 1 || first || state.topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST}});
 		} else if (!capture && fetched)
@@ -3308,11 +3301,7 @@ void Dx12RayRecording::Build(Dx12GraphicsCommandList *list, const D3D12_BUILD_RA
 				item = {{"flags", geometry.Flags}, {"type", geometry.Type}};
 			if (geometry.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
 				const auto &t = geometry.Triangles;
-				D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE;
-				const auto vertex_id = Dx12BufferSerial(t.VertexBuffer.StartAddress, &flags);
-				// Preserve the destination overwrite even if the sole input cannot be a skin output.
-				if (!capture && inputs.NumDescs == 1 && !(flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-					continue;
+				const auto vertex_id = Dx12BufferSerial(t.VertexBuffer.StartAddress);
 				auto index_id = Dx12BufferSerial(t.IndexBuffer);
 				if (capture) {
 					item["vb"] = t.VertexBuffer.StartAddress;
@@ -3357,6 +3346,7 @@ void Dx12RayRecording::Build(Dx12GraphicsCommandList *list, const D3D12_BUILD_RA
 			return;
 		}
 		build.triangle_count = UINT(meshes.triangles.size() - build.first_triangle);
+		build.geometry_count = inputs.NumDescs;
 		if (ray_visibility && (!desc.SourceAccelerationStructureData || desc.SourceAccelerationStructureData == dst)) {
 			capture_parts(list, inputs, build);
 			if (capture && !build.native.expired())
@@ -4623,6 +4613,10 @@ public:
 	Dx12Ray::SubmittedScene inputs;
 	std::vector<std::unique_ptr<Dx12Ray::BottomLevel>> visibility_levels, draw_levels;
 	std::unique_ptr<Dx12Ray::PrivateScene> scene, hit_scene, material_scene, draw_scene;
+	Dx12Ray::InstanceInput Instances() const
+	{
+		return {inputs.snapshot->instances.get(), 0, inputs.top.count, inputs.snapshot->instances, inputs.hidden_bottoms};
+	}
 	const Dx12Ray::PrivateScene &Visibility() const
 	{
 		return scene ? *scene : *draw_scene;
@@ -4652,19 +4646,16 @@ static std::unique_ptr<Dx12Ray::BottomLevel> combine_parts(const Dx12Ray::SceneD
 		const Dx12Ray::BottomUpdate *previous = nullptr)
 {
 	const bool per_draw = layout != Dx12Ray::CapturedMesh::Layout::Packed;
-	const bool all_hidden = inputs.parts.empty();
-	if (!all_hidden && (!inputs.native || (!per_draw && inputs.native->part_count < 2)))
+	if (!inputs.native || (!per_draw && inputs.native->part_count < 2))
 		return {};
-	const UINT part_count = inputs.native ? inputs.native->part_count : (inputs.slot_count ? inputs.slot_count : 1);
 	// Resolve omits explicitly hidden slots. Native slots can be reused only
 	// from the exact build's saved geometry, never from live scratch addresses.
 	std::vector<Dx12Ray::Replacement> slots;
-	slots.reserve(part_count);
+	slots.reserve(inputs.native->part_count);
 	auto part = inputs.parts.begin();
 	std::span<const D3D12_RAYTRACING_GEOMETRY_DESC> original;
-	for (UINT slot = 0; slot < part_count; ++slot) {
-		const auto flags = !inputs.native ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE :
-			inputs.native->original ? inputs.native->original->Geometry()[slot].Flags :
+	for (UINT slot = 0; slot < inputs.native->part_count; ++slot) {
+		const auto flags = inputs.native->original ? inputs.native->original->Geometry()[slot].Flags :
 			slot ? inputs.native->native[slot]->Flags(0) : inputs.native->first_flags;
 		if (part == inputs.parts.end() || part->slot != slot) {
 			slots.push_back({slot, Dx12Ray::Hidden{}, flags});
@@ -4704,17 +4695,6 @@ static void prepare_hit_geometry(const Dx12Ray::SceneDevice &context, SubmittedS
 	std::vector<InstancePatch> patches;
 	UINT contribution = private_contribution;
 	for (const auto &object : inputs.objects) {
-		if (!object.HasReplacement()) {
-			auto combined = combine_parts(context, object, space, pin.scene.get(), CapturedMesh::Layout::Packed, nullptr);
-			if (!combined || combined->GeometryCount() > private_contribution + 64 - contribution)
-				return;
-			D3D12_RAYTRACING_INSTANCE_DESC expected = {};
-			expected.AccelerationStructure = object.bottom.address;
-			patches.push_back({0, expected, *combined, InstancePatch::Match::LiveContribution, contribution});
-			contribution += combined->GeometryCount();
-			levels.push_back(std::move(combined));
-			continue;
-		}
 		if (!object.native || object.parts.empty())
 			return;
 		const auto &part = object.parts.front();
@@ -4745,8 +4725,7 @@ static void prepare_hit_geometry(const Dx12Ray::SceneDevice &context, SubmittedS
 		contribution += combined->GeometryCount();
 		levels.push_back(std::move(combined));
 	}
-	const InstanceInput instances{inputs.snapshot->instances.get(), 0, inputs.top.count, inputs.snapshot->instances};
-	auto draw = PrivateScene::Prepare(context, instances, patches, space, nullptr);
+	auto draw = PrivateScene::Prepare(context, pin.Instances(), patches, space);
 	if (!draw)
 		return;
 	// A prior inline query may already have submitted the cached scene.
@@ -4784,9 +4763,6 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 			Dx12ShimQueueUnordered(consumer.queue) || record.generation != config_generation)
 		return {};
 	std::lock_guard lock(pending_lock);
-	auto inputs = device->mRayHistory.Resolve(consumer, address, dx12_frame, record);
-	if (!inputs)
-		return {};
 	auto valid = [&](Dx12Ray::Range range) {
 		ID3D12Resource *resource;
 		Dx12ResourceInfo info;
@@ -4797,20 +4773,15 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 			return false;
 		return true;
 	};
-	if (!valid(inputs->top.result))
+	auto inputs = device->mRayHistory.Resolve(consumer, address, dx12_frame, record, valid);
+	if (!inputs || !valid(inputs->top.result) || !std::ranges::all_of(inputs->objects, [&](const auto &object) { return valid(object.bottom); }))
 		return {};
-	std::erase_if(inputs->objects, [&](const auto &object) {
-		return !object.HasReplacement() && !valid(object.bottom);
-	});
-	if (inputs->objects.empty() || !std::ranges::all_of(inputs->objects, [&](const auto &object) { return valid(object.bottom); }))
-		return {};
-	const bool any_replacement = std::ranges::any_of(inputs->objects, [](const auto &object) { return object.HasReplacement(); });
 	if (visibility_cache.pin) {
 		const auto &cached = visibility_cache.pin->inputs;
 		if (visibility_cache.queue.Get() == consumer.queue && cached.build == inputs->build &&
-				cached.objects == inputs->objects) {
+				cached.objects == inputs->objects && cached.hidden_bottoms == inputs->hidden_bottoms) {
 			auto &pin = *visibility_cache.pin.Get();
-			if (draw_tables && any_replacement && !pin.draw_scene) {
+			if (draw_tables && !cached.objects.empty() && !pin.draw_scene) {
 				prepare_hit_geometry(device->RayScene(), pin, true, consumer.queue);
 				commands = pin.draw_commands.Get();
 			}
@@ -4824,19 +4795,30 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 	pin->inputs = std::move(*inputs);
 	D3D12_RAYTRACING_INSTANCE_DESC expected = {};
 	const auto &objects = pin->inputs.objects;
-	const auto &first = objects.front();
-	expected.AccelerationStructure = first.bottom.address;
 	const UINT64 remaining = (std::min)(submission_limit, submission_budget.load());
 	UINT64 budget = remaining;
 	auto *orig = device->mOrig;
 	const auto context = device->RayScene();
 	if (!pin->Begin(context, D3D12_COMMAND_LIST_TYPE_DIRECT))
 		return {};
+	const auto instances = pin->Instances();
+	if (objects.empty()) {
+		pin->scene = Dx12Ray::PrivateScene::Prepare(context, instances, {}, budget);
+		if (!pin->scene)
+			return {};
+		pin->scene->Record(pin->recording.list.Get());
+		if (!pin->Close(context) || !pin->Reserve(remaining - budget))
+			return {};
+		commands = pin->recording.list.Get();
+		return pin;
+	}
+	const auto &first = objects.front();
+	expected.AccelerationStructure = first.bottom.address;
 	// Status-only opaque queries ignore hit table contributions. A lone
 	// multi-geometry object also needs its native-layout material fallback.
 	const bool recent_draw = draw_history.queue.Get() == consumer.queue && draw_history.generation == record.generation &&
 		UINT(dx12_frame) - draw_history.frame <= 1 && draw_history.levels.contains(first.bottom);
-	const bool share = any_replacement && (draw_tables || recent_draw) &&
+	const bool share = (draw_tables || recent_draw) &&
 		(objects.size() == 1 ? first.native && first.native->part_count == 1 :
 			std::ranges::all_of(objects, [](const auto &object) {
 				return std::ranges::none_of(object.parts, [](const auto &part) { return part.slot && part.replacement; });
@@ -4850,7 +4832,6 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 			return pin;
 		}
 	}
-	const Dx12Ray::InstanceInput instances{pin->inputs.snapshot->instances.get(), 0, pin->inputs.top.count, pin->inputs.snapshot->instances};
 	constexpr auto search = Dx12Ray::InstancePatch::Match::UniqueActiveAddress;
 	auto visibility_level = [&](const Dx12Ray::SceneStorage &storage) {
 		std::unique_ptr<Dx12Ray::BottomLevel> build;
@@ -4863,7 +4844,7 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 		std::vector<Dx12Ray::InstancePatch> changes;
 		for (const auto &object : objects) {
 			const Dx12Ray::BottomLevel *level;
-			if ((object.native && object.native->part_count > 1) || !object.HasReplacement()) {
+			if (object.native && object.native->part_count > 1) {
 				auto combined = combine_parts(context, object, budget, nullptr);
 				if (!combined)
 					return {};
@@ -4944,7 +4925,7 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 		if (!pin->textures.empty() && (!hidden || pin->hit_scene))
 			record_hit(true);
 	}
-	if (draw_tables && any_replacement)
+	if (draw_tables)
 		prepare_hit_geometry(context, *pin.Get(), false, consumer.queue);
 	if (samples && samples->material_offset && samples->FirstSubmission() && ray_materials)
 		pin->probe = Dx12Ray::MaterialProbe::Record(orig, pin->recording.list.Get(), *pin->scene,
@@ -5737,8 +5718,6 @@ bool Dx12RayCall::BindGeometry(const Dx12RaySamples::RayUpload &upload, const Su
 	std::map<UINT64, std::vector<UINT>> indices;
 	std::unordered_set<ID3D12Resource*> candidates;
 	for (const auto &object : scene.inputs.objects) {
-		if (!object.HasReplacement())
-			continue;
 		const auto &input = object.native->first_geometry.indices;
 		if (!indices.try_emplace(input.resource).second)
 			continue;
@@ -5758,39 +5737,33 @@ bool Dx12RayCall::BindGeometry(const Dx12RaySamples::RayUpload &upload, const Su
 		for (auto *resource : candidates)
 			mask |= Dx12DescriptorHeap::RawResourceBit(resource);
 	constexpr UINT block = Dx12DescriptorHeap::raw_block_size;
-	if (!indices.empty()) {
-		for (UINT start = 0; start < views->mCount; start += block) {
-			if (mask && !(views->mRawBuffers[start / block].load(std::memory_order_acquire) & mask))
+	for (UINT start = 0; start < views->mCount; start += block) {
+		if (mask && !(views->mRawBuffers[start / block].load(std::memory_order_acquire) & mask))
+			continue;
+		const UINT end = (std::min)(start + block, views->mCount);
+		for (UINT i = start; i < end; ++i) {
+			auto &slot = views->mSlots[i];
+			if (single ? std::atomic_ref(slot.resource).load(std::memory_order_relaxed) != single :
+					std::atomic_ref(slot.format).load(std::memory_order_relaxed) != DXGI_FORMAT_R32_TYPELESS)
 				continue;
-			const UINT end = (std::min)(start + block, views->mCount);
-			for (UINT i = start; i < end; ++i) {
-				auto &slot = views->mSlots[i];
-				if (single ? std::atomic_ref(slot.resource).load(std::memory_order_relaxed) != single :
-						std::atomic_ref(slot.format).load(std::memory_order_relaxed) != DXGI_FORMAT_R32_TYPELESS)
-					continue;
-				const auto ib = views->ReadSlot(&slot);
-				if (!ib.IsRawBuffer() || (complete && !candidates.contains(ib.resource)))
-					continue;
-				if (auto found = indices.find(Dx12ResourceSerial(ib.resource)); found != indices.end())
-					found->second.push_back(i);
-			}
+			const auto ib = views->ReadSlot(&slot);
+			if (!ib.IsRawBuffer() || (complete && !candidates.contains(ib.resource)))
+				continue;
+			if (auto found = indices.find(Dx12ResourceSerial(ib.resource)); found != indices.end())
+				found->second.push_back(i);
 		}
 	}
 	for (size_t n = 0; n < scene.draw_levels.size(); ++n) {
 		const auto &object = scene.inputs.objects[n];
-		const auto &level = *scene.draw_levels[n];
-		if (!object.HasReplacement()) {
-			counts.push_back(0);
-			continue;
-		}
-		const UINT slots = level.GeometryCount();
-		counts.push_back(slots);
-		all.resize(all.size() + slots);
 		const auto &native = *object.native;
 		const auto &input = native.first_geometry;
 		const auto &materials = *object.parts.front().materials;
 		const auto &[channel, uv] = *materials.coordinates.Channels().begin();
+		const auto &level = *scene.draw_levels[n];
+		const UINT slots = level.GeometryCount();
 		const UINT draws = slots - native.part_count + 1;
+		counts.push_back(slots);
+		all.resize(all.size() + slots);
 		auto edits = std::span(all).last(slots);
 		DescriptorSnapshotBatch batch;
 		for (UINT index : indices.at(input.indices.resource)) {
@@ -5915,7 +5888,7 @@ bool Dx12RayCall::BindEdits(const Dx12RaySamples::RayUpload &upload, const Dx12R
 	else {
 		auto remaining = std::span(geometry);
 		for (UINT count : counts) {
-			instances.push_back({count ? 255u : 0u, 0, remaining.first(count)});
+			instances.push_back({255, 0, remaining.first(count)});
 			remaining = remaining.subspan(count);
 		}
 	}
@@ -6238,14 +6211,15 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 			}
 			auto *scene = prepared ? prepared.Get() : inline_scene;
 			UINT64 hit_scene = 0;
-			const bool any_replacement = std::ranges::any_of(scene->inputs.objects, [](const auto &o) { return o.HasReplacement(); });
-			// Only the combined BLAS preserves both native geometry flags and slot order.
+			// Masking leaves every visible primitive and hit record unchanged.
+			const bool masks_only = scene->inputs.objects.empty();
 			const auto *target = scene->hit_scene.get();
-			if (table && scene->scene && (!any_replacement || (ray_call->independent_of_primitive_index && scene->scene->Combined())))
+			if (table && scene->scene && (masks_only ||
+					(ray_call->independent_of_primitive_index && scene->scene->Combined())))
 				target = scene->scene.get();
 			UINT paired = 0;
-			const bool geometry = table && any_replacement && ray_call->BindGeometry(upload, *scene, paired);
-			const bool materials = table && any_replacement && !geometry && ray_call->BindMaterials(upload, *scene);
+			const bool geometry = table && ray_call->BindGeometry(upload, *scene, paired);
+			const bool materials = table && !geometry && ray_call->BindMaterials(upload, *scene);
 			if (geometry)
 				target = scene->draw_scene.get();
 			else if (materials)
@@ -6255,11 +6229,8 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 				if (geometry && samples) {
 					samples->paired_streams += paired;
 					samples->hit_objects += UINT(scene->inputs.objects.size());
-					for (size_t i = 0; i < scene->draw_levels.size(); ++i) {
-						const auto &obj = scene->inputs.objects[i];
-						const UINT native_parts = obj.native ? obj.native->part_count : (obj.slot_count ? obj.slot_count : 1);
-						samples->hit_draws += scene->draw_levels[i]->GeometryCount() - native_parts + 1;
-					}
+					for (size_t i = 0; i < scene->draw_levels.size(); ++i)
+						samples->hit_draws += scene->draw_levels[i]->GeometryCount() - scene->inputs.objects[i].native->part_count + 1;
 				}
 				if (!geometry && !materials)
 					ray_call->dispatch->BindRaygen(upload.desc, upload.prefix, ray_call->table.ptr);
@@ -6269,7 +6240,7 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 			if (capture)
 				publish_event({{"type", "sample"}, {"record", id}, {"ordinal", call}, {"order", order}, {"index", index},
 					{"ray_scene_candidate", {{"build", {scene->inputs.build.order, scene->inputs.build.index,
-						scene->inputs.build.ordinal}}, {"blas", scene->inputs.objects.front().bottom.address},
+						scene->inputs.build.ordinal}}, {"blas", masks_only ? scene->inputs.hidden_bottoms.front().address : scene->inputs.objects.front().bottom.address},
 						{"tlas", scene->inputs.top.result.address}, {"private", scene->Visibility().Address()},
 						{"hit_scene", hit_scene}, {"hit_materials", materials && hit_scene},
 						{"hit_geometry", geometry && hit_scene},

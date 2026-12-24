@@ -649,9 +649,26 @@ dispatch = 1, 1, 1
     return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
 
 
+def check_skipped_blas():
+    mod.mkdir(parents=True, exist_ok=True)
+    (mod / "skin.ini").write_text("[TextureOverrideSkip]\nhash = 52a140fd\nhandling = skip\n", encoding="ascii")
+    for shared in (False, True):
+        args = ["frames=5", "visibility_rays", "visibility_table", "split_visibility", "multiple_rows"]
+        if shared:
+            args.append("share_after_close")
+        picture = subprocess.check_output([run / "skin.exe", *args], cwd=run, text=True)
+        # The translated instance uses a different BLAS built from the same
+        # streams, unless the upload was changed to share the target address.
+        visible = int(shared or "--visibility" not in sys.argv)
+        assert f"visibility square/bar: {visible} 0 then 1 0, translated square: 1 1" in picture, picture
+        assert "empty" in next(line for line in picture.splitlines() if "game square" in line), picture
+        assert b"debug layer error" not in (run / "d3d11_log.txt").read_bytes()
+
+
 if "--runtime" in sys.argv:
     outputs = (trace, run / "dx12_raster.jsonl", run / "dx12_diagnostics")
     before = [p.stat().st_mtime_ns if p.exists() else None for p in outputs]
+    check_skipped_blas()
     capture(77, "empty", probe=("visibility_rays", "multiple_rows"), frames=5)
     capture(73, "empty", "palette_rays", probe=("palette_rays", "visibility_rays", "visibility_table",
                                                "split_visibility", "joined_parts", "multiple_rows", "trace_surface"), frames=5)
@@ -664,6 +681,7 @@ if "--runtime" in sys.argv:
     sys.exit(0)
 
 
+check_skipped_blas()
 for options in [(), ("partial_blas",), ("visibility_table", "rs11"), ("visibility_table",),
                 ("visibility_table", "late_scene"), ("visibility_table", "indirect_visibility"),
                 ("visibility_table", "indirect_visibility", "late_scene"), ("multiple_rows",),

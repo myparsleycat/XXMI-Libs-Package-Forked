@@ -1338,7 +1338,12 @@ static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12
 		transition(list.Get(), scene->Instances(), D3D12_RESOURCE_STATE_COPY_DEST, read_rows);
 		if (palette_rays) {
 			patches[0].private_contribution = 2;
+			Dx12Ray::Range hidden[65];
 			if (search_hits) {
+				// Culled addresses must not consume live contributions or require hit records.
+				for (UINT i = 0; i < ARRAYSIZE(hidden); ++i)
+					hidden[i] = {1, row.AccelerationStructure + (i + 1) * D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT};
+				instances.hidden = hidden;
 				live_rows.Attach(create_buffer(rows->GetDesc().Width, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
 				instances.buffer = live_rows.Get();
 				patches[0].private_contribution = 4;

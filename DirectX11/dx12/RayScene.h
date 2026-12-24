@@ -473,6 +473,8 @@ struct InstanceInput {
 	UINT64 offset;
 	UINT count;
 	std::shared_ptr<ID3D12Resource> snapshot;
+	// Strictly increasing by BLAS address, disjoint from replacement patches.
+	std::span<const Range> hidden;
 };
 
 std::shared_ptr<ID3D12Resource> CaptureInstances(const SceneDevice &context,
@@ -573,7 +575,7 @@ class PrivateScene : public AccelerationStructure {
 		std::optional<UINT> private_contribution;
 	};
 	std::vector<PatchedRow> results;
-	UINT patch_count, source_count, guard_offset;
+	UINT patch_count, source_count, guard_offset, hidden_count, match_offset;
 	bool live_contribution, distinct_addresses;
 	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlas = {};
 	UINT64 source_offset;

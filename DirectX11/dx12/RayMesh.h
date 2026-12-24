@@ -5,6 +5,7 @@
 #include <array>
 #include <compare>
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -195,6 +196,7 @@ struct Bottom {
 	UINT triangle_count = 0;
 	bool single_build = false;
 	std::weak_ptr<SceneStorage> native;
+	UINT geometry_count = 0;
 };
 
 struct Top {
@@ -346,13 +348,6 @@ struct SubmittedBottom {
 	};
 	std::vector<Part> parts;
 	Range alternate_positions{};
-	UINT slot_count = 0;
-	bool HasReplacement() const {
-		for (const auto &part : parts)
-			if (part.replacement)
-				return true;
-		return false;
-	}
 	bool operator==(const SubmittedBottom &) const = default;
 };
 
@@ -361,20 +356,10 @@ struct SubmittedScene {
 	std::shared_ptr<SceneStorage> snapshot;
 	Location build;
 	std::vector<SubmittedBottom> objects;
+	std::vector<Range> hidden_bottoms;
 };
 
 class History {
-	struct HiddenKey {
-		Range indices;
-		UINT width, count;
-		auto operator<=>(const HiddenKey &) const = default;
-	};
-	struct HiddenBottom {
-		Range result;
-		UINT slots = 0;
-		std::vector<HiddenKey> keys;
-		bool ready = false;
-	};
 	struct Build {
 		Location location;
 		Range result;
@@ -382,12 +367,11 @@ class History {
 		struct Input {
 			Triangle triangle;
 			std::shared_ptr<Match> mesh;
-			UINT64 vertex_version;
+			UINT64 vertex_version, index_version;
 		};
 		std::vector<Input> inputs;
 		std::optional<Location> barrier;
 		bool single = false;
-		bool all_hidden = false;
 		std::weak_ptr<SceneStorage> native;
 		UINT slots = 0;
 	};
@@ -395,8 +379,7 @@ class History {
 		Top top;
 		Location build;
 		std::optional<Location> barrier;
-		std::vector<UINT64> bottoms;
-		std::vector<HiddenBottom> hidden_bottoms;
+		std::vector<UINT64> bottoms, complete;
 	};
 	std::optional<Active> active;
 	struct Version {
@@ -411,13 +394,37 @@ class History {
 	std::map<UINT64, UINT64> writes;
 	std::map<UINT64, Version> poses;
 	std::map<UINT64, Build> builds;
+	std::set<Range> built_ranges;
+
+	struct Skip {
+		UINT64 vertex_version, index_version;
+		Location producer;
+	};
+	std::map<Geometry, Skip> skips;
+	std::vector<Geometry> visible;
+	std::map<UINT64, size_t> visible_since;
+	struct HiddenBottom {
+		Range result;
+		Location barrier;
+		struct Input {
+			Geometry geometry;
+			Location skip;
+		};
+		std::vector<Input> inputs;
+	};
+	std::map<UINT64, HiddenBottom> hidden_bottoms;
+	std::map<UINT64, std::set<UINT64>> dependents;
+	size_t hidden_slots = 0;
+	void RevokeHidden(const Geometry &geometry, bool skipped);
+	void RememberHidden(Location consumer);
+	void ForgetHidden(UINT64 address);
+	void ClearHidden();
+
 	struct PreviousInput {
 		Geometry geometry;
 		Location build;
 	};
 	std::map<Range, PreviousInput> previous_inputs;
-	std::set<HiddenKey> hidden_geometries;
-	std::map<UINT64, HiddenBottom> hidden_bottoms;
 	UINT requested_frame = 0, requested_generation = 0;
 	std::map<UINT64, std::weak_ptr<SceneStorage>> requested_snapshots;
 
@@ -425,7 +432,8 @@ public:
 	// Serialized with the deferred reader. Only the current ordered versions
 	// with live GPU storage can be used by a subsequent submission.
 	std::vector<Scene> Submit(const Recording &recording, Location submission, UINT now, UINT config);
-	std::optional<SubmittedScene> Resolve(Location consumer, UINT64 address, UINT now, const Recording &record) const;
+	std::optional<SubmittedScene> Resolve(Location consumer, UINT64 address, UINT now, const Recording &record,
+		const std::function<bool(Range)> &live);
 	UINT64 SkinWrite(Range vertices, UINT now, UINT config) const;
 	void RequestSnapshots(std::span<const UINT64> skins, const Bottom &build, UINT now, UINT config);
 	bool NeedsSnapshot(const Geometry &geometry, UINT64 skin, UINT now, UINT config) const;

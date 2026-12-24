@@ -240,7 +240,6 @@ struct Dx12RayRecording {
 	Dx12RayCall *ray_call = nullptr;
 	std::shared_ptr<Dx12RaySamples> samples;
 	Dx12Ray::Recording meshes;
-	bool has_static_surface = false;
 	std::map<Dx12Ray::Range, UINT64> skin_writes;
 	UINT geometry_generation = 0;
 	std::vector<Dx12Ray::GeometryHistory::Change> geometry_changes;
