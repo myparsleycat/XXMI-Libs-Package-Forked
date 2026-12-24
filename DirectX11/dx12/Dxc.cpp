@@ -503,11 +503,11 @@ static bool get_bytecode(IDxcResult *result, ID3DBlob **bytecode)
 
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, Dx12HlslInput input, ID3DBlob **bytecode, std::string *errors,
-		const std::vector<std::wstring> &extra)
+		const std::vector<std::wstring> &extra, std::vector<ShaderIncludeFile> *dependencies)
 {
 	ShaderStats::Timer timer(std::ranges::find(extra, L"-spirv") == extra.end() ? ShaderStats::dxil : ShaderStats::spirv);
 	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, input == Dx12HlslInput::Recursive,
-		input == Dx12HlslInput::Preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra);
+		input == Dx12HlslInput::Preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra, dependencies);
 	return get_bytecode(result.Get(), bytecode);
 }
 

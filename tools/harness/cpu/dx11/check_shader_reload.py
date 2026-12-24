@@ -201,39 +201,40 @@ def check_volume_guid_include(directory):
         assert "volume_header_changed" in changed, "F10 missed the change to the volume GUID include"
 
 
+def wait_for_publication(folder, expected=None, *, exclude=()):
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        for path in folder.glob("*.bin"):
+            if path not in exclude and path.is_file() and (expected is None or path.read_bytes() == expected):
+                return path
+        sleep(0.01)
+    raise AssertionError("the compiled shader was not published with the expected contents")
+
+
 def check_disk_cache(directory):
-    folder = directory / "ShaderCache" / "Shaders" / "v2" / "Compiled" / "DXBC"
-
-    def wait_for_publication(expected=None, *, exclude=None):
-        deadline = monotonic() + 10
-        while monotonic() < deadline:
-            for path in folder.glob("*.bin"):
-                if path != exclude and path.is_file() and (expected is None or path.read_bytes() == expected):
-                    return path
-            sleep(0.01)
-        raise AssertionError("the compiled shader was not published with the expected contents")
-
+    folder = directory / "ShaderCache/Shaders/v2/Compiled/DXBC"
     configure(directory, "disk.hlsl", disk=True)
-    (directory / "disk.hlsl").write_text('#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
+    (directory / "disk.hlsl").write_text(
+        '#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { float x = float2(COLOR, 0); return x; }')
     leaf = directory / "disk-leaf.hlsl"
     leaf.write_text("#define COLOR 1".ljust(len("#error disk_include_changed")) + "\n")
     with harness(directory) as reload:
         reload()
-        binary = wait_for_publication()
+        binary = wait_for_publication(folder)
     first, = reload_logs(directory)
     assert "Reused compiled custom shader:" in first, "a disk write discarded the in-memory result"
     assert list(folder.glob("*.bin")) == [binary]
     cached_bytes = binary.read_bytes()
     binary.write_bytes(cached_bytes[:-1] + bytes([cached_bytes[-1] ^ 1]))
     with harness(directory) as reload:
-        assert wait_for_publication(cached_bytes) == binary, "a damaged shader was not rebuilt"
+        assert wait_for_publication(folder, cached_bytes) == binary, "a damaged shader was not rebuilt"
         binary.unlink()
     binary.mkdir()
     with harness(directory) as reload:
         reload()
         binary.rmdir()
         reload()
-        assert wait_for_publication(cached_bytes) == binary, "F10 did not retry saving the disk cache"
+        assert wait_for_publication(folder, cached_bytes) == binary, "F10 did not retry saving the disk cache"
     retry, _ = reload_logs(directory)
     assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
     configure(directory, "disk.hlsl", disk=True, memory=0)
@@ -241,6 +242,7 @@ def check_disk_cache(directory):
         reload()
     uncached, = reload_logs(directory)
     assert "Loaded cached shader:" in uncached, "zero memory budget must preserve disk reuse on F10"
+    assert uncached.count("X3206") == 1, "disk reuse lost or duplicated the compiler warning after retry"
     with harness(directory) as reload:
         configure(directory, "disk.hlsl", disk=True, memory=0, policy=0)
         with read_handle(directory / "d3d11.dll", share=0):
@@ -248,7 +250,7 @@ def check_disk_cache(directory):
             reload()
             assert list(folder.glob("*.bin")) == [binary], "strict mode wrote a cache without identifying the DLL"
         reload()
-        wait_for_publication(exclude=binary)
+        wait_for_publication(folder, exclude={binary})
         reload()
     locked, retry, restored, warm = reload_logs(directory)
     assert all("Loaded cached shader:" not in section for section in (locked, retry, restored)), \
@@ -275,13 +277,36 @@ def check_disk_cache(directory):
 
 def check_disk_cache_preprocessor_warning(directory):
     configure(directory, "warning.hlsl", disk=True)
+    folder = directory / "ShaderCache/Shaders/v2/Compiled/DXBC"
+    previous = set(folder.glob("*.bin"))
+    leaf = directory / "color.hlsli"
+    # Redefining either unused macro produces the same preprocessed shader.
     (directory / "warning.hlsl").write_text(
-        "#define COLOR 1\n#define COLOR 2\nfloat4 main(): SV_Target { return COLOR; }")
+        '#define COLOR 1\n#define ALPHA 1\n#include "color.hlsli"\nfloat4 main(): SV_Target { return 1; }')
+    leaf.write_text("#define COLOR 2\n")
     with harness(directory) as reload:
         reload()
+        wait_for_publication(folder, exclude=previous)
     reused, = reload_logs(directory)
     assert "Reused compiled custom shader:" in reused, \
         "F10 recompiled a shader whose preprocessing warned while cache_shaders was enabled"
+    assert reused.count("X1519") == 1
+    with harness(directory) as reload:
+        leaf.write_text("#define ALPHA 2\n")
+        reload()
+        leaf.write_text("#define COLOR 1\n")
+        reload()
+        leaf.write_text("#define COLOR 2\n")
+        with (directory / "d3dx.ini").open("a") as ini:
+            ini.write("flags = optimization_level3 warnings_are_errors\n")
+        reload()
+    log = (directory / "d3d11_log.txt").read_text(errors="replace")
+    warm, different, changed, strict = log.split("Reloading d3dx.ini...")
+    assert "Loaded cached shader:" in warm, "a fresh process recompiled a shader with a preprocessing warning"
+    assert warm.count("X1519: 'COLOR'") == 1, "disk reuse lost or duplicated the preprocessing warning"
+    assert "X1519: 'ALPHA'" in different, "identical preprocessed text reused a different macro's warning"
+    assert "X1519" not in changed and "Error compiling" not in changed, "changing an include kept stale diagnostics"
+    assert "Error compiling custom shader" in strict, "warnings_are_errors accepted a cached shader"
 
 
 def check_regex_cache(directory):

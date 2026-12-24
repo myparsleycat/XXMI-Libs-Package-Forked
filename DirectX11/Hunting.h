@@ -38,6 +38,7 @@ struct ShaderIncludeFile {
 	std::wstring path;
 	// No contents means Open tried this path before falling back to the working directory.
 	std::optional<std::string> contents;
+	bool operator==(const ShaderIncludeFile &) const = default;
 };
 
 // Custom #include handler used to track which shaders need to be reloaded after an included file is modified
