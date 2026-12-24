@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "DxilPatch.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -2922,9 +2923,14 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 		text.swap(trial);
 		return true;
 	});
-	for (const ShaderRegexGroup *group : groups) {
-		// Projection providers are cache candidates in their mapping's order.
-		if (!group->dxil() || colors.queue(*group))
+	while (!groups.empty()) {
+		const auto *group = groups.front();
+		groups = groups.subspan(1);
+		// Only legacy providers follow their mapping in the explicit cache candidates.
+		const auto providers = groups.first(group->projection ?
+			std::ranges::find_if(groups, &ShaderRegexGroup::dxil) - groups.begin() : 0);
+		groups = groups.subspan(providers.size());
+		if (colors.queue(*group))
 			continue;
 		const bool emission = group->pixel_map && group->pixel_map->kind == PixelMapPatch::Kind::Emission;
 		if (emission && emission_patched)
@@ -2978,7 +2984,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 				continue;
 			}
 			auto ordinal = patched->groups.size();
-			match = ApplyShaderProjections(*shader->declarations, *group, patched->groups, G->IniParamsReg, scratch,
+			match = ApplyShaderProjections(*shader->declarations, *group, providers, patched->groups, G->IniParamsReg, scratch,
 					[&](const ShaderPatch &program) {
 				DxilProjectionInputs inputs;
 				if (half_normal)
@@ -3351,6 +3357,8 @@ static bool compatible_ini_params(const Dx12ShaderInfo &shader, unsigned reg)
 struct DxilShaderPlan {
 	DxilPatchState *owner = nullptr;
 	std::once_flag classified;
+	std::shared_ptr<const ShaderRecords::Replacement> binary;
+	std::unique_ptr<Dx12ShaderInfo> fix;
 	ShaderPatchEligibility eligibility;
 	std::vector<const ShaderRegexGroup*> groups;
 	std::atomic<const CacheEntry*> base{}, last{};
@@ -3364,7 +3372,7 @@ static std::atomic<UINT> base_stages;
 bool DxilMayPatchBase(const Dx12ShaderInfo *shader)
 {
 	// Pipeline creation does not hold the configuration lock.
-	return shader && shader->dxil && shader->bytecode && (base_stages.load() & (1u << shader->stage))
+	return shader && (shader->dxil || ShaderRecords::fixes) && shader->bytecode && (base_stages.load() & (1u << shader->stage))
 		&& (!shader->patch_state || shader->patch_state->base_possible.load());
 }
 
@@ -3397,6 +3405,8 @@ void DxilCompilePatchRules()
 				stages |= 1u << stage;
 		}
 	}
+	if (ShaderRecords::fixes)
+		stages |= (1u << DX12_STAGE_VS) | (1u << DX12_STAGE_PS);
 	base_stages.store(stages);
 }
 
@@ -3420,6 +3430,8 @@ static void classify_shader(const Dx12ShaderInfo *shader, DxilShaderPlan &plan)
 	};
 	ShaderRegexScratch scratch;
 	for (auto *group : stage_rules[shader->stage]) {
+		if (group->fingerprint && !ShaderRecords::Matches(shader->hash, *group->fingerprint))
+			continue;
 		if (!shader->dxil && (!group->pixel_map || group->pixel_map->kind == PixelMapPatch::Kind::LegacyCutout))
 			continue;
 		if (group->pixel_map) {
@@ -3443,16 +3455,27 @@ static void classify_shader(const Dx12ShaderInfo *shader, DxilShaderPlan &plan)
 		else
 			plan.eligibility.unconditional = true;
 	}
-	if (plan.owner && !plan.eligibility.unconditional)
+	if (plan.owner && ShaderRecords::fixes) {
+		plan.binary = ShaderRecords::LookupFix(shader->hash);
+		if (plan.binary) {
+			auto fix = std::make_unique<Dx12ShaderInfo>(*shader);
+			fix->patch_state = nullptr;
+			fix->bytecode = plan.binary->code.data();
+			fix->size = UINT32(plan.binary->code.size());
+			fix->hash = fnv_64_buf(fix->bytecode, fix->size);
+			plan.fix = std::move(fix);
+		}
+	}
+	if (plan.owner && !plan.fix && !plan.eligibility.unconditional)
 		plan.owner->base_possible.store(false);
 }
 
 static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse use, MaterialSlots materials)
 {
-	if (!shader_regex_dxil_groups || !shader || (!shader->dxil &&
+	if (!shader_regex_dxil_groups || !shader || (!shader->dxil && !ShaderRecords::fixes &&
 	    (!materials.any() || shader->stage != DX12_STAGE_PS || shader->has_uav || !shader->reflected)))
 		return NULL;
-	if (stage_rules[shader->stage].empty() || !shader->bytecode || !shader->size) {
+	if ((stage_rules[shader->stage].empty() && !ShaderRecords::fixes) || !shader->bytecode || !shader->size) {
 		ShaderStats::rejections.add();
 		return nullptr;
 	}
@@ -3504,8 +3527,13 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 				inferred.push_back(group);
 			else
 				candidates.push_back(group);
-			if (group->projection)
-				candidates.insert(candidates.end(), group->projection->providers.begin(), group->projection->providers.end());
+			if (group->projection) {
+				for (auto *provider : group->projection->providers)
+					if (!provider->fingerprint || ShaderRecords::Matches(shader->hash, *provider->fingerprint))
+						candidates.push_back(provider);
+				if (candidates.back() == group)
+					candidates.pop_back();
+			}
 		}
 		// Disk cache matches are a subsequence of this candidate list.
 		const auto explicit_count = candidates.size();
@@ -3677,12 +3705,19 @@ std::span<const std::wstring> DxilMatchedGroups(const Dx12ShaderInfo *shader)
 const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse use, const UINT64 **added_srv, MaterialSlots materials)
 {
 	const auto *entry = dxil_patch(shader, use, materials);
-	if (!entry)
+	if (!entry || entry->outcome != DxilPatchOutcome::PATCHED) {
+		if (ShaderRecords::fixes && shader && shader->patch_state && (!entry || entry->outcome != DxilPatchOutcome::FAILED)) {
+			if (auto plan = shader->patch_state->plan.load(); plan && plan->fix) {
+				static constexpr UINT64 none[2]{};
+				if (added_srv)
+					*added_srv = none;
+				return plan->fix.get();
+			}
+		}
 		return nullptr;
+	}
 	if (added_srv)
 		*added_srv = entry->added_srv;
-	if (entry->outcome != DxilPatchOutcome::PATCHED)
-		return nullptr;
 	if (use == DxilPatchUse::Draw)
 		ShaderStats::selections.add();
 	return &entry->shader;

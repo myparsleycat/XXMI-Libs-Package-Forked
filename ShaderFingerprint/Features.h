@@ -1,0 +1,76 @@
+#pragma once
+
+#include "../DirectX11/ShaderDeclarations.h"
+#include "../DirectX11/vk/SpirvLayout.h"
+
+#include <compare>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ShaderFingerprint {
+
+enum class Format : uint8_t { DXBC, DXIL, SPIRV };
+enum class Stage : uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute };
+enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
+// DXBC and DXIL use the same interpolation mode numbers.
+enum class Interpolation : uint8_t {
+	Undefined, Flat, Linear, Centroid, NoPerspective, NoPerspectiveCentroid, Sample, NoPerspectiveSample
+};
+enum class Kind : uint8_t { Constants, Sampler, Texture, Structured, Raw, Storage };
+enum class Dimension : uint8_t { None, Buffer, D1, D1Array, D2, D2Array, D2MS, D2MSArray, D3, Cube, CubeArray };
+
+struct Interface {
+	uint32_t location;
+	uint8_t mask;
+	Scalar scalar;
+	std::string semantic;
+	uint32_t index;
+	uint8_t active = 0;
+	Interpolation interpolation = Interpolation::Undefined;
+	auto operator<=>(const Interface &) const = default;
+};
+
+struct Resource {
+	Kind kind;
+	Dimension dimension;
+	uint32_t space, slot;
+	uint32_t bytes = 0;
+	std::optional<uint32_t> used;
+	std::optional<bool> dynamic;
+	ShaderSamplers::Mode sampler_mode = ShaderSamplers::None;
+	Scalar texture_type = Scalar::Unknown;
+	uint8_t sample_count = 0;
+	bool has_counter = false;
+	bool globally_coherent = false;
+	bool rasterizer_ordered = false;
+	bool depth = false;
+	Scalar element_type = Scalar::Unknown;
+	uint8_t element_bits = 0, element_components = 0;
+	uint32_t array_offset = 0;
+	uint32_t array_count = 0; // Zero denotes a runtime array for SPIR-V storage buffers.
+	SpirvUniformLayout uniforms;
+	bool multisampled() const { return dimension == Dimension::D2MS || dimension == Dimension::D2MSArray; }
+	auto operator<=>(const Resource &) const = default;
+};
+
+struct Features {
+	Format format;
+	Stage stage;
+	std::vector<Interface> inputs, outputs;
+	std::vector<Resource> resources;
+	std::vector<uint32_t> operations;
+	uint32_t samples = 0;
+	uint32_t discards = 0;
+	bool resources_known = true;
+	bool specialized = false;
+	bool operator==(const Features &) const = default;
+};
+
+std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code);
+std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage, std::string_view entry);
+
+}

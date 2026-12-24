@@ -24,7 +24,11 @@ function Get-ShaderSource([string]$Path, [string]$Region) {
 $regex = (Get-ShaderSource 'DirectX11/IniHandler.cpp' Regex) +
     (Get-ShaderSource 'DirectX11/ShaderRegex.cpp' Regex) +
     (Get-ShaderSource 'DirectX11/ShaderRegex.cpp' Inference) +
-    (Get-ShaderSource 'DirectX11/ShaderRegex.h') + (Get-ShaderSource 'vcpkg.json')
+    (Get-ShaderSource 'ShaderFingerprint/Match.cpp') + (Get-ShaderSource 'ShaderFingerprint/Selector.cpp') +
+    (Get-ShaderSource 'ShaderFingerprint/Features.cpp') + (Get-ShaderSource 'DirectX11/ShaderRecords.cpp') +
+    (Get-ShaderSource 'DirectX11/ShaderRegex.h') + (Get-ShaderSource 'DirectX11/ByteCodeReader.h') +
+    (Get-ShaderSource 'DirectX11/ByteCodeReader.cpp') + (Get-ShaderSource 'ShaderFingerprint/Container.h') +
+    (Get-ShaderSource 'vcpkg.json')
 $translation = (Get-ShaderSource 'DirectX11/ShaderPatch.cpp') + (Get-ShaderSource 'DirectX11/ShaderPatch.h') +
     (Get-ShaderSource 'DirectX11/DxbcAssembly.h') + (Get-ShaderSource 'DirectX11/ShaderControlFlow.h') +
     (Get-ShaderSource 'DirectX11/vk/SpirvDeclaration.h')
@@ -47,6 +51,7 @@ $domains = [ordered]@{
     Vulkan = '1' + $regex + $translation + (Get-ShaderSource 'DirectX11/vk/SpirvPatch.cpp') +
         (Get-ShaderSource 'DirectX11/vk/SpirvPatch.h') + (Get-ShaderSource 'DirectX11/vk/SpirvPatchCache.cpp') +
         (Get-ShaderSource 'DirectX11/vk/Spirv.cpp') + (Get-ShaderSource 'DirectX11/vk/Spirv.h') +
+        (Get-ShaderSource 'DirectX11/vk/SpirvLayout.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvConvert.cpp') + (Get-ShaderSource 'DirectX11/vk/SpirvConvert.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvTools.cpp') + (Get-ShaderSource 'DirectX11/vk/SpirvTools.h')
     DXBC = '1' + $compile

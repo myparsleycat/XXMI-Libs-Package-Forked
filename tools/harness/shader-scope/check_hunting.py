@@ -1,4 +1,5 @@
 """Exercise hunting on real draws without sending input to the desktop."""
+import json
 import shutil
 import struct
 import subprocess
@@ -27,7 +28,7 @@ def run(root, mode, selection, marking="skip"):
     settings = ["Loader.target=harness.exe", "Loader.require_admin=false", "System.check_foreground_window=0",
                 "Hunting.hunting=1", "Hunting.repeat_rate=1", f"Hunting.marking_mode={marking}"]
     if selection == "capture":
-        settings.extend(["Hunting.analyse_frame=NO_VK_F24",
+        settings.extend(["Hunting.analyse_frame=NO_VK_F24", "Hunting.capture_shader_fingerprints=1",
                          "Hunting.analyse_options=dump_rt dump_tex dump_cb dump_vb dump_ib buf txt dds"])
     elif selection == "hold":
         settings.extend(["Hunting.analyse_frame=NO_VK_F24", "Hunting.analyse_options=hold dump_tex dds"])
@@ -67,6 +68,21 @@ def check_capture(root, vulkan):
         log = (folder / "log.txt").read_text()
         assert "Dispatch(ThreadGroupCountX:1, ThreadGroupCountY:1, ThreadGroupCountZ:1)" in log
     first = "000002" if vulkan else "000001"
+    draws = [row.split("\t") for row in (folder / "shader-draws.tsv").read_text().splitlines()]
+    stages = {}
+    for _, _, draw, stage, record_id in draws:
+        if int(draw) != int(first):
+            continue
+        record = json.loads((folder / f"shader-{record_id}.sfc").read_bytes())
+        assert bool(record["entry"]) == vulkan
+        if vulkan and stage == "vs":
+            semantics = {field["semantic"] for field in record["features"]["outputs"]}
+            assert {"sv_position", "psize", "sv_clipdistance", "sv_culldistance"} <= semantics, semantics
+        stages[stage] = record["hash"]
+    assert {"vs", "ps"} <= stages.keys(), stages
+    original, = folder.glob(f"{first}-ib=*-vs=*.buf")
+    for stage, shader_hash in stages.items():
+        assert f"-{stage}={shader_hash:016x}" in original.name, (stage, original.name)
 
     def read(binding, extension):
         path, = folder.glob(f"{first}-{binding}*-vs=*.{extension}")

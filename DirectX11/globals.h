@@ -70,6 +70,7 @@ enum class MarkingAction {
 	DUMP_MASK  = 0x000000e, // HLSL, Assembly and/or ShaderRegex is selected
 	MONO_SS    = 0x0000010,
 	SS_IF_PINK = 0x0000040,
+	FINGERPRINT = 0x0000080,
 
 	DEFAULT    = 0x0000003,
 };
@@ -81,6 +82,7 @@ static EnumName_t<const wchar_t *, MarkingAction> MarkingActionNames[] = {
 	{L"regex", MarkingAction::REGEX},
 	{L"ShaderRegex", MarkingAction::REGEX},
 	{L"clipboard", MarkingAction::CLIPBOARD},
+	{L"fingerprint", MarkingAction::FINGERPRINT},
 	{L"mono_snapshot", MarkingAction::MONO_SS},
 	{L"snapshot_if_pink", MarkingAction::SS_IF_PINK},
 	{NULL, MarkingAction::INVALID} // End of list marker
@@ -132,6 +134,8 @@ struct OriginalShaderInfo
 	// shader_regex_hash of the sections it was patched under, so that a
 	// config reload that leaves those sections alone can keep it:
 	bool replacement_from_regex = false;
+	bool replacement_from_fingerprint = false;
+	bool restore_original = false;
 	uint32_t replacement_regex_hash = 0;
 	std::wstring infoText;
 };
@@ -280,6 +284,9 @@ struct ShaderOverride {
 	char model[20]; // More than long enough for even ps_4_0_level_9_0
 	int allow_duplicate_hashes;
 	float filter_index, backup_filter_index;
+	float shader_regex_filter = FLT_MAX;
+	float fingerprint_filter = FLT_MAX;
+	float effective_filter() const { return filter_index != FLT_MAX ? filter_index : fingerprint_filter; }
 
 	CommandList command_list;
 	CommandList post_command_list;

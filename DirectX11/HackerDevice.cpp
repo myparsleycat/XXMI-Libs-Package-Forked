@@ -10,6 +10,7 @@
 
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
+#include "ShaderRecords.h"
 #include "lock.h"
 
 #include "HackerDevice.h"
@@ -1417,7 +1418,7 @@ HRESULT HackerDevice::ProcessShaderNotFoundInShaderFixes(UINT64 hash,
 	// have a copy for every shader seen. If we are performing any sort of deferred shader replacement, such as pipline
 	// state analysis we always need to keep a copy of the original bytecode for later analysis. For now the shader
 	// regex engine counts as deferred, though that may change with optimisations in the future.
-	if (G->hunting || shader_regex_d3d_groups) {
+	if (G->hunting || shader_regex_d3d_groups || ShaderRecords::fixes) {
 		// The copy is made before taking the lock the render thread
 		// holds for every draw call:
 		ID3DBlob* blob;
@@ -2658,6 +2659,27 @@ fnv:
 	return hash;
 }
 
+void forget_replacement_srv_slots(ID3D11DeviceChild* shader)
+{
+	EnterCriticalSectionPretty(&G->mShaderBindingsLock);
+	G->mReplacementBufferSrvSlots.erase(shader);
+	LeaveCriticalSection(&G->mShaderBindingsLock);
+}
+
+void note_replacement_srv_slots(ID3D11DeviceChild* shader, const void* bytecode, size_t size)
+{
+	ShaderBindings bindings{};
+	if (!get_shader_bindings_from_bytecode(bytecode, size, &bindings)) {
+		forget_replacement_srv_slots(shader);
+		return;
+	}
+	uint64_t slots[2];
+	get_buffer_srv_slots(bindings, slots);
+	EnterCriticalSectionPretty(&G->mShaderBindingsLock);
+	G->mReplacementBufferSrvSlots[shader] = { slots[0], slots[1] };
+	LeaveCriticalSection(&G->mShaderBindingsLock);
+}
+
 static void CacheShaderBindings(uint64_t hash, const void* pShaderBytecode, SIZE_T BytecodeLength)
 {
 	{
@@ -2718,6 +2740,9 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateShader(const void *pShaderBytecode
 
 	// Calculate hash
 	hash = hash_shader(pShaderBytecode, BytecodeLength);
+	const bool observed = ShaderRecords::enabled.load(std::memory_order_relaxed);
+	if (observed)
+		ShaderRecords::Observe(hash, pShaderBytecode, BytecodeLength);
 
 	Profiling::Spike::Scope spike(Profiling::Spike::SHADER_CREATE, shaderType, hash);
 
@@ -2746,6 +2771,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::CreateShader(const void *pShaderBytecode
 	if (hr == S_OK) {
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 			G->mShaders[*ppShader] = hash;
+			if (!observed && ShaderRecords::enabled.load(std::memory_order_relaxed))
+				ShaderRecords::Observe(hash, pShaderBytecode, BytecodeLength);
 			G->shader_handle_generation++;
 			LogDebugW(L"    %ls: handle = %p, hash = %016I64x\n", shaderType, *ppShader, hash);
 		LeaveCriticalSection(&G->mCriticalSection);

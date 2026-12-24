@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CommandList.h"
+#include "ByteCodeReader.h"
 #include "vk/SpirvDeclaration.h"
 
 #include <array>
@@ -16,95 +17,6 @@
 
 bool get_shader_model_from_bytecode(const void* data, size_t size, std::string* out_model);
 
-enum class ShaderConstantBufferType : uint8_t
-{
-	NONE              = 0,
-	IMMEDIATE_INDEXED = 1,
-	DYNAMIC_INDEXED   = 2
-};
-
-struct ShaderConstantBuffer
-{
-	ShaderConstantBufferType type = ShaderConstantBufferType::NONE;
-	uint32_t size = 0;
-	int32_t set = -1;
-};
-
-enum class ShaderResourceType : uint8_t
-{
-	NONE       = 0,
-	TYPED      = 1,
-	STRUCTURED = 2,
-	RAW        = 3
-};
-
-struct ShaderResource
-{
-	ShaderResourceType type = ShaderResourceType::NONE;
-
-	// Always D3D_SRV_DIMENSION_BUFFEREX for ShaderResourceType::RAW.
-	// Always D3D_SRV_DIMENSION_BUFFER for ShaderResourceType::STRUCTURED.
-	D3D_SRV_DIMENSION dimension = D3D_SRV_DIMENSION_UNKNOWN;
-
-	// Only meaningful for ShaderResourceType::STRUCTURED.
-	uint32_t stride = 0;
-
-	// The descriptor set a Vulkan shader has it in, -1 otherwise
-	int32_t set = -1;
-};
-
-struct ShaderSlotRange
-{
-	uint32_t first = 0;
-	uint32_t last = 0;
-	uint32_t count = 0;
-
-	void include(uint32_t slot) noexcept
-	{
-		if (count == 0)
-			first = last = slot;
-
-		if (slot < first)
-			first = slot;
-
-		if (slot > last)
-			last = slot;
-
-		++count;
-	}
-};
-
-struct ShaderSample
-{
-	uint32_t discards;
-	uint8_t slot;
-	bool biased;
-	int8_t identity_swizzle = -1;
-	uint8_t conditional_outputs = 0;
-	uint8_t direct_outputs = 0;
-};
-
-struct ShaderBindings
-{
-	uint32_t target_count = 0;
-	std::array<ShaderConstantBuffer, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> constant_buffers{};
-	std::array<ShaderResource, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> resources{};
-	// The registers of the textures the code samples, in the order it first
-	// does, when the shader analysis can identify them.
-	std::vector<uint8_t> sampled;
-	struct TextureRange {
-		uint8_t first, count;
-	};
-	std::vector<TextureRange> texture_ranges;
-	void index_texture_ranges();
-	// Includes repeated, non-comparison 2D samples in instruction order.
-	std::vector<ShaderSample> samples;
-	uint32_t discard_count = 0;
-
-	ShaderSlotRange constant_buffer_slots{};
-	ShaderSlotRange resource_slots{};
-};
-
 struct OriginalShaderInfo;
 
 std::string disassemble_shader_regex(const void *data, size_t size);
@@ -118,7 +30,8 @@ struct ShaderRegexLinks {
 	bool classified = false;
 };
 ShaderRegexLinks link_shader_regex_groups(const char *stage, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *dx12 = nullptr, std::span<const std::wstring> matches = {});
+	const Dx12ShaderInfo *dx12 = nullptr, std::span<const std::wstring> matches = {},
+	const std::string *entry_declarations = nullptr);
 
 // Works out and applies the ShaderRegex outcome for one shader registered in
 // G->mReloadedShaders: links the command lists of the matched groups to its
@@ -156,6 +69,7 @@ public:
 // Config reload: forgets the results of the previous ShaderRegex sections.
 // Call with G->mCriticalSection held.
 void drop_stale_shader_regex_results();
+void invalidate_shader_regex(UINT64 hash);
 
 typedef std::set<std::string> ShaderRegexTemps;
 typedef std::set<std::string> ShaderRegexModels;
@@ -346,6 +260,7 @@ struct VertexSource {
 class ShaderRegexGroup {
 public:
 	std::wstring ini_section;
+	std::optional<size_t> fingerprint;
 
 	ShaderRegexPatterns patterns;
 

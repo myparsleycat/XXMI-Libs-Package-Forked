@@ -1,7 +1,6 @@
 #include <algorithm>
-#include "um/d3d11TokenizedProgramFormat.hpp"
-#include "globals.h"
 #include "ByteCodeReader.h"
+#include "um/d3d11TokenizedProgramFormat.hpp"
 #include "ShaderDeclarations.h"
 
 static D3D_SRV_DIMENSION dxbc_dimension_to_srv(D3D10_SB_RESOURCE_DIMENSION d)
@@ -39,27 +38,6 @@ void get_buffer_srv_slots(const ShaderBindings& bindings, uint64_t slots[2])
 		if (type == ShaderResourceType::STRUCTURED || type == ShaderResourceType::RAW)
 			slots[i >> 6] |= 1ull << (i & 63);
 	}
-}
-
-void forget_replacement_srv_slots(ID3D11DeviceChild* shader)
-{
-	EnterCriticalSectionPretty(&G->mShaderBindingsLock);
-	G->mReplacementBufferSrvSlots.erase(shader);
-	LeaveCriticalSection(&G->mShaderBindingsLock);
-}
-
-void note_replacement_srv_slots(ID3D11DeviceChild* shader, const void* bytecode, size_t size)
-{
-	ShaderBindings bindings{};
-	if (!get_shader_bindings_from_bytecode(bytecode, size, &bindings)) {
-		forget_replacement_srv_slots(shader);
-		return;
-	}
-	uint64_t slots[2];
-	get_buffer_srv_slots(bindings, slots);
-	EnterCriticalSectionPretty(&G->mShaderBindingsLock);
-	G->mReplacementBufferSrvSlots[shader] = { slots[0], slots[1] };
-	LeaveCriticalSection(&G->mShaderBindingsLock);
 }
 
 // Skip only operands with a known extent. A relative index may introduce
@@ -119,7 +97,8 @@ static bool record_texture_access(D3D10_SB_OPCODE_TYPE op, const uint8_t *tokens
 	return false;
 }
 
-bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBindings* out, ShaderSamplers *samplers)
+bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBindings* out, ShaderSamplers *samplers,
+		DxbcOperations *operations)
 {
 	if (!data || !out || size < 32)
 		return false;
@@ -162,7 +141,7 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 
 		const uint32_t dword_count = read_u32(chunk + 12);
 		const size_t token_bytes = static_cast<size_t>(dword_count) * sizeof(uint32_t);
-		if (dword_count < 2 || token_bytes > chunk_size)
+		if (dword_count < 2 || token_bytes > chunk_size || (operations && token_bytes != chunk_size))
 			return false;
 
 		// The first two DWORDs are the version and token count.
@@ -205,9 +184,60 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			while (first_operand < end && DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
 				first_operand += 4;
 
+			if (operations) {
+				if (op >= D3D10_SB_NUM_OPCODES || DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
+					return false;
+				if (op == D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS && (token & D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL))
+					operations->early_depth_stencil = true;
+				if (op >= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED && op <= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED)
+					operations->resources_known = false;
+				if (op == D3D10_SB_OPCODE_SAMPLE || op == D3D10_SB_OPCODE_SAMPLE_B ||
+					op == D3D10_SB_OPCODE_SAMPLE_L || op == D3D10_SB_OPCODE_SAMPLE_D ||
+					op == D3DWDDM1_3_SB_OPCODE_SAMPLE_CLAMP_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_B_CLAMP_FEEDBACK ||
+					op == D3DWDDM1_3_SB_OPCODE_SAMPLE_L_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK)
+					++operations->samples;
+				if (!(op >= D3D10_SB_OPCODE_DCL_RESOURCE && op <= D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) &&
+					!(op >= D3D11_SB_OPCODE_DCL_STREAM && op <= D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED))
+					operations->instructions.push_back(op | (token & (D3D10_SB_INSTRUCTION_SATURATE_MASK | D3D11_SB_INSTRUCTION_PRECISE_VALUES_MASK)));
+			}
+
 			const auto sample_count = out->samples.size();
 			switch (op)
 			{
+			case D3D10_SB_OPCODE_DCL_INPUT:
+				if (operations && DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER) {
+					if (first_operand == end)
+						return false;
+					const auto type = DECODE_D3D10_SB_OPERAND_TYPE(read_u32(first_operand));
+					// D3D11_SB_OPERAND_TYPE_INNER_COVERAGE is missing from the bundled D3D11 header.
+					constexpr unsigned inner_coverage = 42;
+					operations->coverage |= type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK;
+					operations->inner_coverage |= type == inner_coverage;
+				}
+				break;
+			case D3D10_SB_OPCODE_DCL_INPUT_PS:
+			case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
+			{
+				if (!operations)
+					break;
+				// SIV has a name token after the register index.
+				const auto tail = op == D3D10_SB_OPCODE_DCL_INPUT_PS_SIV ? 8 : 4;
+				if (end - first_operand < tail + 4)
+					return false;
+				const auto operand = read_u32(first_operand);
+				if (DECODE_D3D10_SB_OPERAND_TYPE(operand) != D3D10_SB_OPERAND_TYPE_INPUT)
+					break;
+				if (DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(operand) != D3D10_SB_OPERAND_INDEX_1D ||
+					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+					return false;
+				const auto reg = read_u32(end - tail);
+				const auto mode = DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(token);
+				if (reg >= operations->interpolation.size() ||
+					(operations->interpolation[reg] && operations->interpolation[reg] != mode))
+					return false;
+				operations->interpolation[reg] = uint8_t(mode);
+				break;
+			}
 			case D3D10_SB_OPCODE_DCL_OUTPUT:
 				if (length >= 3 && DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER &&
 				    DECODE_D3D10_SB_OPERAND_TYPE(read_u32(tokens + 4)) == D3D10_SB_OPERAND_TYPE_OUTPUT)
@@ -240,8 +270,11 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 				const auto index_dimension = ranged ? D3D10_SB_OPERAND_INDEX_3D : D3D10_SB_OPERAND_INDEX_1D;
 				if (DECODE_D3D10_SB_OPERAND_TYPE(resource) != D3D10_SB_OPERAND_TYPE_RESOURCE ||
 					DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(resource) != index_dimension ||
-					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, resource) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, resource) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32) {
+					if (operations)
+						operations->resources_known = false;
 					break;
+				}
 
 				const uint32_t first = read_u32(tokens + (index_token + ranged) * 4);
 				uint32_t last = first;
@@ -265,7 +298,18 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					declaration.type = ShaderResourceType::TYPED;
 					declaration.dimension = dxbc_dimension_to_srv(DECODE_D3D10_SB_RESOURCE_DIMENSION(token));
 				}
+				if (operations && last >= out->resources.size())
+					operations->resources_known = false;
 				for (uint32_t slot = first; slot <= last && slot < out->resources.size(); ++slot) {
+					if (operations && declaration.type == ShaderResourceType::TYPED) {
+						const auto types = read_u32(tokens + value_token * 4);
+						const auto type = DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(types, 0);
+						if (types == unsigned(type) * 0x1111u)
+							operations->return_types[slot] = uint8_t(type);
+						if (declaration.dimension == D3D_SRV_DIMENSION_TEXTURE2DMS ||
+								declaration.dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY)
+							operations->sample_counts[slot] = uint8_t(DECODE_D3D10_SB_RESOURCE_SAMPLE_COUNT(token));
+					}
 					if (ranged)
 						range_ids[slot] = read_u32(tokens + index_token * 4);
 					out->resources[slot] = declaration;
@@ -276,16 +320,24 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 
 			case D3D10_SB_OPCODE_DCL_SAMPLER:
 			{
-				if (!samplers || length != (ranged ? 6u : 3u))
+				if (!samplers || length != (ranged ? 6u : 3u)) {
+					if (operations)
+						operations->resources_known = false;
 					break;
+				}
 				const auto operand = read_u32(tokens + 4);
 				if (DECODE_D3D10_SB_OPERAND_TYPE(operand) != D3D10_SB_OPERAND_TYPE_SAMPLER ||
-				    DECODE_IS_D3D10_SB_OPERAND_EXTENDED(operand) || (ranged && read_u32(tokens + 20)))
+				    DECODE_IS_D3D10_SB_OPERAND_EXTENDED(operand) || (ranged && read_u32(tokens + 20))) {
+					if (operations)
+						operations->resources_known = false;
 					break;
+				}
 				const auto first = read_u32(tokens + (ranged ? 12 : 8));
 				const auto last = ranged ? read_u32(tokens + 16) : first;
 				if (first <= last && last < samplers->slots.size())
 					samplers->declare(first, last - first + 1, DECODE_D3D10_SB_SAMPLER_MODE(token));
+				else if (operations)
+					operations->resources_known = false;
 				break;
 			}
 			case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER:
@@ -300,12 +352,17 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, cb) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
 					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, cb) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
 					(ranged && (DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(2, cb) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
-						read_u32(tokens + 24) != 0)))
+						read_u32(tokens + 24) != 0))) {
+					if (operations)
+						operations->resources_known = false;
 					break;
+				}
 
 				const uint32_t first = read_u32(tokens + (ranged ? 12 : 8));
 				const uint32_t last = ranged ? read_u32(tokens + 16) : first;
 				const uint32_t size = read_u32(tokens + (ranged ? 20 : 12));
+				if (operations && last >= out->constant_buffers.size())
+					operations->resources_known = false;
 				for (uint32_t slot = first; slot <= last && slot < out->constant_buffers.size(); ++slot) {
 					auto& binding = out->constant_buffers[slot];
 					binding.size = size;
@@ -390,6 +447,11 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			remaining -= length;
 		}
 
+		if (operations) {
+			if (branch_depth)
+				return false;
+			operations->resources_known &= !ranged;
+		}
 		if (repeated_outputs)
 			for (auto &sample : out->samples)
 				sample.direct_outputs &= ~repeated_outputs;

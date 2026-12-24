@@ -2101,6 +2101,7 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 
 	ShaderRegexScratch scratch;
 	std::vector<const ShaderRegexGroup *> applied_groups;
+	size_t unchanged = 0;
 	std::vector<SpirvDeclaration> projected_resources;
 	TextureSlots applied_slots;
 	unsigned next_ordinal = candidates.empty() ? 0 : candidates.back().ordinal + 1;
@@ -2175,7 +2176,8 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 				inputs.normal = *inferred_normal;
 			}
 			const auto prefix = "%zz" + std::to_string(candidate.ordinal) + "_";
-			applied = ApplyShaderProjections(*shader_declarations, *candidate.group, applied_groups, G->IniParamsReg, scratch,
+			applied = ApplyShaderProjections(*shader_declarations, *candidate.group, candidate.group->projection->providers,
+					applied_groups, G->IniParamsReg, scratch,
 					[&](const ShaderPatch &program) {
 				if (program.reads_sample && !outputs->color_sample(program.colors.begin()->first, inputs))
 					return false;
@@ -2198,6 +2200,9 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 			continue;
 		}
 		if (applied) {
+			// The standalone patch tool uses an unnamed group to request the assembled prelude.
+			if (!candidate.group->ini_section.empty() && candidate.group->spirv_declarations.empty() && text == saved)
+				++unchanged;
 			applied_groups.push_back(candidate.group);
 			if (slot)
 				applied_slots.include(*slot);
@@ -2314,10 +2319,12 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 				return true;
 			});
 	}
-	// Patterns that matched without changing anything are still a match:
-	// with nothing to do to the shader, there is nothing to tell apart
 	if (applied_groups.empty() && !candidates.empty())
 		return SpirvPatchOutcome::NO_MATCH;
+	for (const auto *group : applied_groups)
+		patched->groups.push_back(group->ini_section);
+	if (unchanged && unchanged == applied_groups.size())
+		return SpirvPatchOutcome::MATCH_ONLY;
 
 	for (start = 0; start < text.size(); start = end + 1) {
 		end = text.find('\n', start);
@@ -2380,8 +2387,6 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 			}
 		}
 	}
-	for (const auto *group : applied_groups)
-		patched->groups.push_back(group->ini_section);
 	return SpirvPatchOutcome::PATCHED;
 }
 

@@ -10,6 +10,7 @@
 // Hierarchy:
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
+#include "ShaderRecords.h"
 #include "Hunting.h"
 #include "ShaderStats.h"
 
@@ -655,10 +656,12 @@ bool HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 	// the game binding the shader again since, so make sure the one
 	// bound is the current one. Held across the unlock below so that a
 	// reload on another thread cannot release it under us:
-	if (orig_info->replacement && orig_info->replacement_from_regex) {
+	if (orig_info->replacement && (orig_info->replacement_from_regex || orig_info->replacement_from_fingerprint))
 		replacement = (ID3D11Shader*)orig_info->replacement;
+	else if (orig_info->restore_original && !orig_info->replacement && !orig_info->linkage)
+		replacement = (ID3D11Shader*)shader;
+	if (replacement)
 		replacement->AddRef();
-	}
 
 	// Now that we've finished updating our data structures we can drop the
 	// critical section before calling into DirectX to bind the replacement
@@ -702,6 +705,12 @@ void HackerContext::UpdateDeferredShaderGeneration()
 	// whatever is bound to every stage. DeferredShaderReplacement() is
 	// still the one to decide under the lock:
 	mDeferredShaderGeneration = G->deferred_shader_generation;
+	if (ShaderRecords::enabled.load(std::memory_order_relaxed) && !IsDx12ShimContext()) {
+		if (mCurrentVertexShaderHandle && !mCurrentVertexShader)
+			mCurrentVertexShader = LookupShaderHandle(mCurrentVertexShaderHandle.Get())->hash;
+		if (mCurrentPixelShaderHandle && !mCurrentPixelShader)
+			mCurrentPixelShader = LookupShaderHandle(mCurrentPixelShaderHandle.Get())->hash;
+	}
 	mVertexShaderDeferredPending = true;
 	mHullShaderDeferredPending = true;
 	mDomainShaderDeferredPending = true;
@@ -731,7 +740,9 @@ ShaderOverride* HackerContext::LookupShaderOverride(UINT64 hash)
 	i = lookup_shaderoverride(hash);
 	entry->hash = hash;
 	entry->generation = generation;
-	entry->shader_override = (i != G->mShaderOverrideMap.end()) ? &i->second : NULL;
+	// Removing the last dynamic link must also clear the implicit partner filter.
+	entry->shader_override = i != G->mShaderOverrideMap.end() && !i->second.command_list.ini_section.empty()
+		? &i->second : nullptr;
 	return entry->shader_override;
 }
 
@@ -797,7 +808,7 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 {
 	Profiling::State profiling_state;
 
-	if (!shader_regex_d3d_groups)
+	if (!shader_regex_d3d_groups && !ShaderRecords::fixes && mDeferredShaderGeneration == G->deferred_shader_generation)
 		return;
 
 	UpdateDeferredShaderGeneration();
@@ -1230,6 +1241,8 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 	if (!G->fix_enabled || hunting_only || (data.marking == MarkingMode::ORIGINAL && IsDx12ShimContext()))
 		goto out_profile;
 
+	if (ShaderRecords::pending.load(std::memory_order_acquire) && !IsDx12ShimContext())
+		ShaderRecords::LinkCommands();
 	DeferredShaderReplacementBeforeDraw();
 
 	// Override settings?
@@ -3035,7 +3048,7 @@ STDMETHODIMP_(void) HackerContext::SetShader(THIS_
 		// lookup/find takes measurable amounts of CPU time.
 		//
 		// grumble grumble this optimisation caught me out *TWICE* grumble grumble -DSS
-		if (!G->mShaderOverrideMap.empty() || shader_regex_d3d_groups || (G->hunting == HUNTING_MODE_ENABLED) || GpuWatch::enabled) {
+		if (!G->mShaderOverrideMap.empty() || shader_regex_d3d_groups || ShaderRecords::enabled.load(std::memory_order_relaxed) || (G->hunting == HUNTING_MODE_ENABLED) || GpuWatch::enabled) {
 			// Both this lookup and the one in mReloadedShaders below:
 			const ShaderHandleCacheEntry *entry = LookupShaderHandle(pShader);
 			reload_info = entry->reload_info;

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "VkCommon.h"
+#include "SpirvLayout.h"
 
 // What can be read out of a SPIR-V module without executing anything: which
 // stage it is for and what it expects to be bound where. Vulkan has no
@@ -45,13 +47,6 @@ struct SpirvBinding {
 			(kind == SPIRV_SSBO && read_only);
 	}
 	bool is_sampler() const { return kind == SPIRV_SAMPLER || kind == SPIRV_TEXTURE_SAMPLER; }
-};
-
-// An input or an output of the stage that has a location
-struct SpirvVarying {
-	uint32_t location;
-	// 1 to 4
-	uint32_t components;
 };
 
 struct SpirvInfo {
@@ -96,4 +91,30 @@ struct SpirvBufferAccess {
 	bool row_major = false;
 };
 
+struct SpirvEntry {
+	std::unordered_set<uint32_t> functions, variables;
+};
+
+struct SpirvEntryBinding : SpirvBinding {
+	uint32_t array_offset, array_count;
+	SpirvVarying::Scalar element_type;
+	uint8_t element_bits, element_components;
+	bool multisampled;
+	SpirvVarying::Scalar sampled_type;
+	bool depth, comparison;
+	SpirvUniformLayout uniforms;
+};
+
+struct SpirvEntryInfo {
+	bool valid, incomplete_bindings;
+	uint32_t discard_count;
+	std::vector<SpirvEntryBinding> bindings;
+	std::vector<SpirvEntryVarying> in, out;
+	struct BuiltinOutput {
+		uint32_t builtin, bytes;
+	};
+	std::vector<BuiltinOutput> builtin_outputs;
+};
+
 void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses = nullptr);
+void SpirvReflectEntry(const uint32_t *code, size_t words, const SpirvEntry &entry, SpirvEntryInfo *info);

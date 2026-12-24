@@ -327,11 +327,15 @@ int wmain(int argc, wchar_t **argv)
 	save(key, SpirvPatchOutcome::PATCHED, bad_index);
 	require_rejected(key, "an entry with a descriptor-set word past the code must be rejected");
 
-	save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched());
-	SpirvPatchOutcome no_match;
-	SpirvPatched empty;
-	require(SpirvPatchCache(key).load(&no_match, &empty) && no_match == SpirvPatchOutcome::NO_MATCH,
-		"an entry with no patch must survive the round-trip");
+	for (auto outcome : {SpirvPatchOutcome::NO_MATCH, SpirvPatchOutcome::MATCH_ONLY}) {
+		SpirvPatched entry, loaded;
+		if (outcome == SpirvPatchOutcome::MATCH_ONLY)
+			entry.groups = { L"FingerprintRegexFilter" };
+		save(key, outcome, entry);
+		SpirvPatchOutcome result;
+		require(SpirvPatchCache(key).load(&result, &loaded) && outcome == result && loaded.groups == entry.groups,
+			"unmodified shaders must retain their callback matches across cache loads");
+	}
 
 	HANDLE oversized = CreateFileW(path, FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	const BYTE trailer = 0;

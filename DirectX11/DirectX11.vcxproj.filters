@@ -47,9 +47,6 @@
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp">
       <Filter>Third-Party Dependencies\CRC32C</Filter>
     </ClCompile>
-    <ClCompile Include="ByteCodeReader.cpp">
-      <Filter>Shader Handling</Filter>
-    </ClCompile>
     <ClCompile Include="..\D3D_Shaders\Assembler.cpp">
       <Filter>Third-Party Dependencies\D3D_Shaders</Filter>
     </ClCompile>
@@ -156,7 +153,6 @@
     <ClCompile Include="dx12\DxilPatch.cpp" />
     <ClCompile Include="dx12\DxilPatchCache.cpp" />
     <ClCompile Include="dx12\DxilAtlas.cpp" />
-    <ClCompile Include="dx12\DxilMetadata.cpp" />
     <ClCompile Include="dx12\LatencyMarkers.cpp" />
     <ClCompile Include="dx12\PresentPass.cpp" />
     <ClCompile Include="dx12\FrameDriver.cpp" />
@@ -164,7 +160,6 @@
     <ClCompile Include="dx12\ShimDevice.cpp" />
     <ClCompile Include="dx12\ShimObjects.cpp" />
     <ClCompile Include="dx12\ShimPipeline.cpp" />
-    <ClCompile Include="vk\Spirv.cpp" />
     <ClCompile Include="vk\SpirvConvert.cpp" />
     <ClCompile Include="vk\SpirvPatch.cpp" />
     <ClCompile Include="vk\SpirvPatchCache.cpp" />
@@ -356,6 +351,7 @@
     <ClInclude Include="dx12\ShimObjects.h" />
     <ClInclude Include="dx12\ShimPipeline.h" />
     <ClInclude Include="vk\Spirv.h" />
+    <ClInclude Include="vk\SpirvLayout.h" />
     <ClInclude Include="vk\SpirvConvert.h" />
     <ClInclude Include="vk\SpirvPatch.h" />
     <ClInclude Include="vk\SpirvPatchCache.h" />

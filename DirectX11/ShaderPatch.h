@@ -455,14 +455,8 @@ DxilDeclaration PatchDxilDeclaration(SpirvDeclaration resource);
 std::shared_ptr<const ShaderPatch> CompileShaderPatch(const ShaderRegexGroup &group,
 	const std::vector<std::string> &pattern, int ini);
 
-struct ProjectedPatch {
-	size_t provider;
-	std::shared_ptr<const ShaderPatch> program;
-	std::vector<size_t> dependencies;
-};
-std::vector<ProjectedPatch> CompileShaderProjections(const std::string &declarations, const ShaderRegexGroup::Projection &projection,
-	std::span<const ShaderRegexGroup *const> applied, int ini, ShaderRegexScratch &scratch);
 bool ApplyShaderProjections(const std::string &declarations, const ShaderRegexGroup &mapping,
+	std::span<const ShaderRegexGroup *const> providers,
 	std::vector<const ShaderRegexGroup *> &applied, int ini, ShaderRegexScratch &scratch,
 	const std::function<bool(const ShaderPatch &)> &emit);
 struct CameraPosition {

@@ -22,6 +22,9 @@ struct Dx12DxilCBuffer {
 struct Dx12DxilStructuredBuffer {
 	UINT space, reg, count, stride;
 	bool uav;
+	bool has_counter;
+	bool globally_coherent;
+	bool rasterizer_ordered;
 };
 
 using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT>;
@@ -29,6 +32,7 @@ using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_
 struct DxilInputRow {
 	BYTE id = UINT8_MAX;
 	BYTE row = 0;
+	BYTE interpolation = 0;
 };
 using DxilInputRows = std::array<DxilInputRow, D3D12_PS_INPUT_REGISTER_COUNT>;
 
@@ -106,6 +110,8 @@ struct DxilVertexFetch {
 };
 
 struct Dx12DxilResources {
+	bool complete = true;
+	bool early_depth_stencil = false;
 	std::shared_ptr<const DxilSkinCache> skin_cache;
 	std::shared_ptr<const DxilVertexFetch> vertex_fetch;
 	// Empty when the intrinsic was declared but call provenance is unresolved.
@@ -113,6 +119,8 @@ struct Dx12DxilResources {
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
 	std::array<BYTE, 128> srv_dimensions{};
+	std::array<BYTE, 128> srv_component_types{};
+	std::array<BYTE, 128> srv_sample_counts{};
 	ShaderSamplers samplers;
 	DxilInputRows input_rows;
 	DxilTargetIds target_ids;
@@ -120,3 +128,6 @@ struct Dx12DxilResources {
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false);
+
+// LLVM instruction records below 256, binary operators from 256, DX intrinsics from 512.
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations);

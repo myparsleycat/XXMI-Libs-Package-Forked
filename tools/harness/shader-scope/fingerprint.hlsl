@@ -1,0 +1,146 @@
+cbuffer Transform : register(b0) {
+    float4 rows[32];
+}
+Texture2D image : register(t1);
+#ifdef COMPARISON
+SamplerComparisonState linearSampler : register(s2);
+#else
+SamplerState linearSampler : register(s2);
+#endif
+
+#ifdef EARLY
+[earlydepthstencil]
+#endif
+float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
+#ifdef SAMPLE_INDEX
+             uint sampleIndex : SV_SampleIndex,
+#elif defined(COVERAGE)
+             uint coverage : COVERAGE,
+#endif
+#ifdef DEPTH
+             out float depth : SV_Depth,
+#endif
+             out float4 material : SV_Target2,
+#ifdef PARTIAL
+             out float3 light : SV_Target3
+#else
+             out float4 light : SV_Target3
+#endif
+) : SV_Target0 {
+    float2 uv = pos.xy / 16;
+#ifdef DEPTH
+    depth = 0.3;
+#endif
+    normal = float4(uv, 0, 1);
+    material = normal.yxwz;
+#ifdef PARTIAL
+    light = material.xyz;
+#else
+    light = material * 0.5;
+#endif
+#ifdef EARLY
+    clip(uv.x - 0.5);
+    return float4(0, 0, 1, 1);
+#elif defined(OTHER_PASS)
+    clip(uv.x - 0.5);
+    return float4(0, 1, 0, 1);
+#elif defined(SAMPLE_INDEX)
+    return float4(sampleIndex + 1, 0, 0, 1);
+#elif defined(COVERAGE)
+    return float4(coverage + 1, 0, 0, 1);
+#elif defined(NIGHT)
+    return float4(0, 0, saturate(uv.x * 0.75 + 0.25), 1);
+#elif defined(UPDATE)
+    return float4(saturate(uv.y + 1), 0, 0, 1);
+#else
+    return float4(1, 0, 0, 1);
+#endif
+}
+
+#ifdef SECONDARY
+[[vk::location(0), vk::index(1)]]
+#endif
+float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    float2 mask = saturate((rows[0].zw - rows[0].xy - abs(uv)) * rows[1].zw);
+#ifdef COMPARISON
+    float value = image.SampleCmpLevelZero(linearSampler, uv, 0.4);
+    return float4(0, 1, value * mask.x * mask.y, 1);
+#else
+    float4 color = image.Sample(linearSampler, uv);
+#ifdef OTHER_PASS
+    clip(color.a - mask.y);
+    return color * mask.x;
+#else
+    return color * mask.x * mask.y;
+#endif
+#endif
+}
+
+#ifndef COMPARISON
+float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {
+    float4 glow = image.Sample(linearSampler, uv * 3.5);
+    return lerp(glow, rows[1], step(0.998, glow.a));
+}
+#endif
+
+#ifdef UINT_LOAD
+Texture2D<uint4> source : register(t1);
+#else
+Texture2D<float4> source : register(t1);
+#endif
+
+#ifdef MSAA
+Texture2DMS<float4, MSAA> multisampled : register(t1);
+float4 msaaPS(float4 p : SV_Position) : SV_Target {
+    return multisampled.Load(int2(p.xy), MSAA - 1) * 0.3 + p;
+}
+#endif
+
+#ifdef STORAGE
+#if STORAGE == 2
+RasterizerOrderedStructuredBuffer<float4> data : register(u1);
+#elif STORAGE == 3
+globallycoherent RWStructuredBuffer<float4> data : register(u1);
+#else
+RWStructuredBuffer<float4> data : register(u1);
+#endif
+float4 storagePS(float4 p : SV_Position) : SV_Target {
+#if STORAGE == 1
+    data[data.IncrementCounter()] = p;
+#else
+    data[0] = p;
+#endif
+    return p.wzyx * 0.5 + p;
+}
+#endif
+
+#ifndef INTERPOLATION
+#define INTERPOLATION linear
+#endif
+float4 loadPS(INTERPOLATION float2 uv : TEXCOORD0) : SV_Target0 {
+    float value = source.Load(int3(saturate(uv) * 15, 0)).x;
+#if defined(UINT_LOAD) || defined(BLUE)
+    return float4(0, value, 1, 1);
+#else
+    return float4(value, 0, 0, 1);
+#endif
+}
+
+#ifdef VERTEX_INDEX
+float4 propVS(float3 p : POSITION, uint instance : SV_VertexID) : SV_Position {
+#else
+float4 propVS(float3 p : POSITION, uint instance : SV_InstanceID) : SV_Position {
+#endif
+#ifdef INSTANCED
+    uint i = (instance & 7) * 4;
+#else
+    uint i = 0;
+#endif
+#ifdef PRECISE
+    precise float4 position;
+#else
+    float4 position;
+#endif
+    position = p.y * rows[i+1] + p.x * rows[i] + p.z * rows[i+2] + rows[i+3];
+    return position;
+}

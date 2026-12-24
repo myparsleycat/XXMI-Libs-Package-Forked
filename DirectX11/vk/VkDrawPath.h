@@ -175,6 +175,7 @@ void VkModsForgetShaderModule(VkShaderModule module);
 // of ShaderRegex sections see it
 std::string VkShaderDeclarations(const uint32_t *code, size_t bytes);
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info);
+void VkObserveExistingShaders();
 void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInfo *info);
 void VkModsForgetPipeline(VkPipeline pipeline);
 // What a pipeline layout is made of, for one with a set of ours after the

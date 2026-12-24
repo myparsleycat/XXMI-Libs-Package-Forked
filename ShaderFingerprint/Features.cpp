@@ -1,0 +1,413 @@
+#include "Features.h"
+#include "Container.h"
+#include "../DirectX11/ByteCodeReader.h"
+#include "../DirectX11/dx12/DxilMetadata.h"
+#include "../DirectX11/vk/Spirv.h"
+
+#include <algorithm>
+#include <unordered_map>
+
+namespace ShaderFingerprint {
+namespace {
+Dimension dimension(unsigned d)
+{
+	// The D3D11 and D3D12 SRV dimension values agree through TextureCubeArray.
+	return d <= D3D_SRV_DIMENSION_TEXTURECUBEARRAY ? Dimension(d) : Dimension::None;
+}
+
+void samplers(Features &features, const ShaderSamplers &bindings)
+{
+	for (uint32_t slot = 0; slot < bindings.slots.size(); ++slot)
+		if (bindings.slots[slot] != ShaderSamplers::None)
+			features.resources.push_back({Kind::Sampler, Dimension::None, 0, slot, 0, {}, {}, bindings.slots[slot]});
+}
+
+Resource &texture(Features &features, Dimension dim, uint32_t space, uint32_t slot, Scalar type, uint8_t sample_count)
+{
+	features.resources_known &= type != Scalar::Unknown && dim != Dimension::None;
+	auto &resource = features.resources.emplace_back(Kind::Texture, dim, space, slot);
+	resource.texture_type = type;
+	resource.sample_count = sample_count;
+	return resource;
+}
+
+bool read_interpolation(Features &features, auto mode_for_register)
+{
+	if (features.stage != Stage::Pixel)
+		return true;
+	for (auto &field : features.inputs) {
+		if (field.location == UINT32_MAX)
+			continue;
+		if (field.location >= D3D11_PS_INPUT_REGISTER_COUNT)
+			return false;
+		field.interpolation = Interpolation(mode_for_register(field.location));
+		if (field.interpolation > Interpolation::NoPerspectiveSample ||
+			(field.interpolation == Interpolation::Undefined && field.active && !field.semantic.starts_with("sv_")))
+			return false;
+	}
+	return true;
+}
+
+// Coverage inputs have no register in the D3D input signature.
+void add_coverage_inputs(Features &features, bool coverage, bool inner_coverage)
+{
+	if (coverage)
+		features.inputs.push_back({UINT32_MAX, 1, Scalar::Unsigned, "sv_coverage", 0, 1});
+	if (inner_coverage)
+		features.inputs.push_back({UINT32_MAX, 1, Scalar::Unsigned, "sv_innercoverage", 0, 1});
+}
+
+bool dxbc(std::span<const uint8_t> code, Features &features)
+{
+	ShaderBindings bindings;
+	ShaderSamplers states;
+	DxbcOperations operations;
+	if (!get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &states, &operations) ||
+		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
+		return false;
+	features.operations = std::move(operations.instructions);
+	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
+	features.resources_known = operations.resources_known;
+	features.discards = bindings.discard_count;
+	features.samples = operations.samples;
+	for (uint32_t i = 0; i < bindings.constant_buffers.size(); ++i) {
+		const auto &cb = bindings.constant_buffers[i];
+		if (cb.type == ShaderConstantBufferType::NONE)
+			continue;
+		if (cb.size > UINT32_MAX / 16)
+			return false;
+		features.resources.push_back({Kind::Constants, Dimension::None, 0, i, cb.size * 16,
+			std::nullopt, cb.type == ShaderConstantBufferType::DYNAMIC_INDEXED});
+	}
+	for (uint32_t i = 0; i < bindings.resources.size(); ++i) {
+		const auto &resource = bindings.resources[i];
+		if (resource.type == ShaderResourceType::NONE)
+			continue;
+		if (resource.type == ShaderResourceType::TYPED) {
+			const auto type = operations.return_types[i];
+			texture(features, dimension(resource.dimension), 0, i,
+				type == D3D_RETURN_TYPE_FLOAT ? Scalar::Float : type == D3D_RETURN_TYPE_UINT ? Scalar::Unsigned :
+				type == D3D_RETURN_TYPE_SINT ? Scalar::Signed : Scalar::Unknown, operations.sample_counts[i]);
+		} else {
+			const auto kind = resource.type == ShaderResourceType::STRUCTURED ? Kind::Structured : Kind::Raw;
+			features.resources.push_back({kind, Dimension::Buffer, 0, i, resource.stride});
+		}
+	}
+	samplers(features, states);
+	return true;
+}
+
+bool dxil(std::span<const uint8_t> program, Features &features)
+{
+	Dx12DxilResources bindings;
+	bool fixed;
+	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
+		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
+		!Dx12ReadDxilOperations(program, features.operations))
+		return false;
+	features.resources_known = fixed && bindings.complete;
+	for (auto &cb : bindings.cbuffers) {
+		features.resources_known &= cb.count == 1;
+		features.resources.push_back({Kind::Constants, Dimension::None, cb.space, cb.reg, cb.bytes});
+	}
+	for (auto &buffer : bindings.structured) {
+		features.resources_known &= buffer.count == 1;
+		auto &resource = features.resources.emplace_back(buffer.uav ? Kind::Storage : Kind::Structured,
+			Dimension::Buffer, buffer.space, buffer.reg, buffer.stride);
+		resource.has_counter = buffer.has_counter;
+		resource.globally_coherent = buffer.globally_coherent;
+		resource.rasterizer_ordered = buffer.rasterizer_ordered;
+	}
+	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i) {
+		if (auto d = bindings.srv_dimensions[i]) {
+			constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
+			const auto type = bindings.srv_component_types[i];
+			texture(features, dimension(d), 0, i, type == F32 ? Scalar::Float :
+				type == I32 ? Scalar::Signed : type == U32 ? Scalar::Unsigned : Scalar::Unknown, bindings.srv_sample_counts[i]);
+		}
+	}
+	samplers(features, bindings.samplers);
+	uint32_t samples = 0;
+	bool coverage = false, inner_coverage = false;
+	for (auto op : features.operations) {
+		coverage |= op == 512 + 91; // dx.op.coverage
+		inner_coverage |= op == 512 + 92; // dx.op.innerCoverage
+		if (op == 512 + 82) // dx.op.discard
+			++features.discards;
+		if (op == 512 + 60 || op == 512 + 61 || op == 512 + 62 || op == 512 + 63)
+			++samples;
+	}
+	features.samples = samples;
+	add_coverage_inputs(features, coverage, inner_coverage);
+	return true;
+}
+
+void canonicalize(Features &features)
+{
+	std::ranges::sort(features.inputs);
+	std::ranges::sort(features.outputs);
+	std::ranges::sort(features.resources);
+}
+
+Dimension dimension(const SpirvEntryBinding &binding)
+{
+	switch (binding.dim) {
+	case 0: return binding.arrayed ? Dimension::D1Array : Dimension::D1;
+	case 1:
+		if (binding.multisampled)
+			return binding.arrayed ? Dimension::D2MSArray : Dimension::D2MS;
+		return binding.arrayed ? Dimension::D2Array : Dimension::D2;
+	case 2: return Dimension::D3;
+	case 3: return binding.arrayed ? Dimension::CubeArray : Dimension::Cube;
+	case 5: return Dimension::Buffer;
+	default: return Dimension::None;
+	}
+}
+}
+
+std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code)
+{
+	ShaderContainer::Blob container{code.data(), code.size()}, part;
+	UINT size, version;
+	if (!ShaderContainer::read32(container, 24, &size) || size != code.size())
+		return {};
+	bool modern = ShaderContainer::find_part(container, "DXIL", &part);
+	if (!modern && !ShaderContainer::find_part(container, "SHEX", &part) &&
+		!ShaderContainer::find_part(container, "SHDR", &part))
+		return {};
+	static constexpr Stage stages[] = {Stage::Pixel, Stage::Vertex, Stage::Geometry, Stage::Hull, Stage::Domain, Stage::Compute};
+	if (!ShaderContainer::read32(part, 0, &version) || (version >> 16) >= std::size(stages))
+		return {};
+	Features features{modern ? Format::DXIL : Format::DXBC, stages[version >> 16]};
+	if (features.stage != Stage::Compute) {
+		std::vector<Dx12SignatureElement> signature;
+		for (bool output : {false, true}) {
+			if (!Dx12ReadSignature(code.data(), code.size(), output, &signature))
+				return {};
+			for (const auto &element : signature) {
+				if (!element.mask || element.mask > 15 || strlen(element.name) == sizeof(element.name) - 1)
+					return {};
+				auto scalar = element.component_type == D3D_REGISTER_COMPONENT_FLOAT32 ? Scalar::Float :
+					element.component_type == D3D_REGISTER_COMPONENT_UINT32 ? Scalar::Unsigned :
+					element.component_type == D3D_REGISTER_COMPONENT_SINT32 ? Scalar::Signed : Scalar::Unknown;
+				auto &field = (output ? features.outputs : features.inputs).emplace_back(
+					element.reg, uint8_t(element.mask), scalar, std::string(element.name), element.index,
+					uint8_t(element.mask & (output ? ~element.read_write_mask : element.read_write_mask)));
+				for (char &c : field.semantic)
+					if (c >= 'A' && c <= 'Z')
+						c += 'a' - 'A';
+				if (output && field.semantic == "sv_target")
+					field.location = element.index;
+			}
+		}
+	}
+	if (!(modern ? dxil({part.data, part.size}, features) : dxbc(code, features)) || features.operations.empty())
+		return {};
+	canonicalize(features);
+	return features;
+}
+
+std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage, std::string_view entry)
+{
+	if (code.size() < 5 || code.front() != 0x07230203 || !code[3] || code[3] > (1u << 22) ||
+		entry.empty() || stage > Stage::Compute)
+		return {};
+	Features features{Format::SPIRV, stage};
+	SpirvEntry selected;
+	std::unordered_map<uint32_t, std::span<const uint32_t>> functions;
+	uint32_t root = 0, function = 0, glsl = 0;
+	bool replaces_depth = false;
+	uint32_t depth_mode = 0;
+	std::unordered_set<uint32_t> precise;
+	size_t begin = 0;
+	unsigned entries = 0;
+	for (size_t pos = 5; pos < code.size();) {
+		uint32_t length = code[pos] >> 16, op = code[pos] & 0xffff;
+		if (!length || length > code.size() - pos)
+			return {};
+		auto words = code.subspan(pos, length);
+		if (op == 11 && length == 6 && !memcmp(words.data() + 2, "GLSL.std.450", 13))
+			glsl = words[1];
+		if (op == 71 && length == 3 && words[2] == 42) // NoContraction
+			precise.insert(words[1]);
+		if (op == 15) { // OpEntryPoint
+			++entries;
+			if (length < 4)
+				return {};
+			const char *name = reinterpret_cast<const char *>(words.data() + 3);
+			const size_t bytes = (length - 3) * sizeof(uint32_t);
+			const size_t n = strnlen(name, bytes);
+			if (n == bytes)
+				return {};
+			if (words[1] == uint32_t(stage) && entry == std::string_view(name, n)) {
+				if (root || !words[2])
+					return {};
+				root = words[2];
+				for (auto id : words.subspan(4 + n / 4))
+					selected.variables.insert(id);
+			}
+		} else if (op == 16 && length >= 3 && words[1] == root && stage == Stage::Pixel) {
+			switch (words[2]) {
+			case 9: // EarlyFragmentTests
+			case 5027: // StencilRefReplacingEXT
+				return {};
+			case 12: // DepthReplacing
+				replaces_depth = true;
+				break;
+			case 14: // DepthGreater
+			case 15: // DepthLess
+			case 16: // DepthUnchanged
+				depth_mode = words[2];
+				break;
+			}
+		} else if (op == 54) { // OpFunction
+			if (length != 5 || function || !words[2])
+				return {};
+			function = words[2];
+			begin = pos + length;
+		} else if (op == 56) { // OpFunctionEnd
+			if (!function || !functions.emplace(function, code.subspan(begin, pos - begin)).second)
+				return {};
+			function = 0;
+		} else if (op >= 48 && op <= 52) {
+			features.specialized = true;
+		}
+		pos += length;
+	}
+	if (!root || function)
+		return {};
+	std::vector<uint32_t> pending{root};
+	for (size_t i = 0; i < pending.size(); ++i) {
+		if (!selected.functions.insert(pending[i]).second)
+			continue;
+		auto body = functions.find(pending[i]);
+		if (body == functions.end())
+			return {};
+		for (auto words = body->second; !words.empty(); words = words.subspan(words[0] >> 16)) {
+			const uint32_t op = words[0] & 0xffff;
+			auto instruction = words.first(words[0] >> 16);
+			if (op == 57) { // OpFunctionCall
+				if (instruction.size() < 4)
+					return {};
+				pending.push_back(instruction[3]);
+			}
+			if (op == 8 || op == 317) // OpLine, OpNoLine
+				continue;
+			if (op == 12) { // OpExtInst
+				if (!glsl || instruction.size() < 5 || instruction[3] != glsl || instruction[4] > 0xffff)
+					return {};
+				features.operations.push_back(op | (instruction[4] << 16));
+			} else {
+				const bool exact = op >= 126 && op <= 148 && instruction.size() >= 3 && precise.contains(instruction[2]);
+				features.operations.push_back(op | (exact ? 0x80000000u : 0u));
+			}
+		}
+	}
+	// Prior to SPIR-V 1.4 the entry-point list only covers stage inputs and outputs.
+	const bool incomplete = entries > 1 && code[1] < 0x10400;
+	SpirvEntryInfo info;
+	SpirvReflectEntry(code.data(), code.size(), selected, &info);
+	if (!info.valid || features.operations.empty())
+		return {};
+	if (stage == Stage::Pixel) {
+		constexpr uint32_t FragDepth = 22;
+		if (replaces_depth) {
+			if (info.builtin_outputs.size() != 1 || info.builtin_outputs.front().builtin != FragDepth ||
+					info.builtin_outputs.front().bytes != 4)
+				return {};
+			features.outputs.push_back({UINT32_MAX, 1, Scalar::Float, "sv_depth", depth_mode, 1});
+		} else if (depth_mode || !info.builtin_outputs.empty())
+			return {};
+	} else if (stage == Stage::Vertex) {
+		for (auto [builtin, bytes] : info.builtin_outputs) {
+			switch (builtin) {
+			case 0: // Position
+				if (bytes != 16)
+					return {};
+				features.outputs.push_back({UINT32_MAX, 15, Scalar::Float, "sv_position", 0, 15});
+				break;
+			case 1: // PointSize
+				if (bytes != 4)
+					return {};
+				features.outputs.push_back({UINT32_MAX, 1, Scalar::Float, "psize", 0, 1});
+				break;
+			case 3: // ClipDistance
+			case 4: // CullDistance
+				if (!bytes || bytes % 4 || bytes > 32)
+					return {};
+				for (uint32_t i = 0; i < bytes / 4; ++i)
+					features.outputs.push_back({UINT32_MAX, 1, Scalar::Float,
+						builtin == 3 ? "sv_clipdistance" : "sv_culldistance", i, 1});
+				break;
+			default:
+				return {};
+			}
+		}
+	}
+	features.resources_known = !incomplete && !features.specialized && !info.incomplete_bindings;
+	features.discards = info.discard_count;
+	features.samples = uint32_t(std::ranges::count_if(features.operations, [](uint32_t op) { return op == 87 || op == 88; }));
+	for (bool output : {false, true}) {
+		for (const auto &field : output ? info.out : info.in) {
+			if (field.component > 3 || field.components > 4 - field.component || field.scalar == SpirvVarying::Unknown)
+				return {};
+			auto mask = ((1u << field.components) - 1) << field.component;
+			Interface slot{field.location, uint8_t(mask), Scalar(field.scalar), {}, field.index};
+			if (!output && field.location == UINT32_MAX) {
+				constexpr uint32_t VertexIndex = 42, InstanceIndex = 43, FragCoord = 15;
+				if (stage == Stage::Vertex && (field.builtin == VertexIndex || field.builtin == InstanceIndex) &&
+					field.components == 1 && field.scalar != SpirvVarying::Float)
+					slot.semantic = field.builtin == VertexIndex ? "sv_vertexid" : "sv_instanceid";
+				else if (stage == Stage::Pixel && field.builtin == FragCoord &&
+						field.components == 4 && field.scalar == SpirvVarying::Float)
+					slot.semantic = "sv_position";
+				else
+					return {};
+			} else if (!output && stage == Stage::Pixel) {
+				if (field.flat)
+					slot.interpolation = Interpolation::Flat;
+				else if (field.sample)
+					slot.interpolation = field.no_perspective ? Interpolation::NoPerspectiveSample : Interpolation::Sample;
+				else if (field.centroid)
+					slot.interpolation = field.no_perspective ? Interpolation::NoPerspectiveCentroid : Interpolation::Centroid;
+				else
+					slot.interpolation = field.no_perspective ? Interpolation::NoPerspective : Interpolation::Linear;
+			}
+			(output ? features.outputs : features.inputs).push_back(std::move(slot));
+		}
+	}
+	for (auto &b : info.bindings) {
+		switch (b.kind) {
+		case SPIRV_UBO:
+			features.resources.emplace_back(Kind::Constants, Dimension::None, b.set, b.binding, b.bytes,
+				b.used ? std::optional(b.used) : std::nullopt, b.dynamic).uniforms = std::move(b.uniforms);
+			break;
+		case SPIRV_SSBO: {
+			auto &resource = features.resources.emplace_back(b.read_only ? Kind::Structured : Kind::Storage,
+				Dimension::Buffer, b.set, b.binding, b.stride);
+			resource.array_offset = b.array_offset;
+			resource.array_count = b.array_count;
+			resource.element_type = Scalar(b.element_type);
+			resource.element_bits = b.element_bits;
+			resource.element_components = b.element_components;
+			break;
+		}
+		case SPIRV_TEXTURE_SAMPLER:
+		case SPIRV_TEXTURE:
+		case SPIRV_TEXEL_BUFFER:
+			texture(features, dimension(b), b.set, b.binding, Scalar(b.sampled_type), 0).depth = b.depth;
+			if (b.kind != SPIRV_TEXTURE_SAMPLER)
+				break;
+			[[fallthrough]];
+		case SPIRV_SAMPLER:
+			features.resources.emplace_back(Kind::Sampler, Dimension::None, b.set, b.binding).sampler_mode =
+				b.comparison ? ShaderSamplers::Comparison : ShaderSamplers::None;
+			break;
+		default:
+			features.resources_known = false;
+		}
+	}
+	canonicalize(features);
+	return features;
+}
+}

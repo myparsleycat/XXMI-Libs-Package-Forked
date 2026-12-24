@@ -1,0 +1,236 @@
+# Shader fingerprints
+
+A fingerprint selects an original shader by its interface, resource use and instructions.
+It can keep a mod working after an update changes the shader hash. Two unrelated
+passes can share these features. Check similar passes and scenes where the target
+should be absent before shipping a rule.
+
+Use `FingerprintOverride` for commands, `FingerprintRegex` for a pattern gate and
+`FingerprintFix` for a compiled replacement. Older DLLs can ignore these separate
+section prefixes. Putting a fingerprint key in a legacy `ShaderRegex` section
+could leave its commands unconditional on older versions.
+
+## Collect a reference
+
+1. In `[Hunting]`, set `marking_actions = fingerprint` before starting the game.
+   Mark the selected vertex or pixel shader to copy its `sfp1-` token.
+   This takes precedence over `clipboard` for shader marks. Keep any other
+   desired marking actions on the same line.
+2. To collect a scene, set `capture_shader_fingerprints = 1` before shader
+   creation and run Frame Analysis. Each capture contains `shader-<id>.sfc`
+   files and `shader-draws.tsv`. Each row lists API, frame, draw, stage and
+   record ID. IDs are local to the process. The versioned JSON records store
+   original features and the public hash. Binary dumps use the existing settings.
+3. Use `ShaderFingerprintTool.exe` from the release to inspect a directory or
+   individual records. The tool prints ID, hash, entry point where available
+   and token or `insufficient`. Mod users only need the runtime.
+
+```powershell
+.\ShaderFingerprintTool.exe replay .\capture
+.\ShaderFingerprintTool.exe family .\Map.ini --include .\day\shader-3.sfc .\night\shader-8.sfc --exclude .\cutout\shader-4.sfc --review .\update
+```
+
+Each label accepts files and directories of `.sfc` files. Directory scans
+cover the top level. Include confirmed examples of the same role and exclude
+nearby passes of the same stage. Review reports additional matches without
+training on them. The report includes the decision and native operation and
+triple overlaps in thousandths. A common match has no native overlap scores.
+
+The tool groups by stage, derives shared constraints and emits one `sff1-`
+Family token per group. It rejects unresolved inclusions, matching or
+unclassifiable same-stage exclusions and conflicting labels. Without
+same-stage exclusions it warns that false positives remain untested.
+The output path must be new. Review the generated selector, give the section
+a unique name and add the desired commands before enabling it.
+
+## Match commands
+
+Replace angle-bracket placeholders with the complete values from your capture.
+Keep each token on a single line.
+
+```ini
+[FingerprintOverrideMusic]
+match_fingerprint = <music-token>
+match_resources = texture=1 sampler=1 cb=1
+pre ps-t[FilterOriginal] = ref ps-t3
+post ps-t1 = ref ps-t0
+```
+
+The example assumes a [texture filter](../filters/README.md) named
+`FilterOriginal`, a replacement at `ps-t3` and a saved original at `ps-t0`.
+Choose bindings that exist on the actual draw. The shader identifies a pass.
+The filter still checks the bound texture on each draw.
+
+```ini
+[FingerprintOverrideMap]
+match_mode = family
+match_fingerprint = <day-token>
+match_fingerprint = <night-token>
+match_outputs = o1.xyzw o2.xyzw o3.xyzw
+run = CommandListMap
+```
+
+| Key | Meaning |
+| --- | --- |
+| `match_fingerprint` | Required. Up to 64 individual references of one stage, or one generated Family token. Duplicate individual tokens count once. |
+| `match_mode` | `strict` by default. `family` allows more instruction changes. Both apply automatically. |
+| `hash`, `hash_dx12`, `hash_vulkan` | Optional exact alternative for the active API. A valid fingerprint selector and supported original are still required. |
+| `match_outputs` | Require the listed pixel outputs `o0` through `o7` with exact channel masks. Additional outputs are allowed by this constraint. |
+| `match_resources` | Space-separated exact counts for any of `cb sampler texture structured raw storage`. |
+| `match_cb_bytes`, `match_cb_used` | Require a constant buffer with the declared size or observed access extent in bytes. When both are specified the same buffer must satisfy both. An unknown range cannot satisfy a required value. |
+| `filter_index` | Override callback filter. Existing explicit filters take precedence. Conflicting values at the same fingerprint priority leave the fingerprint filter unset. |
+
+Required constraints apply to both exact and fingerprint matches.
+A section matching both paths runs once. Separate matching sections can
+all contribute commands. Existing hash and pattern callbacks retain their
+order. Fingerprint overrides append Strict before Family. Moving a command
+into a hybrid section avoids duplicating it in a separate hash section.
+
+## Gate a pattern
+
+```ini
+[FingerprintRegexMap]
+shader_model = ps_5_0
+match_fingerprint = <map-token>
+handling = skip
+
+[FingerprintRegexMap.Pattern]
+dcl_output o1\.xyzw\n
+```
+
+The original must satisfy the selector and the active pattern must match.
+The selector also applies when a DX12 projection uses the group as a provider.
+Keep the usual `Pattern.Replace`, [DXIL](../dxil-shader-regex/README.md)
+or [SPIR-V](../spirv-shader-regex/README.md) sub-sections for the target
+backend. Supply a native pattern when the backend needs one. A fingerprint
+cannot translate an assembly patch. A group with no pattern is invalid.
+
+## Replace a whole shader
+
+```ini
+[FingerprintFixSign]
+match_fingerprint = <sign-token>
+replace_dxbc = Shaders\Sign.dxbc
+replace_dxil = Shaders\Sign.dxil
+replace_spirv = Shaders\Sign.spv
+```
+
+Specify at least one compiled binary relative to the included INI or the
+runtime directory. Each binary must be word-aligned and at most 16 MiB.
+The runtime selects the original format and checks stage, entry, typed
+inputs and outputs, resource layouts and actual bindings. It rejects an
+embedded D3D root signature. Vulkan requires a single matching entry point
+and validator acceptance. The driver must accept the resulting shader or
+pipeline. Keep binding numbers fixed even if the selector tolerates changes.
+
+An explicit DX11 ShaderFixes replacement takes precedence. A pattern that
+patches shader code takes precedence over a whole fingerprint replacement.
+A pattern that only runs commands or sets a filter can run alongside the
+whole replacement, including on Vulkan. Among whole fixes
+the priority is exact hash, Strict, then Family. Different winners at the
+same priority cancel replacement. A missing or incompatible winning binary
+leaves the game shader in place. The runtime never searches captures for
+replacement code. Fix sections accept selectors and file names only.
+Commands in other sections are independent and can run when a fix fails.
+
+## Coverage and reload
+
+| Runtime | Original formats | Tested rendering path |
+| --- | --- | --- |
+| DX11 | DXBC | WARP and hardware, pixel shader, filtered texture and restoration, binary replacement and pattern cache |
+| DX12 | DXBC and DXIL | WARP and hardware, pixel shader with a retained graphics pipeline and binary replacement, DXIL pattern callback |
+| Vulkan | SPIR-V | Native graphics pipeline, pixel shader pattern callback, vertex and pixel replacement and reload |
+
+Version 1 accepts typed vertex and pixel shaders with known resources and
+5 to 4096 normalized operations. A vertex replacement that translated a test
+triangle matched direct rendering on DX11 DXBC and DX12 DXBC and DXIL with
+WARP and hardware. Validate vertex replacements on the target pipeline.
+Other stages, unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
+cannot safely select automatic actions. A multi-entry Vulkan module may
+produce separate capture records. On SPIR-V 1.4 and later, declaration-only
+`FingerprintRegex` patterns use the selected entry's interface and resources
+while preserving module slot numbers. Ambiguous bindings prevent this match.
+If a second entry is observed for the same module hash, the runtime removes
+the fingerprint callbacks and restores any independent filter.
+Shared patch plans require a single entry.
+SPIR-V fragment shaders that write depth require native references with the
+same depth execution mode. A whole replacement must preserve that output.
+DXBC and DXIL shaders with `[earlydepthstencil]` and SPIR-V shaders with
+`EarlyFragmentTests` are excluded from automatic selection and whole
+replacement. The same restriction applies to unsupported SPIR-V fragment
+outputs such as sample masks and stencil references.
+
+DXBC and DXIL replacements must preserve each sampler's mode. Comparison
+and mono samplers require native references. Recapture those shaders if
+the original records did not distinguish sampler modes. Existing default
+sampler tokens still work.
+
+Texture declarations must have a known 32-bit float, signed integer or
+unsigned integer return type. Mixed or unknown return types prevent automatic
+selection and whole replacement. Pixel inputs distinguish flat, linear and
+non-perspective interpolation, including centroid and sample qualifiers.
+Cross-format matching distinguishes pixel shaders that read `SV_SampleIndex`,
+`SV_Coverage` or `SV_InnerCoverage`. Recapture shaders with these inputs,
+integer textures or non-default interpolation if the reference predates
+these checks.
+
+DXBC and DXIL distinguish the declared sample count of `Texture2DMS` and
+`Texture2DMSArray`. An unspecified count matches only another unspecified
+count. SPIR-V multisampled images require native references. DXIL structured
+UAV replacements must preserve counter, global coherence and rasterizer
+ordering requirements. A UAV with any of these flags needs a native reference.
+
+SPIR-V depth images and comparison samplers require native references.
+The runtime tracks depth comparisons for both combined and separate
+samplers. An unresolved comparison binding prevents automatic selection
+and whole replacement.
+
+SPIR-V native matches and replacements must preserve uniform buffer member
+offsets, scalar types, bit widths, vector sizes and enclosing array lengths
+and strides. Buffers containing matrices require native references and must
+also preserve matrix dimensions, storage order and strides. Recapture SPIR-V
+references for buffers with scalar or vector members if the original records
+omitted their layouts.
+
+SPIR-V storage buffers support a single array of scalars or vectors with
+a known offset and stride. They require native references with the same
+element type, bit width and component count. A fixed array must retain its
+length. A runtime array must remain a runtime array. Other block layouts prevent automatic
+selection and replacement. Fragment outputs preserve the dual-source
+blending index. Secondary outputs require native references.
+
+Recapture affected shaders if the reference predates these checks.
+
+SPIR-V input references include the type and identity of `VertexIndex`,
+`InstanceIndex` and `FragCoord`. Other built-in inputs prevent automatic
+selection and whole replacement. Recapture shaders with built-in inputs
+before using older SPIR-V references for native matching.
+
+SPIR-V vertex references include position, point size, clip distances and
+cull distances, whether declared separately or in a built-in block. Recapture
+older SPIR-V references that omitted built-in outputs before using these rules.
+
+Native references take precedence for their format. Strict requires equal
+instruction counts by operation and at least 90% overlap of consecutive
+triples. Family requires 75% operation and 62.5% triple overlap. Both require
+compatible structure. When the target format has no reference, only selected
+pixel interfaces with strong common evidence qualify. Prefer at least one
+capture per target format. The [measurements and token layout](../../../tools/harness/shader-scope/fingerprint-measurements.md)
+describe the synthetic corpus and provisional thresholds.
+
+The runtime analyzes an original on first observation and keeps the original
+and summary in process memory. The registry uses `shader_cache_memory_mb`
+as a separate retention limit. Zero disables new registrations. Configuration
+reload reuses retained features and re-evaluates selectors. When fingerprint
+fixes are present, `reload_fixes` also schedules a configuration reload to
+reread the binaries. Remove rules and reload to stop using them.
+
+When deferred includes or a reload first enable fingerprints, the runtime
+also scans the originals retained by the graphics backend. This includes
+shaders created before the first Present. Missing bytecode or an exhausted
+retention budget may still require recreation or a restart. If an original
+cannot be retained, its public hash is excluded from automatic selection
+until restart. If a second original makes a hash ambiguous, its fingerprint
+actions are withdrawn.
+A changed binding, entry point or shader role can require new references
+and replacement files after an update.

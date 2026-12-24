@@ -1,3 +1,4 @@
+#include "ShaderRecords.h"
 #include "Hunting.h"
 #include "desktop/Analysis.h"
 #include "desktop/Channel.h"
@@ -865,6 +866,7 @@ static bool ReloadShader(wchar_t *shaderPath, wchar_t *fileName, HackerDevice *d
 				G->mReloadedShaders[oldShader].replacement->Release();
 			G->mReloadedShaders[oldShader].replacement = replacement;
 			G->mReloadedShaders[oldShader].replacement_from_regex = false;
+			G->mReloadedShaders[oldShader].replacement_from_fingerprint = false;
 
 			// We do *not* replace the byteCode in the ReloadedShaders map,
 			// since that is used in future CopyToFixes and ShaderRegex which
@@ -1266,7 +1268,8 @@ static void RevertMissingShaders()
 	ShaderReloadMap::iterator i;
 
 	for (i = G->mReloadedShaders.begin(); i != G->mReloadedShaders.end(); i++) {
-		if (i->second.found)
+		// The pending config reload restores fingerprint fixes on still-bound contexts.
+		if (i->second.found || i->second.replacement_from_fingerprint)
 			continue;
 
 		ShaderReplacementMap::iterator j = G->mOriginalShaders.find(i->first);
@@ -1309,6 +1312,8 @@ static void RevertMissingShaders()
 
 static void ReloadFixes(HackerDevice *device, void *private_data)
 {
+	if (ShaderRecords::fixes)
+		G->gReloadConfigPending = true;
 	LogInfo("> reloading *_replace.txt fixes from ShaderFixes\n");
 
 	if (G->SHADER_PATH[0])
@@ -1391,6 +1396,7 @@ static void ToggleDx12Mods(HackerDevice *device, void *private_data)
 static void _AnalyseFrameStop()
 {
 	G->analyse_frame = false;
+	ShaderRecords::SetCaptureDirectory(nullptr);
 	if (G->DumpUsage) {
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 			DumpUsage(G->ANALYSIS_PATH);
@@ -1418,6 +1424,7 @@ bool DesktopAnalysis::Start(const wchar_t *subdir)
 		return false;
 	}
 	wcscpy(G->ANALYSIS_PATH, path);
+	ShaderRecords::SetCaptureDirectory(path);
 	G->cur_analyse_options = G->def_analyse_options;
 	G->frame_analysis_seen_rts.clear();
 	G->analyse_frame_no = 1;
@@ -1838,18 +1845,13 @@ static void PrevRenderTarget(HackerDevice *device, void *private_data)
 	HuntPrev<ID3D11Resource *>("render target", &G->mVisitedRenderTargets, &G->mSelectedRenderTarget, &G->mSelectedRenderTargetPos);
 }
 
-template <typename HashType>
-static void HashToClipboard(const char *type, HashType hash)
+static bool CopyMark(const std::string &value)
 {
 	HGLOBAL hMem;
 	char *text;
 	HWND owner = GetForegroundWindow();
 	DWORD process = 0;
-	int hash_len = sizeof(HashType) * 2;
-	size_t nt_len = hash_len + 1;
-
-	if (!hash || hash == (HashType)-1)
-		return;
+	size_t nt_len = value.size() + 1;
 
 	hMem = GlobalAlloc(GMEM_MOVEABLE, nt_len);
 	if (!hMem)
@@ -1858,7 +1860,7 @@ static void HashToClipboard(const char *type, HashType hash)
 	text = (char*)GlobalLock(hMem);
 	if (!text)
 		goto err_free;
-	_snprintf_s(text, nt_len, nt_len, "%0*llx", hash_len, (UINT64)hash);
+	memcpy(text, value.c_str(), nt_len);
 	GlobalUnlock(hMem);
 
 	GetWindowThreadProcessId(owner, &process);
@@ -1873,13 +1875,23 @@ static void HashToClipboard(const char *type, HashType hash)
 	// The system now owns hMem - we must not free it
 	CloseClipboard();
 
-	LogOverlay(LOG_INFO, "> %s hash %0*llx copied to clipboard\n", type, hash_len, (UINT64)hash);
-	return;
+	return true;
 
 err_free:
 	GlobalFree(hMem);
 err:
-	LogOverlay(LOG_INFO, "> error copying %s hash %0*llx to clipboard\n", type, hash_len, (UINT64)hash);
+	return false;
+}
+
+template <typename HashType>
+static void HashToClipboard(const char *type, HashType hash)
+{
+	if (!hash || hash == (HashType)-1)
+		return;
+	char value[17];
+	sprintf_s(value, "%0*llx", int(sizeof(HashType) * 2), (UINT64)hash);
+	LogOverlay(LOG_INFO, CopyMark(value) ? "> %s hash %s copied to clipboard\n" :
+		"> error copying %s hash %s to clipboard\n", type, value);
 }
 
 static void MarkVertexBuffer(HackerDevice *device, void *private_data)
@@ -1953,7 +1965,15 @@ static void MarkShaderEnd(HackerDevice *device, const char *long_type, const cha
 	// displayed will be relevant to the current dump attempt.
 	ClearNotices();
 
-	if (G->marking_actions & MarkingAction::CLIPBOARD)
+	if (G->marking_actions & MarkingAction::FINGERPRINT) {
+		const auto *record = ShaderRecords::Find(selected, short_type);
+		const auto token = record ? ShaderFingerprint::Token(record->features) : std::string();
+		if (token.empty())
+			LogOverlay(LOG_INFO, "> %s fingerprint unavailable or ambiguous\n", long_type);
+		else
+			LogOverlay(LOG_INFO, CopyMark(token) ?
+				"> %s fingerprint copied to clipboard\n" : "> error copying %s fingerprint\n", long_type);
+	} else if (G->marking_actions & MarkingAction::CLIPBOARD)
 		HashToClipboard(long_type, selected);
 
 	MarkingScreenShots(device, selected, short_type);

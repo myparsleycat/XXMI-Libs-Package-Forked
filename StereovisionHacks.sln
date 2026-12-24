@@ -32,6 +32,10 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Injector", "Injector\Inject
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "InjectorLib", "InjectorLib\InjectorLib.vcxproj", "{9227AD9C-C12D-46E4-9254-CF0EC56CF4CE}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "ShaderFingerprint", "ShaderFingerprint\ShaderFingerprint.vcxproj", "{74F35634-0855-4C71-8E5F-F838065E03F4}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "ShaderFingerprintTool", "ShaderFingerprint\ShaderFingerprintTool.vcxproj", "{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -39,6 +43,18 @@ Global
 		Zip Release|x64 = Zip Release|x64
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{74F35634-0855-4C71-8E5F-F838065E03F4}.Debug|x64.ActiveCfg = Debug|x64
+		{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}.Debug|x64.ActiveCfg = Debug|x64
+		{74F35634-0855-4C71-8E5F-F838065E03F4}.Debug|x64.Build.0 = Debug|x64
+		{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}.Debug|x64.Build.0 = Debug|x64
+		{74F35634-0855-4C71-8E5F-F838065E03F4}.Release|x64.ActiveCfg = Release|x64
+		{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}.Release|x64.ActiveCfg = Release|x64
+		{74F35634-0855-4C71-8E5F-F838065E03F4}.Release|x64.Build.0 = Release|x64
+		{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}.Release|x64.Build.0 = Release|x64
+		{74F35634-0855-4C71-8E5F-F838065E03F4}.Zip Release|x64.ActiveCfg = Zip Release|x64
+		{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}.Zip Release|x64.ActiveCfg = Zip Release|x64
+		{74F35634-0855-4C71-8E5F-F838065E03F4}.Zip Release|x64.Build.0 = Zip Release|x64
+		{5F6DE4B0-4024-451D-90DD-B112D9FB14D5}.Zip Release|x64.Build.0 = Zip Release|x64
 		{92A679C7-A67F-4B16-B055-7A2F4C23DD80}.Debug|x64.ActiveCfg = Debug|x64
 		{92A679C7-A67F-4B16-B055-7A2F4C23DD80}.Debug|x64.Build.0 = Debug|x64
 		{92A679C7-A67F-4B16-B055-7A2F4C23DD80}.Release|x64.ActiveCfg = Release|x64

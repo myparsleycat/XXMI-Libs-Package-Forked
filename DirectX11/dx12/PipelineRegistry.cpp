@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "PipelineRegistry.h"
 #include "RayTrace.h"
 
@@ -54,42 +55,9 @@ static std::vector<Dx12RootSignatureInfo*> retired_signatures;
 // Everything is read through bounds checked loads. These blobs come from the
 // game and a root signature can be created from any memory it likes.
 
-struct Blob {
-	const BYTE *data;
-	size_t size;
-};
-
-static bool read32(Blob blob, size_t offset, UINT32 *value)
-{
-	if (offset > blob.size || blob.size - offset < 4)
-		return false;
-	memcpy(value, blob.data + offset, 4);
-	return true;
-}
-
-static bool find_part(Blob container, const char *fourcc, Blob *part)
-{
-	UINT32 count, offset, size, i;
-
-	if (!container.data || container.size < 32 || memcmp(container.data, "DXBC", 4))
-		return false;
-	if (!read32(container, 28, &count) || count > 256)
-		return false;
-
-	for (i = 0; i < count; i++) {
-		if (!read32(container, 32 + (size_t)i * 4, &offset) || !read32(container, (size_t)offset + 4, &size))
-			return false;
-		if (memcmp(container.data + offset, fourcc, 4))
-			continue;
-		if (container.size - offset - 8 < size)
-			return false;
-		part->data = container.data + offset + 8;
-		part->size = size;
-		return true;
-	}
-
-	return false;
-}
+using ShaderContainer::Blob;
+using ShaderContainer::read32;
+using ShaderContainer::find_part;
 
 std::span<const BYTE> Dx12DxilProgram(const D3D12_SHADER_BYTECODE &bytecode)
 {
@@ -136,56 +104,6 @@ UINT Dx12ReadPixelTargets(const void *bytecode, size_t size, UINT &mask)
 	}
 	mask = slots;
 	return targets;
-}
-
-// The elements of the signature parts in full: name, index, system value,
-// component type, register, mask, read/write mask. The *SG1 form has a
-// stream number in front and a minimum precision after. OSG5, the output of
-// a DXBC geometry shader with streams, has only the stream number in front.
-// Of an output with stream numbers only the elements of stream 0, the one
-// rasterized, are read.
-bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vector<Dx12SignatureElement> *elements)
-{
-	Blob container = { (const BYTE*)bytecode, size }, part;
-	UINT32 count, offset, value, stream, i;
-	size_t entry, base;
-	bool stream_first, stream_zero_only = false;
-
-	elements->clear();
-	if (find_part(container, output ? "OSG1" : "ISG1", &part)) {
-		entry = 32;
-		stream_first = true;
-		stream_zero_only = output;
-	} else if (find_part(container, output ? "OSGN" : "ISGN", &part)) {
-		entry = 24;
-		stream_first = false;
-	} else if (output && find_part(container, "OSG5", &part)) {
-		entry = 28;
-		stream_first = stream_zero_only = true;
-	} else {
-		return false;
-	}
-
-	if (!read32(part, 0, &count) || count > 64)
-		return false;
-	for (i = 0; i < count; i++) {
-		Dx12SignatureElement element = {};
-
-		base = 8 + i * entry + (stream_first ? 4 : 0);
-		if (stream_zero_only && (!read32(part, base - 4, &stream) || stream != 0))
-			continue;
-		if (!read32(part, base, &offset) || offset >= part.size)
-			return false;
-		strncpy_s(element.name, (const char*)part.data + offset, min(sizeof(element.name) - 1, part.size - offset));
-		if (!read32(part, base + 4, &element.index) || !read32(part, base + 8, &element.system_value)
-		    || !read32(part, base + 12, &element.component_type) || !read32(part, base + 16, &element.reg)
-		    || !read32(part, base + 20, &value))
-			return false;
-		element.mask = value & 0xff;
-		element.read_write_mask = (value >> 8) & 0xff;
-		elements->push_back(element);
-	}
-	return true;
 }
 
 UINT Dx12TexcoordRegister(const std::vector<Dx12SignatureElement> &inputs, UINT index)
@@ -700,6 +618,9 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		hash = fnv_64_buf(bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	}
 
+	const bool observed = ShaderRecords::enabled.load(std::memory_order_relaxed);
+	if (observed)
+		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	AcquireSRWLockShared(&shader_lock);
 	auto i = shaders.find(hash);
 	if (i != shaders.end())
@@ -760,6 +681,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		shader_list.push_back(info);
 	ReleaseSRWLockExclusive(&shader_lock);
 
+	if (!observed && ShaderRecords::enabled.load(std::memory_order_relaxed))
+		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
 	if (!inserted.second) {
 		free(copy);
 		delete info;
@@ -1344,7 +1267,7 @@ void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 bool patch_candidate(const Dx12PipelineInfo &info)
 {
 	return info.shaders_known && !info.creation.empty() && info.shaders[DX12_STAGE_VS]
-		&& info.shaders[DX12_STAGE_VS]->dxil && std::ranges::any_of(info.shaders, DxilMayPatchBase);
+		&& (info.shaders[DX12_STAGE_VS]->dxil || ShaderRecords::fixes) && std::ranges::any_of(info.shaders, DxilMayPatchBase);
 }
 
 bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceChild *owner, unsigned limit)

@@ -10,6 +10,7 @@
 
 #include "Dx12Common.h"
 #include "DxilMetadata.h"
+#include "../../ShaderFingerprint/Container.h"
 
 std::span<const BYTE> Dx12DxilProgram(const D3D12_SHADER_BYTECODE &bytecode);
 
@@ -409,20 +410,6 @@ bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles = nullptr,
 		struct ShaderSamplers *samplers = nullptr);
 
-// An element of the input or output signature of a shader
-struct Dx12SignatureElement {
-	char name[64];
-	UINT index;
-	// Bit per component, x first
-	UINT mask;
-	UINT read_write_mask;
-	UINT reg;
-	UINT system_value;
-	UINT component_type;
-};
-// The input (ISGN/ISG1) or output (OSGN/OSG1) signature of DXBC or DXIL.
-// False if there is none that can be read.
-bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vector<Dx12SignatureElement> *elements);
 UINT Dx12TexcoordRegister(const std::vector<Dx12SignatureElement> &inputs, UINT index);
 // Whether any shader the game has made a graphics pipeline of so far is DXIL,
 // which a shader of a mod drawn with that pipeline has to be as well

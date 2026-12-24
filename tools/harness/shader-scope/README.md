@@ -5,8 +5,8 @@
 Build this harness and the D3D12 and Vulkan harnesses in their default
 locations. Use a fresh output directory. The material check needs the
 DLL dependencies under `Dependencies` and a Vulkan device for `vk`.
-For `dxil` and `vk`, build the solution's x64 Release `cmd_Decompiler`
-target or supply `--assembler PATH`. The harness assembles DXBC fixtures
+For `dxil` and `vk`, build the x64 Release `cmd_Decompiler` project
+or supply `--assembler PATH`. The harness assembles DXBC fixtures
 with fixed temporary register layouts that an HLSL compiler may change.
 
 ```bat
@@ -483,6 +483,58 @@ tools\harness\dx12\build.bat
 tools\harness\vk\build.bat
 python tools\harness\shader-scope\check_mark.py
 ```
+
+## Shader fingerprint reference cases
+
+Build the x64 Release solution and the CPU DX11 harness first. The CI
+entry point below takes a fresh output directory. It runs feature and
+token checks, captures and replays originals, generates Family selectors
+and verifies callbacks, patch gates, reloading and replacement pixels on WARP.
+
+```bat
+tools\harness\cpu\dx11\build.bat
+tools\harness\shader-scope\check_fingerprints.bat C:\temp\fingerprint-check
+```
+
+The Windows SDK DXC may lack SPIR-V code generation. CI reads the
+precompiled modules in `testdata/shader-fingerprints`. To regenerate them,
+run the source build below and copy the resulting `*.spirv` files to that
+directory. The checked fixtures use DXC 1.9.0.5512 and, for the SSBO and UBO
+cases, `glslangValidator` from Vulkan SDK 1.4.363.0.
+A local Vulkan rendering check also requires the Vulkan harness in its
+default build directory and a SPIR-V capable DXC on PATH.
+
+```bat
+python -B tools\harness\shader-scope\check_fingerprint_vk.py C:\temp\fingerprint-check\features.exe C:\temp\fingerprint-check\cases
+```
+
+See the [INI guide](../../../docs/ini-language-extensions/shader-fingerprints/README.md)
+and [measurement notes](fingerprint-measurements.md).
+
+### Build all inputs from source
+
+Build the x64 Release DLL and the scope harness. Run with FXC from the Windows
+SDK and a DXC with SPIR-V support (for example from the Vulkan SDK) on PATH.
+Use a new output directory for each run.
+
+```bat
+python -B tools\harness\shader-scope\fingerprint_cases.py --exe tools\harness\shader-scope\bin\harness.exe --dll x64\Release\d3d11.dll --output C:\temp\shader-cases
+tools\harness\shader-scope\check_features.bat C:\temp\shader-cases
+```
+
+The corpus contains DXBC, DXIL and SPIR-V versions of the same HLSL entry
+points. The CPU check links the same library as the DLL and checks interfaces,
+resource ranges, stripped binaries, truncation and SPIR-V entry selection.
+The DX11 WARP baseline draws each map variant with no override, the
+reference hash and a declaration pattern. A skipped draw produces a black
+target. Removing reflection changes the hash. The pattern accepts a cutout
+pass with the same outputs and rejects a pass missing one channel.
+
+`cases.json` records the DLL digest, input binaries, roles and pixel counts.
+Use the reference and training rows to build a rule. Keep the evaluation
+rows separate. The different formats of a source share its split. The
+stripped copy is a metadata stability check, not a new game version.
+Use separately identified game captures to measure update coverage.
 
 ## Shader replacement inventory
 

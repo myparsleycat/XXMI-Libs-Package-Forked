@@ -131,23 +131,7 @@ static uint32_t crc32c_hw(uint32_t seed, const void *buffer, size_t length)
 
 // Primary hash calculation for all shader file names.
 
-// 64 bit magic FNV-0 and FNV-1 prime
-#define FNV_64_PRIME ((UINT64)0x100000001b3ULL)
-static UINT64 fnv_64_buf(const void *buf, size_t len, UINT64 hval = 0)
-{
-	unsigned const char *bp = (unsigned const char *)buf;	/* start of buffer */
-	unsigned const char *be = bp + len;		/* beyond end of buffer */
-
-	// FNV-1 hash each octet of the buffer
-	while (bp < be)
-	{
-		// multiply by the 64 bit FNV magic prime mod 2^64 */
-		hval *= FNV_64_PRIME;
-		// xor the bottom with the current octet
-		hval ^= (UINT64)*bp++;
-	}
-	return hval;
-}
+#include "ShaderFingerprint/Fnv.h"
 
 
 // -----------------------------------------------------------------------------------------------

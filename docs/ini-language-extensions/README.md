@@ -14,6 +14,7 @@
 * [Filters](filters/README.md) — reusable resource-matching criteria, currently focused on dHash-based texture identification and filtering
 * [Pools](pools/README.md) — indexed storage for resources and variables
 * [Input Layouts](input-layouts/README.md) — vertex input layout overrides
+* [Shader Fingerprints](shader-fingerprints/README.md) — select original shaders across updates, gate patches and validate whole-shader replacements
 * [SPIR-V Shader Regex](spirv-shader-regex/README.md) — ShaderRegex patches for Vulkan vertex and pixel shaders
 * [DXIL Shader Regex](dxil-shader-regex/README.md) — ShaderRegex patches for Direct3D 12 shaders
 * [Examples](examples/README.md) — practical scripts combining the extensions above
