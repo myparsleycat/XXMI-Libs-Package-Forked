@@ -41,7 +41,7 @@ OpStore
                             "-E", "mapPS", "-Fo", root / f"{name}.spv", Path(__file__).with_name("fingerprint.hlsl")], check=True)
         fix = f"[FingerprintFixMap]\nmatch_mode = family\nmatch_fingerprint = {token}\nreplace_spirv = night.spv\n"
 
-        def render(before, after, marking=None):
+        def render(before, after, marking=None, *, late_entry=False):
             for path, rule in [("d3dx.ini", before), ("next.ini", after)]:
                 ini = root / path
                 hunting = ["Hunting.hunting=1", "Hunting.repeat_rate=1", "Hunting.next_indexbuffer=NO_VK_F22",
@@ -52,7 +52,10 @@ OpStore
                                 "Rendering.vk_backend=native", *hunting], check=True)
                 with ini.open("a") as output:
                     output.write("\n" + rule)
-            result = execute(root / "harness.exe", ["--pool", "--frames", "16", "--min-seconds", "0.2", "--switch-ini"], root)
+            args = ["--pool", "--frames", "16", "--min-seconds", "0.2", "--switch-ini"]
+            if late_entry:
+                args.append("--late-entry")
+            result = execute(root / "harness.exe", args, root)
             return next(line for line in result.splitlines() if line.startswith(b"picture checksum"))
 
         base = render(original, original)
@@ -81,6 +84,63 @@ OpStore
         assert render(common, common) == depth
         shutil.copyfile(root / "night.spv", root / "ps.spv")
         assert render(original, original) == replaced
+
+        subprocess.run(["dxc", "-spirv", "-fspv-target-env=vulkan1.2", "-fspv-entrypoint-name=main",
+                        "-O3", "-T", "ps_6_0", "-E", "mapPS", "-Fo", root / "main.spv",
+                        Path(__file__).with_name("fingerprint.hlsl")], check=True)
+        subprocess.run(["glslangValidator", "--stdin", "--target-env", "vulkan1.2", "-S", "frag",
+                        "--source-entrypoint", "main", "-e", "secondary", "-o", root / "secondary.spv"],
+                       input="""#version 450
+layout(location=4) out vec4 c;
+layout(set=0,binding=1,std140) uniform Data { vec4 value; } b;
+void main() { c = b.value; }""",
+                       text=True, check=True)
+        subprocess.run(["spirv-link", "--target-env", "vulkan1.2", root / "main.spv", root / "secondary.spv",
+                        "-o", root / "ps.spv"], check=True)
+        subprocess.run(["spirv-val", "--target-env", "vulkan1.2", root / "ps.spv"], check=True)
+        gate = (f"[FingerprintRegexMap]\nmatch_fingerprint = {dxbc}\nshader_model = ps_5_0\n"
+                "handling = skip\n[FingerprintRegexMap.Pattern]\ndcl_output o0\n")
+        main_picture = render(original, original)
+        assert main_picture != skipped and render(gate, gate) == skipped
+        for declaration in ("dcl_output o4", "dcl_constantbuffer CB0"):
+            secondary = gate.replace("dcl_output o0", declaration)
+            assert render(secondary, secondary) == main_picture, declaration
+        legacy = ("[ShaderRegexLegacy]\nshader_model = ps_5_0\nhandling = skip\n"
+                  "[ShaderRegexLegacy.Pattern]\ndcl_constantbuffer CB0\n")
+        assert render(legacy, legacy) == skipped
+        assert render(gate, gate, late_entry=True) == main_picture, "ambiguous module retained a pattern callback"
+        filtered = gate.replace("handling = skip", "filter_index = 42")
+        partner = """[ShaderRegexPartner]
+shader_model = vs_5_0
+if ps == 42
+    handling = skip
+endif
+"""
+        filtered_gate = filtered + partner
+        assert render(filtered_gate, filtered_gate) == skipped
+        assert render(filtered_gate, filtered_gate, late_entry=True) == main_picture
+        fallback = filtered + """[ShaderRegexFallback]
+shader_model = ps_5_0
+filter_index = 7
+[ShaderRegexFallback.Pattern]
+dcl_output o0
+""" + partner.replace("ps == 42", "ps == 7")
+        assert render(fallback, fallback) == main_picture
+        assert render(fallback, fallback, late_entry=True) == skipped
+
+        shutil.copyfile(Path(corpus) / "ubo-shifted.spirv", root / "ubo16.spv")
+        shutil.copyfile(root / "ubo16.spv", root / "ps.spv")
+        shifted = render(original, original)
+        shutil.copyfile(Path(corpus) / "ubo-base.spirv", root / "ps.spv")
+        unshifted = render(original, original)
+        assert shifted != unshifted
+        selector = f"match_fingerprint = {token}\nhash = {fnv64((root / 'ps.spv').read_bytes())}\n"
+        skip = "[FingerprintOverrideBuffer]\n" + selector + "handling = skip\n"
+        assert render(skip, skip) == skipped
+        move = "[FingerprintFixBuffer]\n" + selector + "replace_spirv = ubo16.spv\n"
+        moved = render(move, move)
+        print("original, shifted, replacement:", unshifted, shifted, moved)
+        assert moved == unshifted, "accepted incompatible uniform offsets"
 
 
 if __name__ == "__main__":

@@ -48,6 +48,15 @@ bool read_interpolation(Features &features, auto mode_for_register)
 	return true;
 }
 
+// Coverage inputs have no register in the D3D input signature.
+void add_coverage_inputs(Features &features, bool coverage, bool inner_coverage)
+{
+	if (coverage)
+		features.inputs.push_back({UINT32_MAX, 1, Scalar::Unsigned, "sv_coverage", 0, 1});
+	if (inner_coverage)
+		features.inputs.push_back({UINT32_MAX, 1, Scalar::Unsigned, "sv_innercoverage", 0, 1});
+}
+
 bool dxbc(std::span<const uint8_t> code, Features &features)
 {
 	ShaderBindings bindings;
@@ -57,6 +66,7 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
+	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
 	features.resources_known = operations.resources_known;
 	features.discards = bindings.discard_count;
 	features.samples = operations.samples;
@@ -118,13 +128,17 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	}
 	samplers(features, bindings.samplers);
 	uint32_t samples = 0;
+	bool coverage = false, inner_coverage = false;
 	for (auto op : features.operations) {
+		coverage |= op == 512 + 91; // dx.op.coverage
+		inner_coverage |= op == 512 + 92; // dx.op.innerCoverage
 		if (op == 512 + 82) // dx.op.discard
 			++features.discards;
 		if (op == 512 + 60 || op == 512 + 61 || op == 512 + 62 || op == 512 + 63)
 			++samples;
 	}
 	features.samples = samples;
+	add_coverage_inputs(features, coverage, inner_coverage);
 	return true;
 }
 
@@ -366,7 +380,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		switch (b.kind) {
 		case SPIRV_UBO:
 			features.resources.emplace_back(Kind::Constants, Dimension::None, b.set, b.binding, b.bytes,
-				b.used ? std::optional(b.used) : std::nullopt, b.dynamic).matrices = std::move(b.matrices);
+				b.used ? std::optional(b.used) : std::nullopt, b.dynamic).uniforms = std::move(b.uniforms);
 			break;
 		case SPIRV_SSBO: {
 			auto &resource = features.resources.emplace_back(b.read_only ? Kind::Structured : Kind::Storage,

@@ -4537,11 +4537,11 @@ bool RunExplicitCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_ct
 void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 {
 	// ShaderRegex also links new pipelines after the INI optimiser has run.
-	if (!entry->fingerprint && !commands.empty()) {
+	if (entry->source != RunLinkedCommandList::Source::FingerprintOverride && !commands.empty()) {
 		auto position = commands.end();
 		while (position != commands.begin()) {
 			auto *link = dynamic_cast<RunLinkedCommandList *>(std::prev(position)->get());
-			if (!link || !link->fingerprint)
+			if (!link || link->source != RunLinkedCommandList::Source::FingerprintOverride)
 				break;
 			--position;
 		}

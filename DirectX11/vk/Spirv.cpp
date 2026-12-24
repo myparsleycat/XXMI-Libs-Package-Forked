@@ -125,6 +125,18 @@ static SpirvVarying::Scalar scalar_type(const Id &type, uint8_t *bits = nullptr)
 	return SpirvVarying::Unknown;
 }
 
+static SpirvVarying::Scalar buffer_element(const std::vector<Id> &ids, const Id *type, uint8_t &bits, uint8_t &components)
+{
+	components = 1;
+	if (type->op == OpTypeVector) {
+		if (type->count != 2 || type->operands[0] >= ids.size() || type->operands[1] < 2 || type->operands[1] > 4)
+			return SpirvVarying::Unknown;
+		components = uint8_t(type->operands[1]);
+		type = &ids[type->operands[0]];
+	}
+	return scalar_type(*type, &bits);
+}
+
 static std::string literal_string(const uint32_t *words, uint32_t count)
 {
 	const char *chars = (const char*)words;
@@ -140,23 +152,33 @@ static std::string literal_string(const uint32_t *words, uint32_t count)
 }
 
 static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, Id::MatrixLayout matrix, int depth,
-		std::vector<SpirvMatrix> *matrices = nullptr, uint32_t offset = 0)
+		SpirvUniformLayout *layout = nullptr, uint32_t offset = 0)
 {
 	const Id *id;
 	uint32_t bytes = 0, member, end, i;
 
-	if (type >= ids.size() || depth > 16)
+	if (type >= ids.size() || depth > 16 || (layout && layout->members.size() + layout->matrices.size() >= 4096))
 		return 0;
 	id = &ids[type];
 
 	switch (id->op) {
 		case OpTypeBool:
-			return 4;
+			return layout ? 0 : 4;
 		case OpTypeInt:
 		case OpTypeFloat:
-			return id->count >= 1 ? id->operands[0] / 8 : 0;
-		case OpTypeVector:
-			return id->count >= 2 ? id->operands[1] * type_bytes(ids, id->operands[0], {}, depth + 1) : 0;
+		case OpTypeVector: {
+			if (!layout) {
+				if (id->op == OpTypeVector)
+					return id->count >= 2 ? id->operands[1] * type_bytes(ids, id->operands[0], {}, depth + 1) : 0;
+				return id->count ? id->operands[0] / 8 : 0;
+			}
+			uint8_t components, bits;
+			const auto scalar = buffer_element(ids, id, bits, components);
+			if (scalar == SpirvVarying::Unknown)
+				return 0;
+			layout->members.push_back({offset, scalar, bits, components});
+			return components * (bits / 8);
+		}
 		case OpTypeMatrix: {
 			if (id->count < 2 || id->operands[0] >= ids.size())
 				return 0;
@@ -165,30 +187,47 @@ static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, Id::Matrix
 				return 0;
 			const auto rows = column.operands[1], columns = id->operands[1];
 			const auto scalar = type_bytes(ids, column.operands[0], {}, depth + 1);
-			if (matrices)
-				matrices->push_back({offset, matrix.stride, rows, columns, scalar * 8, matrix.row_major});
+			if (layout) {
+				if (!scalar || !matrix.stride || rows < 2 || rows > 4 || columns < 2 || columns > 4 ||
+						matrix.stride > UINT32_MAX / (matrix.row_major ? rows : columns))
+					return 0;
+				layout->matrices.push_back({offset, matrix.stride, rows, columns, scalar * 8, matrix.row_major});
+			}
 			return matrix.stride ? (matrix.row_major ? rows : columns) * matrix.stride : rows * columns * scalar;
 		}
 		case OpTypeArray: {
 			if (id->count < 2 || id->operands[1] >= ids.size())
 				return 0;
-			const auto count = ids[id->operands[1]].value;
-			if (id->array_stride && !matrices)
-				return count * id->array_stride;
-			const auto begin = matrices ? matrices->size() : 0;
-			const auto element = type_bytes(ids, id->operands[0], matrix, depth + 1, matrices, offset);
-			const auto stride = id->array_stride ? id->array_stride : element;
-			if (matrices)
-				for (size_t j = begin; j < matrices->size(); ++j)
-					(*matrices)[j].arrays.push_back({count, stride});
-			return count * stride;
+			const auto &length = ids[id->operands[1]];
+			const auto count = length.value;
+			if (!layout)
+				return count * (id->array_stride ? id->array_stride : type_bytes(ids, id->operands[0], matrix, depth + 1));
+			if (length.op != OpConstant || length.count != 3 || !count || !id->array_stride ||
+					count > UINT32_MAX / id->array_stride)
+				return 0;
+			const auto members = layout->members.size(), matrices = layout->matrices.size();
+			if (!type_bytes(ids, id->operands[0], matrix, depth + 1, layout, offset))
+				return 0;
+			const SpirvArray array{count, id->array_stride};
+			for (size_t j = members; j < layout->members.size(); ++j)
+				layout->members[j].arrays.push_back(array);
+			for (size_t j = matrices; j < layout->matrices.size(); ++j)
+				layout->matrices[j].arrays.push_back(array);
+			return count * id->array_stride;
 		}
 		case OpTypeStruct:
 			for (i = 0; i < id->count; i++) {
-				if (i >= id->offsets.size() || id->offsets[i] == NONE)
+				if (i >= id->offsets.size() || id->offsets[i] == NONE) {
+					if (layout)
+						return 0;
 					continue;
+				}
+				if (layout && id->offsets[i] > UINT32_MAX - offset)
+					return 0;
 				member = type_bytes(ids, id->operands[i],
-					i < id->matrices.size() ? id->matrices[i] : Id::MatrixLayout{}, depth + 1, matrices, offset + id->offsets[i]);
+					i < id->matrices.size() ? id->matrices[i] : Id::MatrixLayout{}, depth + 1, layout, offset + id->offsets[i]);
+				if (layout && (!member || member > UINT32_MAX - id->offsets[i]))
+					return 0;
 				end = id->offsets[i] + member;
 				if (end > bytes)
 					bytes = end;
@@ -233,7 +272,7 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	switch (type->op) {
 		case OpTypeStruct:
 			bytes = type_bytes(ids, type_id, {}, 0, fingerprint && storage == StorageUniform && !type->buffer_block ?
-				&binding.matrices : nullptr);
+				&binding.uniforms : nullptr);
 			if (storage == StoragePushConstant) {
 				_snprintf_s(text, _TRUNCATE, "pc:%u ", bytes);
 				info->resources += text;
@@ -241,6 +280,8 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 			}
 			binding.kind = (storage == StorageStorageBuffer || type->buffer_block) ? SPIRV_SSBO : SPIRV_UBO;
 			binding.bytes = bytes;
+			if (fingerprint && binding.kind == SPIRV_UBO && !bytes)
+				info->incomplete_bindings = true;
 			if (binding.kind == SPIRV_SSBO) {
 				binding.read_only = type->non_writable || variable->non_writable;
 				const uint32_t last = type->count ? type->operands[type->count - 1] : NONE;
@@ -256,18 +297,7 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 					break;
 				}
 				binding.array_offset = type->offsets[0];
-				const auto *element = &ids[array.operands[0]];
-				binding.element_components = 1;
-				if (element->op == OpTypeVector) {
-					if (element->count != 2 || element->operands[0] >= ids.size() ||
-							element->operands[1] < 2 || element->operands[1] > 4) {
-						info->incomplete_bindings = true;
-						break;
-					}
-					binding.element_components = uint8_t(element->operands[1]);
-					element = &ids[element->operands[0]];
-				}
-				binding.element_type = scalar_type(*element, &binding.element_bits);
+				binding.element_type = buffer_element(ids, &ids[array.operands[0]], binding.element_bits, binding.element_components);
 				if (binding.element_type == SpirvVarying::Unknown)
 					info->incomplete_bindings = true;
 				if (array.op == OpTypeArray) {

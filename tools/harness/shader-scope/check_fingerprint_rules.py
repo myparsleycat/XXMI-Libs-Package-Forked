@@ -166,8 +166,10 @@ post ps-t1 = ref ps-t0
                     changed = shaders / "next.dxbc"
                     shutil.copyfile(corpus / "night.dxbc", initial)
                     shutil.copyfile(corpus / "discard.dxbc", changed)
-                    for replacements, name in (([initial, changed], "discard"), ([initial], "update")):
-                        pixels = render(harness, dll, shaders, binary.replace("night", "replace"), "dx11-reload", replacements)
+                    for replacements, name, fixes in (([initial, changed], "discard", False),
+                                                      ([initial], "update", False), ([initial], "update", True)):
+                        pixels = render(harness, dll, shaders, binary.replace("night", "replace"), "dx11-reload",
+                                        replacements, reload_fixes=fixes)
                         if pixels != manifest["dx11"][name]["original"]:
                             raise AssertionError(f"after reload expected {name}, got {pixels}")
                 print(api, fmt, "whole shader replacement, conflicts, layout and missing file passed")

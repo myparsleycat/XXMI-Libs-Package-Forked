@@ -30,7 +30,8 @@ struct ShaderRegexLinks {
 	bool classified = false;
 };
 ShaderRegexLinks link_shader_regex_groups(const char *stage, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *dx12 = nullptr, std::span<const std::wstring> matches = {});
+	const Dx12ShaderInfo *dx12 = nullptr, std::span<const std::wstring> matches = {},
+	const std::string *entry_declarations = nullptr);
 
 // Works out and applies the ShaderRegex outcome for one shader registered in
 // G->mReloadedShaders: links the command lists of the matched groups to its

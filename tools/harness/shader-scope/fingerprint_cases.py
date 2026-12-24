@@ -68,6 +68,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                     variants.append(("flat-blue", split, ["-D", "INTERPOLATION=nointerpolation", "-D", "BLUE"]))
             if fmt != "spirv" and name == "day":
                 variants.append(("early", "compatibility", ["-D", "EARLY"]))
+                variants.append(("coverage", "compatibility", ["-D", "COVERAGE=SV_Coverage"]))
+                variants.append(("inner-coverage", "compatibility", ["-D", "COVERAGE=SV_InnerCoverage"]))
                 if fmt == "dxil":
                     variants.append(("sample", "compatibility", ["-D", "SAMPLE_INDEX"]))
             if name == "music":
@@ -90,6 +92,7 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         ("ssbo-one", ["-DOFFSET=0", "-DCOUNT=1"]), ("ssbo-four", ["-DOFFSET=0", "-DCOUNT=4"]),
         ("ssbo-vec3", ["-DOFFSET=0", "-DCOUNT=1", "-DTHREE"]),
         ("ubo-column", ["-DMAJOR=column_major"]), ("ubo-row", ["-DMAJOR=row_major"]),
+        ("ubo-base", ["-DUNIFORM_OFFSET=0"]), ("ubo-shifted", ["-DUNIFORM_OFFSET=16"]),
     ):
         path = output / f"{variant}.spirv"
         if spirv_fixtures:
@@ -102,12 +105,14 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     return records
 
 
-def render(exe, dll, shaders, rule, api="dx11", replacements=()):
+def render(exe, dll, shaders, rule, api="dx11", replacements=(), *, reload_fixes=False):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         shutil.copyfile(dll, root / "d3d11.dll")
         for name in ("dxcompiler.dll", "dxil.dll"):
             shutil.copyfile(dll.with_name(name), root / name)
+        if reload_fixes:
+            (root / "ShaderFixes").mkdir()
         text(root / "d3dx.ini", f"""[Loader]
 target = {exe.name}
 require_admin = false
@@ -115,10 +120,13 @@ require_admin = false
 skip_early_includes_load = {int(api.endswith("-early"))}
 check_foreground_window = 0
 [Hunting]
+hunting = {2 if reload_fixes else 0}
+reload_fixes = {"NO_VK_F22" if reload_fixes else "VK_F10"}
 reload_config = {"NO_VK_F22" if api.endswith("-reload") else "VK_F10"}
 [Include]
 include_recursive = Mods
 [Rendering]
+override_directory = ShaderFixes
 extended_rendering = true
 shader_hash = {"bytecode" if api.startswith("dx11-collision") else "3dmigoto"}
 shader_regex_background = 0

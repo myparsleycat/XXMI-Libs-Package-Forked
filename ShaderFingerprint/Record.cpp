@@ -2,7 +2,8 @@
 #include "../ThirdPartyLibs/nlohmann/json.hpp"
 #include <algorithm>
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvMatrix::Array, count, stride)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvArray, count, stride)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvUniform, offset, scalar, bits, components, arrays)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvMatrix, offset, stride, rows, columns, bits, row_major, arrays)
 
 namespace ShaderFingerprint {
@@ -49,8 +50,10 @@ inline void to_json(nlohmann::json &document, const Resource &resource)
 		document["element_bits"] = resource.element_bits;
 		document["element_components"] = resource.element_components;
 	}
-	if (!resource.matrices.empty())
-		document["matrices"] = resource.matrices;
+	if (!resource.uniforms.members.empty())
+		document["members"] = resource.uniforms.members;
+	if (!resource.uniforms.matrices.empty())
+		document["matrices"] = resource.uniforms.matrices;
 	if (resource.array_offset)
 		document["array_offset"] = resource.array_offset;
 	if (resource.array_count)
@@ -74,8 +77,10 @@ inline void from_json(const nlohmann::json &document, Resource &resource)
 	resource.element_type = document.value("element_type", Scalar::Unknown);
 	resource.element_bits = document.value("element_bits", uint8_t{});
 	resource.element_components = document.value("element_components", uint8_t{});
+	if (document.contains("members"))
+		document.at("members").get_to(resource.uniforms.members);
 	if (document.contains("matrices"))
-		document.at("matrices").get_to(resource.matrices);
+		document.at("matrices").get_to(resource.uniforms.matrices);
 	resource.array_offset = document.value("array_offset", 0u);
 	resource.array_count = document.value("array_count", 0u);
 	if (!document.at("used").is_null())
@@ -128,7 +133,8 @@ std::optional<Record> Decode(std::string_view text)
 				((resource.has_counter || resource.globally_coherent || resource.rasterizer_ordered) &&
 					(f.format != Format::DXIL || resource.kind != Kind::Storage)) ||
 				(resource.depth && (f.format != Format::SPIRV || resource.kind != Kind::Texture)) ||
-				(!resource.matrices.empty() && (f.format != Format::SPIRV || resource.kind != Kind::Constants)) ||
+				((!resource.uniforms.members.empty() || !resource.uniforms.matrices.empty()) &&
+					(f.format != Format::SPIRV || resource.kind != Kind::Constants)) ||
 				(resource.element_type != Scalar::Unknown && (resource.element_type > Scalar::Unsigned ||
 					resource.element_components < 1 || resource.element_components > 4 ||
 					(resource.element_bits != 8 && resource.element_bits != 16 && resource.element_bits != 32 && resource.element_bits != 64))) ||

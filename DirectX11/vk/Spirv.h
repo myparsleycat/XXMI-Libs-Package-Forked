@@ -23,16 +23,6 @@ enum SpirvKind {
 	SPIRV_ACCELERATION_STRUCTURE,
 };
 
-struct SpirvVarying {
-	uint32_t location;
-	uint32_t components;
-	uint32_t component = 0;
-	uint32_t index = 0;
-	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned } scalar = Unknown;
-	uint32_t builtin = UINT32_MAX;
-	bool flat = false, no_perspective = false, centroid = false, sample = false;
-};
-
 struct SpirvBinding {
 	uint32_t set, binding;
 	SpirvKind kind;
@@ -56,7 +46,7 @@ struct SpirvBinding {
 	// What the assembly of a D3D11 shader says of a constant buffer.
 	uint32_t used;
 	bool dynamic;
-	std::vector<SpirvMatrix> matrices;
+	SpirvUniformLayout uniforms;
 	uint32_t sampler_variable;
 
 	bool is_view() const {

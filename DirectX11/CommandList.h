@@ -461,11 +461,12 @@ public:
 // whatever it is you are using it for.
 class RunLinkedCommandList : public CommandListCommand {
 public:
+	enum class Source { ShaderRegex, FingerprintRegex, FingerprintOverride };
 	CommandList *link;
-	bool fingerprint = false;
+	Source source;
 
-	RunLinkedCommandList(CommandList *link) :
-		link(link)
+	RunLinkedCommandList(CommandList *link, Source source) :
+		link(link), source(source)
 	{
 		leaves_bindings_alone = true;
 	}

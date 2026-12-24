@@ -8,6 +8,15 @@ layout(std140, MAJOR, set = 0, binding = 1) uniform B {
 void main() {
     target = buf.transform[1];
 }
+#elif defined(UNIFORM_OFFSET)
+layout(std140, set = 0, binding = 1) uniform Data {
+    layout(offset = UNIFORM_OFFSET) vec4 value;
+    layout(offset = 32) vec4 accent;
+} buf;
+
+void main() {
+    target = buf.value + buf.accent * 0.25;
+}
 #else
 layout(std430, set = 0, binding = 1) readonly buffer B {
 #ifdef THREE

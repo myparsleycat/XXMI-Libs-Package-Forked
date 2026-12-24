@@ -206,6 +206,8 @@ struct ShaderLayout {
 	mutable std::shared_ptr<struct SpirvShaderPlan> patch_plans[DX12_STAGE_PS + 1];
 	// ShaderOverride keys are module hashes and cannot distinguish entry points.
 	std::string single_entry;
+	using Binding = std::pair<uint32_t, uint32_t>;
+	std::unique_ptr<std::vector<Binding>> multi_entry_samplers;
 	std::shared_ptr<const std::vector<uint32_t>> code;
 	std::vector<SpirvBinding> cbs, views, outputs;
 	UINT target_count{};
@@ -345,13 +347,17 @@ static size_t linked_shaders;
 // and how many of them a section took for what they declare
 static size_t matched_shaders;
 
-// A mod tells the shaders of a game apart by what their assembly declares:
-// how far a constant buffer is read and whether with an index, the registers
-// and kinds of the views, the last output. A SPIR-V shader translated from
-// the same source says as much, so it is written out the way the D3D11
-// disassembler would. The position is taken for the first output of a vertex
-// shader and the first input of a pixel shader, the locations for the
-// registers that follow.
+static void declare_view(ShaderDeclarations &declarations, UINT slot, const SpirvBinding &view)
+{
+	if (view.kind == SPIRV_SSBO)
+		declarations.structured(slot, view.stride);
+	else
+		declarations.texture(slot, view.kind == SPIRV_TEXEL_BUFFER ? "buffer" : view.dim == 3 ? "texturecube"
+			: view.dim == 2 ? "texture3d" : view.arrayed ? "texture2darray" : "texture2d");
+}
+
+// The position takes the first output of a vertex shader and the first
+// input of a pixel shader. Locations name the registers that follow.
 static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 {
 	int stage = stage_of((VkShaderStageFlagBits)info.stage);
@@ -374,14 +380,8 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 		if (binding.is_sampler())
 			declarations.sampler(samplers++);
 	}
-	for (i = 0; i < layout->views.size(); i++) {
-		const SpirvBinding &view = layout->views[i];
-		if (view.kind == SPIRV_SSBO)
-			declarations.structured(i, view.stride);
-		else
-			declarations.texture(i, view.kind == SPIRV_TEXEL_BUFFER ? "buffer" : view.dim == 3 ? "texturecube"
-				: view.dim == 2 ? "texture3d" : view.arrayed ? "texture2darray" : "texture2d");
-	}
+	for (i = 0; i < layout->views.size(); i++)
+		declare_view(declarations, i, layout->views[i]);
 	if (stage == DX12_STAGE_PS)
 		declarations.signature(false, true, 0, 15, true);
 	for (const SpirvVarying &varying : in)
@@ -393,6 +393,46 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 		declarations.signature(true, false, varying.location + (stage == DX12_STAGE_VS),
 			(1u << varying.components) - 1, false);
 	layout->declarations = declarations.finish();
+}
+
+static std::string entry_declarations(const ShaderLayout &layout, int stage, const ShaderFingerprint::Features &entry)
+{
+	using namespace ShaderFingerprint;
+	// The shim assigns slots across the module. Filtering out inactive bindings must not renumber them.
+	std::map<ShaderLayout::Binding, const Resource *> active;
+	std::set<ShaderLayout::Binding> samplers;
+	for (const auto &resource : entry.resources) {
+		if (resource.kind == Kind::Sampler)
+			samplers.emplace(resource.space, resource.slot);
+		else if (!active.emplace(std::pair{resource.space, resource.slot}, &resource).second)
+			return {};
+	}
+	ShaderDeclarations declarations(dx12_stage_names[stage]);
+	for (UINT i = 0; i < layout.cbs.size(); ++i) {
+		const auto &cb = layout.cbs[i];
+		auto it = active.find({cb.set, cb.binding});
+		if (it != active.end() && it->second->kind == Kind::Constants && it->second->used)
+			declarations.constant_buffer(i, (*it->second->used + 15) / 16, *it->second->dynamic);
+	}
+	for (UINT i = 0; i < layout.multi_entry_samplers->size(); ++i)
+		if (samplers.contains((*layout.multi_entry_samplers)[i]))
+			declarations.sampler(i);
+	for (UINT i = 0; i < layout.views.size(); ++i) {
+		const auto &view = layout.views[i];
+		auto it = active.find({view.set, view.binding});
+		if (it != active.end() && it->second->kind == (view.kind == SPIRV_SSBO ? Kind::Structured : Kind::Texture))
+			declare_view(declarations, i, view);
+	}
+	for (bool output : {false, true}) {
+		const bool position = output ? stage == DX12_STAGE_VS : stage == DX12_STAGE_PS;
+		const auto &fields = output ? entry.outputs : entry.inputs;
+		if (position && std::ranges::contains(fields, "sv_position", &Interface::semantic))
+			declarations.signature(output, !output, 0, 15, true);
+		for (const auto &field : fields)
+			if (field.location != UINT32_MAX)
+				declarations.signature(output, !output && position, field.location + position, field.mask, false);
+	}
+	return declarations.finish();
 }
 
 static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
@@ -453,6 +493,20 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 	layout->stage = stage;
 	if ((stage == DX12_STAGE_PS || stage == DX12_STAGE_VS) && info.entry_count == 1)
 		layout->single_entry = std::move(info.entry);
+	if (info.entry_count > 1) {
+		std::set<ShaderLayout::Binding> seen;
+		layout->multi_entry_samplers = std::make_unique<std::vector<ShaderLayout::Binding>>();
+		for (const auto &binding : info.bindings) {
+			const ShaderLayout::Binding key{binding.set, binding.binding};
+			if (!seen.insert(key).second) {
+				// A set and binding shared by distinct variables cannot identify a module slot.
+				layout->multi_entry_samplers.reset();
+				break;
+			}
+			if (binding.is_sampler())
+				layout->multi_entry_samplers->push_back(key);
+		}
+	}
 	declare_as_d3d11(info, layout);
 	return layout;
 }
@@ -10761,8 +10815,16 @@ static void link_shader_regex()
 		return;
 
 	auto link = [](const SeenShader &shader, const ShaderLayout *layout, std::span<const std::wstring> matches) {
-		if (link_shader_regex_groups(dx12_stage_names[shader.stage], shader.hash,
-			    layout ? &layout->declarations : nullptr, nullptr, matches).classified)
+		const auto *stage = dx12_stage_names[shader.stage];
+		std::string selected;
+		const bool multi = layout && layout->single_entry.empty() &&
+			(shader.stage == DX12_STAGE_VS || shader.stage == DX12_STAGE_PS);
+		if (multi && layout->multi_entry_samplers && ShaderRecords::enabled.load(std::memory_order_relaxed)) {
+			if (const auto *record = ShaderRecords::Find(shader.hash, stage); record && record->features.resources_known)
+				selected = entry_declarations(*layout, shader.stage, record->features);
+		}
+		if (link_shader_regex_groups(stage, shader.hash, layout ? &layout->declarations : nullptr,
+			    nullptr, matches, multi ? &selected : nullptr).classified)
 			matched_shaders++;
 	};
 	// The worker publishes names with the validated module. Only the shim

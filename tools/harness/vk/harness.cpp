@@ -276,6 +276,7 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 	bool compute = false;
 	bool switch_ini = false;
+	bool late_entry = false;
 	unsigned warmup = 30;
 	unsigned frame_limit = 0, resize_frame = 0;
 	double min_seconds = 0;
@@ -296,6 +297,8 @@ int main(int argc, char **argv)
 			compute = true;
 		else if (!strcmp(argv[i], "--switch-ini"))
 			switch_ini = true;
+		else if (!strcmp(argv[i], "--late-entry"))
+			late_entry = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -1082,9 +1085,10 @@ int main(int argc, char **argv)
 			vk.CmdSetBlendConstants(buffer, preserve);
 		}
 	};
-	// As engines do once the pipeline has them
-	vk.DestroyShaderModule(device, vs, NULL);
-	vk.DestroyShaderModule(device, ps, NULL);
+	if (!late_entry) {
+		vk.DestroyShaderModule(device, vs, NULL);
+		vk.DestroyShaderModule(device, ps, NULL);
+	}
 
 	VkPipeline compute_pipeline = VK_NULL_HANDLE;
 	if (compute) {
@@ -1709,6 +1713,14 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
 	for (bool last = false; !last;) {
+		if (late_entry && frames == 8) {
+			stages[1].pName = "secondary";
+			VkPipeline second;
+			CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &second));
+			vk.DestroyPipeline(device, second, NULL);
+			vk.DestroyShaderModule(device, vs, NULL);
+			vk.DestroyShaderModule(device, ps, NULL);
+		}
 		if (switch_ini && frames == 2 && !MoveFileExW(L"next.ini", L"d3dx.ini", MOVEFILE_REPLACE_EXISTING)) {
 			printf("Failed to switch d3dx.ini: %lu\n", GetLastError());
 			return 1;

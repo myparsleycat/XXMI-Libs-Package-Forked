@@ -14,6 +14,8 @@ SamplerState linearSampler : register(s2);
 float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #ifdef SAMPLE_INDEX
              uint sampleIndex : SV_SampleIndex,
+#elif defined(COVERAGE)
+             uint coverage : COVERAGE,
 #endif
 #ifdef DEPTH
              out float depth : SV_Depth,
@@ -44,6 +46,8 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
     return float4(0, 1, 0, 1);
 #elif defined(SAMPLE_INDEX)
     return float4(sampleIndex + 1, 0, 0, 1);
+#elif defined(COVERAGE)
+    return float4(coverage + 1, 0, 0, 1);
 #elif defined(NIGHT)
     return float4(0, 0, saturate(uv.x * 0.75 + 0.25), 1);
 #elif defined(UPDATE)

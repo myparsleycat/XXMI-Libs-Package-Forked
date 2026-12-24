@@ -1268,7 +1268,8 @@ static void RevertMissingShaders()
 	ShaderReloadMap::iterator i;
 
 	for (i = G->mReloadedShaders.begin(); i != G->mReloadedShaders.end(); i++) {
-		if (i->second.found)
+		// The pending config reload restores fingerprint fixes on still-bound contexts.
+		if (i->second.found || i->second.replacement_from_fingerprint)
 			continue;
 
 		ShaderReplacementMap::iterator j = G->mOriginalShaders.find(i->first);
@@ -1289,7 +1290,6 @@ static void RevertMissingShaders()
 		replacement->AddRef();
 		i->second.replacement = replacement;
 		i->second.replacement_from_regex = false;
-		i->second.replacement_from_fingerprint = false;
 		i->second.timeStamp = { 0 };
 		i->second.infoText.clear();
 

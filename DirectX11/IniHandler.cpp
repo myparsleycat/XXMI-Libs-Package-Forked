@@ -3016,6 +3016,7 @@ static void RestoreDeferredShader(OriginalShaderInfo &shader)
 
 void ShaderRecords::LinkCommands()
 {
+	using Source = RunLinkedCommandList::Source;
 	CriticalSectionGuard(&G->mCriticalSection);
 	for (auto &[hash, change] : Collect()) {
 		if (!dx12_shim && (change.revoke_fix || change.revoke_patterns)) {
@@ -3040,10 +3041,13 @@ void ShaderRecords::LinkCommands()
 		target.fingerprint_filter = FLT_MAX;
 		++G->shader_override_generation;
 		if (ids.empty()) {
+			if (change.revoke_patterns && target.backup_filter_index == FLT_MAX)
+				target.filter_index = target.shader_regex_filter;
 			for (auto *list : {&target.command_list, &target.post_command_list}) {
-				if (std::erase_if(list->commands, [](const auto &command) {
+				if (std::erase_if(list->commands, [&](const auto &command) {
 						auto link = dynamic_cast<RunLinkedCommandList *>(command.get());
-						return link && link->fingerprint;
+						return link && (link->source == Source::FingerprintOverride ||
+							(change.revoke_patterns && link->source == Source::FingerprintRegex));
 					}))
 					list->program.reset();
 			}
@@ -3062,8 +3066,7 @@ void ShaderRecords::LinkCommands()
 			if (!link) {
 				if (source.noop())
 					return;
-				link = std::make_shared<RunLinkedCommandList>(&source);
-				link->fingerprint = true;
+				link = std::make_shared<RunLinkedCommandList>(&source, Source::FingerprintOverride);
 				link->ini_line = L"[" + source.ini_section + L"] run = linked command list";
 			}
 			list.AppendLink(link);

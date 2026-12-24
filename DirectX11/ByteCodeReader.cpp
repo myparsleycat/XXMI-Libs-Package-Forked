@@ -204,6 +204,17 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			const auto sample_count = out->samples.size();
 			switch (op)
 			{
+			case D3D10_SB_OPCODE_DCL_INPUT:
+				if (operations && DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER) {
+					if (first_operand == end)
+						return false;
+					const auto type = DECODE_D3D10_SB_OPERAND_TYPE(read_u32(first_operand));
+					// D3D11_SB_OPERAND_TYPE_INNER_COVERAGE is missing from the bundled D3D11 header.
+					constexpr unsigned inner_coverage = 42;
+					operations->coverage |= type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK;
+					operations->inner_coverage |= type == inner_coverage;
+				}
+				break;
 			case D3D10_SB_OPCODE_DCL_INPUT_PS:
 			case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
 			{

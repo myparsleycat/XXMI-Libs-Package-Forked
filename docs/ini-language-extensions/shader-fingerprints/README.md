@@ -147,7 +147,12 @@ triangle matched direct rendering on DX11 DXBC and DX12 DXBC and DXIL with
 WARP and hardware. Validate vertex replacements on the target pipeline.
 Other stages, unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
 cannot safely select automatic actions. A multi-entry Vulkan module may
-produce separate capture records. Shared patch plans require a single entry.
+produce separate capture records. On SPIR-V 1.4 and later, declaration-only
+`FingerprintRegex` patterns use the selected entry's interface and resources
+while preserving module slot numbers. Ambiguous bindings prevent this match.
+If a second entry is observed for the same module hash, the runtime removes
+the fingerprint callbacks and restores any independent filter.
+Shared patch plans require a single entry.
 SPIR-V fragment shaders that write depth require native references with the
 same depth execution mode. A whole replacement must preserve that output.
 DXBC and DXIL shaders with `[earlydepthstencil]` and SPIR-V shaders with
@@ -164,9 +169,10 @@ Texture declarations must have a known 32-bit float, signed integer or
 unsigned integer return type. Mixed or unknown return types prevent automatic
 selection and whole replacement. Pixel inputs distinguish flat, linear and
 non-perspective interpolation, including centroid and sample qualifiers.
-Cross-format matching distinguishes pixel shaders that read `SV_SampleIndex`.
-Recapture shaders with integer textures, non-default interpolation or
-`SV_SampleIndex` if the reference predates these checks.
+Cross-format matching distinguishes pixel shaders that read `SV_SampleIndex`,
+`SV_Coverage` or `SV_InnerCoverage`. Recapture shaders with these inputs,
+integer textures or non-default interpolation if the reference predates
+these checks.
 
 DXBC and DXIL distinguish the declared sample count of `Texture2DMS` and
 `Texture2DMSArray`. An unspecified count matches only another unspecified
@@ -179,9 +185,12 @@ The runtime tracks depth comparisons for both combined and separate
 samplers. An unresolved comparison binding prevents automatic selection
 and whole replacement.
 
-SPIR-V uniform buffers containing matrices require native references.
-Replacements must preserve matrix offsets, dimensions, precision, storage
-order, strides and enclosing array layouts.
+SPIR-V native matches and replacements must preserve uniform buffer member
+offsets, scalar types, bit widths, vector sizes and enclosing array lengths
+and strides. Buffers containing matrices require native references and must
+also preserve matrix dimensions, storage order and strides. Recapture SPIR-V
+references for buffers with scalar or vector members if the original records
+omitted their layouts.
 
 SPIR-V storage buffers support a single array of scalars or vectors with
 a known offset and stride. They require native references with the same

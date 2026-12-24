@@ -81,7 +81,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 				mix(fp.layout, field.interpolation);
 			fp.native = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.native);
 			if (field.semantic.starts_with("sv_") && field.semantic != "sv_target") {
-				if (!output && field.semantic == "sv_sampleindex")
+				if (!output && f.stage == Stage::Pixel && field.semantic != "sv_position")
 					fp.layout = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.layout);
 				mix(fp.native, field.mask);
 				mix(fp.native, field.scalar);
@@ -126,20 +126,33 @@ std::optional<Fingerprint> Summarize(const Features &f)
 			mix(fp.native, resource.element_components);
 			native_only = true;
 		}
-		if (!resource.matrices.empty()) {
-			mix(fp.native, uint32_t(resource.matrices.size()));
-			for (const auto &matrix : resource.matrices) {
+		auto mix_arrays = [&](const std::vector<SpirvArray> &arrays) {
+			mix(fp.native, uint32_t(arrays.size()));
+			for (auto array : arrays) {
+				mix(fp.native, array.count);
+				mix(fp.native, array.stride);
+			}
+		};
+		if (!resource.uniforms.members.empty()) {
+			mix(fp.native, uint32_t(resource.uniforms.members.size()));
+			for (const auto &member : resource.uniforms.members) {
+				mix(fp.native, member.offset);
+				mix(fp.native, member.scalar);
+				mix(fp.native, member.bits);
+				mix(fp.native, member.components);
+				mix_arrays(member.arrays);
+			}
+		}
+		if (!resource.uniforms.matrices.empty()) {
+			mix(fp.native, uint32_t(resource.uniforms.matrices.size()));
+			for (const auto &matrix : resource.uniforms.matrices) {
 				mix(fp.native, matrix.offset);
 				mix(fp.native, matrix.stride);
 				mix(fp.native, matrix.rows);
 				mix(fp.native, matrix.columns);
 				mix(fp.native, matrix.bits);
 				mix(fp.native, matrix.row_major);
-				mix(fp.native, uint32_t(matrix.arrays.size()));
-				for (auto array : matrix.arrays) {
-					mix(fp.native, array.count);
-					mix(fp.native, array.stride);
-				}
+				mix_arrays(matrix.arrays);
 			}
 			native_only = true;
 		}

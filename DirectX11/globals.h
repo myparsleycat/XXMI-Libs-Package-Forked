@@ -284,6 +284,7 @@ struct ShaderOverride {
 	char model[20]; // More than long enough for even ps_4_0_level_9_0
 	int allow_duplicate_hashes;
 	float filter_index, backup_filter_index;
+	float shader_regex_filter = FLT_MAX;
 	float fingerprint_filter = FLT_MAX;
 	float effective_filter() const { return filter_index != FLT_MAX ? filter_index : fingerprint_filter; }
 

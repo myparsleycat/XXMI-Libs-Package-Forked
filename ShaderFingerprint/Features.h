@@ -52,7 +52,7 @@ struct Resource {
 	uint8_t element_bits = 0, element_components = 0;
 	uint32_t array_offset = 0;
 	uint32_t array_count = 0; // Zero denotes a runtime array for SPIR-V storage buffers.
-	std::vector<SpirvMatrix> matrices;
+	SpirvUniformLayout uniforms;
 	bool multisampled() const { return dimension == Dimension::D2MS || dimension == Dimension::D2MSArray; }
 	auto operator<=>(const Resource &) const = default;
 };

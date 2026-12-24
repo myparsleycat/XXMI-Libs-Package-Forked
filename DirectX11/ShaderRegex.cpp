@@ -640,6 +640,8 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	// Set the filter index for partner filtering:
 	if (shader_override->filter_index == FLT_MAX)
 		shader_override->filter_index = filter_index;
+	if (!fingerprint && shader_override->shader_regex_filter == FLT_MAX)
+		shader_override->shader_regex_filter = filter_index;
 
 	// If we have previously linked a command list (on any matched shader)
 	// we will reuse the link command here, after checking that this
@@ -669,15 +671,17 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	// This is the first shader this pattern has matched. Create a new
 	// RunLinkedCommandList command and link it up:
 	const auto ini_line = L"[" + command_list.ini_section + L".Match] run = linked command list";
+	using Source = RunLinkedCommandList::Source;
+	const auto source = fingerprint ? Source::FingerprintRegex : Source::ShaderRegex;
 
 	if (!command_list.noop()) {
-		link = std::make_shared<RunLinkedCommandList>(&command_list);
+		link = std::make_shared<RunLinkedCommandList>(&command_list, source);
 		link->ini_line = ini_line;
 		shader_override->command_list.AppendLink(link);
 	}
 
 	if (!post_command_list.noop()) {
-		post_link = std::make_shared<RunLinkedCommandList>(&post_command_list);
+		post_link = std::make_shared<RunLinkedCommandList>(&post_command_list, source);
 		post_link->ini_line = ini_line;
 		shader_override->post_command_list.AppendLink(post_link);
 	}
@@ -840,7 +844,7 @@ bool ShaderRegexGroup::declaration_only() const
 }
 
 ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches)
+	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches, const std::string *entry_declarations)
 {
 	static uint32_t reported_hash;
 	static std::unordered_set<std::wstring> reported_legacy;
@@ -883,10 +887,11 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 			if (!shader || !group.dx12_matches(shader))
 				continue;
 		} else if (!group.patterns.empty()) {
-			if (!declarations || declarations->empty() || !group.declaration_only())
+			const auto *text = group.fingerprint && entry_declarations ? entry_declarations : declarations;
+			if (!text || text->empty() || !group.declaration_only())
 				continue;
 			if (!std::all_of(group.patterns.begin(), group.patterns.end(), [&](const auto &pattern) {
-				return pattern.second.matches(*declarations, scratch);
+				return pattern.second.matches(*text, scratch);
 			}))
 				continue;
 			result.classified = true;
@@ -915,7 +920,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 	    i != shader_override->command_list.commands.end(); i = next) {
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
-		if (link && !link->fingerprint) {
+		if (link && link->source != RunLinkedCommandList::Source::FingerprintOverride) {
 			shader_override->command_list.program.reset();
 			next = shader_override->command_list.commands.erase(i);
 			ret = true;
@@ -926,13 +931,14 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 	    i != shader_override->post_command_list.commands.end(); i = next) {
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
-		if (link && !link->fingerprint) {
+		if (link && link->source != RunLinkedCommandList::Source::FingerprintOverride) {
 			shader_override->post_command_list.program.reset();
 			next = shader_override->post_command_list.commands.erase(i);
 			ret = true;
 		}
 	}
 
+	shader_override->shader_regex_filter = FLT_MAX;
 	if (shader_override->filter_index != shader_override->backup_filter_index) {
 		shader_override->filter_index = shader_override->backup_filter_index;
 		ret = true;

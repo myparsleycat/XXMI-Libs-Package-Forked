@@ -114,6 +114,7 @@ int wmain(int argc, wchar_t **argv) try
 			check_resource("ssbo-one", "ssbo-four", "main");
 			check_resource("ssbo-one", "ssbo-vec3", "main");
 			check_resource("ubo-column", "ubo-row", "main");
+			check_resource("ubo-base", "ubo-shifted", "main");
 			const auto row = analyze(root / "ubo-row.spirv", Stage::Pixel, "main");
 			if (row.resources.at(0).bytes != 64 || row.resources[0].used != 64u)
 				incompatible += " row-major access range";
@@ -198,6 +199,18 @@ int wmain(int argc, wchar_t **argv) try
 			if (other == suffix)
 				continue;
 			const auto cross = fingerprint(analyze(root / ("day" + other), Stage::Pixel, "mapPS"));
+			if (other != ".spirv") {
+				const auto coverage = fingerprint(analyze(root / ("coverage" + other), Stage::Pixel, "mapPS"));
+				if (Compare(coverage, {&map, 1}, Mode::Strict).accepted())
+					incompatible += " coverage" + other;
+				if (suffix != ".spirv") {
+					const auto same = fingerprint(analyze(root / ("coverage" + suffix), Stage::Pixel, "mapPS"));
+					const auto inner = fingerprint(analyze(root / ("inner-coverage" + suffix), Stage::Pixel, "mapPS"));
+					if (Compare(coverage, {&same, 1}, Mode::Strict).decision != Decision::Common ||
+							Compare(coverage, {&inner, 1}, Mode::Family).accepted())
+						incompatible += " coverage mode" + suffix;
+				}
+			}
 			if (Compare(cross, {&map, 1}, Mode::Strict).decision != Decision::Common)
 				throw std::runtime_error("lost portable map layout");
 			const auto alternative = fingerprint(analyze(root / ("discard" + other), Stage::Pixel, "mapPS"));
