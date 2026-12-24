@@ -4,9 +4,9 @@
 # move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
-#   reshade  test with ReShade injected before the DLL, hooking the same exports
-#          of dxgi.dll and d3d12.dll, and with ReShade as the dxgi.dll the
-#          harness imports; RESHADE_DLL names a ReShade64.dll
+#   startup  render after missing the first device and during DXGI config loading
+#   reshade  verify both layers with ReShade as a DLL, ASI in both orders,
+#          and DXGI proxy. RESHADE_DLL names the ReShade binary.
 #   outputs  isolated draw failures and depth-sorted MRT captures (requires Graphics Tools)
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
@@ -130,42 +130,41 @@ watched() {
 }
 
 run_test() {
+	local label=${1:-test}
 	cp case/test.ini run/Mods/test.ini
-	out=$(cd run && ./harness.exe frames=900 test dump=test.bmp 2>&1); status=$?
+	out=$(cd run && timeout 60 ./harness.exe frames=900 test "$@" dump=test.bmp 2>&1); status=$?
 	rm -f run/Mods/test.ini
 	got=$(echo "$out" | watched)
 	if [ $status = 0 ] && [ "$got" = "$expect_test" ]; then
-		echo "test: OK ($got)"
+		echo "$label: OK ($got)"
 	else
-		echo "test: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
+		echo "$label: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
 		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
 		ok=0
 	fi
 }
 
-# ReShade64.dll is injected before the DLL. dxgi.dll is the proxy the harness
-# imports. Each pass removes the ReShade files it leaves in run.
 run_reshade() {
-	local name=$1 out status got
+	local name=$1 order=${2:-} label="$*" out status got runtime=0
+	local args=()
+	[ -z "$order" ] || args+=("$order=$name")
 	cp "$RESHADE_DLL" "run/$name" || { ok=0; return; }
 	cp case/test.ini run/Mods/test.ini
-	if [ "$name" = ReShade64.dll ]; then
-		# ReShade's loading check refuses a load that is not from its own injector
-		out=$(cd run && RESHADE_DISABLE_LOADING_CHECK=1 timeout 60 ./harness.exe frames=900 test \
-			preload=$name dump=reshade.bmp 2>&1); status=$?
-	else
-		out=$(cd run && timeout 60 ./harness.exe frames=900 test dump=reshade.bmp 2>&1); status=$?
-	fi
+	out=$(cd run && {
+		[ "$name" != ReShade64.dll ] || export RESHADE_DISABLE_LOADING_CHECK=1
+		timeout 60 ./harness.exe frames=900 test "${args[@]}" "${@:3}" dump=reshade.bmp
+	} 2>&1); status=$?
+	grep -qi 'recreated runtime environment' run/ReShade.log && runtime=1
 	if ! rm -f run/Mods/test.ini "run/$name" run/ReShade.ini run/ReShade.log run/reshade.bmp; then
 		echo "reshade $name: FAILED to clean up run files"
 		ok=0
 		return 1
 	fi
 	got=$(echo "$out" | watched)
-	if [ $status = 0 ] && [ "$got" = "$expect_test" ]; then
-		echo "reshade $name: OK ($got)"
+	if [ $status = 0 ] && [ "$got" = "$expect_test" ] && [ $runtime = 1 ]; then
+		echo "reshade $label: OK ($got)"
 	else
-		echo "reshade $name: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
+		echo "reshade $label: FAILED (exit $status, runtime=$runtime)"; echo "  expected: $expect_test"; echo "  got:      $got"
 		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
 		ok=0
 	fi
@@ -1679,14 +1678,16 @@ run = RestoreInitialTextures
 for what in ${@:-test decay buffer-views refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
+	startup) run_test early-device; run_test concurrent-init ;;
 	reshade)
-		# The harness imports a dxgi.dll in run in either case
 		if [ ! -f "$RESHADE_DLL" ]; then
 			echo "reshade: FAILED (RESHADE_DLL must name a ReShade64.dll)"; ok=0
-		elif [ -e run/ReShade64.dll ] || [ -e run/dxgi.dll ]; then
-			echo "reshade: FAILED (run has a ReShade64.dll or dxgi.dll, move it away first)"; ok=0
+		elif [ -e run/ReShade64.dll ] || [ -e run/ReShade64.asi ] || [ -e run/dxgi.dll ] || [ -e run/ReShade.ini ] || [ -e run/ReShade.log ]; then
+			echo "reshade: FAILED (run already contains ReShade files)"; ok=0
 		else
-			run_reshade ReShade64.dll && run_reshade dxgi.dll
+			run_reshade ReShade64.dll preload && run_reshade ReShade64.asi preload &&
+				run_reshade ReShade64.asi preload concurrent-init && run_reshade ReShade64.asi postload &&
+				run_reshade dxgi.dll
 		fi ;;
 	decay) run_decay ;;
 	buffer-views) run_buffer_views; [ $? = 0 ] || ok=0 ;;

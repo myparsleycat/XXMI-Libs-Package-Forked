@@ -489,7 +489,6 @@ static EnumName_t<const wchar_t*, PersistentVariableKey> PersistentVariableKeyNa
 
 struct Globals
 {
-	bool gInitialized;
 	std::string gDefaultLocale;
 	bool bIntendedTargetExe;
 	bool gReloadConfigPending;
@@ -517,7 +516,7 @@ struct Globals
 	wchar_t SHADER_PATH[MAX_PATH];
 	wchar_t SHADER_CACHE_PATH[MAX_PATH];
 	wchar_t CHAIN_DLL_PATH[MAX_PATH];
-	int load_library_redirect;
+	std::atomic<int> load_library_redirect;
 
 	std::wstring user_config;
 	bool user_config_dirty;
@@ -926,7 +925,6 @@ struct Globals
 		enable_create_device(0),
 		enable_platform_update(false),
 		force_multithreaded_device(false),
-		gInitialized(false),
 		bIntendedTargetExe(false),
 		gReloadConfigPending(false),
 		gConfigInitialized(false),

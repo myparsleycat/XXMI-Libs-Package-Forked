@@ -3,10 +3,10 @@
 #include <d3d11.h>
 #include <d3d11on12.h>
 
-// Hooks the d3d12.dll exports we need if the DLL is in the process and they
-// are not hooked yet. Called from DllMain and after module loads, so
-// it has to stay within what is permitted under the loader lock.
-void Dx12HookExports();
+// Loader calls only process pending exports. DXGI factory creation also
+// checks whether an existing hook was restored to its original code.
+void Dx12HookExports(bool refresh = false);
+void Dx12LogStartup(bool wrapped_queue);
 
 // D3D11On12CreateDevice for a caller that may be holding our proxies of the
 // D3D12 device and queues: the D3D11 runtime needs the originals.

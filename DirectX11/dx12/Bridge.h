@@ -102,7 +102,7 @@ bool ShimPrepareAccess(ShimResource *resource, bool write, bool overwrite, bool 
 // variables is released after that, when neither the D3D12 objects behind it
 // nor our own state can be relied on any more, so from then on the objects
 // of the shim are left to the process going away.
-extern bool dx12_unloading;
+extern std::atomic<bool> dx12_unloading;
 
 // Set once a D3D11 swap chain of ours has presented a frame. Creating one is
 // not enough to go by: overlays make swap chains they never present, to find

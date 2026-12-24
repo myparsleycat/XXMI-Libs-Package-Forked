@@ -1745,7 +1745,8 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 	resource->vk_buffer_binding.reset();
 	resource->is_null = true;
 	if (first_use) {
-		InitD311();
+		if (!InitD311())
+			return nullptr;
 		auto stream = std::make_unique<VideoStream>();
 		stream->path = resource->filename;
 		stream->settings = resource->video_settings;

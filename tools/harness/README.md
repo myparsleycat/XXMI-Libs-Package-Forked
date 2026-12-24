@@ -241,13 +241,16 @@ the settings that harness needs. To change more settings, append
   level of a texture whose hash `case/test.ini` lists. With
   `track_texture_updates = 1` the copy has to be drawn with
   `match_lower_mip_textures = 0` and hidden with `1`.
-- `check.sh reshade`: runs `test` with ReShade loaded before the DLL, once
-  injected (`preload=ReShade64.dll`, with `RESHADE_DISABLE_LOADING_CHECK=1`)
-  and once as the `dxgi.dll` the harness imports. Set `RESHADE_DLL` to the
-  path of a `ReShade64.dll`. It is not in the default list, and fails without
-  running when `run` already has a `ReShade64.dll` or `dxgi.dll`. ReShade's
-  `CreateDXGIFactory` jumps to its `CreateDXGIFactory1`; the DLL fails to
-  load when it puts a hook for each export on that one function.
+- `check.sh startup` checks the rendered meshes after an early device was
+  created before the DLL loaded. A second run holds an oplock on `d3dx.ini`
+  while DXGI opens it and another thread creates the rendering device.
+- `check.sh reshade` checks the same mesh and texture overrides and verifies
+  runtime creation in a fresh ReShade log. Set `RESHADE_DLL` to the ReShade
+  binary. The cases cover DLL preload, ASI loading before and after the
+  wrapper, concurrent configuration loading with the ASI, and the DXGI
+  proxy. Use a clean run folder without ReShade binaries, settings or logs.
+  ReShade can map both DXGI factory exports to the same function, so the
+  wrapper must handle shared entry points.
 - `check.sh ref`: compares the pictures of `run` and `ref` with the mod in
   `case/Mods` and with `test.ini`.
 - `check.sh dxil-cache` compares rendered frames across processes, including

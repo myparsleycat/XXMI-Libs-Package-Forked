@@ -5,10 +5,13 @@
 #include "IniHandler.h"
 #include "GpuWatch.h"
 #include "HookedDXGI.h"
+#include "HookSupport.h"
 #include "dx12/Dx12Hooks.h"
 #include "vk/VkHooks.h"
 
+#include <atomic>
 #include <locale>
+#include <mutex>
 #include <chrono>
 #include <intrin.h>
 #include <thread>
@@ -91,42 +94,6 @@ static bool verify_intended_target_late()
 		return false;
 
 	return !_wcsicmp(exe_path + exe_len - target_len, target);
-}
-
-// During the initialize, we will also Log every setting that is enabled, so that the log
-// has a complete list of active settings.  This should make it more accurate and clear.
-
-static bool InitializeDLL()
-{
-	// Ensure only one thread performs DLL initialization.
-	{
-		CriticalSectionGuard(&G->mCriticalSection);
-
-		if (G->gInitialized)
-			return true;
-
-		G->gInitialized = true;
-	}
-
-	const char* default_locale = setlocale(LC_CTYPE, nullptr);
-	G->gDefaultLocale = default_locale ? default_locale : "";
-
-	LoadConfigFile();
-
-	G->bIntendedTargetExe = verify_intended_target_late();
-	if (!G->bIntendedTargetExe) {
-		LogInfo("Executable does not match [Loader]Target setting, disabling core functionality\n");
-		return false;
-	}
-
-	if (G->gDllInitializationDelay > 0) {
-		LogInfo("Delaying DLL initialization by %dms...\n", G->gDllInitializationDelay);
-		this_thread::sleep_for(chrono::milliseconds(G->gDllInitializationDelay));
-	}
-
-	LogInfo("\n***  D3D11 DLL successfully initialized.  ***\n\n");
-
-	return true;
 }
 
 void DestroyDLL()
@@ -334,8 +301,6 @@ typedef struct D3D10DDIARG_OPENADAPTER
 	};
 } D3D10DDIARG_OPENADAPTER;
 
-static HMODULE hD3D11 = 0;
-
 typedef int (WINAPI *tD3DKMTQueryAdapterInfo)(_D3DKMT_QUERYADAPTERINFO *);
 static tD3DKMTQueryAdapterInfo _D3DKMTQueryAdapterInfo;
 
@@ -378,17 +343,40 @@ PFN_D3D11ON12_CREATE_DEVICE _D3D11On12CreateDevice;
 
 
 
-// The part of the initialisation that does not depend on the original
-// d3d11.dll, so that the D3D12 entry points can load the config and open the
-// log in a game that never touches D3D11.
-void InitCommon()
+enum class InitResult { Deferred, First, Ready };
+
+// A loader callback or a recursive request on the initializing thread must
+// never wait for another graphics API to finish initializing.
+template<void (*initialize)()>
+static InitResult initialize_once()
 {
-	static bool initialized = false;
+	static std::once_flag once;
+	static std::atomic<bool> ready;
+	static thread_local bool initializing;
 
-	if (initialized)
-		return;
-	initialized = true;
+	if (ready.load(std::memory_order_acquire))
+		return InitResult::Ready;
+	if (initializing || !CanWaitForInitialization())
+		return InitResult::Deferred;
 
+	InitResult result = InitResult::Ready;
+	std::call_once(once, [&] {
+		initializing = true;
+		try {
+			initialize();
+		} catch (...) {
+			initializing = false;
+			throw;
+		}
+		initializing = false;
+		ready.store(true, std::memory_order_release);
+		result = InitResult::First;
+	});
+	return result;
+}
+
+static void load_common_settings()
+{
 	InitializeCriticalSectionPretty(&G->mCriticalSection);
 	InitializeCriticalSectionPretty(&G->mResourcesLock);
 	InitializeCriticalSectionPretty(&G->mResourceInfoLock);
@@ -396,17 +384,39 @@ void InitCommon()
 	InitializeCriticalSectionPretty(&resource_creation_mode_lock);
 	InitializeCriticalSectionPretty(&G->mShaderBindingsLock);
 
-	InitializeDLL();
+	const char* default_locale = setlocale(LC_CTYPE, nullptr);
+	G->gDefaultLocale = default_locale ? default_locale : "";
+
+	LoadConfigFile();
+
+	G->bIntendedTargetExe = verify_intended_target_late();
 }
 
-void InitD311()
+bool InitCommon()
 {
+	InitResult result = initialize_once<load_common_settings>();
+	if (result != InitResult::First)
+		return result == InitResult::Ready;
+
+	if (!G->bIntendedTargetExe) {
+		LogInfo("Executable does not match [Loader]Target setting, disabling core functionality\n");
+		return true;
+	}
+
+	// Only the first caller observes the delay. Other graphics threads can
+	// use the verified settings while that caller sleeps.
+	if (G->gDllInitializationDelay > 0) {
+		LogInfo("Delaying DLL initialization by %dms...\n", G->gDllInitializationDelay);
+		this_thread::sleep_for(chrono::milliseconds(G->gDllInitializationDelay));
+	}
+	LogInfo("\n***  D3D11 DLL successfully initialized.  ***\n\n");
+	return true;
+}
+
+static void load_d3d11()
+{
+	HMODULE hD3D11;
 	UINT ret;
-
-	if (hD3D11) return;
-
-	InitCommon();
-
 
 	// Chain through to the either the original DLL in the system, or to a proxy
 	// DLL with the same interface, specified in the d3dx.ini file.
@@ -500,6 +510,11 @@ void InitD311()
 #endif
 }
 
+bool InitD311()
+{
+	return InitCommon() && initialize_once<load_d3d11>() != InitResult::Deferred;
+}
+
 HRESULT WINAPI D3D11On12CreateDevice(
 	_In_ IUnknown* pDevice,
 	UINT Flags,
@@ -512,7 +527,8 @@ HRESULT WINAPI D3D11On12CreateDevice(
 	_COM_Outptr_opt_ ID3D11DeviceContext** ppImmediateContext,
 	_Out_opt_ D3D_FEATURE_LEVEL* pChosenFeatureLevel)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	wchar_t caller[MAX_PATH] = {};
 	HMODULE module;
 	DWORD length = 0;
@@ -536,7 +552,8 @@ HRESULT WINAPI D3D11On12CreateDevice(
 
 int WINAPI D3DKMTQueryAdapterInfo(_D3DKMT_QUERYADAPTERINFO *info)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3DKMTQueryAdapterInfo called.\n");
 
 	return (*_D3DKMTQueryAdapterInfo)(info);
@@ -544,7 +561,8 @@ int WINAPI D3DKMTQueryAdapterInfo(_D3DKMT_QUERYADAPTERINFO *info)
 
 int WINAPI OpenAdapter10(struct D3D10DDIARG_OPENADAPTER *adapter)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("OpenAdapter10 called.\n");
 
 	return (*_OpenAdapter10)(adapter);
@@ -552,7 +570,8 @@ int WINAPI OpenAdapter10(struct D3D10DDIARG_OPENADAPTER *adapter)
 
 int WINAPI OpenAdapter10_2(struct D3D10DDIARG_OPENADAPTER *adapter)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("OpenAdapter10_2 called.\n");
 
 	return (*_OpenAdapter10_2)(adapter);
@@ -560,7 +579,8 @@ int WINAPI OpenAdapter10_2(struct D3D10DDIARG_OPENADAPTER *adapter)
 
 int WINAPI D3D11CoreCreateDevice(__int32 a, int b, int c, LPCSTR lpModuleName, int e, int f, int g, int h, int i, int j)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3D11CoreCreateDevice called.\n");
 
 	return (*_D3D11CoreCreateDevice)(a, b, c, lpModuleName, e, f, g, h, i, j);
@@ -569,7 +589,8 @@ int WINAPI D3D11CoreCreateDevice(__int32 a, int b, int c, LPCSTR lpModuleName, i
 
 HRESULT WINAPI D3D11CoreCreateLayeredDevice(const void *unknown0, DWORD unknown1, const void *unknown2, REFIID riid, void **ppvObj)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3D11CoreCreateLayeredDevice called.\n");
 
 	return (*_D3D11CoreCreateLayeredDevice)(unknown0, unknown1, unknown2, riid, ppvObj);
@@ -577,7 +598,8 @@ HRESULT WINAPI D3D11CoreCreateLayeredDevice(const void *unknown0, DWORD unknown1
 
 SIZE_T WINAPI D3D11CoreGetLayeredDeviceSize(const void *unknown0, DWORD unknown1)
 {
-	InitD311();
+	if (!InitD311())
+		return 0;
 	LogInfo("D3D11CoreGetLayeredDeviceSize called.\n");
 
 	return (*_D3D11CoreGetLayeredDeviceSize)(unknown0, unknown1);
@@ -585,7 +607,8 @@ SIZE_T WINAPI D3D11CoreGetLayeredDeviceSize(const void *unknown0, DWORD unknown1
 
 HRESULT WINAPI D3D11CoreRegisterLayers(const void *unknown0, DWORD unknown1)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3D11CoreRegisterLayers called.\n");
 
 	return (*_D3D11CoreRegisterLayers)(unknown0, unknown1);
@@ -593,7 +616,8 @@ HRESULT WINAPI D3D11CoreRegisterLayers(const void *unknown0, DWORD unknown1)
 
 int WINAPI D3DKMTGetDeviceState(int a)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3DKMTGetDeviceState called.\n");
 
 	return (*_D3DKMTGetDeviceState)(a);
@@ -601,7 +625,8 @@ int WINAPI D3DKMTGetDeviceState(int a)
 
 int WINAPI D3DKMTOpenAdapterFromHdc(int a)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3DKMTOpenAdapterFromHdc called.\n");
 
 	return (*_D3DKMTOpenAdapterFromHdc)(a);
@@ -609,7 +634,8 @@ int WINAPI D3DKMTOpenAdapterFromHdc(int a)
 
 int WINAPI D3DKMTOpenResource(int a)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3DKMTOpenResource called.\n");
 
 	return (*_D3DKMTOpenResource)(a);
@@ -617,7 +643,8 @@ int WINAPI D3DKMTOpenResource(int a)
 
 int WINAPI D3DKMTQueryResourceInfo(int a)
 {
-	InitD311();
+	if (!InitD311())
+		return E_FAIL;
 	LogInfo("D3DKMTQueryResourceInfo called.\n");
 
 	return (*_D3DKMTQueryResourceInfo)(a);
@@ -873,20 +900,14 @@ HRESULT WINAPI D3D11CreateDevice(
 	_Out_opt_       D3D_FEATURE_LEVEL   *pFeatureLevel,
 	_Out_opt_       ID3D11DeviceContext **ppImmediateContext)
 {
-	if (get_tls()->hooking_quirk_protection) {
-		LogInfo("Hooking Quirk: Unexpected call back into D3D11CreateDevice, passing through\n");
-		// Known case: Present() may call D3D11CreateDevice in Optimus laptops,
-		//             triggering this if we have hooked that call, as we do
-		//             when we have been injected from outside the game
-		//             directory. Cause of crash in DOA6:
-		//             https://github.com/bo3b/3Dmigoto/issues/106
+	if (get_tls()->hooking_quirk_protection || !InitD311()) {
+		if (!_D3D11CreateDevice)
+			return E_FAIL;
 		return _D3D11CreateDevice(pAdapter, DriverType, Software,
 				Flags, pFeatureLevels, FeatureLevels,
 				SDKVersion, ppDevice, pFeatureLevel,
 				ppImmediateContext);
 	}
-
-	InitD311();
 
 	LogInfo("\n\n *** D3D11CreateDevice called with\n");
 	LogInfo("    pAdapter = %p\n", pAdapter);
@@ -1002,11 +1023,9 @@ HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
 	_Out_opt_			D3D_FEATURE_LEVEL    *pFeatureLevel,
 	_Out_opt_			ID3D11DeviceContext  **ppImmediateContext)
 {
-	if (get_tls()->hooking_quirk_protection) {
-		LogInfo("Hooking Quirk: Unexpected call back into D3D11CreateDeviceAndSwapChain, passing through\n");
-		// Known case: DirectX implements D3D11CreateDevice by calling
-		//             D3D11CreateDeviceAndSwapChain, triggering this
-		//             if we call the former and have hooked the later.
+	if (get_tls()->hooking_quirk_protection || !InitD311()) {
+		if (!_D3D11CreateDeviceAndSwapChain)
+			return E_FAIL;
 		return _D3D11CreateDeviceAndSwapChain(pAdapter, DriverType,
 				Software, Flags, pFeatureLevels, FeatureLevels,
 				SDKVersion, pSwapChainDesc, ppSwapChain,
@@ -1014,8 +1033,6 @@ HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
 	}
 
 	DXGI_SWAP_CHAIN_DESC origSwapChainDesc;
-
-	InitD311();
 
 	LogInfo("\n\n *** D3D11CreateDeviceAndSwapChain called with\n");
 	LogInfo("    pAdapter = %p\n", pAdapter);
@@ -1199,7 +1216,7 @@ HMODULE(__stdcall *fnOrigLoadLibraryExW)(
 HMODULE __stdcall Hooked_LoadLibraryExW(_In_ LPCWSTR lpLibFileName, _Reserved_ HANDLE hFile, _In_ DWORD dwFlags)
 {
 	HMODULE module;
-	static bool hook_enabled = true;
+	static thread_local bool hook_enabled = true;
 
 	LogDebugW(L"   Hooked_LoadLibraryExW load: %s.\n", lpLibFileName);
 

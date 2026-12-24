@@ -20,24 +20,45 @@
 static PFN_D3D12_CREATE_DEVICE fnOrigD3D12CreateDevice;
 static PFN_D3D12_GET_INTERFACE fnOrigD3D12GetInterface;
 
-static bool dx12_enabled()
-{
-	InitCommon();
+static std::atomic<const char *> create_status{"pending"}, interface_status{"pending"};
+static std::atomic<unsigned> create_entries, factory_entries, wrapped_devices, skipped_devices, deferred_devices;
+static std::atomic<ULONGLONG> first_install_attempt;
 
-	return G->bIntendedTargetExe && G->extended_rendering;
+void Dx12LogStartup(bool wrapped_queue)
+{
+	Dx12LogInfo("Startup pid=%lu first_attempt_ms=%llu now_ms=%llu CreateDevice=%s GetInterface=%s "
+		"entries=%u factory_entries=%u disabled=%u deferred=%u wrapped=%u target=%d extended_rendering=%d queue=%s\n",
+		GetCurrentProcessId(), first_install_attempt.load(), GetTickCount64(), create_status.load(),
+		interface_status.load(), create_entries.load(), factory_entries.load(), skipped_devices.load(),
+		deferred_devices.load(), wrapped_devices.load(), G->bIntendedTargetExe, G->extended_rendering,
+		wrapped_queue ? "wrapped" : "unwrapped");
+}
+
+static bool dx12_enabled(bool count_device = false)
+{
+	if (!InitCommon()) {
+		if (count_device)
+			++deferred_devices;
+		return false;
+	}
+	if (!G->bIntendedTargetExe || !G->extended_rendering) {
+		if (count_device)
+			++skipped_devices;
+		return false;
+	}
+	return true;
 }
 
 // The debug layer has to be enabled before the device is created. What it has
 // to say is collected from the device's info queue, see Dx12LogDebugMessages.
 static void enable_debug_layer()
 {
-	static bool enabled;
+	static std::atomic<bool> enabled;
 	HRESULT (WINAPI *get_debug_interface)(REFIID, void**);
 	ID3D12Debug *debug = NULL;
 
-	if (enabled || !dx12_enabled() || !G->dx12_debug_layer)
+	if (enabled || !dx12_enabled() || !G->dx12_debug_layer || enabled.exchange(true))
 		return;
-	enabled = true;
 
 	*(FARPROC*)&get_debug_interface = GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12GetDebugInterface");
 	if (!get_debug_interface || FAILED(get_debug_interface(IID_PPV_ARGS(&debug)))) {
@@ -56,14 +77,13 @@ static void enable_debug_layer()
 // created.
 static void enable_dred()
 {
-	static bool enabled;
+	static std::atomic<bool> enabled;
 	HRESULT (WINAPI *get_debug_interface)(REFIID, void**);
 	ID3D12DeviceRemovedExtendedDataSettings *settings = NULL;
 	ID3D12DeviceRemovedExtendedDataSettings1 *settings1;
 
-	if (enabled || !dx12_enabled() || (!G->dx12_dred && !G->vk_dump_hashes))
+	if (enabled || !dx12_enabled() || (!G->dx12_dred && !G->vk_dump_hashes) || enabled.exchange(true))
 		return;
-	enabled = true;
 
 	*(FARPROC*)&get_debug_interface = GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12GetDebugInterface");
 	if (!get_debug_interface || FAILED(get_debug_interface(IID_PPV_ARGS(&settings)))) {
@@ -98,7 +118,7 @@ static void log_device_created(const char *func, IUnknown *adapter, D3D_FEATURE_
 static void device_created(const char *func, IUnknown *adapter, D3D_FEATURE_LEVEL feature_level,
 		REFIID riid, void **ppDevice, HRESULT hr)
 {
-	if (!dx12_enabled())
+	if (!dx12_enabled(true))
 		return;
 
 	log_device_created(func, adapter, feature_level, riid, ppDevice, hr);
@@ -127,7 +147,10 @@ static void device_created(const char *func, IUnknown *adapter, D3D_FEATURE_LEVE
 		return;
 	}
 
+	void *original = *ppDevice;
 	Dx12WrapDevice(riid, ppDevice);
+	if (*ppDevice != original)
+		++wrapped_devices;
 
 	DXGI_ADAPTER_DESC desc = {};
 	IDXGIAdapter *dxgi_adapter = NULL;
@@ -252,6 +275,7 @@ static HRESULT STDMETHODCALLTYPE Hooked_DeviceFactory_CreateDevice(ID3D12DeviceF
 		IUnknown *adapter, D3D_FEATURE_LEVEL FeatureLevel, REFIID riid, void **ppvDevice)
 {
 	typedef HRESULT (STDMETHODCALLTYPE *CreateDevice_t)(ID3D12DeviceFactory*, IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+	++factory_entries;
 	CreateDevice_t orig = (CreateDevice_t)orig_method(&device_factory_create_device, This);
 	HRESULT hr;
 
@@ -296,6 +320,7 @@ static HRESULT STDMETHODCALLTYPE Hooked_SDKConfiguration1_CreateDeviceFactory(ID
 static HRESULT WINAPI Hooked_D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel,
 		REFIID riid, void **ppDevice)
 {
+	++create_entries;
 	HRESULT hr;
 
 	enable_debug_layer();
@@ -448,24 +473,57 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, bool rtss_qu
 
 static FunctionHook create_device_hook = { "D3D12CreateDevice", (void**)&fnOrigD3D12CreateDevice, (void*)Hooked_D3D12CreateDevice };
 static FunctionHook get_interface_hook = { "D3D12GetInterface", (void**)&fnOrigD3D12GetInterface, (void*)Hooked_D3D12GetInterface };
-static std::atomic<bool> exports_hooked;
+static std::atomic<bool> exports_pending{true};
 
-void Dx12HookExports()
+// False only for unresolved exports worth retrying on subsequent module loads.
+static bool update_export(HMODULE module, FunctionHook &hook, std::atomic<const char *> &status, bool refresh)
 {
-	if (dx12_unloading || exports_hooked)
+	if (hook.enabled) {
+		if (refresh) {
+			switch (ReenableFunctionHook(&hook)) {
+			case HookRefresh::Restored: status = "restored"; break;
+			case HookRefresh::Failed: status = "refresh-failed"; break;
+			case HookRefresh::Unchanged: break;
+			}
+		}
+		return true;
+	}
+	if (hook.enable_failed)
+		return true;
+
+	auto entry = ResolvePinnedExport(module, hook.name);
+	if (!entry.address) {
+		// Older Windows 10 builds have no device factory. A declared
+		// forwarder can still become available on a later module load.
+		if (!entry.declared && &hook == &get_interface_hook) {
+			status = "unavailable";
+			return true;
+		}
+		status = "unresolved";
+		return false;
+	}
+	if (!CreateFunctionHook(&hook, entry.address)) {
+		status = "create-failed";
+		return true;
+	}
+	status = EnableFunctionHook(&hook) ? "enabled" : "enable-failed";
+	return true;
+}
+
+void Dx12HookExports(bool refresh)
+{
+	if (dx12_unloading || (!refresh && !exports_pending))
 		return;
 	HMODULE d3d12 = PinExecutableModule(L"d3d12.dll");
 	if (!d3d12 || !AcquireExportHookLock())
 		return;
 
-	if (!exports_hooked) {
-		auto create_device = ResolvePinnedExport(d3d12, "D3D12CreateDevice");
-		bool queued = create_device.address && CreateFunctionHook(&create_device_hook, create_device.address);
-		// Older Windows 10 builds have no device factory.
-		auto get_interface = ResolvePinnedExport(d3d12, "D3D12GetInterface");
-		if (get_interface.declared)
-			queued &= get_interface.address && CreateFunctionHook(&get_interface_hook, get_interface.address);
-		exports_hooked = ApplyFunctionHooks() && queued;
+	if (!dx12_unloading && (refresh || exports_pending)) {
+		if (!first_install_attempt)
+			first_install_attempt = GetTickCount64();
+		bool create_settled = update_export(d3d12, create_device_hook, create_status, refresh);
+		bool interface_settled = update_export(d3d12, get_interface_hook, interface_status, refresh);
+		exports_pending = !create_settled || !interface_settled;
 	}
 	ReleaseHookLock();
 }

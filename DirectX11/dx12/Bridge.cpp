@@ -33,7 +33,7 @@
 #include "../profiling.h"
 
 Dx12Shim *dx12_shim;
-bool dx12_unloading;
+std::atomic<bool> dx12_unloading;
 std::atomic<bool> dx12_d3d11_presented;
 
 // dx12_shim for Dx12IsD3D11Game, which is called without the shim's lock

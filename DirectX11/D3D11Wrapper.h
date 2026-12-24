@@ -5,8 +5,9 @@
 #include <dxgi1_2.h>
 
 
-void InitCommon();
-void InitD311();
+// False when waiting would reenter initialization or block the loader.
+bool InitCommon();
+bool InitD311();
 void DestroyDLL();
 
 extern "C" HMODULE (__stdcall *fnOrigLoadLibraryExW)(

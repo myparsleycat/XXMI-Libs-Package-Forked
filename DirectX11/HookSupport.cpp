@@ -24,6 +24,16 @@ void AcquireHookLock()
 	owns_hook_lock = true;
 }
 
+bool CanWaitForInitialization()
+{
+	if (owns_hook_lock)
+		return false;
+	using WithinLoaderCallout = BOOLEAN (NTAPI *)();
+	auto in_loader = reinterpret_cast<WithinLoaderCallout>(
+		FindExport(GetModuleHandleW(L"ntdll.dll"), "RtlIsThreadWithinLoaderCallout"));
+	return in_loader && !in_loader();
+}
+
 bool AcquireExportHookLock()
 {
 	if (owns_hook_lock)
@@ -31,10 +41,7 @@ bool AcquireExportHookLock()
 	if (!TryAcquireSRWLockExclusive(&hook_lock)) {
 		// An ordinary load must wait so the caller can use its exports as soon
 		// as it returns. A DLL initializer cannot wait for the hook owner.
-		using WithinLoaderCallout = BOOLEAN (NTAPI *)();
-		auto in_loader = reinterpret_cast<WithinLoaderCallout>(
-			FindExport(GetModuleHandleW(L"ntdll.dll"), "RtlIsThreadWithinLoaderCallout"));
-		if (!in_loader || in_loader())
+		if (!CanWaitForInitialization())
 			return false;
 		AcquireHookLock();
 		return true;

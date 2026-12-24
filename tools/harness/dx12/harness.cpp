@@ -15,7 +15,7 @@
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
 //             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
-//             [preload=file.dll]
+//             [preload=file.dll | postload=file.dll] [early-device | concurrent-init]
 // Prints the median frame time of the frames after the first `warmup`.
 //   lockstep=...   the frames after the warmup take turns with other
 //                  harness processes, block (4) frames at a time
@@ -33,6 +33,10 @@
 //   preload=file.dll  loads that DLL from the harness's folder before
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
+//   postload=file.dll  loads a second graphics layer after d3d11.dll
+//   early-device  create and release a device before d3d11.dll, then probe
+//                 four more devices before creating the rendering device
+//   concurrent-init  create the rendering device while DXGI reads d3dx.ini
 //   uploads, churn the buffers handed out from the upload ring each frame
 //   pipelines=N    cycle through N pipelines in draw order instead of the default material pattern
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
@@ -87,6 +91,7 @@
 
 #include "../common/dhash_fixture.h"
 #include <windows.h>
+#include <winioctl.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
@@ -1884,6 +1889,40 @@ static void report_appearances()
 	printf("APPEAR total %.1f ms over %zu mods (first three frames over steady)\n", sum[0] + sum[1] + sum[2], appearances.size());
 }
 
+static void create_during_config_load(IDXGIFactory4 **factory)
+{
+	HANDLE file = CreateFileW(L"d3dx.ini", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+	OVERLAPPED oplock = {};
+	oplock.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+	HANDLE created = CreateEventW(NULL, TRUE, FALSE, NULL);
+	DWORD bytes;
+	if (file == INVALID_HANDLE_VALUE || !oplock.hEvent || !created ||
+		DeviceIoControl(file, FSCTL_REQUEST_OPLOCK_LEVEL_1, NULL, 0, NULL, 0, &bytes, &oplock) ||
+		GetLastError() != ERROR_IO_PENDING) {
+		printf("could not hold d3dx.ini open: %lu\n", GetLastError());
+		ExitProcess(1);
+	}
+
+	std::thread dxgi([&] { CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(factory))); });
+	if (WaitForSingleObject(oplock.hEvent, 10000) != WAIT_OBJECT_0) {
+		printf("DXGI did not open d3dx.ini\n");
+		ExitProcess(1);
+	}
+	// An unguarded create can return immediately. A synchronized create
+	// needs the config read to resume before it can finish.
+	std::thread unlock([&] {
+		WaitForSingleObject(created, 1000);
+		CloseHandle(file);
+	});
+	CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+	SetEvent(created);
+	unlock.join();
+	dxgi.join();
+	CloseHandle(created);
+	CloseHandle(oplock.hEvent);
+}
+
 int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
@@ -1893,7 +1932,8 @@ int main(int argc, char **argv)
 	bool cycle_pipelines = false;
 	bool wheel = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
-	const char *dump = NULL, *preload = NULL;
+	const char *dump = NULL, *preload = NULL, *postload = NULL;
+	bool early_device = false, concurrent_init = false;
 	std::vector<UINT> capture_frames;
 	WNDCLASSW window_class = {};
 	DXGI_SWAP_CHAIN_DESC1 swap_desc = {};
@@ -1912,6 +1952,10 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strncmp(argv[a], "preload=", 8)) { preload = argv[a] + 8; continue; }
+		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
+		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
+		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
 		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24")) {
 			layers = true;
 			if (!strcmp(argv[a], "layers-d24"))
@@ -1985,7 +2029,6 @@ int main(int argc, char **argv)
 		}
 		else if (!strncmp(argv[a], "passes=", 7)) passes = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
-		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
 		else if (!strncmp(argv[a], "sync=", 5)) sync_frame = atoi(argv[a] + 5);
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
@@ -2180,17 +2223,26 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (preload) {
+	auto load_layer = [](const char *file) {
 		char path[MAX_PATH];
 
 		GetModuleFileNameA(NULL, path, MAX_PATH);
 		char *name = strrchr(path, '\\') + 1;
-		strcpy_s(name, path + MAX_PATH - name, preload);
+		strcpy_s(name, path + MAX_PATH - name, file);
 		if (!LoadLibraryA(path)) {
 			printf("could not load %s: %lu\n", path, GetLastError());
-			return 1;
+			ExitProcess(1);
 		}
-	}
+	};
+	auto probe_device = [] {
+		ID3D12Device *probe;
+		CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe)));
+		probe->Release();
+	};
+	if (preload)
+		load_layer(preload);
+	if (early_device)
+		probe_device();
 
 	if (load_dll) {
 		wchar_t path[MAX_PATH];
@@ -2202,6 +2254,12 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+
+	if (postload)
+		load_layer(postload);
+	if (early_device)
+		for (int i = 0; i < 4; ++i)
+			probe_device();
 
 	if (markers) {
 		// In a folder of its own: in the harness's folder it would be what any
@@ -2250,8 +2308,12 @@ int main(int argc, char **argv)
 		}
 		layer->Release();
 	}
-	CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
-	CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+	if (concurrent_init)
+		create_during_config_load(&factory);
+	else {
+		CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
+		CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+	}
 	{
 		LUID luid = device->GetAdapterLuid();
 		IDXGIAdapter1 *a1 = NULL;

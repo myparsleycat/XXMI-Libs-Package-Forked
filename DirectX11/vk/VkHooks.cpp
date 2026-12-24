@@ -2193,7 +2193,8 @@ static VkResult VKAPI_CALL Hooked_vkCreateInstance(const VkInstanceCreateInfo *i
 	uint32_t count = 0;
 	VkResult result;
 
-	InitCommon();
+	if (!InitCommon())
+		return fnOrigCreateInstance(info, allocator, instance);
 	VkLogInfo("vkCreateInstance, %u extensions\n", info ? info->enabledExtensionCount : 0);
 	if (info && mods_enabled() && native_backend()) {
 		result = fnOrigCreateInstance(info, allocator, instance);
@@ -2654,7 +2655,8 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 	VkResult result;
 	uint32_t i;
 
-	InitCommon();
+	if (!InitCommon())
+		return fnOrigCreateDevice(physical_device, info, allocator, device);
 	bool mods = mods_enabled();
 	const bool native = info && mods && native_backend();
 	VkShimFeatures features{};

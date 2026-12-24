@@ -22,6 +22,7 @@
 #include "util.h"
 #include "D3D11Wrapper.h"
 #include "dx12/Dx12CommandQueue.h"
+#include "dx12/Dx12Hooks.h"
 #include "dx12/Dx12SwapChain.h"
 
 
@@ -169,6 +170,7 @@ static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device)
 		if (check_interface_supported(*device, IID_ID3D12CommandQueue)) {
 			// An unwrapped queue may belong to a driver, or extended rendering
 			// may be disabled. The D3D11 warning overlay must not attach to it.
+			Dx12LogStartup(false);
 			LogInfo("[DX12] Swap chain belongs to an unwrapped ID3D12CommandQueue, not touching it\n");
 			fflush(LogFile);
 			return NULL;
@@ -225,6 +227,7 @@ static HackerDevice* sort_out_swap_chain_device_mess(IUnknown **device)
 // of the D3D11 path are applied to these.
 static HRESULT dx12_swap_chain_created(Dx12CommandQueue *queue, HRESULT hr, IDXGISwapChain **ppSwapChain)
 {
+	Dx12LogStartup(true);
 	if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain)
 		Dx12WrapSwapChain(queue, ppSwapChain);
 	else
@@ -1221,18 +1224,25 @@ HRESULT(__stdcall *fnOrigCreateDXGIFactory)(
 	_Out_ void   **ppFactory
 	) = CreateDXGIFactory;
 
+static bool initialize_factory_hooks()
+{
+	// Even after InitD311 is ready, installing swap chain hooks takes
+	// the non-recursive hook lock. A nested factory must pass through.
+	DWORD error = GetLastError();
+	bool safe = CanWaitForInitialization();
+	if (safe)
+		Dx12HookExports(true);
+	SetLastError(error);
+	return safe && InitD311();
+}
+
 HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 {
-	LogInfo("*** Hooked_CreateDXGIFactory called with riid: %s\n", NameFromIID(riid).c_str());
-
-	// If this happens to be first call from the game, let's make sure to load
-	// up our d3d11.dll and the .ini file.
-	InitD311();
-
-	if (!G->bIntendedTargetExe) {
-		LogInfo("   Not intended target exe, passing through to real DX\n");
+	if (!initialize_factory_hooks() || !G->bIntendedTargetExe) {
 		return fnOrigCreateDXGIFactory(riid, ppFactory);
 	}
+
+	LogInfo("*** Hooked_CreateDXGIFactory called with riid: %s\n", NameFromIID(riid).c_str());
 
 	// If we are being requested to create a DXGIFactory2, lie and say it's not possible.
 	if (riid == __uuidof(IDXGIFactory2) && !G->enable_platform_update)
@@ -1291,16 +1301,11 @@ HRESULT(__stdcall *fnOrigCreateDXGIFactory1)(
 
 HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 {
-	LogInfo("*** Hooked_CreateDXGIFactory1 called with riid: %s\n", NameFromIID(riid).c_str());
-
-	// If this happens to be first call from the game, let's make sure to load
-	// up our d3d11.dll and the .ini file.
-	InitD311();
-
-	if (!G->bIntendedTargetExe) {
-		LogInfo("   Not intended target exe, passing through to real DX\n");
+	if (!initialize_factory_hooks() || !G->bIntendedTargetExe) {
 		return fnOrigCreateDXGIFactory1(riid, ppFactory1);
 	}
+
+	LogInfo("*** Hooked_CreateDXGIFactory1 called with riid: %s\n", NameFromIID(riid).c_str());
 
 	// If we are being requested to create a DXGIFactory2, lie and say it's not possible.
 	if (riid == __uuidof(IDXGIFactory2) && !G->enable_platform_update)
@@ -1354,16 +1359,11 @@ HRESULT(__stdcall *fnOrigCreateDXGIFactory2)(
 
 HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory2)
 {
-	LogInfo("*** Hooked_CreateDXGIFactory2 called with riid: %s\n", NameFromIID(riid).c_str());
-
-	// If this happens to be first call from the game, let's make sure to load
-	// up our d3d11.dll and the .ini file.
-	InitD311();
-
-	if (!G->bIntendedTargetExe) {
-		LogInfo("   Not intended target exe, passing through to real DX\n");
+	if (!initialize_factory_hooks() || !G->bIntendedTargetExe) {
 		return fnOrigCreateDXGIFactory2(Flags, riid, ppFactory2);
 	}
+
+	LogInfo("*** Hooked_CreateDXGIFactory2 called with riid: %s\n", NameFromIID(riid).c_str());
 
 	// If we are being requested to create a DXGIFactory2, lie and say it's not possible.
 	if (riid == __uuidof(IDXGIFactory2) && !G->enable_platform_update)

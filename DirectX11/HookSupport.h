@@ -4,6 +4,7 @@
 
 void AcquireHookLock();
 bool AcquireExportHookLock();
+bool CanWaitForInitialization();
 void ReleaseHookLock();
 
 class HookLockGuard {

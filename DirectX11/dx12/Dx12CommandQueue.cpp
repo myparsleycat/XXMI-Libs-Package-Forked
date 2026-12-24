@@ -83,7 +83,11 @@ void Dx12CommandQueue::Tie()
 		Dx12CommandQueue *self = this;
 		// Another program's proxy in mOrig passes private data on to the
 		// queue it wraps, see Dx12UnwrapSwapChainQueue
-		mOrig->SetPrivateData(ProxyIID, sizeof(self), &self);
+		HRESULT hr = mOrig->SetPrivateData(ProxyIID, sizeof(self), &self);
+		if (FAILED(hr))
+			Dx12LogInfo("Queue %p proxy registration failed: 0x%x\n", mOrig, hr);
+	} else {
+		Dx12LogInfo("Queue %p has no destruction notification, proxy registration skipped\n", mOrig);
 	}
 }
 
