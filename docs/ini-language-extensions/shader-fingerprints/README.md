@@ -166,6 +166,20 @@ non-perspective interpolation, including centroid and sample qualifiers.
 Recapture integer textures and inputs with non-default interpolation if the
 reference predates these checks.
 
+DXBC and DXIL distinguish the declared sample count of `Texture2DMS` and
+`Texture2DMSArray`. An unspecified count matches only another unspecified
+count. SPIR-V multisampled images require native references. DXIL structured
+UAV replacements must preserve the counter requirement.
+
+SPIR-V storage buffers support a single array of scalars or vectors with
+a known offset and stride. A fixed array must retain its length. A runtime
+array must remain a runtime array. Other block layouts prevent automatic
+selection and replacement. Fragment outputs preserve the dual-source
+blending index. Secondary outputs require native references.
+
+Recapture shaders with multisampled textures, counter UAVs, storage
+buffers or secondary outputs if the reference predates these checks.
+
 SPIR-V input references include the type and identity of `VertexIndex`,
 `InstanceIndex` and `FragCoord`. Other built-in inputs prevent automatic
 selection and whole replacement. Recapture shaders with built-in inputs

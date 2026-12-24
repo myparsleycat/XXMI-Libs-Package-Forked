@@ -53,6 +53,7 @@ enum {
 	DecorationNonWritable = 24,
 	DecorationLocation = 30,
 	DecorationComponent = 31,
+	DecorationIndex = 32,
 	DecorationBinding = 33,
 	DecorationDescriptorSet = 34,
 	DecorationOffset = 35,
@@ -82,6 +83,7 @@ struct Id {
 	std::string name;
 	uint32_t set, binding, location;
 	uint32_t component = 0;
+	uint32_t index = 0;
 	uint32_t builtin = NONE;
 	bool flat = false, no_perspective = false, centroid = false, sample = false;
 	uint32_t array_stride;
@@ -208,12 +210,31 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 			}
 			binding.kind = (storage == StorageStorageBuffer || type->buffer_block) ? SPIRV_SSBO : SPIRV_UBO;
 			binding.bytes = bytes;
-			if (binding.kind == SPIRV_SSBO && type->count) {
-				uint32_t last = type->operands[type->count - 1];
-
-				if (last < ids.size() && (ids[last].op == OpTypeRuntimeArray || ids[last].op == OpTypeArray))
-					binding.stride = ids[last].array_stride;
+			if (binding.kind == SPIRV_SSBO) {
 				binding.read_only = type->non_writable || variable->non_writable;
+				const uint32_t last = type->count ? type->operands[type->count - 1] : NONE;
+				if (last >= ids.size() || (ids[last].op != OpTypeRuntimeArray && ids[last].op != OpTypeArray)) {
+					info->incomplete_bindings = true;
+					break;
+				}
+				const auto &array = ids[last];
+				binding.stride = array.array_stride;
+				if (type->count != 1 || type->offsets.empty() || type->offsets[0] == NONE ||
+						!binding.stride || !array.count || array.operands[0] >= ids.size()) {
+					info->incomplete_bindings = true;
+					break;
+				}
+				binding.array_offset = type->offsets[0];
+				const auto element = ids[array.operands[0]].op;
+				if (element != OpTypeFloat && element != OpTypeInt && element != OpTypeVector)
+					info->incomplete_bindings = true;
+				if (array.op == OpTypeArray) {
+					const auto length = array.count >= 2 ? array.operands[1] : NONE;
+					if (length >= ids.size() || ids[length].op != OpConstant || ids[length].count != 3 || !ids[length].value)
+						info->incomplete_bindings = true;
+					else
+						binding.array_count = ids[length].value;
+				}
 			}
 			// Compilers name the block and leave its instance without
 			if (name->empty())
@@ -382,6 +403,7 @@ static void describe_varying(const std::vector<Id> &ids, const Id *variable, std
 		return;
 	type = &ids[type->operands[1]];
 	varying.component = variable->component;
+	varying.index = variable->index;
 	varying.builtin = variable->builtin;
 	varying.flat = variable->flat;
 	varying.no_perspective = variable->no_perspective;
@@ -488,6 +510,8 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].location = ins[3];
 				else if (ins[2] == DecorationComponent)
 					ids[ins[1]].component = ins[3];
+				else if (ins[2] == DecorationIndex)
+					ids[ins[1]].index = ins[3];
 				else if (ins[2] == DecorationBuiltIn)
 					ids[ins[1]].builtin = ins[3];
 				else if (ins[2] == DecorationArrayStride)

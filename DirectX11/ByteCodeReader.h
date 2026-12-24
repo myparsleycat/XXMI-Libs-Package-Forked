@@ -98,6 +98,7 @@ struct DxbcOperations {
 	std::vector<uint32_t> instructions;
 	std::array<uint8_t, D3D11_PS_INPUT_REGISTER_COUNT> interpolation{};
 	std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> return_types{};
+	std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> sample_counts{};
 	uint32_t samples = 0;
 	bool resources_known = true;
 	bool early_depth_stencil = false;

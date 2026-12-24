@@ -26,6 +26,7 @@ struct SpirvVarying {
 	uint32_t location;
 	uint32_t components;
 	uint32_t component = 0;
+	uint32_t index = 0;
 	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned } scalar = Unknown;
 	uint32_t builtin = UINT32_MAX;
 	bool flat = false, no_perspective = false, centroid = false, sample = false;
@@ -39,6 +40,7 @@ struct SpirvBinding {
 	// Of the array an ssbo ends with, and whether the shader can only read
 	// it
 	uint32_t stride;
+	uint32_t array_offset, array_count;
 	bool read_only;
 	// Of an image: the Dim of its type, and whether it is an array
 	uint32_t dim;

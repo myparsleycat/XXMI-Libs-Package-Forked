@@ -69,7 +69,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 			if (!field.mask || field.scalar == Scalar::Unknown)
 				return {};
 			if (output && f.stage == Stage::Pixel) {
-				color_only &= field.location < 8 && (f.format == Format::SPIRV || field.semantic == "sv_target");
+				color_only &= field.location < 8 && (f.format == Format::SPIRV ? field.index == 0 : field.semantic == "sv_target");
 				if (field.mask == 15)
 					++colors;
 			}
@@ -92,7 +92,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		}
 	}
 	mix(fp.layout, uint32_t(f.resources.size()));
-	bool texture = false, constants = false, special_sampler = false;
+	bool texture = false, constants = false, native_only = false;
 	for (const auto &resource : f.resources) {
 		if (resource.kind == Kind::Texture && resource.dimension == Dimension::None)
 			return {};
@@ -102,16 +102,29 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		mix(fp.layout, resource.dimension);
 		if (resource.texture_type == Scalar::Signed || resource.texture_type == Scalar::Unsigned)
 			mix(fp.layout, resource.texture_type);
+		if (resource.multisampled()) {
+			mix(fp.layout, resource.sample_count);
+			native_only |= f.format == Format::SPIRV;
+		}
+		if (resource.has_counter) {
+			mix(fp.native, resource.has_counter);
+			native_only = true;
+		}
+		if (resource.array_offset || resource.array_count) {
+			mix(fp.native, resource.array_offset);
+			mix(fp.native, resource.array_count);
+			native_only = true;
+		}
 		if (resource.sampler_mode == ShaderSamplers::Comparison || resource.sampler_mode == ShaderSamplers::Mono) {
 			mix(fp.native, resource.sampler_mode);
-			special_sampler = true;
+			native_only = true;
 		}
 		mix(fp.native, resource.bytes);
 		mix(fp.native, resource.used.value_or(UINT32_MAX));
 		mix(fp.native, uint8_t(resource.dynamic ? unsigned(*resource.dynamic) : 2));
 	}
 	fp.clamp = std::ranges::any_of(f.operations, [&](auto op) { return clamp(f.format, op); });
-	fp.portable = color_only && !special_sampler && f.stage == Stage::Pixel &&
+	fp.portable = color_only && !native_only && f.stage == Stage::Pixel &&
 		(colors >= 3 || (colors && f.samples && texture && constants && fp.clamp));
 	index(fp, f.operations);
 	return fp;

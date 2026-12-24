@@ -22,10 +22,12 @@ void samplers(Features &features, const ShaderSamplers &bindings)
 			features.resources.push_back({Kind::Sampler, Dimension::None, 0, slot, 0, {}, {}, bindings.slots[slot]});
 }
 
-void texture(Features &features, Dimension dim, uint32_t space, uint32_t slot, Scalar type)
+void texture(Features &features, Dimension dim, uint32_t space, uint32_t slot, Scalar type, uint8_t sample_count)
 {
 	features.resources_known &= type != Scalar::Unknown && dim != Dimension::None;
-	features.resources.emplace_back(Kind::Texture, dim, space, slot).texture_type = type;
+	auto &resource = features.resources.emplace_back(Kind::Texture, dim, space, slot);
+	resource.texture_type = type;
+	resource.sample_count = sample_count;
 }
 
 bool read_interpolation(Features &features, auto mode_for_register)
@@ -74,7 +76,7 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 			const auto type = operations.return_types[i];
 			texture(features, dimension(resource.dimension), 0, i,
 				type == D3D_RETURN_TYPE_FLOAT ? Scalar::Float : type == D3D_RETURN_TYPE_UINT ? Scalar::Unsigned :
-				type == D3D_RETURN_TYPE_SINT ? Scalar::Signed : Scalar::Unknown);
+				type == D3D_RETURN_TYPE_SINT ? Scalar::Signed : Scalar::Unknown, operations.sample_counts[i]);
 		} else {
 			const auto kind = resource.type == ShaderResourceType::STRUCTURED ? Kind::Structured : Kind::Raw;
 			features.resources.push_back({kind, Dimension::Buffer, 0, i, resource.stride});
@@ -99,15 +101,15 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	}
 	for (auto &buffer : bindings.structured) {
 		features.resources_known &= buffer.count == 1;
-		features.resources.push_back({buffer.uav ? Kind::Storage : Kind::Structured, Dimension::Buffer,
-			buffer.space, buffer.reg, buffer.stride});
+		features.resources.emplace_back(buffer.uav ? Kind::Storage : Kind::Structured, Dimension::Buffer,
+			buffer.space, buffer.reg, buffer.stride).has_counter = buffer.has_counter;
 	}
 	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i) {
 		if (auto d = bindings.srv_dimensions[i]) {
 			constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
 			const auto type = bindings.srv_component_types[i];
 			texture(features, dimension(d), 0, i, type == F32 ? Scalar::Float :
-				type == I32 ? Scalar::Signed : type == U32 ? Scalar::Unsigned : Scalar::Unknown);
+				type == I32 ? Scalar::Signed : type == U32 ? Scalar::Unsigned : Scalar::Unknown, bindings.srv_sample_counts[i]);
 		}
 	}
 	samplers(features, bindings.samplers);
@@ -332,7 +334,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			if (field.component > 3 || field.components > 4 - field.component || field.scalar == SpirvVarying::Unknown)
 				return {};
 			auto mask = ((1u << field.components) - 1) << field.component;
-			Interface slot{field.location, uint8_t(mask), Scalar(field.scalar), {}, 0};
+			Interface slot{field.location, uint8_t(mask), Scalar(field.scalar), {}, field.index};
 			if (!output && field.location == UINT32_MAX) {
 				constexpr uint32_t VertexIndex = 42, InstanceIndex = 43, FragCoord = 15;
 				if (stage == Stage::Vertex && (field.builtin == VertexIndex || field.builtin == InstanceIndex) &&
@@ -362,14 +364,17 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			features.resources.push_back({Kind::Constants, Dimension::None, b.set, b.binding, b.bytes,
 				b.used ? std::optional(b.used) : std::nullopt, b.dynamic});
 			break;
-		case SPIRV_SSBO:
-			features.resources.push_back({b.read_only ? Kind::Structured : Kind::Storage, Dimension::Buffer,
-				b.set, b.binding, b.stride});
+		case SPIRV_SSBO: {
+			auto &resource = features.resources.emplace_back(b.read_only ? Kind::Structured : Kind::Storage,
+				Dimension::Buffer, b.set, b.binding, b.stride);
+			resource.array_offset = b.array_offset;
+			resource.array_count = b.array_count;
 			break;
+		}
 		case SPIRV_TEXTURE_SAMPLER:
 		case SPIRV_TEXTURE:
 		case SPIRV_TEXEL_BUFFER:
-			texture(features, dimension(b), b.set, b.binding, Scalar(b.sampled_type));
+			texture(features, dimension(b), b.set, b.binding, Scalar(b.sampled_type), 0);
 			if (b.kind != SPIRV_TEXTURE_SAMPLER)
 				break;
 			[[fallthrough]];

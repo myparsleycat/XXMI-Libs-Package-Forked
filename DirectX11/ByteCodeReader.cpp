@@ -295,6 +295,9 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 						const auto type = DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(types, 0);
 						if (types == unsigned(type) * 0x1111u)
 							operations->return_types[slot] = uint8_t(type);
+						if (declaration.dimension == D3D_SRV_DIMENSION_TEXTURE2DMS ||
+								declaration.dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY)
+							operations->sample_counts[slot] = uint8_t(DECODE_D3D10_SB_RESOURCE_SAMPLE_COUNT(token));
 					}
 					if (ranged)
 						range_ids[slot] = read_u32(tokens + index_token * 4);

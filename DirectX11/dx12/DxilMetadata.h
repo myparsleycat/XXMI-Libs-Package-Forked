@@ -22,6 +22,7 @@ struct Dx12DxilCBuffer {
 struct Dx12DxilStructuredBuffer {
 	UINT space, reg, count, stride;
 	bool uav;
+	bool has_counter;
 };
 
 using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT>;
@@ -117,6 +118,7 @@ struct Dx12DxilResources {
 	std::vector<Dx12DxilStructuredBuffer> structured;
 	std::array<BYTE, 128> srv_dimensions{};
 	std::array<BYTE, 128> srv_component_types{};
+	std::array<BYTE, 128> srv_sample_counts{};
 	ShaderSamplers samplers;
 	DxilInputRows input_rows;
 	DxilTargetIds target_ids;

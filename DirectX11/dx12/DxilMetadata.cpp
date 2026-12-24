@@ -1520,9 +1520,14 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 							binding.count > found.srv_dimensions.size() - binding.reg)
 						found.complete = false;
 					const auto component = reader.resource_property(tags, DXIL_ELEMENT_TYPE_TAG);
+					UINT samples = 0;
+					if ((dimensions[kind] == D3D12_SRV_DIMENSION_TEXTURE2DMS || dimensions[kind] == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) &&
+							(buffer->operands.size() <= 7 || !reader.integer(buffer->operands[7], &samples) || samples > UINT8_MAX))
+						found.complete = false;
 					for (UINT slot = binding.reg; slot < found.srv_dimensions.size() && slot - binding.reg < binding.count; ++slot) {
 						found.srv_dimensions[slot] = dimensions[kind];
 						found.srv_component_types[slot] = component <= UINT8_MAX ? BYTE(component) : 0;
+						found.srv_sample_counts[slot] = BYTE(samples);
 					}
 				} else
 					found.complete = false;
@@ -1534,6 +1539,13 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 				continue;
 			}
 			binding.uav = i != 0;
+			if (binding.uav) {
+				UINT counter;
+				if (buffer->operands.size() <= 8 || !reader.integer(buffer->operands[8], &counter))
+					found.complete = false;
+				else
+					binding.has_counter = counter != 0;
+			}
 			found.structured.push_back(binding);
 		}
 	}

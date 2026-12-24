@@ -41,7 +41,13 @@ dcl_output o3\.xyzw\n
 def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
-        for name, entry, define, family, split in CASES:
+        cases = list(CASES)
+        if fmt != "spirv":
+            cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))
+        if fmt == "dxil":
+            cases.extend([("storage", "storagePS", "STORAGE=0", "storage", "compatibility"),
+                          ("counter", "storagePS", "STORAGE=1", "storage", "compatibility")])
+        for name, entry, define, family, split in cases:
             stage = entry[-2:].lower()
             profile = stage + ("_5_0" if fmt == "dxbc" else "_6_0")
             args = [fxc if fmt == "dxbc" else dxc, "-nologo", "-O3", "-T", profile, "-E", entry]
@@ -50,6 +56,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
             if fmt == "spirv":
                 args += ["-spirv"]
             variants = [(name, split, [])]
+            if name == "music" and fmt == "spirv":
+                variants.append(("secondary", "compatibility", ["-D", "SECONDARY"]))
             if name == "instance" and fmt == "spirv":
                 variants.append(("vertex-index", "compatibility", ["-D", "VERTEX_INDEX"]))
             if name == "load":
@@ -75,6 +83,15 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                                     entry=entry if fmt == "spirv" else None,
                                     hash=fnv64(path.read_bytes()), family=family,
                                     split=subset))
+    for variant, offset, count in (("runtime", 0, ""), ("offset", 16, ""), ("one", 0, 1), ("four", 0, 4)):
+        path = output / f"ssbo-{variant}.spirv"
+        if spirv_fixtures:
+            shutil.copyfile(spirv_fixtures / path.name, path)
+        else:
+            subprocess.run(["glslangValidator", "-V", f"-DOFFSET={offset}", f"-DCOUNT={count}", "-o", path,
+                            Path(__file__).with_name("fingerprint.frag")], check=True, stdout=subprocess.DEVNULL)
+        records.append(dict(file=path.name, format="spirv", stage="ps", entry="main",
+                            hash=fnv64(path.read_bytes()), family="ssbo", split="compatibility"))
     return records
 
 

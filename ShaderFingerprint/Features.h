@@ -42,6 +42,11 @@ struct Resource {
 	std::optional<bool> dynamic;
 	ShaderSamplers::Mode sampler_mode = ShaderSamplers::None;
 	Scalar texture_type = Scalar::Unknown;
+	uint8_t sample_count = 0;
+	bool has_counter = false;
+	uint32_t array_offset = 0;
+	uint32_t array_count = 0; // Zero denotes a runtime array for SPIR-V storage buffers.
+	bool multisampled() const { return dimension == Dimension::D2MS || dimension == Dimension::D2MSArray; }
 	auto operator<=>(const Resource &) const = default;
 };
 

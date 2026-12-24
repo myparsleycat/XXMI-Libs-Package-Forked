@@ -48,6 +48,9 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #endif
 }
 
+#ifdef SECONDARY
+[[vk::location(0), vk::index(1)]]
+#endif
 float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
     float2 mask = saturate((rows[0].zw - rows[0].xy - abs(uv)) * rows[1].zw);
 #ifdef COMPARISON
@@ -75,6 +78,25 @@ float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {
 Texture2D<uint4> source : register(t1);
 #else
 Texture2D<float4> source : register(t1);
+#endif
+
+#ifdef MSAA
+Texture2DMS<float4, MSAA> multisampled : register(t1);
+float4 msaaPS(float4 p : SV_Position) : SV_Target {
+    return multisampled.Load(int2(p.xy), MSAA - 1) * 0.3 + p;
+}
+#endif
+
+#ifdef STORAGE
+RWStructuredBuffer<float4> data : register(u1);
+float4 storagePS(float4 p : SV_Position) : SV_Target {
+#if STORAGE
+    data[data.IncrementCounter()] = p;
+#else
+    data[0] = p;
+#endif
+    return p.wzyx * 0.5 + p;
+}
 #endif
 
 #ifndef INTERPOLATION

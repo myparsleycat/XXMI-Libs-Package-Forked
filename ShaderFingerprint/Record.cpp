@@ -31,6 +31,14 @@ inline void to_json(nlohmann::json &document, const Resource &resource)
 		document["sampler_mode"] = resource.sampler_mode;
 	if (resource.texture_type != Scalar::Unknown)
 		document["texture_type"] = resource.texture_type;
+	if (resource.sample_count)
+		document["sample_count"] = resource.sample_count;
+	if (resource.has_counter)
+		document["has_counter"] = true;
+	if (resource.array_offset)
+		document["array_offset"] = resource.array_offset;
+	if (resource.array_count)
+		document["array_count"] = resource.array_count;
 }
 
 inline void from_json(const nlohmann::json &document, Resource &resource)
@@ -42,6 +50,10 @@ inline void from_json(const nlohmann::json &document, Resource &resource)
 	document.at("bytes").get_to(resource.bytes);
 	resource.sampler_mode = document.value("sampler_mode", ShaderSamplers::None);
 	resource.texture_type = document.value("texture_type", Scalar::Unknown);
+	resource.sample_count = document.value("sample_count", uint8_t{});
+	resource.has_counter = document.value("has_counter", false);
+	resource.array_offset = document.value("array_offset", 0u);
+	resource.array_count = document.value("array_count", 0u);
 	if (!document.at("used").is_null())
 		resource.used = document.at("used").get<uint32_t>();
 	if (!document.at("dynamic").is_null())
@@ -88,6 +100,10 @@ std::optional<Record> Decode(std::string_view text)
 			if (resource.kind > Kind::Storage || resource.dimension > Dimension::CubeArray ||
 				resource.sampler_mode > ShaderSamplers::Mono ||
 				resource.texture_type > Scalar::Unsigned ||
+				(resource.sample_count && (f.format == Format::SPIRV || resource.kind != Kind::Texture || !resource.multisampled())) ||
+				(resource.has_counter && (f.format != Format::DXIL || resource.kind != Kind::Storage)) ||
+				((resource.array_offset || resource.array_count) && (f.format != Format::SPIRV ||
+					(resource.kind != Kind::Storage && resource.kind != Kind::Structured))) ||
 				(resource.texture_type != Scalar::Unknown && resource.kind != Kind::Texture) ||
 				(resource.sampler_mode != ShaderSamplers::None && (resource.kind != Kind::Sampler || f.format == Format::SPIRV)))
 				return {};

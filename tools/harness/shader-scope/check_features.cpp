@@ -32,6 +32,9 @@ static Features analyze(const fs::path &path, Stage stage, std::string_view entr
 	const auto token = Token(*result);
 	const auto ref = ParseToken(token);
 	const auto target = Summarize(*result);
+	const Record captured{1, 0, spirv ? std::string(entry) : "", *result};
+	if (Decode(Encode(captured)) != captured)
+		throw std::runtime_error("lost features during replay: " + path.string());
 	if (!ref || !target || !Compare(*target, {&*ref, 1}, Mode::Strict).accepted() ||
 		ParseToken(token.substr(0, token.size() - 2)) || ParseToken(token + "00000000") ||
 		ParseToken("sfp2-" + token.substr(5)))
@@ -46,7 +49,7 @@ static Features analyze(const fs::path &path, Stage stage, std::string_view entr
 		}
 		const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start);
 		std::cout << path.filename().string() << '\t' << elapsed.count() / 100 << '\t' << token << '\t'
-			<< Encode({1, 0, spirv ? std::string(entry) : "", *result}) << '\n';
+			<< Encode(captured) << '\n';
 	}
 	if (spirv ? AnalyzeSpirv(std::span(words).first(words.size() - 1), stage, entry) :
 			AnalyzeD3D(bytes.first(bytes.size() - 1)))
@@ -78,11 +81,28 @@ int wmain(int argc, wchar_t **argv) try
 		const auto prop = fingerprint(analyze(root / ("prop" + suffix), Stage::Vertex, "propVS"));
 		const auto original = analyze(root / ("music" + suffix), Stage::Pixel, "musicPS");
 		const auto music = fingerprint(original);
+		auto check_resource = [&](const char *first, const char *second, const char *entry) {
+			auto a = analyze(root / (first + suffix), Stage::Pixel, entry);
+			auto b = analyze(root / (second + suffix), Stage::Pixel, entry);
+			const auto ref = fingerprint(a);
+			if (a.resources == b.resources || Compare(fingerprint(b), {&ref, 1}, Mode::Family).accepted())
+				incompatible += " " + std::string(second) + suffix;
+		};
 		if (suffix != ".spirv") {
 			auto comparison = analyze(root / ("comparison" + suffix), Stage::Pixel, "musicPS");
-			auto replay = Decode(Encode({1, 0, "", comparison}));
-			if (!replay || replay->features != comparison || comparison.resources == original.resources)
-				throw std::runtime_error("lost comparison sampler during extraction or replay: " + suffix);
+			if (comparison.resources == original.resources)
+				throw std::runtime_error("lost comparison sampler: " + suffix);
+			check_resource("msaa2", "msaa4", "msaaPS");
+			if (suffix == ".dxil")
+				check_resource("storage", "counter", "storagePS");
+		} else {
+			check_resource("ssbo-runtime", "ssbo-offset", "main");
+			check_resource("ssbo-runtime", "ssbo-one", "main");
+			check_resource("ssbo-one", "ssbo-four", "main");
+			const auto secondary = analyze(root / "secondary.spirv", Stage::Pixel, "musicPS");
+			const auto output = fingerprint(secondary);
+			if (secondary.outputs == original.outputs || output.portable || Compare(output, {&music, 1}, Mode::Family).accepted())
+				incompatible += " secondary output";
 		}
 		const auto day = analyze(root / ("day" + suffix), Stage::Pixel, "mapPS");
 		const auto map = fingerprint(day);
