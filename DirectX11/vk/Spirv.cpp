@@ -1,6 +1,7 @@
 #include "Spirv.h"
 
 #include <algorithm>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -89,15 +90,10 @@ struct Id {
 	uint32_t count;
 	uint32_t value;
 
-	std::string name;
-	uint32_t set, binding, location;
-	uint32_t component = 0;
-	uint32_t index = 0;
-	uint32_t builtin = NONE;
-	bool flat = false, no_perspective = false, centroid = false, sample = false;
+	const uint32_t *name_instruction;
+	uint32_t set = NONE, binding = NONE, location = NONE;
 	uint32_t array_stride;
 	bool buffer_block, non_writable;
-	bool depth_image = false, comparison_sampler = false;
 	// By member, for a struct
 	std::vector<uint32_t> offsets;
 	struct MatrixLayout {
@@ -106,7 +102,15 @@ struct Id {
 	};
 	std::vector<MatrixLayout> matrices;
 	// For a variable: which of SpirvInfo::bindings it is
-	uint32_t described;
+	uint32_t described = NONE;
+};
+
+struct EntryId : Id {
+	uint32_t component = 0;
+	uint32_t index = 0;
+	uint32_t builtin = NONE;
+	bool flat = false, no_perspective = false, centroid = false, sample = false;
+	bool depth_image = false, comparison_sampler = false;
 };
 
 static SpirvVarying::Scalar scalar_type(const Id &type, uint8_t *bits = nullptr)
@@ -125,7 +129,7 @@ static SpirvVarying::Scalar scalar_type(const Id &type, uint8_t *bits = nullptr)
 	return SpirvVarying::Unknown;
 }
 
-static SpirvVarying::Scalar buffer_element(const std::vector<Id> &ids, const Id *type, uint8_t &bits, uint8_t &components)
+static SpirvVarying::Scalar buffer_element(const auto &ids, const Id *type, uint8_t &bits, uint8_t &components)
 {
 	components = 1;
 	if (type->op == OpTypeVector) {
@@ -137,23 +141,26 @@ static SpirvVarying::Scalar buffer_element(const std::vector<Id> &ids, const Id 
 	return scalar_type(*type, &bits);
 }
 
-static std::string literal_string(const uint32_t *words, uint32_t count)
+static void append_literal(std::string &text, const uint32_t *instruction, uint32_t first)
 {
-	const char *chars = (const char*)words;
-	size_t length = strnlen(chars, count * sizeof(uint32_t));
-	std::string text(chars, length);
+	const char *chars = reinterpret_cast<const char *>(instruction + first);
+	const auto size = ((instruction[0] >> 16) - first) * sizeof(uint32_t);
+	const size_t start = text.size();
+	text.append(chars, strnlen(chars, size));
 
 	// These end up in a CSV where a space separates entries
-	for (char &c : text) {
+	for (size_t i = start; i < text.size(); ++i) {
+		char &c = text[i];
 		if (c == ',' || c == ' ' || c == ':' || (unsigned char)c < 0x20)
 			c = '_';
 	}
-	return text;
 }
 
-static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, Id::MatrixLayout matrix, int depth,
-		SpirvUniformLayout *layout = nullptr, uint32_t offset = 0)
+template<class T>
+static uint32_t type_bytes(const std::vector<T> &ids, uint32_t type, Id::MatrixLayout matrix, int depth,
+		SpirvUniformLayout *uniforms = nullptr, uint32_t offset = 0)
 {
+	auto *layout = std::is_same_v<T, EntryId> ? uniforms : nullptr;
 	const Id *id;
 	uint32_t bytes = 0, member, end, i;
 
@@ -186,7 +193,7 @@ static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, Id::Matrix
 			if (column.op != OpTypeVector || column.count < 2)
 				return 0;
 			const auto rows = column.operands[1], columns = id->operands[1];
-			const auto scalar = type_bytes(ids, column.operands[0], {}, depth + 1);
+			const auto scalar = layout || !matrix.stride ? type_bytes(ids, column.operands[0], {}, depth + 1) : 0;
 			if (layout) {
 				if (!scalar || !matrix.stride || rows < 2 || rows > 4 || columns < 2 || columns > 4 ||
 						matrix.stride > UINT32_MAX / (matrix.row_major ? rows : columns))
@@ -238,13 +245,15 @@ static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, Id::Matrix
 	return 0;
 }
 
-static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t storage, SpirvInfo *info, bool fingerprint)
+template<class T, class Info>
+static void describe_resource(const std::vector<T> &ids, T *variable, uint32_t storage, Info *info)
 {
+	constexpr bool fingerprint = std::is_same_v<Info, SpirvEntryInfo>;
 	static const char *const kinds[] = { "ubo", "ssbo", "tex", "samp", "texsamp", "img", "tbuf", "itbuf", "as" };
 	const Id *pointer, *type = NULL, *image = NULL;
-	SpirvBinding binding = {};
-	uint32_t type_id, bytes = 0;
-	const std::string *name = &variable->name;
+	typename decltype(info->bindings)::value_type binding{};
+	uint32_t type_id;
+	const uint32_t *name = variable->name_instruction;
 	char text[64];
 	int depth;
 
@@ -266,51 +275,59 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	}
 	if (!type)
 		return;
-	if (depth)
-		info->incomplete_bindings = true;
+	if constexpr (fingerprint)
+		info->incomplete_bindings |= depth != 0;
 
 	switch (type->op) {
 		case OpTypeStruct:
-			bytes = type_bytes(ids, type_id, {}, 0, fingerprint && storage == StorageUniform && !type->buffer_block ?
-				&binding.uniforms : nullptr);
 			if (storage == StoragePushConstant) {
-				_snprintf_s(text, _TRUNCATE, "pc:%u ", bytes);
-				info->resources += text;
+				if constexpr (!fingerprint) {
+					_snprintf_s(text, _TRUNCATE, "pc:%u ", type_bytes(ids, type_id, {}, 0));
+					info->resources += text;
+				}
 				return;
 			}
 			binding.kind = (storage == StorageStorageBuffer || type->buffer_block) ? SPIRV_SSBO : SPIRV_UBO;
-			binding.bytes = bytes;
-			if (fingerprint && binding.kind == SPIRV_UBO && !bytes)
-				info->incomplete_bindings = true;
+			if constexpr (fingerprint) {
+				if (binding.kind == SPIRV_UBO) {
+					binding.bytes = type_bytes(ids, type_id, {}, 0, &binding.uniforms);
+					if (!binding.bytes)
+						info->incomplete_bindings = true;
+				}
+			} else
+				binding.bytes = type_bytes(ids, type_id, {}, 0);
 			if (binding.kind == SPIRV_SSBO) {
 				binding.read_only = type->non_writable || variable->non_writable;
 				const uint32_t last = type->count ? type->operands[type->count - 1] : NONE;
 				if (last >= ids.size() || (ids[last].op != OpTypeRuntimeArray && ids[last].op != OpTypeArray)) {
-					info->incomplete_bindings = true;
+					if constexpr (fingerprint)
+						info->incomplete_bindings = true;
 					break;
 				}
 				const auto &array = ids[last];
 				binding.stride = array.array_stride;
-				if (type->count != 1 || type->offsets.empty() || type->offsets[0] == NONE ||
-						!binding.stride || !array.count || array.operands[0] >= ids.size()) {
-					info->incomplete_bindings = true;
-					break;
-				}
-				binding.array_offset = type->offsets[0];
-				binding.element_type = buffer_element(ids, &ids[array.operands[0]], binding.element_bits, binding.element_components);
-				if (binding.element_type == SpirvVarying::Unknown)
-					info->incomplete_bindings = true;
-				if (array.op == OpTypeArray) {
-					const auto length = array.count >= 2 ? array.operands[1] : NONE;
-					if (length >= ids.size() || ids[length].op != OpConstant || ids[length].count != 3 || !ids[length].value)
+				if constexpr (fingerprint) {
+					if (type->count != 1 || type->offsets.empty() || type->offsets[0] == NONE ||
+							!binding.stride || !array.count || array.operands[0] >= ids.size()) {
 						info->incomplete_bindings = true;
-					else
-						binding.array_count = ids[length].value;
+						break;
+					}
+					binding.array_offset = type->offsets[0];
+					binding.element_type = buffer_element(ids, &ids[array.operands[0]], binding.element_bits, binding.element_components);
+					if (binding.element_type == SpirvVarying::Unknown)
+						info->incomplete_bindings = true;
+					if (array.op == OpTypeArray) {
+						const auto length = array.count >= 2 ? array.operands[1] : NONE;
+						if (length >= ids.size() || ids[length].op != OpConstant || ids[length].count != 3 || !ids[length].value)
+							info->incomplete_bindings = true;
+						else
+							binding.array_count = ids[length].value;
+					}
 				}
 			}
 			// Compilers name the block and leave its instance without
-			if (name->empty())
-				name = &type->name;
+			if (!name)
+				name = type->name_instruction;
 			break;
 		case OpTypeSampledImage:
 			binding.kind = SPIRV_TEXTURE_SAMPLER;
@@ -342,41 +359,44 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 	}
 	// Sampled type, Dim, Depth, Arrayed, ...
 	if (image && image->count >= 4) {
-		if (image->operands[0] < ids.size())
-			binding.sampled_type = scalar_type(ids[image->operands[0]]);
 		binding.dim = image->operands[1];
-		binding.depth = image->operands[2] == 1 || variable->depth_image;
 		binding.arrayed = !!image->operands[3];
-		binding.multisampled = image->count >= 5 && image->operands[4];
+		if constexpr (fingerprint) {
+			if (image->operands[0] < ids.size())
+				binding.sampled_type = scalar_type(ids[image->operands[0]]);
+			binding.depth = image->operands[2] == 1 || variable->depth_image;
+			binding.multisampled = image->count >= 5 && image->operands[4];
+		}
 	}
 
 	if (variable->set == NONE || variable->binding == NONE)
 		return;
 
-	if (name->empty())
-		info->unnamed++;
-	else
-		info->named++;
-
 	binding.set = variable->set;
 	binding.binding = variable->binding;
 	variable->described = (uint32_t)info->bindings.size();
-	binding.comparison = variable->comparison_sampler;
-
-	_snprintf_s(text, _TRUNCATE, "s%ub%u:%s", variable->set, variable->binding, kinds[binding.kind]);
-	info->resources += text;
-	if (type->op == OpTypeStruct) {
-		_snprintf_s(text, _TRUNCATE, ":%u", bytes);
+	if constexpr (fingerprint)
+		binding.comparison = variable->comparison_sampler;
+	else {
+		_snprintf_s(text, _TRUNCATE, "s%ub%u:%s", variable->set, variable->binding, kinds[binding.kind]);
 		info->resources += text;
+		if (type->op == OpTypeStruct) {
+			_snprintf_s(text, _TRUNCATE, ":%u", binding.bytes);
+			info->resources += text;
+		}
+		if (name) {
+			info->named++;
+			info->resources += ':';
+			append_literal(info->resources, name, 2);
+		} else
+			info->unnamed++;
+		info->resources += " ";
 	}
-	if (!name->empty())
-		info->resources += ":" + *name;
-	info->resources += " ";
 	info->bindings.push_back(std::move(binding));
 }
 
 // Base, then the indexes: how far into its ubo an access chain reaches
-static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint32_t count, SpirvInfo *info,
+static void note_access(const auto &ids, const uint32_t *chain, uint32_t count, auto *info,
 	uint32_t pointer, std::vector<SpirvBufferAccess> *accesses)
 {
 	const Id *variable, *type, *index;
@@ -465,9 +485,12 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 	accesses->push_back(access);
 }
 
-static void describe_varying(const std::vector<Id> &ids, const Id *variable, std::vector<SpirvVarying> *list)
+template<class T, class Varying>
+static void describe_varying(const std::vector<T> &ids, const T *variable, std::vector<Varying> *list)
 {
-	SpirvVarying varying = { variable->location, 4 };
+	Varying varying{};
+	varying.location = variable->location;
+	varying.components = 4;
 	const Id *type;
 
 	if (variable->operands[0] >= ids.size())
@@ -476,25 +499,56 @@ static void describe_varying(const std::vector<Id> &ids, const Id *variable, std
 	if (type->op != OpTypePointer || type->count < 2 || type->operands[1] >= ids.size())
 		return;
 	type = &ids[type->operands[1]];
-	varying.component = variable->component;
-	varying.index = variable->index;
-	varying.builtin = variable->builtin;
-	varying.flat = variable->flat;
-	varying.no_perspective = variable->no_perspective;
-	varying.centroid = variable->centroid;
-	varying.sample = variable->sample;
+	if constexpr (std::is_same_v<T, EntryId>) {
+		varying.component = variable->component;
+		varying.index = variable->index;
+		varying.builtin = variable->builtin;
+		varying.flat = variable->flat;
+		varying.no_perspective = variable->no_perspective;
+		varying.centroid = variable->centroid;
+		varying.sample = variable->sample;
+	}
 	if (type->op == OpTypeVector && type->count >= 2 && type->operands[0] < ids.size()) {
 		varying.components = type->operands[1];
 		type = &ids[type->operands[0]];
 	} else if (type->op == OpTypeInt || type->op == OpTypeFloat || type->op == OpTypeBool)
 		varying.components = 1;
-	varying.scalar = scalar_type(*type);
+	if constexpr (std::is_same_v<T, EntryId>)
+		varying.scalar = scalar_type(*type);
 	if (varying.components < 1 || varying.components > 4)
 		varying.components = 4;
 	list->push_back(varying);
 }
 
-void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses,
+static void resolve_samples(const std::vector<Id> &ids, const std::vector<uint32_t> &origins,
+		const std::vector<uint32_t> &sampled, const uint32_t (&output_values)[8], SpirvInfo *info)
+{
+	for (uint32_t variable : sampled) {
+		if (ids[variable].described != NONE)
+			info->sampled.push_back(ids[variable].described);
+	}
+
+	for (auto &sample : info->samples) {
+		auto &variable = sample.binding;
+		if (variable == NONE || ids[variable].described == NONE) {
+			info->samples.clear();
+			break;
+		}
+		variable = ids[variable].described;
+		if (sample.sampler < origins.size() && origins[sample.sampler] < ids.size())
+			sample.sampler_binding = ids[origins[sample.sampler]].described;
+		for (const auto &output : info->out)
+			if (output.components == 4 && output.location < ARRAYSIZE(output_values) && output_values[output.location] == sample.result)
+				sample.direct_outputs |= static_cast<uint8_t>(1u << output.location);
+	}
+	std::erase_if(info->samples, [&](const auto &sample) {
+		const auto &image = info->bindings[sample.binding];
+		return image.dim != 1 || image.arrayed;
+	});
+}
+
+template<class Info>
+static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<SpirvBufferAccess> *accesses,
 		const SpirvEntry *entry)
 {
 	static const uint32_t stages[] = {
@@ -502,8 +556,10 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 		VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
 		VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
 	};
-	std::vector<Id> ids;
-	std::unordered_map<uint32_t, std::vector<uint32_t>> builtin_members;
+	constexpr bool fingerprint = std::is_same_v<Info, SpirvEntryInfo>;
+	using Variable = std::conditional_t<fingerprint, EntryId, Id>;
+	std::vector<Variable> ids;
+	std::conditional_t<fingerprint, std::unordered_map<uint32_t, std::vector<uint32_t>>, std::nullptr_t> builtin_members{};
 	std::vector<uint32_t> variables;
 	std::vector<const uint32_t*> chains;
 	// The variable an id was loaded from or made of
@@ -518,12 +574,12 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 
 	if (words < 5 || code[0] != SPIRV_MAGIC || code[3] > (1u << 22))
 		return;
-	info->version = code[1];
-	info->generator = code[2];
+	if constexpr (!fingerprint) {
+		info->version = code[1];
+		info->generator = code[2];
+	}
 	ids.resize(code[3]);
 	origins.resize(code[3], NONE);
-	for (Id &id : ids)
-		id.set = id.binding = id.location = id.described = NONE;
 
 	bool skip_function = false;
 	for (pos = 5; pos < words;) {
@@ -534,7 +590,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 		if (!count || pos + count > words)
 			return;
 		pos += count;
-		if (entry) {
+		if constexpr (fingerprint) {
 			if (op == 54 && count >= 3) // OpFunction
 				skip_function = !entry->functions.contains(ins[2]);
 			else if (op == 56) // OpFunctionEnd
@@ -545,19 +601,21 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 
 		// Keep gaps for control flow and image operations that reflection
 		// may discard. Only adjacent lookups can form a projected pair.
-		if (op == OpLabel || op == OpFunctionCall || (op >= OpImageSampleImplicitLod && op <= OpImageDrefGather))
+		if (!fingerprint && (op == OpLabel || op == OpFunctionCall || (op >= OpImageSampleImplicitLod && op <= OpImageDrefGather)))
 			++sequence;
 		switch (op) {
 			case OpEntryPoint:
-				++info->entry_count;
-				if (count >= 4 && !info->stage && ins[1] < ARRAYSIZE(stages)) {
-					info->stage = stages[ins[1]];
-					info->entry = literal_string(&ins[3], count - 3);
+				if constexpr (!fingerprint) {
+					++info->entry_count;
+					if (count >= 4 && !info->stage && ins[1] < ARRAYSIZE(stages)) {
+						info->stage = stages[ins[1]];
+						append_literal(info->entry, ins, 3);
+					}
 				}
 				break;
 			case OpName:
-				if (count >= 3 && ins[1] < ids.size())
-					ids[ins[1]].name = literal_string(&ins[2], count - 2);
+				if (!fingerprint && count >= 3 && ins[1] < ids.size())
+					ids[ins[1]].name_instruction = (ins[2] & 0xff) ? ins : nullptr;
 				break;
 			case OpDecorate:
 				if (count < 3 || ins[1] >= ids.size())
@@ -566,14 +624,16 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].buffer_block = true;
 				if (ins[2] == DecorationNonWritable)
 					ids[ins[1]].non_writable = true;
-				if (ins[2] == DecorationFlat)
-					ids[ins[1]].flat = true;
-				if (ins[2] == DecorationNoPerspective)
-					ids[ins[1]].no_perspective = true;
-				if (ins[2] == DecorationCentroid)
-					ids[ins[1]].centroid = true;
-				if (ins[2] == DecorationSample)
-					ids[ins[1]].sample = true;
+				if constexpr (fingerprint) {
+					if (ins[2] == DecorationFlat)
+						ids[ins[1]].flat = true;
+					if (ins[2] == DecorationNoPerspective)
+						ids[ins[1]].no_perspective = true;
+					if (ins[2] == DecorationCentroid)
+						ids[ins[1]].centroid = true;
+					if (ins[2] == DecorationSample)
+						ids[ins[1]].sample = true;
+				}
 				if (count < 4)
 					break;
 				if (ins[2] == DecorationDescriptorSet)
@@ -582,26 +642,31 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 					ids[ins[1]].binding = ins[3];
 				else if (ins[2] == DecorationLocation)
 					ids[ins[1]].location = ins[3];
-				else if (ins[2] == DecorationComponent)
-					ids[ins[1]].component = ins[3];
-				else if (ins[2] == DecorationIndex)
-					ids[ins[1]].index = ins[3];
-				else if (ins[2] == DecorationBuiltIn)
-					ids[ins[1]].builtin = ins[3];
 				else if (ins[2] == DecorationArrayStride)
 					ids[ins[1]].array_stride = ins[3];
+				else if constexpr (fingerprint) {
+					if (ins[2] == DecorationComponent)
+						ids[ins[1]].component = ins[3];
+					else if (ins[2] == DecorationIndex)
+						ids[ins[1]].index = ins[3];
+					else if (ins[2] == DecorationBuiltIn)
+						ids[ins[1]].builtin = ins[3];
+				}
 				break;
 			case OpMemberDecorate:
 				if (count >= 4 && ins[1] < ids.size() && ins[3] == DecorationNonWritable)
 					ids[ins[1]].non_writable = true;
 				if (count < 4 || ins[1] >= ids.size() || ins[2] >= 4096)
 					break;
-				if (entry && ins[3] == DecorationBuiltIn && count >= 5) {
-					auto &members = builtin_members[ins[1]];
-					if (members.size() <= ins[2])
-						members.resize(ins[2] + 1, NONE);
-					members[ins[2]] = ins[4];
-				} else if (ins[3] == DecorationOffset && count >= 5) {
+				if constexpr (fingerprint) {
+					if (ins[3] == DecorationBuiltIn && count >= 5) {
+						auto &members = builtin_members[ins[1]];
+						if (members.size() <= ins[2])
+							members.resize(ins[2] + 1, NONE);
+						members[ins[2]] = ins[4];
+					}
+				}
+				if (ins[3] == DecorationOffset && count >= 5) {
 					if (ids[ins[1]].offsets.size() <= ins[2])
 						ids[ins[1]].offsets.resize(ins[2] + 1, NONE);
 					ids[ins[1]].offsets[ins[2]] = ins[4];
@@ -650,7 +715,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 				}
 				break;
 			case OpStore:
-				if (count >= 3 && ins[1] < ids.size()) {
+				if (!fingerprint && count >= 3 && ins[1] < ids.size()) {
 					const auto pointer = ins[1];
 					const auto variable = ids[pointer].op == OpVariable ? pointer : origins[pointer];
 					if (variable < ids.size() && ids[variable].location < ARRAYSIZE(output_values) &&
@@ -675,7 +740,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 			case OpImageSparseSampleProjDrefImplicitLod:
 			case OpImageSparseSampleProjDrefExplicitLod:
 			case OpImageSparseDrefGather:
-				if (entry) {
+				if constexpr (fingerprint) {
 					// DXC can declare Depth as unknown even for comparison sampling.
 					if (count < 4 || ins[3] >= ids.size())
 						return;
@@ -690,19 +755,21 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 				}
 				[[fallthrough]];
 			default:
-				// Type, result id, the image, the coordinate
-				if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
-					break;
-				first = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
-				if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod) {
-					const auto &image = ids[ins[3]];
-					const uint32_t sampler = image.op == OpSampledImage ? image.operands[1] : 0;
-					info->samples.push_back({first, info->discard_count, ins[2], sampler, sequence,
-						op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
+				if constexpr (!fingerprint) {
+					// Type, result id, the image, the coordinate
+					if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
+						break;
+					first = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
+					if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod) {
+						const auto &image = ids[ins[3]];
+						const uint32_t sampler = image.op == OpSampledImage ? image.operands[1] : 0;
+						info->samples.push_back({first, info->discard_count, ins[2], sampler, sequence,
+							op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
+					}
+					if (first != NONE && std::find(sampled.begin(), sampled.end(), first) == sampled.end())
+						sampled.push_back(first);
+					first = 0;
 				}
-				if (first != NONE && std::find(sampled.begin(), sampled.end(), first) == sampled.end())
-					sampled.push_back(first);
-				first = 0;
 				break;
 			case OpConstant:
 			case OpVariable:
@@ -728,26 +795,31 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 	}
 
 	for (uint32_t variable : variables) {
-		Id *id = &ids[variable];
+		auto *id = &ids[variable];
 		// Type, result id, storage class
 		uint32_t storage = id->count >= 3 ? id->operands[2] : NONE;
-		if (entry && (code[1] >= 0x10400 || storage == StorageInput || storage == StorageOutput) &&
+		if (fingerprint && (code[1] >= 0x10400 || storage == StorageInput || storage == StorageOutput) &&
 				!entry->variables.contains(variable))
 			continue;
 
 		switch (storage) {
 			case StorageInput:
-				if (id->location != NONE) {
-					_snprintf_s(text, _TRUNCATE, "%u:", id->location);
-					info->inputs += text + id->name + " ";
+				if constexpr (!fingerprint) {
+					if (id->location != NONE) {
+						_snprintf_s(text, _TRUNCATE, "%u:", id->location);
+						info->inputs += text;
+						if (id->name_instruction)
+							append_literal(info->inputs, id->name_instruction, 2);
+						info->inputs += " ";
+					}
 				}
-				if (entry || id->location != NONE)
+				if (fingerprint || id->location != NONE)
 					describe_varying(ids, id, &info->in);
 				break;
 			case StorageOutput:
 				if (id->location != NONE)
 					describe_varying(ids, id, &info->out);
-				else if (entry) {
+				else if constexpr (fingerprint) {
 					if (id->operands[0] >= ids.size())
 						return;
 					const auto &pointer = ids[id->operands[0]];
@@ -769,10 +841,9 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 			case StorageUniform:
 			case StorageStorageBuffer:
 			case StoragePushConstant: {
-				const auto before = info->bindings.size();
-				describe_resource(ids, id, storage, info, entry != nullptr);
-				if (info->bindings.size() == before)
-					info->incomplete_bindings = true;
+				describe_resource(ids, id, storage, info);
+				if constexpr (fingerprint)
+					info->incomplete_bindings |= id->described == NONE;
 				break;
 			}
 		}
@@ -780,27 +851,17 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vect
 
 	for (const uint32_t *chain : chains)
 		note_access(ids, &chain[3], (chain[0] >> 16) - 3, info, chain[2], accesses);
-	for (uint32_t variable : sampled) {
-		if (ids[variable].described != NONE)
-			info->sampled.push_back(ids[variable].described);
-	}
-
-	for (auto &sample : info->samples) {
-		auto &variable = sample.binding;
-		if (variable == NONE || ids[variable].described == NONE) {
-			info->samples.clear();
-			break;
-		}
-		variable = ids[variable].described;
-		if (sample.sampler < origins.size() && origins[sample.sampler] < ids.size())
-			sample.sampler_binding = ids[origins[sample.sampler]].described;
-		for (const auto &output : info->out)
-			if (output.components == 4 && output.location < ARRAYSIZE(output_values) && output_values[output.location] == sample.result)
-				sample.direct_outputs |= static_cast<uint8_t>(1u << output.location);
-	}
-	std::erase_if(info->samples, [&](const auto &sample) {
-		const auto &image = info->bindings[sample.binding];
-		return image.dim != 1 || image.arrayed;
-	});
+	if constexpr (!fingerprint)
+		resolve_samples(ids, origins, sampled, output_values, info);
 	info->valid = true;
+}
+
+void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses)
+{
+	reflect(code, words, info, accesses, nullptr);
+}
+
+void SpirvReflectEntry(const uint32_t *code, size_t words, const SpirvEntry &entry, SpirvEntryInfo *info)
+{
+	reflect(code, words, info, nullptr, &entry);
 }

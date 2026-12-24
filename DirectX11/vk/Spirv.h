@@ -31,22 +31,15 @@ struct SpirvBinding {
 	// Of the array an ssbo ends with, and whether the shader can only read
 	// it
 	uint32_t stride;
-	uint32_t array_offset, array_count;
-	SpirvVarying::Scalar element_type;
-	uint8_t element_bits, element_components;
 	bool read_only;
 	// Of an image: the Dim of its type, and whether it is an array
 	uint32_t dim;
 	bool arrayed;
-	bool multisampled;
-	SpirvVarying::Scalar sampled_type;
-	bool depth, comparison;
 	// Of a ubo: how many bytes from its start the shader reads up to, and
 	// whether it indexes an array in it with something that is no constant.
 	// What the assembly of a D3D11 shader says of a constant buffer.
 	uint32_t used;
 	bool dynamic;
-	SpirvUniformLayout uniforms;
 	uint32_t sampler_variable;
 
 	bool is_view() const {
@@ -58,7 +51,6 @@ struct SpirvBinding {
 
 struct SpirvInfo {
 	bool valid;
-	bool incomplete_bindings;
 	uint32_t version;
 	uint32_t generator;
 	// VkShaderStageFlagBits of the first entry point, 0 if there is none
@@ -77,10 +69,6 @@ struct SpirvInfo {
 	// The same, in the order the shader declares them
 	std::vector<SpirvBinding> bindings;
 	std::vector<SpirvVarying> in, out;
-	struct BuiltinOutput {
-		uint32_t builtin, bytes;
-	};
-	std::vector<BuiltinOutput> builtin_outputs;
 	// Which of the bindings the code samples or fetches from, in the order
 	// it first does
 	std::vector<uint32_t> sampled;
@@ -107,5 +95,26 @@ struct SpirvEntry {
 	std::unordered_set<uint32_t> functions, variables;
 };
 
-void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses = nullptr,
-		const SpirvEntry *entry = nullptr);
+struct SpirvEntryBinding : SpirvBinding {
+	uint32_t array_offset, array_count;
+	SpirvVarying::Scalar element_type;
+	uint8_t element_bits, element_components;
+	bool multisampled;
+	SpirvVarying::Scalar sampled_type;
+	bool depth, comparison;
+	SpirvUniformLayout uniforms;
+};
+
+struct SpirvEntryInfo {
+	bool valid, incomplete_bindings;
+	uint32_t discard_count;
+	std::vector<SpirvEntryBinding> bindings;
+	std::vector<SpirvEntryVarying> in, out;
+	struct BuiltinOutput {
+		uint32_t builtin, bytes;
+	};
+	std::vector<BuiltinOutput> builtin_outputs;
+};
+
+void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses = nullptr);
+void SpirvReflectEntry(const uint32_t *code, size_t words, const SpirvEntry &entry, SpirvEntryInfo *info);

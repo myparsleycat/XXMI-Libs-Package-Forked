@@ -206,8 +206,6 @@ struct ShaderLayout {
 	mutable std::shared_ptr<struct SpirvShaderPlan> patch_plans[DX12_STAGE_PS + 1];
 	// ShaderOverride keys are module hashes and cannot distinguish entry points.
 	std::string single_entry;
-	using Binding = std::pair<uint32_t, uint32_t>;
-	std::unique_ptr<std::vector<Binding>> multi_entry_samplers;
 	std::shared_ptr<const std::vector<uint32_t>> code;
 	std::vector<SpirvBinding> cbs, views, outputs;
 	UINT target_count{};
@@ -399,8 +397,15 @@ static std::string entry_declarations(const ShaderLayout &layout, int stage, con
 {
 	using namespace ShaderFingerprint;
 	// The shim assigns slots across the module. Filtering out inactive bindings must not renumber them.
-	std::map<ShaderLayout::Binding, const Resource *> active;
-	std::set<ShaderLayout::Binding> samplers;
+	if (!layout.code)
+		return {};
+	SpirvInfo module;
+	SpirvReflect(layout.code->data(), layout.code->size(), &module);
+	if (!module.valid || module.entry_count < 2)
+		return {};
+	using Binding = std::pair<uint32_t, uint32_t>;
+	std::map<Binding, const Resource *> active;
+	std::set<Binding> samplers;
 	for (const auto &resource : entry.resources) {
 		if (resource.kind == Kind::Sampler)
 			samplers.emplace(resource.space, resource.slot);
@@ -414,9 +419,18 @@ static std::string entry_declarations(const ShaderLayout &layout, int stage, con
 		if (it != active.end() && it->second->kind == Kind::Constants && it->second->used)
 			declarations.constant_buffer(i, (*it->second->used + 15) / 16, *it->second->dynamic);
 	}
-	for (UINT i = 0; i < layout.multi_entry_samplers->size(); ++i)
-		if (samplers.contains((*layout.multi_entry_samplers)[i]))
-			declarations.sampler(i);
+	std::set<Binding> seen;
+	UINT slot = 0;
+	for (const auto &binding : module.bindings) {
+		const Binding key{binding.set, binding.binding};
+		if (!seen.insert(key).second)
+			return {};
+		if (binding.is_sampler()) {
+			if (samplers.contains(key))
+				declarations.sampler(slot);
+			++slot;
+		}
+	}
 	for (UINT i = 0; i < layout.views.size(); ++i) {
 		const auto &view = layout.views[i];
 		auto it = active.find({view.set, view.binding});
@@ -493,20 +507,6 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 	layout->stage = stage;
 	if ((stage == DX12_STAGE_PS || stage == DX12_STAGE_VS) && info.entry_count == 1)
 		layout->single_entry = std::move(info.entry);
-	if (info.entry_count > 1) {
-		std::set<ShaderLayout::Binding> seen;
-		layout->multi_entry_samplers = std::make_unique<std::vector<ShaderLayout::Binding>>();
-		for (const auto &binding : info.bindings) {
-			const ShaderLayout::Binding key{binding.set, binding.binding};
-			if (!seen.insert(key).second) {
-				// A set and binding shared by distinct variables cannot identify a module slot.
-				layout->multi_entry_samplers.reset();
-				break;
-			}
-			if (binding.is_sampler())
-				layout->multi_entry_samplers->push_back(key);
-		}
-	}
 	declare_as_d3d11(info, layout);
 	return layout;
 }
@@ -10819,7 +10819,7 @@ static void link_shader_regex()
 		std::string selected;
 		const bool multi = layout && layout->single_entry.empty() &&
 			(shader.stage == DX12_STAGE_VS || shader.stage == DX12_STAGE_PS);
-		if (multi && layout->multi_entry_samplers && ShaderRecords::enabled.load(std::memory_order_relaxed)) {
+		if (multi && ShaderRecords::enabled.load(std::memory_order_relaxed)) {
 			if (const auto *record = ShaderRecords::Find(shader.hash, stage); record && record->features.resources_known)
 				selected = entry_declarations(*layout, shader.stage, record->features);
 		}

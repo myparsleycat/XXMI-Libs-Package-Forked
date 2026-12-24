@@ -149,7 +149,7 @@ void canonicalize(Features &features)
 	std::ranges::sort(features.resources);
 }
 
-Dimension dimension(const SpirvBinding &binding)
+Dimension dimension(const SpirvEntryBinding &binding)
 {
 	switch (binding.dim) {
 	case 0: return binding.arrayed ? Dimension::D1Array : Dimension::D1;
@@ -305,8 +305,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	}
 	// Prior to SPIR-V 1.4 the entry-point list only covers stage inputs and outputs.
 	const bool incomplete = entries > 1 && code[1] < 0x10400;
-	SpirvInfo info;
-	SpirvReflect(code.data(), code.size(), &info, nullptr, &selected);
+	SpirvEntryInfo info;
+	SpirvReflectEntry(code.data(), code.size(), selected, &info);
 	if (!info.valid || features.operations.empty())
 		return {};
 	if (stage == Stage::Pixel) {

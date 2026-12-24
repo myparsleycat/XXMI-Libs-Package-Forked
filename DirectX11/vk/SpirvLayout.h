@@ -7,9 +7,13 @@
 struct SpirvVarying {
 	uint32_t location;
 	uint32_t components;
+	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
+};
+
+struct SpirvEntryVarying : SpirvVarying {
 	uint32_t component = 0;
 	uint32_t index = 0;
-	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned } scalar = Unknown;
+	Scalar scalar = Unknown;
 	uint32_t builtin = UINT32_MAX;
 	bool flat = false, no_perspective = false, centroid = false, sample = false;
 };
