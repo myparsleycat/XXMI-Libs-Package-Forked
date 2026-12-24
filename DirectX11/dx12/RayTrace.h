@@ -275,7 +275,10 @@ struct Dx12RayRecording {
 	void PrepareReplay();
 	static void SelectSkins(Dx12Device *device, std::span<Dx12RayRecording*> records);
 	void ResolveSkinCache(Dx12Ray::Location submission, Dx12SkinBatch &skins);
-	ID3D12CommandList *ResolveTables(ID3D12CommandQueue *queue, UINT64 order, UINT index, bool prefix,
+	struct SceneCommands {
+		ID3D12CommandList *scene = nullptr, *masks = nullptr;
+	};
+	SceneCommands ResolveTables(ID3D12CommandQueue *queue, UINT64 order, UINT index, bool prefix,
 		std::vector<IUnknown*> &pins);
 	void ResolveRaster(Dx12Device *device, Dx12Ray::Location location, Dx12SkinDetections &detections, Dx12SkinBatch &skins) const;
 	void Submit(Dx12GraphicsCommandList *list, ID3D12CommandQueue *queue, UINT64 order, UINT index, INT64 submitted);

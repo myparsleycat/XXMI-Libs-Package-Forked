@@ -4621,13 +4621,41 @@ public:
 	{
 		return scene ? *scene : *draw_scene;
 	}
-	ComPtr<ID3D12GraphicsCommandList4> draw_commands;
+	bool MasksComplete() const
+	{
+		for (auto *target : {scene.get(), hit_scene.get(), material_scene.get(), draw_scene.get()})
+			if (target && target->HiddenCount() != inputs.hidden_bottoms.size())
+				return false;
+		return true;
+	}
+	ComPtr<ID3D12GraphicsCommandList4> draw_commands, mask_commands;
 	std::multimap<UINT64, std::pair<UINT, const Dx12Ray::MaterialTexture*>> textures;
 	std::unique_ptr<Dx12Ray::MaterialProbe> probe;
 	UINT64 hit_bytes = 0;
 	UINT64 HitSpace() const
 	{
 		return (std::min)(hit_scene_budget.load(), hit_scene_limit - hit_bytes);
+	}
+	const Dx12Ray::PrivateScene *PrepareMasks(const Dx12Ray::SceneDevice &context, ID3D12CommandList *&commands)
+	{
+		std::lock_guard lock(pending_lock);
+		const UINT64 capacity = HitSpace();
+		UINT64 space = capacity;
+		auto masks = Dx12Ray::PrivateScene::Prepare(context, Instances(), {}, space);
+		if (!masks)
+			return nullptr;
+		ComPtr<ID3D12GraphicsCommandList4> list;
+		if (FAILED(context.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, recording.allocator.Get(),
+				nullptr, IID_PPV_ARGS(&list))))
+			return nullptr;
+		masks->Record(list.Get());
+		if (FAILED(list->Close()) || !reserve_bytes(hit_scene_budget, capacity - space))
+			return nullptr;
+		hit_bytes += capacity - space;
+		hit_scene = std::move(masks);
+		mask_commands = std::move(list);
+		commands = mask_commands.Get();
+		return hit_scene.get();
 	}
 	~SubmittedScenePin()
 	{
@@ -6040,13 +6068,14 @@ static void sample_local_heaps(Dx12RayRecording &record, ID3D12CommandQueue *que
 	}
 }
 
-ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UINT64 order, UINT index, bool prefix,
+Dx12RayRecording::SceneCommands Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UINT64 order, UINT index, bool prefix,
 		std::vector<IUnknown*> &pins)
 {
 	const bool capture = trace_enabled && Captured() && trace_bytes < trace_limit;
 	// A recorded volatile table still needs its private descriptor on replay
 	// after tracing is disabled or the diagnostic byte budget is exhausted.
-	ID3D12CommandList *commands = nullptr;
+	SceneCommands lists;
+	auto &commands = lists.scene;
 	UINT64 address = 0;
 	UINT64 visibility_bytes = 0;
 	json parts, layout;
@@ -6093,7 +6122,10 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 				if (auto source = prepared->draw_levels[i]->UpdateSource())
 					draw_history.levels.emplace(prepared->inputs.objects[i].bottom, std::move(source));
 		}
-		visibility_cache = {queue, prepared};
+		if (prepared->MasksComplete())
+			visibility_cache = {queue, prepared};
+		else
+			visibility_cache = {};
 	};
 	const bool draw_tables = ray_call && ray_call->layouts && ray_call->draw_tables;
 	SubmittedScenePin *inline_scene = nullptr;
@@ -6124,7 +6156,7 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 		}
 	}
 	if (!Complete() || !dx12_track_rays || (!ray_raster && !ray_materials && trace_bytes >= trace_limit))
-		return commands;
+		return lists;
 	if (!texture_copies.empty() && Dx12ShimQueueUnordered(queue))
 		for (auto &[id, copy] : texture_copies)
 			copy.reset();
@@ -6224,6 +6256,12 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 				target = scene->draw_scene.get();
 			else if (materials)
 				target = scene->material_scene.get();
+			else if (table && !target && !scene->inputs.hidden_bottoms.empty()) {
+				// Keep native hit records when an unrelated replacement cannot bind.
+				target = scene->PrepareMasks(heap->mDevice->RayScene(), lists.masks);
+				if (target)
+					visibility_bytes = scene->bytes + scene->hit_bytes;
+			}
 			if (table && target && table->Resolve(target->Address())) {
 				hit_scene = target->Address();
 				if (geometry && samples) {
@@ -6262,7 +6300,7 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 					break;
 	}
 	if (!capture)
-		return commands;
+		return lists;
 	for (auto it = volatile_srvs.begin(); it != volatile_srvs.end();) {
 		const UINT call = it->ordinal;
 		auto *heap = static_cast<Dx12DescriptorHeap*>(it->heap.Get());
@@ -6290,7 +6328,7 @@ ID3D12CommandList *Dx12RayRecording::ResolveTables(ID3D12CommandQueue *queue, UI
 		}
 		publish_event(sample);
 	}
-	return commands;
+	return lists;
 }
 
 static Dx12Ray::SkinIndexCheck::Status check_indices(const std::shared_ptr<const Dx12Ray::SkinIndexCheck> &check, bool defer)

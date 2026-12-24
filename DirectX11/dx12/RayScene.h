@@ -598,6 +598,7 @@ public:
 	void Record(ID3D12GraphicsCommandList4 *list) const;
 	ID3D12Resource *Instances() const { return rows.get(); }
 	UINT InstanceCount() const { return tlas.Inputs.NumDescs; }
+	UINT HiddenCount() const { return hidden_count; }
 	UINT64 Address() const { return tlas.DestAccelerationStructureData; }
 };
 

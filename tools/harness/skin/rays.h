@@ -222,7 +222,7 @@ struct VisibilityProbe {
 			memcpy(data + 160 + 64 * i, &material_table, 8);
 		}
 		D3D12_DISPATCH_RAYS_DESC rays = {{base, 64}, {base + 64, 32, 32}, {base + 128, 256, 64}, {}, 4, 1, 1};
-		if (dual_blas && vertices)
+		if (vertices ? dual_blas : accessory != nullptr)
 			rays.Width = 5;
 		memcpy(data + 384, &rays, sizeof(rays));
 		upload->Unmap(0, nullptr);
@@ -262,8 +262,8 @@ struct VisibilityProbe {
 		CHECK(readback->Map(0, nullptr, reinterpret_cast<void**>(&result)));
 		printf("indirect %s: %.0f %.0f %.0f %.0f, inline: %.0f\n", vertices ? "surface" : primitives ? "primitives" : "parts",
 			result[0], result[1], result[2], result[3], result[rays.Width]);
-		if (dual_blas && vertices)
-			printf("second surface: %.0f\n", result[4]);
+		if (rays.Width == 5)
+			printf("second %s: %.0f\n", vertices ? "surface" : "cell", result[4]);
 		readback->Unmap(0, nullptr);
 	}
 
