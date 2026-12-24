@@ -6128,11 +6128,12 @@ Dx12RayRecording::SceneCommands Dx12RayRecording::ResolveTables(ID3D12CommandQue
 			visibility_cache = {};
 	};
 	const bool draw_tables = ray_call && ray_call->layouts && ray_call->draw_tables;
+	const bool mods_enabled = G->fix_enabled && !dx12_mods_disabled;
 	SubmittedScenePin *inline_scene = nullptr;
 	if (late_visibility) {
-		address = writes_changed ? 0 : late_visibility->replacement;
+		address = mods_enabled && !writes_changed ? late_visibility->replacement : 0;
 		ComPtr<SubmittedScenePin> prepared;
-		if (!address && prefix && Complete() && first_frame == dx12_frame && ray_visibility) {
+		if (mods_enabled && !address && prefix && Complete() && first_frame == dx12_frame && ray_visibility) {
 			auto *views = static_cast<Dx12DescriptorHeap*>(late_visibility->heap.Get());
 			if (late_visibility->Matches())
 				prepared = prepare_submission(views->mDevice, late_visibility->expected,
@@ -6225,7 +6226,7 @@ Dx12RayRecording::SceneCommands Dx12RayRecording::ResolveTables(ID3D12CommandQue
 	}
 	if (capture && samples && !samples->local_heaps.empty())
 		sample_local_heaps(*this, queue, order, index);
-	if (prefix && ray_materials && first_frame == dx12_frame && G->fix_enabled && !dx12_mods_disabled) {
+	if (mods_enabled && prefix && ray_materials && first_frame == dx12_frame) {
 		auto submit = [&](Dx12DescriptorHeap *heap, UINT call, const Dx12RaySamples::RayUpload &upload,
 				const VisibilityTable *table) {
 			// A later inline query has already validated all writes up to its
