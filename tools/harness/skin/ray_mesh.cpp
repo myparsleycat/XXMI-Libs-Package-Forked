@@ -193,6 +193,20 @@ int main()
 		rewritten.Submit(conflict, {consumer, 1}, 1, 1);
 		assert(rewritten.Resolve({consumer, 2}, top.result.address, 1, {1}, live));
 
+		History auxiliary;
+		auxiliary.Submit(skin, {consumer, 1}, 1, 1);
+		auxiliary.Submit({1, {{1, Surface{geometry, 1, {}, true, false, true}}, {2, Write{11}}}}, {consumer, 2}, 1, 1);
+		auxiliary.Submit(early, {consumer, 3}, 1, 1);
+		resolved = auxiliary.Resolve({consumer, 4}, top.result.address, 1, {1}, live);
+		assert(resolved && resolved->hidden_bottoms == std::vector{bottom.result});
+
+		History late;
+		late.Submit(commands, {consumer, 1}, 1, 1);
+		late.Submit({1, {{1, native}, {2, Surface{second, 2, {}, false, true}}}}, {consumer, 2}, 1, 1);
+		assert(!late.Resolve({consumer, 3}, top.result.address, 1, {1}, live));
+		late.Submit({1, {{1, skip}}}, {consumer, 4}, 1, 1);
+		assert(!late.Resolve({consumer, 5}, top.result.address, 1, {1}, live));
+
 		History unordered;
 		unordered.Submit(commands, {consumer, 1}, 1, 1);
 		unordered.Submit({1, {{1, skip}}}, {producer, 2}, 1, 1);

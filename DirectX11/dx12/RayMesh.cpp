@@ -201,11 +201,47 @@ std::optional<Recording::SceneInputs> Recording::VisibilityInputs(UINT64 skin, U
 	return SceneInputs{surface->original, bottom->result, *top};
 }
 
-void History::ClearHidden()
+UINT64 History::CurrentVersion(UINT64 resource) const
 {
-	hidden_bottoms.clear();
-	dependents.clear();
-	hidden_slots = 0;
+	// Unwritten resources start at version one. Zero is reserved for previous positions.
+	auto it = writes.find(resource);
+	return it == writes.end() ? 1 : it->second.version;
+}
+
+void History::RecycleInputs(Build &build)
+{
+	if (build.inputs.capacity() == 1 && single_inputs.size() < GeometryHistory::limit) {
+		build.inputs.clear();
+		single_inputs.push_back(std::move(build.inputs));
+	}
+}
+
+void History::ClearFrame(bool continuous)
+{
+	if (continuous) {
+		for (auto &[address, build] : builds)
+			RecycleInputs(build);
+	} else {
+		single_inputs.clear();
+		hidden_bottoms.clear();
+		dependents.clear();
+		hidden_slots = 0;
+	}
+	builds.clear();
+	built_ranges.clear();
+	active.reset();
+	writes.clear();
+	skips.clear();
+	skipped_vertices.reset();
+	visible.clear();
+	checked_visible = 0;
+}
+
+std::map<Geometry, History::Skip>::iterator History::FindSkip(const Geometry &geometry)
+{
+	if (!skipped_vertices[geometry.vertices.resource % skipped_vertices.size()])
+		return skips.end();
+	return skips.find(geometry);
 }
 
 void History::ForgetHidden(UINT64 address)
@@ -257,21 +293,17 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 		// A skin dispatch may be submitted before Present while its first
 		// geometry consumer is submitted after it. Never carry matched draws.
 		previous_inputs.clear();
-		skips.clear();
-		visible.clear();
-		visible_since.clear();
-		if (!ordered || generation != config)
-			ClearHidden();
-		if (ordered && generation == config && now - frame == 1) {
+		const bool continuous = ordered && generation == config;
+		if (continuous && now - frame == 1) {
 			if (active) {
 				for (UINT64 address : active->bottoms) {
 					const auto &build = builds.at(address);
 					const auto &input = build.inputs.front();
 					const auto &geometry = input.triangle.geometry;
 					if (!input.triangle.slot && !input.mesh->conflict && input.mesh->confirmed &&
-							writes.at(geometry.vertices.resource) == input.vertex_version &&
-							writes.at(geometry.indices.resource) == input.mesh->index_version &&
-							writes.at(build.result.resource) == build.version)
+							CurrentVersion(geometry.vertices.resource) == input.vertex_version &&
+							CurrentVersion(geometry.indices.resource) == input.mesh->index_version &&
+							CurrentVersion(build.result.resource) == build.version)
 						previous_inputs.emplace(build.result, PreviousInput{geometry, build.location});
 				}
 			}
@@ -281,15 +313,11 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 		} else {
 			poses.clear();
 		}
-		builds.clear();
-		built_ranges.clear();
-		active.reset();
-		writes.clear();
+		ClearFrame(continuous);
 		for (const auto &[resource, version] : poses)
-			writes.try_emplace(resource, 1);
-		// Version zero reserves a previous position stream until its first use or write.
+			writes.try_emplace(resource);
 		for (const auto &[result, input] : previous_inputs)
-			writes.try_emplace(input.geometry.vertices.resource, 0);
+			writes.try_emplace(input.geometry.vertices.resource, WriteState{0});
 		frame = now;
 		generation = config;
 		if (!ordered)
@@ -301,10 +329,8 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 		return Dx12QueueAfter(submission.queue, before.queue, before.order);
 	};
 	auto watch = [&](UINT64 resource) {
-		auto &version = writes[resource];
-		if (!version)
-			version = 1;
-		return version;
+		auto it = writes.find(resource);
+		return it == writes.end() ? UINT64(1) : it->second.Observe();
 	};
 	auto find_mesh = [&](const Geometry &geometry) -> std::shared_ptr<Match> {
 		auto it = poses.find(geometry.vertices.resource);
@@ -314,7 +340,8 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 		if (version.pose.native != geometry.vertices || version.pose.stride != geometry.stride || !after(version.writer))
 			return {};
 		auto &mesh = version.meshes[geometry];
-		auto serial = watch(geometry.indices.resource);
+		// An auxiliary pass can create a match before any visible draw or BLAS tracks the index buffer.
+		auto serial = writes[geometry.indices.resource].Observe();
 		if (!mesh || mesh->index_version != serial)
 			mesh = std::make_shared<Match>(Match{version.writer, version.pose, serial});
 		return mesh;
@@ -322,8 +349,10 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 
 	auto overwrite = [&](UINT64 address) {
 		active.reset();
-		if (auto old = builds.extract(address); old)
+		if (auto old = builds.extract(address); old) {
 			built_ranges.erase(old.mapped().result);
+			RecycleInputs(old.mapped());
+		}
 		ForgetHidden(address);
 	};
 
@@ -337,28 +366,34 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 			if (active && write->resource == active->top.result.resource)
 				active.reset();
 			poses.erase(write->resource);
-			if (!visible.empty())
-				visible_since[write->resource] = visible.size();
+			if (!visible.empty() || !skips.empty() || !builds.empty()) {
+				auto &state = writes[write->resource];
+				state.visible_since = visible.size();
+				++state.version;
+			} else if (auto it = writes.find(write->resource); it != writes.end()) {
+				++it->second.version;
+			}
 			if (auto affected = dependents.extract(write->resource); affected)
 				for (UINT64 address : affected.mapped())
 					ForgetHidden(address);
-			if (auto version = writes.find(write->resource); version != writes.end())
-				++version->second;
 			if (!write->dispatch || pending.empty())
 				continue;
 			auto it = pending.find({write->dispatch, write->resource});
 			if (it != pending.end() && it->second) {
-				writes.try_emplace(write->resource, 1);
+				writes.try_emplace(write->resource);
 				poses.emplace(write->resource, Version{submission, *it->second, now});
 			}
 		} else if (auto *surface = std::get_if<Surface>(&command)) {
 			const auto &geometry = surface->original;
 			if (!surface->auxiliary) {
 				const bool skip = !surface->unsupported && surface->skipped && surface->outputs.empty();
-				if (skip)
+				if (skip) {
 					skips[geometry] = {watch(geometry.vertices.resource), watch(geometry.indices.resource), submission};
-				else
+					skipped_vertices[geometry.vertices.resource % skipped_vertices.size()] = true;
+					checked_visible = 0;
+				} else {
 					visible.push_back(geometry);
+				}
 				if (!hidden_bottoms.empty())
 					RevokeHidden(geometry, skip);
 			}
@@ -399,7 +434,12 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 			build.single = bottom->single_build;
 			build.native = bottom->native;
 			build.slots = bottom->geometry_count;
-			build.inputs.reserve(bottom->triangle_count);
+			if (bottom->triangle_count == 1 && !single_inputs.empty()) {
+				build.inputs = std::move(single_inputs.back());
+				single_inputs.pop_back();
+			} else {
+				build.inputs.reserve(bottom->triangle_count);
+			}
 			for (const auto &triangle : recording.Triangles(*bottom)) {
 				const auto &geometry = triangle.geometry;
 				build.inputs.push_back({triangle, find_mesh(geometry),
@@ -424,7 +464,7 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 			auto &scene = scenes.emplace_back(Scene{ordinal});
 			Active next{*top, submission};
 			for (auto &[address, build] : builds) {
-				if (!build.barrier || !after(*build.barrier) || writes.at(build.result.resource) != build.version)
+				if (!build.barrier || !after(*build.barrier) || CurrentVersion(build.result.resource) != build.version)
 					continue;
 				const auto start = scene.candidates.size();
 				for (auto &input : build.inputs) {
@@ -440,16 +480,9 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 			if (top->result.resource && !top->snapshot.expired() && (!next.complete.empty() || !hidden_bottoms.empty()))
 				active = std::move(next);
 		} else {
-			active.reset();
+			ClearFrame(false);
 			poses.clear();
 			previous_inputs.clear();
-			skips.clear();
-			visible.clear();
-			visible_since.clear();
-			ClearHidden();
-			builds.clear();
-			built_ranges.clear();
-			writes.clear();
 			pending.clear();
 		}
 	}
@@ -499,15 +532,16 @@ void History::RememberHidden(Location consumer)
 {
 	// Keep ordinary draws contiguous. Only conflicting skips need a version lookup.
 	auto current = [&](UINT64 resource, size_t index) {
-		auto it = visible_since.find(resource);
-		return it == visible_since.end() || it->second <= index;
+		auto it = writes.find(resource);
+		return it == writes.end() || it->second.visible_since <= index;
 	};
-	for (size_t i = 0; i < visible.size() && !skips.empty(); ++i) {
+	for (size_t i = checked_visible; i < visible.size() && !skips.empty(); ++i) {
 		const auto &geometry = visible[i];
-		auto skip = skips.find(geometry);
+		auto skip = FindSkip(geometry);
 		if (skip != skips.end() && current(geometry.vertices.resource, i) && current(geometry.indices.resource, i))
 			skips.erase(skip);
 	}
+	checked_visible = visible.size();
 	if (skips.empty())
 		return;
 
@@ -515,20 +549,20 @@ void History::RememberHidden(Location consumer)
 	// outlive this frame, and only after its skips have reached a consumer.
 	for (UINT64 bottom : active->complete) {
 		const auto &build = builds.at(bottom);
-		if (hidden_bottoms.contains(bottom) || writes.at(build.result.resource) != build.version)
+		if (hidden_bottoms.contains(bottom) || CurrentVersion(build.result.resource) != build.version)
 			continue;
 		HiddenBottom candidate{build.result, *build.barrier};
 		for (const auto &input : build.inputs) {
 			const auto &geometry = input.triangle.geometry;
-			auto found = skips.find(geometry);
+			auto found = FindSkip(geometry);
 			if (input.triangle.slot != candidate.inputs.size() || found == skips.end() ||
 					(input.mesh && input.mesh->conflict))
 				break;
 			const auto &draw = found->second;
 			if (!Dx12QueueAfter(consumer.queue, draw.producer.queue, draw.producer.order) ||
 					input.vertex_version != draw.vertex_version || input.index_version != draw.index_version ||
-					writes.at(geometry.vertices.resource) != draw.vertex_version ||
-					writes.at(geometry.indices.resource) != draw.index_version)
+					CurrentVersion(geometry.vertices.resource) != draw.vertex_version ||
+					CurrentVersion(geometry.indices.resource) != draw.index_version)
 				break;
 			candidate.inputs.push_back({geometry, draw.producer});
 		}
@@ -591,7 +625,7 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 		const auto &build = builds.at(bottom);
 		if (hidden_bottoms.contains(bottom))
 			continue;
-		if (writes.at(build.result.resource) != build.version)
+		if (CurrentVersion(build.result.resource) != build.version)
 			return {};
 		SubmittedBottom object{build.result, build.native.lock()};
 		if (!build.single && !object.native)
@@ -599,8 +633,8 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 		bool changed = false, valid = true;
 		for (const auto &[triangle, match, vertex_version, index_version] : build.inputs) {
 			if (match->conflict || (match->selected && !match->confirmed) ||
-					writes.at(triangle.geometry.vertices.resource) != vertex_version ||
-					writes.at(triangle.geometry.indices.resource) != index_version) {
+					CurrentVersion(triangle.geometry.vertices.resource) != vertex_version ||
+					CurrentVersion(triangle.geometry.indices.resource) != index_version) {
 				valid = false;
 				break;
 			}
@@ -626,7 +660,7 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 			const auto &[prior, location] = it->second;
 			auto rotated = build.inputs.front().triangle.geometry;
 			rotated.vertices = prior.vertices;
-			if (rotated == prior && !writes.at(prior.vertices.resource) &&
+			if (rotated == prior && !CurrentVersion(prior.vertices.resource) &&
 					Dx12QueueAfter(consumer.queue, location.queue, location.order))
 				object.alternate_positions = prior.vertices;
 		}

@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <array>
+#include <bitset>
 #include <compare>
 #include <expected>
 #include <functional>
@@ -389,20 +390,38 @@ class History {
 		std::map<Geometry, std::shared_ptr<Match>> meshes;
 	};
 
+	struct WriteState {
+		UINT64 version = 1;
+		size_t visible_since = 0;
+		UINT64 Observe()
+		{
+			if (!version)
+				version = 1;
+			return version;
+		}
+	};
+
 	UINT frame = 0, generation = 0;
 	UINT64 latest = 0;
-	std::map<UINT64, UINT64> writes;
+	std::map<UINT64, WriteState> writes;
 	std::map<UINT64, Version> poses;
 	std::map<UINT64, Build> builds;
 	std::set<Range> built_ranges;
+	std::vector<std::vector<Build::Input>> single_inputs;
+	UINT64 CurrentVersion(UINT64 resource) const;
+	void RecycleInputs(Build &build);
+	void ClearFrame(bool continuous);
 
 	struct Skip {
 		UINT64 vertex_version, index_version;
 		Location producer;
 	};
 	std::map<Geometry, Skip> skips;
+	std::bitset<4096> skipped_vertices;
 	std::vector<Geometry> visible;
-	std::map<UINT64, size_t> visible_since;
+	size_t checked_visible = 0;
+	std::map<Geometry, Skip>::iterator FindSkip(const Geometry &geometry);
+
 	struct HiddenBottom {
 		Range result;
 		Location barrier;
@@ -418,7 +437,6 @@ class History {
 	void RevokeHidden(const Geometry &geometry, bool skipped);
 	void RememberHidden(Location consumer);
 	void ForgetHidden(UINT64 address);
-	void ClearHidden();
 
 	struct PreviousInput {
 		Geometry geometry;
