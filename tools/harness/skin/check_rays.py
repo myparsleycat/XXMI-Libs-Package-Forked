@@ -611,11 +611,16 @@ dispatch = 1, 1, 1
             if "dual_blas" in probe:
                 assert "second surface: 3" in picture, picture
         if "trace_parts" in probe:
-            replaced = redirected and "--materials" in sys.argv
+            if "split_blas" in probe:
+                # The cell is a separate single-geometry BLAS. The bar has no
+                # compatible hit records, so indirect rays keep the native square.
+                visible = int(not (redirected and "--materials" in sys.argv))
+                assert picture.splitlines().count(f"second cell: {visible}") == 2, picture
+            replaced = redirected and "--materials" in sys.argv and "split_blas" not in probe
             square = 1286 if replaced and mode == 75 else 286
-            cell = int(not replaced or "native_parts" in probe)
+            cell = int("split_blas" not in probe and (not replaced or "native_parts" in probe))
             assert f"indirect primitives: {square} {cell} 286 0, inline: {int(not redirected)}" in picture, picture
-            parts = f"0 {2 * cell} 1 {int(animated)}" if replaced else "1 2 1 0"
+            parts = f"0 {2 * cell} 1 {int(animated)}" if replaced else f"1 {2 * cell} 1 0"
             assert f"indirect parts: {parts}, inline: {int(not redirected)}" in picture, picture
         hits = ("0 0" if animated else "0 1") if redirected else original
         translated = "1 1" if "multiple_rows" in probe else "0 0"
@@ -649,9 +654,32 @@ dispatch = 1, 1, 1
     return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
 
 
+def check_skipped_blas():
+    mod.mkdir(parents=True, exist_ok=True)
+    (mod / "skin.ini").write_text("[TextureOverrideSkip]\nhash = 52a140fd\nhandling = skip\n", encoding="ascii")
+    for shared in (False, True):
+        args = ["frames=5", "visibility_rays", "visibility_table", "split_visibility", "multiple_rows"]
+        if shared:
+            args.append("share_after_close")
+        picture = subprocess.check_output([run / "skin.exe", *args], cwd=run, text=True)
+        # The translated instance uses a different BLAS built from the same
+        # streams, unless the upload was changed to share the target address.
+        visible = int(shared or "--visibility" not in sys.argv)
+        assert f"visibility square/bar: {visible} 0 then 1 0, translated square: 1 1" in picture, picture
+        assert "empty" in next(line for line in picture.splitlines() if "game square" in line), picture
+        assert b"debug layer error" not in (run / "d3d11_log.txt").read_bytes()
+
+
+def check_mixed_masks():
+    capture(70, "DRAWN", probe=("visibility_rays", "visibility_table", "split_visibility", "joined_parts",
+                                "multiple_rows", "split_blas", "trace_parts"))
+
+
 if "--runtime" in sys.argv:
     outputs = (trace, run / "dx12_raster.jsonl", run / "dx12_diagnostics")
     before = [p.stat().st_mtime_ns if p.exists() else None for p in outputs]
+    check_skipped_blas()
+    check_mixed_masks()
     capture(77, "empty", probe=("visibility_rays", "multiple_rows"), frames=5)
     capture(73, "empty", "palette_rays", probe=("palette_rays", "visibility_rays", "visibility_table",
                                                "split_visibility", "joined_parts", "multiple_rows", "trace_surface"), frames=5)
@@ -664,6 +692,8 @@ if "--runtime" in sys.argv:
     sys.exit(0)
 
 
+check_skipped_blas()
+check_mixed_masks()
 for options in [(), ("partial_blas",), ("visibility_table", "rs11"), ("visibility_table",),
                 ("visibility_table", "late_scene"), ("visibility_table", "indirect_visibility"),
                 ("visibility_table", "indirect_visibility", "late_scene"), ("multiple_rows",),

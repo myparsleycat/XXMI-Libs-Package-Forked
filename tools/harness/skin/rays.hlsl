@@ -11,7 +11,7 @@ void TraceParts()
     const float2 points[] = {float2(-0.49, 0.01), float2(0.71, -0.15), float2(1.51, 0.01), float2(0.71, 0.01), float2(4.71, 0.01)};
     RayDesc ray = {float3(points[i], 0), 0, float3(0, 0, 1), 2};
 #else
-    const float positions[] = {-0.49, -0.784, 1.51, 0.71};
+    const float positions[] = {-0.49, -0.784, 1.51, 0.71, 4 - 0.784};
     RayDesc ray = {float3(positions[i], 0.01, 0), 0, float3(0, 0, 1), 2};
 #endif
     Result result = (Result)0;

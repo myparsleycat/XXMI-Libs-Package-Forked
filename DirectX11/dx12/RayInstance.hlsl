@@ -1,11 +1,11 @@
-cbuffer Count : register(b0) { uint count; uint guardOffset; uint rows; uint remapOffset; uint addressMode; };
+cbuffer Count : register(b0) { uint count; uint guardOffset; uint rows; uint remapOffset; uint addressMode; uint hiddenCount; uint matchOffset; };
 ByteAddressBuffer patches : register(t0);
 RWByteAddressBuffer instances : register(u0);
 groupshared uint matches[64];
 groupshared uint candidate[64];
 static const uint groupSize = 512;
 
-[RootSignature("RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0)")]
+[RootSignature("RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0)")]
 [numthreads(groupSize, 1, 1)]
 void main(uint index : SV_DispatchThreadID)
 {
@@ -17,13 +17,37 @@ void main(uint index : SV_DispatchThreadID)
             matches[index] = 0;
             candidate[index] = 0;
         }
-        GroupMemoryBarrierWithGroupSync();
+        if (hiddenCount) {
+            for (uint h = index; h < hiddenCount; h += groupSize)
+                instances.Store(matchOffset + h * 4, 0);
+            AllMemoryBarrierWithGroupSync();
+        } else {
+            GroupMemoryBarrierWithGroupSync();
+        }
         uint searches = addressMode ? count : 1;
         for (uint row = index; !rejected && row < rows; row += groupSize) {
             uint offset = row * 64;
             uint4 instance = instances.Load4(offset + 48);
             if (!(instance.x >> 24))
                 continue;
+            // Sorted 64-bit BLAS addresses follow the replacement records.
+            uint first = 0, last = hiddenCount;
+            while (first < last) {
+                uint mid = (first + last) >> 1;
+                uint2 address = patches.Load2(count * 80 + mid * 8);
+                if (all(address == instance.zw)) {
+                    uint match = matchOffset + mid * 4;
+                    uint prior;
+                    instances.InterlockedCompareExchange(match, 0, offset + 1, prior);
+                    if (prior)
+                        instances.InterlockedExchange(match, 0xffffffff, prior);
+                    break;
+                }
+                if (address.y < instance.w || (address.y == instance.w && address.x < instance.z))
+                    first = mid + 1;
+                else
+                    last = mid;
+            }
             for (uint k = 0; k < searches; ++k) {
                 if (all(instance.zw == patches.Load2(k * 80 + 56))) {
                     uint previous;
@@ -35,6 +59,13 @@ void main(uint index : SV_DispatchThreadID)
             }
         }
         AllMemoryBarrierWithGroupSync();
+        for (uint h = index; h < hiddenCount; h += groupSize) {
+            uint found = instances.Load(matchOffset + h * 4);
+            if (found && found != 0xffffffff) {
+                uint id = found - 1 + 48;
+                instances.Store(id, instances.Load(id) & 0x00ffffff);
+            }
+        }
         if (remapOffset || addressMode) {
             if (index >= searches)
                 return;

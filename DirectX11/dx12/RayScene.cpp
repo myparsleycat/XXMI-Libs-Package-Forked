@@ -1751,17 +1751,25 @@ std::unique_ptr<PrivateScene> PrivateScene::Prepare(const SceneDevice &context, 
 	};
 	static_assert(sizeof(Instance) == 64 && offsetof(Instance, AccelerationStructure) == 56);
 	static_assert(sizeof(Patch) == 80 && offsetof(Patch, row) == 72);
-	if (!device || device->GetNodeCount() != 1 || !input.buffer || !input.count || changes.empty() ||
+	if (!device || device->GetNodeCount() != 1 || !input.buffer || !input.count || (changes.empty() && input.hidden.empty()) ||
 			changes.size() > 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
 			input.offset % D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT)
 		return {};
-	const bool search = changes.front().match != InstancePatch::Match::FullRow;
-	const bool live = changes.front().match == InstancePatch::Match::LiveContribution;
+	const bool search = changes.empty() || changes.front().match != InstancePatch::Match::FullRow;
+	if ((!search && !input.hidden.empty()) || input.hidden.size() > GeometryHistory::limit)
+		return {};
+	UINT64 previous = 0;
+	for (const auto &bottom : input.hidden) {
+		if (bottom.address <= previous || bottom.address % D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT)
+			return {};
+		previous = bottom.address;
+	}
+	const bool live = !changes.empty() && changes.front().match == InstancePatch::Match::LiveContribution;
 	if (combined && (changes.size() != 1 || &changes.front().replacement != combined.get()))
 		return {};
-	const bool distinct = live || changes.front().match == InstancePatch::Match::DistinctAddresses;
+	const bool distinct = changes.empty() || live || changes.front().match == InstancePatch::Match::DistinctAddresses;
 	const UINT extra = search && !distinct ? UINT(changes.size() - 1) : 0;
-	const bool remap = search && changes.front().private_contribution.has_value();
+	const bool remap = search && !changes.empty() && changes.front().private_contribution.has_value();
 	if (distinct && (changes.size() > 64 || live != remap))
 		return {};
 	if ((remap && extra) || extra >= 64 || input.count > D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE - extra)
@@ -1774,6 +1782,8 @@ std::unique_ptr<PrivateScene> PrivateScene::Prepare(const SceneDevice &context, 
 	UINT next = 0;
 	std::set<UINT64> addresses;
 	for (const auto &change : changes) {
+		if (std::ranges::binary_search(input.hidden, change.expected.AccelerationStructure, {}, &Range::address))
+			return {};
 		if (distinct && (!addresses.insert(change.expected.AccelerationStructure).second ||
 				(live && change.expected.InstanceContributionToHitGroupIndex)))
 			return {};
@@ -1810,10 +1820,25 @@ std::unique_ptr<PrivateScene> PrivateScene::Prepare(const SceneDevice &context, 
 	scene->combined = std::move(combined);
 	if (!scene->PrepareScratch(context, remaining, info.ScratchDataSizeInBytes, scene->combined.get()))
 		return {};
-	if (!acquire(context, remaining, scene->top, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) ||
-			!acquire(context, remaining, scene->rows, bytes + (scene->guard_offset ? sizeof(UINT64) * (live ? changes.size() : 1) : 0), D3D12_RESOURCE_STATE_COPY_DEST) ||
-			!acquire(context, remaining, scene->patches, changes.size() * sizeof(Patch), D3D12_RESOURCE_STATE_GENERIC_READ))
+	if (!acquire(context, remaining, scene->top, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE))
 		return {};
+	scene->match_offset = bytes + (scene->guard_offset ? sizeof(UINT64) * (live ? UINT(changes.size()) : 1u) : 0);
+	scene->hidden_count = UINT(input.hidden.size());
+	const UINT64 available = remaining;
+	auto allocate_buffers = [&] {
+		return acquire(context, remaining, scene->rows, scene->match_offset + sizeof(UINT) * scene->hidden_count, D3D12_RESOURCE_STATE_COPY_DEST) &&
+			acquire(context, remaining, scene->patches, changes.size() * sizeof(Patch) + sizeof(UINT64) * scene->hidden_count,
+				D3D12_RESOURCE_STATE_GENERIC_READ);
+	};
+	if (!allocate_buffers()) {
+		if (!scene->hidden_count || changes.empty())
+			return {};
+		scene->rows.reset();
+		remaining = available;
+		scene->hidden_count = 0;
+		if (!allocate_buffers())
+			return {};
+	}
 	scene->patch_count = UINT(changes.size());
 	scene->source_count = input.count;
 	scene->results.reserve(changes.size());
@@ -1828,6 +1853,9 @@ std::unique_ptr<PrivateScene> PrivateScene::Prepare(const SceneDevice &context, 
 		*mapped++ = {change.expected, change.replacement.Address(), change.row,
 			(UINT(change.expected.Flags) << 24) | change.private_contribution.value_or(contribution)};
 	}
+	auto *addresses_out = reinterpret_cast<UINT64*>(mapped);
+	for (const auto &bottom : input.hidden.first(scene->hidden_count))
+		*addresses_out++ = bottom.address;
 	scene->patches->Unmap(0, nullptr);
 	top.InstanceDescs = scene->rows->GetGPUVirtualAddress();
 	scene->tlas.DestAccelerationStructureData = scene->top->GetGPUVirtualAddress();
@@ -1872,13 +1900,14 @@ void PrivateScene::Record(ID3D12GraphicsCommandList4 *list) const
 	transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	list->SetPipelineState(patch.Get());
 	list->SetComputeRootSignature(root.Get());
-	const bool search = results.front().row == UINT_MAX;
+	const bool search = results.empty() || results.front().row == UINT_MAX;
 	const UINT layout[] = {patch_count, predicate ? guard_offset : 0, search ? source_count : 0,
-		search && results.front().private_contribution ? guard_offset : 0, live_contribution ? 1u : distinct_addresses ? 2u : 0u};
+		search && !results.empty() && results.front().private_contribution ? guard_offset : 0,
+		live_contribution ? 1u : distinct_addresses ? 2u : 0u, hidden_count, match_offset};
 	list->SetComputeRoot32BitConstants(0, ARRAYSIZE(layout), layout, 0);
 	list->SetComputeRootShaderResourceView(1, patches->GetGPUVirtualAddress());
 	list->SetComputeRootUnorderedAccessView(2, tlas.Inputs.InstanceDescs);
-	list->Dispatch((patch_count + 511) / 512, 1, 1);
+	list->Dispatch(search ? 1 : (patch_count + 511) / 512, 1, 1);
 	transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	list->BuildRaytracingAccelerationStructure(&tlas, 0, nullptr);
 	OrderBuild(list, top.get());
@@ -2199,6 +2228,8 @@ struct GuardedDispatch::Plan {
 	{
 		const auto &rg = desc.RayGenerationShaderRecord;
 		const auto &ht = desc.HitGroupTable;
+		if (scene.results.empty())
+			return false;
 		const bool isolated = scene.results.front().private_contribution.has_value();
 		if (!valid_record(raygen, rg.SizeInBytes, live) || (live && !isolated) ||
 				(isolated && (traces.empty() || raygen.changes.empty())))

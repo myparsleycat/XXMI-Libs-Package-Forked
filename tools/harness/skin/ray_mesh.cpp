@@ -104,6 +104,7 @@ int main()
 	Bottom build{{12, 65536}, 0, 1};
 	Recording scene{1, {{1, build}, {2, Barrier{12}}, {3, Top{}}, {4, draw}}, {{geometry, 2}}};
 	History history;
+	auto live = [](Range) { return true; };
 	history.Submit(skin, {producer, 1}, 1, 1);
 	auto pending_skin = history;
 	assert(pending_skin.Submit(scene, {consumer, 2}, 2, 1).at(0).candidates.size() == 1);
@@ -118,14 +119,14 @@ int main()
 			output.native = vertices;
 			Surface surface{input, 1, {first, second}};
 			surface.replacement = storage;
-			Bottom bottom{{12, 65536}, 0, 1, true};
+			Bottom bottom{{12, 65536}, 0, 1, true, {}, 1};
 			Top top{{13, 73728}, {14, 81920}, 1, storage};
 			Recording commands{1, {{1, Skin{output, 3}}, {2, Write{vertices.resource, 3}}, {3, surface},
 				{4, bottom}, {5, Barrier{12}}, {6, top}, {7, Barrier{13}}}, {{input, 0}}};
 			if (overwrite)
 				commands.commands.push_back({8, Write{20}});
 			rotating.Submit(commands, {consumer, frame * 2u}, frame, 1);
-			auto scene = rotating.Resolve({consumer, frame * 2u + 1}, top.result.address, frame, {1});
+			auto scene = rotating.Resolve({consumer, frame * 2u + 1}, top.result.address, frame, {1}, live);
 			assert(scene && scene->objects.size() == 1);
 			return scene->objects.front().alternate_positions;
 		};
@@ -133,6 +134,96 @@ int main()
 		assert(submit(1, geometry.vertices, false) == Range{});
 		assert(submit(2, other, false) == geometry.vertices);
 		assert(submit(3, geometry.vertices, true) == Range{});
+	}
+	{
+		History hidden;
+		auto storage = std::make_shared<SceneStorage>();
+		Top top{{13, 73728}, {14, 81920}, 1, storage};
+		Bottom bottom{{12, 65536}, 0, 1, true, {}, 1};
+		Surface skip{geometry, 1, {}, false, true};
+		Recording commands{1, {{1, bottom}, {2, Barrier{12}}, {3, top}, {4, Barrier{13}}}, {{geometry, 0}}};
+		hidden.Submit(commands, {consumer, 1}, 1, 1);
+		hidden.Submit({1, {{1, skip}}}, {consumer, 2}, 1, 1);
+		auto resolved = hidden.Resolve({consumer, 3}, top.result.address, 1, {1}, live);
+		assert(resolved && resolved->objects.empty() && resolved->hidden_bottoms == std::vector{bottom.result});
+
+		Recording reuse{1, {{1, top}, {2, Barrier{13}}}};
+		hidden.Submit(reuse, {consumer, 4}, 4, 1);
+		resolved = hidden.Resolve({consumer, 5}, top.result.address, 4, {1}, live);
+		assert(resolved && resolved->hidden_bottoms == std::vector{bottom.result});
+		Surface native{geometry, 1, {}, true};
+		for (Command change : std::vector<Command>{native, Write{10}, Write{11}, Write{12}, Invalidate{}}) {
+			auto revoked = hidden;
+			revoked.Submit({1, {{1, change}}}, {consumer, 6}, 4, 1);
+			assert(!revoked.Resolve({consumer, 7}, top.result.address, 4, {1}, live));
+		}
+		assert(!hidden.Resolve({consumer, 6, 0, 2}, top.result.address, 4, {1, {{1, Write{12}}}}, live));
+		assert(!hidden.Resolve({consumer, 7}, top.result.address, 4, {1}, [](Range r) { return r.resource != 12; }));
+		assert(!hidden.Resolve({consumer, 8}, top.result.address, 4, {1}, live));
+
+		auto early = commands;
+		early.commands.insert(early.commands.begin(), {0, skip});
+		auto unchanged = [&](const Recording &input) {
+			History unmatched;
+			unmatched.Submit(input, {consumer, 1}, 1, 1);
+			return !unmatched.Resolve({consumer, 2}, top.result.address, 1, {1}, live);
+		};
+		auto stream = early;
+		stream.triangles[0].geometry.vertices.resource = 20;
+		assert(unchanged(stream));
+		stream.triangles[0].geometry = geometry;
+		stream.triangles[0].geometry.vertices.address += 40;
+		assert(unchanged(stream));
+		auto partial = early;
+		std::get<Bottom>(partial.commands[1].command).geometry_count = 2;
+		assert(unchanged(partial));
+		auto second = geometry;
+		second.indices.address += 12;
+		partial.triangles.push_back({second, 1});
+		std::get<Bottom>(partial.commands[1].command).triangle_count = 2;
+		assert(unchanged(partial));
+		auto missing_barrier = early;
+		missing_barrier.commands.erase(missing_barrier.commands.begin() + 2);
+		assert(unchanged(missing_barrier));
+		auto conflict = early;
+		conflict.commands.insert(conflict.commands.begin(), {0, native});
+		assert(unchanged(conflict));
+		conflict.commands.insert(conflict.commands.begin() + 1, {0, Write{10}});
+		History rewritten;
+		rewritten.Submit(conflict, {consumer, 1}, 1, 1);
+		assert(rewritten.Resolve({consumer, 2}, top.result.address, 1, {1}, live));
+
+		History auxiliary;
+		auxiliary.Submit(skin, {consumer, 1}, 1, 1);
+		auxiliary.Submit({1, {{1, Surface{geometry, 1, {}, true, false, true}}, {2, Write{11}}}}, {consumer, 2}, 1, 1);
+		auxiliary.Submit(early, {consumer, 3}, 1, 1);
+		resolved = auxiliary.Resolve({consumer, 4}, top.result.address, 1, {1}, live);
+		assert(resolved && resolved->hidden_bottoms == std::vector{bottom.result});
+
+		History late;
+		late.Submit(commands, {consumer, 1}, 1, 1);
+		late.Submit({1, {{1, native}, {2, Surface{second, 2, {}, false, true}}}}, {consumer, 2}, 1, 1);
+		assert(!late.Resolve({consumer, 3}, top.result.address, 1, {1}, live));
+		late.Submit({1, {{1, skip}}}, {consumer, 4}, 1, 1);
+		assert(!late.Resolve({consumer, 5}, top.result.address, 1, {1}, live));
+
+		History unordered;
+		unordered.Submit(commands, {consumer, 1}, 1, 1);
+		unordered.Submit({1, {{1, skip}}}, {producer, 2}, 1, 1);
+		assert(!unordered.Resolve({consumer, 3}, top.result.address, 1, {1}, live));
+		History complete;
+		partial.commands.push_back({5, Surface{second, 2, {}, false, true}});
+		complete.Submit(partial, {consumer, 1}, 1, 1);
+		resolved = complete.Resolve({consumer, 2}, top.result.address, 1, {1}, live);
+		assert(resolved && resolved->hidden_bottoms == std::vector{bottom.result});
+		reuse.generation = 2;
+		complete.Submit(reuse, {consumer, 3}, 2, 2);
+		assert(!complete.Resolve({consumer, 4}, top.result.address, 2, {2}, live));
+		History rebuilt;
+		rebuilt.Submit(early, {consumer, 1}, 1, 1);
+		assert(rebuilt.Resolve({consumer, 2}, top.result.address, 1, {1}, live));
+		rebuilt.Submit(commands, {consumer, 3}, 2, 1);
+		assert(!rebuilt.Resolve({consumer, 4}, top.result.address, 2, {1}, live));
 	}
 	auto initial = history.Submit(scene, {consumer, 2}, 1, 1);
 	auto &candidate = initial.at(0).candidates.at(0);

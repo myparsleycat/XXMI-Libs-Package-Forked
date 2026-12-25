@@ -200,8 +200,9 @@ static void hash_on_cpu(std::vector<Upload> *uploads, bool before_lists, volatil
 
 void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
 {
-	// Reserve three preparation lists and the two timestamp lists.
-	ID3D12CommandList *stack[69], **lists = stack + 4;
+	// Uploads, poses, scene, optional masks and a timestamp on each side.
+	constexpr UINT prefix_slots = 5, extra_slots = prefix_slots + 1;
+	ID3D12CommandList *stack[64 + extra_slots], **lists = stack + prefix_slots;
 	std::vector<ID3D12CommandList*> large;
 	std::vector<IUnknown*> pins, first;
 	std::vector<Dx12GraphicsCommandList*> texture_uploads;
@@ -227,9 +228,9 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	if (Profiling::Spike::threshold)
 		QueryPerformanceCounter(&start);
 
-	if (NumCommandLists > ARRAYSIZE(stack) - 5) {
-		large.resize(size_t(NumCommandLists) + 5);
-		lists = large.data() + 4;
+	if (NumCommandLists > ARRAYSIZE(stack) - extra_slots) {
+		large.resize(size_t(NumCommandLists) + extra_slots);
+		lists = large.data() + prefix_slots;
 	}
 
 	// What the mods had done for the draws of these lists comes first, and
@@ -362,7 +363,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	hash_on_cpu(&on_cpu, true, &dx12_texture_stats.deferred_on_cpu, Dx12HashTextureUploadNow);
 	hash_on_cpu(&buffers_on_cpu, true, &dx12_buffer_stats.deferred_on_cpu, Dx12HashBufferUploadNow);
 	LARGE_INTEGER submitted = {};
-	ID3D12CommandList *scene = nullptr, *poses = nullptr;
+	Dx12RayRecording::SceneCommands scenes;
+	ID3D12CommandList *poses = nullptr;
 	std::optional<Dx12SkinDetections> detections;
 	if (trace) {
 		Dx12SkinBatch skins{pins};
@@ -374,11 +376,12 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			}
 			auto &record = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i])->mRays;
 			record.ResolveSkinCache({mOrig, order, i, 0}, skins);
-			if (auto *prepared = record.ResolveTables(mOrig, order, i, prefix, pins))
-				scene = prepared;
+			auto prepared = record.ResolveTables(mOrig, order, i, prefix, pins);
+			if (prepared.scene || prepared.masks)
+				scenes = prepared;
 			// The private build precedes the batch. It must already have all
 			// its dependencies without relying on barriers inside the batch.
-			prefix &= !scene && record.id && record.Complete() && record.barrier_events == record.ordinal;
+			prefix &= !scenes.scene && !scenes.masks && record.id && record.Complete() && record.barrier_events == record.ordinal;
 		}
 		if (!skins.jobs.empty())
 			poses = skins.Prepare(mDevice, mOrig);
@@ -393,8 +396,10 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_DRIVER, L"lists", NumCommandLists);
 		auto **batch = lists;
-		if (scene)
-			*--batch = scene;
+		if (scenes.masks)
+			*--batch = scenes.masks;
+		if (scenes.scene)
+			*--batch = scenes.scene;
 		if (poses)
 			*--batch = poses;
 		if (upload_list)

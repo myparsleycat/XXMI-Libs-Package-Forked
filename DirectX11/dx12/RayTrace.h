@@ -240,7 +240,6 @@ struct Dx12RayRecording {
 	Dx12RayCall *ray_call = nullptr;
 	std::shared_ptr<Dx12RaySamples> samples;
 	Dx12Ray::Recording meshes;
-	bool has_static_surface = false;
 	std::map<Dx12Ray::Range, UINT64> skin_writes;
 	UINT geometry_generation = 0;
 	std::vector<Dx12Ray::GeometryHistory::Change> geometry_changes;
@@ -276,7 +275,10 @@ struct Dx12RayRecording {
 	void PrepareReplay();
 	static void SelectSkins(Dx12Device *device, std::span<Dx12RayRecording*> records);
 	void ResolveSkinCache(Dx12Ray::Location submission, Dx12SkinBatch &skins);
-	ID3D12CommandList *ResolveTables(ID3D12CommandQueue *queue, UINT64 order, UINT index, bool prefix,
+	struct SceneCommands {
+		ID3D12CommandList *scene = nullptr, *masks = nullptr;
+	};
+	SceneCommands ResolveTables(ID3D12CommandQueue *queue, UINT64 order, UINT index, bool prefix,
 		std::vector<IUnknown*> &pins);
 	void ResolveRaster(Dx12Device *device, Dx12Ray::Location location, Dx12SkinDetections &detections, Dx12SkinBatch &skins) const;
 	void Submit(Dx12GraphicsCommandList *list, ID3D12CommandQueue *queue, UINT64 order, UINT index, INT64 submitted);
