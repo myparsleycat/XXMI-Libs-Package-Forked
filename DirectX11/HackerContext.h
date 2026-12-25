@@ -136,16 +136,9 @@ struct MappedResourceInfo {
 struct CheckTextureOverrideResult {
 	static const unsigned MAX_MATCHES = 4;
 
-	ResourceCopyTargetType type;
-	wchar_t shader_type;
-	unsigned slot;
+	TextureCheckSlot slot;
 	unsigned count;
 	TextureOverride *matches[MAX_MATCHES];
-
-	bool MatchesSlot(const ResourceCopyTarget &target) const
-	{
-		return type == target.type && shader_type == target.shader_type && slot == target.slot;
-	}
 };
 
 struct DeferredTextureWrite {
@@ -528,7 +521,7 @@ public:
 	void ResetCallCounters() { draw_number = 0; dispatch_number = 0; mInitialTexturesSnapshot.Clear(); };
 
 	// public to allow CommandList access, see mCheckTextureOverrideResults:
-	void NoteCheckTextureOverrideResult(const ResourceCopyTarget &target, const DrawCallInfo *call_info, const TextureOverrideMatches &matches)
+	void NoteCheckTextureOverrideResult(TextureCheckSlot slot, const DrawCallInfo *call_info, const TextureOverrideMatches &matches)
 	{
 		if (!call_info || call_info != mCheckTextureOverrideResultsDraw)
 			return;
@@ -537,9 +530,7 @@ public:
 			return;
 
 		CheckTextureOverrideResult &result = mCheckTextureOverrideResults[mCheckTextureOverrideResultCount++];
-		result.type = target.type;
-		result.shader_type = target.shader_type;
-		result.slot = target.slot;
+		result.slot = slot;
 		result.count = (unsigned)matches.size();
 		for (unsigned i = 0; i < result.count; i++)
 			result.matches[i] = matches[i];
@@ -561,39 +552,41 @@ public:
 	void ForgetDrawOutputViews() { mDrawOutputRtvsKnown = mDrawOutputDsvKnown = false; }
 
 	// Copy matches before running commands that may invalidate the slot.
-	const CheckTextureOverrideResult* FindCheckTextureOverrideResult(const ResourceCopyTarget &target, const DrawCallInfo *call_info) const
+	const CheckTextureOverrideResult* FindCheckTextureOverrideResult(TextureCheckSlot slot, const DrawCallInfo *call_info) const
 	{
 		if (!InDrawCommandLists(call_info))
 			return NULL;
 		unsigned hint = mCheckTextureOverrideResultHint;
-		if (hint < mCheckTextureOverrideResultCount && mCheckTextureOverrideResults[hint].MatchesSlot(target)) {
+		if (hint < mCheckTextureOverrideResultCount && mCheckTextureOverrideResults[hint].slot == slot) {
 			mCheckTextureOverrideResultHint = hint + 1;
 			return &mCheckTextureOverrideResults[hint];
 		}
 		for (unsigned i = 0; i < mCheckTextureOverrideResultCount; i++) {
-			if (mCheckTextureOverrideResults[i].MatchesSlot(target)) {
+			if (mCheckTextureOverrideResults[i].slot == slot) {
 				mCheckTextureOverrideResultHint = i + 1;
 				return &mCheckTextureOverrideResults[i];
 			}
 		}
 		return NULL;
 	}
-	bool AllTextureChecksMissed(const std::vector<CheckTextureOverrideBatch::Check> &checks, const DrawCallInfo *call_info) const
+	unsigned CountCachedTextureMisses(const std::vector<CheckTextureOverrideBatch::Check> &checks, const DrawCallInfo *call_info) const
 	{
-		if (checks.size() > mCheckTextureOverrideResultCount || !InDrawCommandLists(call_info))
-			return false;
-		// Slot writes can remove results and reorder the survivors. Only skip
-		// the batch if every slot still has an empty result.
+		if (!mCheckTextureOverrideResultCount || !InDrawCommandLists(call_info))
+			return 0;
+		// Slot writes can reorder the survivors. Stop at the first slot
+		// that needs a lookup or could run a command and change bindings.
 		unsigned first = mCheckTextureOverrideResultHint;
 		if (first + checks.size() > mCheckTextureOverrideResultCount)
 			first = 0;
-		for (size_t i = 0; i < checks.size(); ++i) {
-			const auto &result = mCheckTextureOverrideResults[first + i];
-			if (result.count || !result.MatchesSlot(checks[i].command->target))
-				return false;
+		unsigned skipped = 0;
+		while (skipped < checks.size() && first + skipped < mCheckTextureOverrideResultCount) {
+			const auto &result = mCheckTextureOverrideResults[first + skipped];
+			if (result.count || result.slot != checks[skipped].slot)
+				break;
+			++skipped;
 		}
-		mCheckTextureOverrideResultHint = first + static_cast<unsigned>(checks.size());
-		return true;
+		mCheckTextureOverrideResultHint = first + skipped;
+		return skipped;
 	}
 	unsigned CheckTextureOverrideResultCount() const { return mCheckTextureOverrideResultCount; }
 	void ForgetCheckTextureOverrideResults() { mCheckTextureOverrideResultCount = 0; };
@@ -602,8 +595,8 @@ public:
 	void ForgetCheckTextureOverrideResults(ResourceCopyTargetType type, wchar_t shader_type, unsigned first_slot, unsigned slot_count)
 	{
 		for (unsigned i = 0; i < mCheckTextureOverrideResultCount; ) {
-			const CheckTextureOverrideResult &target = mCheckTextureOverrideResults[i];
-			bool bound = target.type == type;
+			const TextureCheckSlot &target = mCheckTextureOverrideResults[i].slot;
+			bool bound = target.type == static_cast<uint32_t>(type);
 
 			// There is only the one ib, and vb slots belong to no stage:
 			if (bound && type != ResourceCopyTargetType::INDEX_BUFFER) {
