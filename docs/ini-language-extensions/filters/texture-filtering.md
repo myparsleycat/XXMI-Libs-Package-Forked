@@ -190,8 +190,10 @@ The runtime restricts sampling to the SRV's visible mip range and rounds a fract
 
 Textures created with render target or unordered access flags can match after a complete upload, a copy with known coverage or a full clear. A transition to a writable output state invalidates the affected mips. A partial clear, a discard or a draw alone cannot establish full coverage. The runtime leaves one full frame after output writes before hashing, so continuously rewritten targets remain ineligible. Depth, multisampled, reserved and simultaneous-access output textures are excluded.
 
-A later write in the same submission cancels overlapping requests. An unfinished split barrier defers the read. An aliasing barrier after a draw cancels outstanding requests for placed textures.
+For copies from non-output 2D arrays, the tracker keeps initialized regions separately for each slice and mip. Copying a complete region into an ordinary 2D texture can supply a hash. Partial uploads on different slices cannot complete one another. The array itself remains ineligible for matching.
 
-Frame analysis includes `dhash=...` on texture binding lines in `log.txt`, even without `dump_tex`. The log can remain open for up to five presentations while readbacks complete. Unavailable hashes are omitted.
+A later write in the same submission cancels a read if it can change the selected mip or its contents. Legacy refreshes that select by upload time also reject later writes in the visible range. An unfinished split barrier defers the read. An aliasing barrier after a draw cancels outstanding requests for placed textures unless both resources in the barrier are known to share a different heap. Global and enhanced barriers retain the conservative behavior.
+
+Frame analysis includes `dhash=...` on texture binding lines in `log.txt`, even without `dump_tex`. The log can remain open for up to five presentations while readbacks complete. See [missing results](fingerprints.md#missing-results) for the status fields.
 
 The snapshot uses the pixel shader's declared slots when binding metadata is available. Otherwise it checks the entire `ps-t` range.

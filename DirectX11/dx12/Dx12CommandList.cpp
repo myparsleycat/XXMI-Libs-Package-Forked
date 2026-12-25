@@ -195,7 +195,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mDHashWrites.clear();
 	mDHashRequests.clear();
 	mCaptureFence.reset();
-	mDHashAliasingBarrier = false;
+	mDHashBarriers.clear();
 	if (!mExecuted) {
 		Dx12AbandonTextureUploads(&mTextureUploads);
 		Dx12AbandonBufferWrites(&mBufferWrites);
@@ -822,7 +822,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetFrontAndBackStencilRef(UINT
 
 void Dx12GraphicsCommandList::RecordTextureWrite(const TextureWrite &write)
 {
-	std::erase_if(mDHashRequests, [&](const auto &r) { return r.overlaps(write.resource, write.mip); });
+	Dx12DHashWrite(mDHashRequests, write.resource, write.mip);
 	mDHashWrites.push_back(write);
 }
 
@@ -907,10 +907,19 @@ const Dx12GraphicsCommandList::TextureStates &Dx12GraphicsCommandList::TextureTr
 	return memo;
 }
 
-void Dx12GraphicsCommandList::DHashAliasingBarrier()
+void Dx12GraphicsCommandList::DHashAliasingBarrier(const D3D12_RESOURCE_ALIASING_BARRIER *alias)
 {
-	mDHashAliasingBarrier = true;
-	std::erase_if(mDHashRequests, [](const auto &request) { return request.placed; });
+	Dx12DHashBarrier barrier;
+	barrier.enhanced = !alias;
+	Dx12ResourceInfo before, after;
+	if (alias && Dx12GetResourceInfo(alias->pResourceBefore, &before) &&
+	    Dx12GetResourceInfo(alias->pResourceAfter, &after) && before.placement == after.placement)
+		barrier.heap = before.placement;
+
+	// A global barrier covers all requests from earlier lists, but not later draws on this list.
+	if (mDHashBarriers.empty() || mDHashBarriers.back().heap)
+		mDHashBarriers.push_back(barrier);
+	std::erase_if(mDHashRequests, [&](const auto &request) { return request.cancelBarrier(barrier); });
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers)
@@ -927,7 +936,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 			mAfterAliasing = mTransitions.size();
 			mState.targets_aliased = true;
 			if (G->track_texture_subresources)
-				DHashAliasingBarrier();
+				DHashAliasingBarrier(&barrier.Aliasing);
 		}
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
 			const auto &change = barrier.Transition;
@@ -960,7 +969,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Barrier(UINT32 NumBarrierGroups,
 	for (i = 0; pBarrierGroups && i < NumBarrierGroups; i++) {
 		const D3D12_BARRIER_GROUP *group = &pBarrierGroups[i];
 		if (group->NumBarriers && G->track_texture_subresources)
-			DHashAliasingBarrier();
+			DHashAliasingBarrier(nullptr);
 
 		for (j = 0; j < group->NumBarriers; j++) {
 			if (group->Type == D3D12_BARRIER_TYPE_TEXTURE) {
@@ -984,7 +993,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTextureRegion(const D3D12_TE
 	    pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
 		auto desc = pDst->pResource->GetDesc();
 		UINT mip = pDst->SubresourceIndex;
-		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 && mip < desc.MipLevels) {
+		if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && mip < UINT(desc.MipLevels) * desc.DepthOrArraySize) {
 			UINT64 width;
 			UINT height;
 			if (pSrcBox) {

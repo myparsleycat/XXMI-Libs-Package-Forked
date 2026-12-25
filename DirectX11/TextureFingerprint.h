@@ -13,6 +13,8 @@ struct TextureFingerprint {
 	static constexpr unsigned max_distance = 64 * 255;
 	std::array<uint8_t, 64> rgba;
 
+	static bool supports_format(DXGI_FORMAT format);
+	static bool requires_format(DXGI_FORMAT format);
 	static std::optional<TextureFingerprint> parse(std::wstring_view text);
 	std::string encode() const;
 	unsigned default_distance() const;
@@ -50,4 +52,10 @@ struct TextureHashQuery {
 	FingerprintSample sample;
 	bool known = false;
 	bool pending = false;
+	// A distance filter without match_format supplies UNKNOWN. Captures have no filter.
+	std::optional<DXGI_FORMAT> distance_format;
+
+	bool accepts_format(DXGI_FORMAT format) const {
+		return !distance_format || *distance_format == format || !TextureFingerprint::requires_format(format);
+	}
 };

@@ -12023,6 +12023,13 @@ static unsigned texture_distance(const ResourceFilter &filter, const TextureHash
 	return HammingDistance(filter.match_dhash, std::get<uint64_t>(hash.value));
 }
 
+static bool matches_texture_format(const ResourceFilter &filter, DXGI_FORMAT format)
+{
+	if (filter.match_format != DXGI_FORMAT_UNKNOWN)
+		return format == filter.match_format;
+	return !filter.match_fingerprint || !TextureFingerprint::requires_format(format);
+}
+
 static unsigned find_best_texture(CommandListState *state, const ResourceFilter &filter,
 	std::array<unsigned, InitialTexturesSnapshot::SLOT_COUNT> &distances)
 {
@@ -12044,7 +12051,7 @@ static unsigned find_best_texture(CommandListState *state, const ResourceFilter 
 			srv->GetDesc(&desc);
 			format = desc.Format;
 		}
-		if (filter.match_format != DXGI_FORMAT_UNKNOWN && format != filter.match_format)
+		if (!matches_texture_format(filter, format))
 			continue;
 		auto &query = (*cache)[slot];
 		if (query.view)
@@ -12069,7 +12076,7 @@ static unsigned find_best_texture(CommandListState *state, const ResourceFilter 
 	bool pending = false;
 	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
 		auto &query = (*cache)[slot];
-		if (!query.view || (filter.match_format != DXGI_FORMAT_UNKNOWN && snapshot.srv_format[slot] != filter.match_format))
+		if (!query.view || !matches_texture_format(filter, snapshot.srv_format[slot]))
 			continue;
 		pending |= query.pending;
 		if (!query.known)
@@ -14598,8 +14605,10 @@ float ResourceCopyTarget::GetResourceTextureDistance(CommandListState* state)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
 	TextureHashQuery query{resource.Get(), view.Get()};
-	if (fingerprint)
+	if (fingerprint) {
 		query.hash.value = TextureFingerprint{};
+		query.distance_format = filter->match_format;
+	}
 	auto *request = &query;
 	GetTextureHashes(state->mHackerContext, {&request, 1});
 	return query.known ? float(texture_distance(*filter, query.hash)) : ResourcePropertyResult::UNKNOWN;

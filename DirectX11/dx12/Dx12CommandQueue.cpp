@@ -427,14 +427,16 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	if (track_dhash) {
 		for (i = 0; i < NumCommandLists; ++i) {
 			if (lists[i] == ppCommandLists[i]) {
+				for (const auto &request : requests)
+					request.cancel("untracked_list");
 				requests.clear();
 				continue;
 			}
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
-			if (proxy->mDHashAliasingBarrier)
-				std::erase_if(requests, [](const auto &r) { return r.placed; });
+			for (const auto &barrier : proxy->mDHashBarriers)
+				std::erase_if(requests, [&](const auto &r) { return r.cancelBarrier(barrier); });
 			for (const auto &write : proxy->mDHashWrites) {
-				std::erase_if(requests, [&](const auto &r) { return r.overlaps(write.resource, write.mip); });
+				Dx12DHashWrite(requests, write.resource, write.mip);
 				using Kind = Dx12GraphicsCommandList::TextureWrite::Kind;
 				if (write.kind != Kind::Copy)
 					Dx12DHashOutput(write.resource, write.mip, write.kind == Kind::Clear);

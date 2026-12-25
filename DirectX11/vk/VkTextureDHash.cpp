@@ -1,6 +1,5 @@
 #include "VkTextureDHash.h"
 #include "../TextureFingerprint.h"
-#include <DirectXTex.h>
 #include "../FrameCapture.h"
 #include "VkPipelineCache.h"
 #include "../TextureDHash.h"
@@ -817,7 +816,8 @@ bool VkDHashQuery(const std::shared_ptr<VkDHashView> &view, VkCommandBuffer cmd,
 {
 	std::lock_guard guard(dhash_mutex);
 	const bool fingerprint = query.hash.is_fingerprint();
-	if (!view->handle || (fingerprint && DirectX::FormatDataType(view->format) != DirectX::FORMAT_TYPE_UNORM))
+	if (!view->handle || (fingerprint &&
+	    (!query.accepts_format(view->format) || !TextureFingerprint::supports_format(view->format))))
 		return false;
 	auto &im = *view->image;
 	auto &result = view->result(fingerprint);
@@ -866,7 +866,7 @@ std::shared_ptr<FingerprintReadback> VkCaptureFingerprint(VkCommandBuffer cmd, V
 {
 	std::lock_guard guard(dhash_mutex);
 	auto it = views.find(handle);
-	if (it == views.end() || DirectX::FormatDataType(it->second->format) != DirectX::FORMAT_TYPE_UNORM)
+	if (it == views.end() || !TextureFingerprint::supports_format(it->second->format))
 		return {};
 	auto &view = it->second;
 	format = view->format;

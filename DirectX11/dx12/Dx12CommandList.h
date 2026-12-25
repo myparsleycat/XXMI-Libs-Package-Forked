@@ -149,8 +149,8 @@ public:
 	std::vector<Dx12TextureUpload> mTextureUploads;
 	std::vector<Dx12DHashRequest> mDHashRequests;
 	std::shared_ptr<struct Dx12CaptureFence> mCaptureFence;
-	bool mDHashAliasingBarrier = false;
-	void DHashAliasingBarrier();
+	std::vector<Dx12DHashBarrier> mDHashBarriers;
+	void DHashAliasingBarrier(const D3D12_RESOURCE_ALIASING_BARRIER *alias);
 	struct TextureWrite {
 		enum class Kind { Copy, Discard, Clear };
 		ID3D12Resource *resource;

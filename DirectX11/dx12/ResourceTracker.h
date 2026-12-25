@@ -179,4 +179,5 @@ void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12R
 void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src);
 void Dx12DHashOutput(ID3D12Resource *resource, UINT mip, bool cleared);
 bool Dx12DHashMip(ID3D12Resource *resource, UINT64 serial, UINT preferred, UINT64 after, UINT first, UINT count,
-	UINT *level, UINT64 *generation, LONG *state, UINT64 *invalidated = nullptr, UINT64 *upload_version = nullptr);
+	UINT *level, UINT64 *generation, LONG *state, UINT64 *invalidated = nullptr, UINT64 *upload_version = nullptr,
+	const char **failure = nullptr);

@@ -232,7 +232,7 @@ int main(int argc, char **argv)
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
-	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false, material_pair = false;
+	bool lowmip = false, bc5_fixture = false, bc_color_fixture = false, bc6h_fixture = false, material_array = false, material_pair = false;
 	bool material_secondary = false, extra_target = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool aux_queue = false, split_present = false, extra_signal = false, relay_signal = false;
@@ -389,8 +389,10 @@ int main(int argc, char **argv)
 			bc5_fixture = refresh_fixture = discard_refresh = true;
 		else if (!strcmp(argv[i], "--bc5-mip"))
 			bc5_fixture = true;
+		else if (!strcmp(argv[i], "--bc6h-mip"))
+			bc_color_fixture = bc6h_fixture = true;
 		else if (!strcmp(argv[i], "--bc7-mip"))
-			bc7_fixture = true;
+			bc_color_fixture = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
 		else if (!strcmp(argv[i], "--material-pair"))
@@ -724,7 +726,7 @@ int main(int argc, char **argv)
 	queue_info.queueCount = aux_queue ? 2 : 1;
 	queue_info.pQueuePriorities = priorities;
 	VkPhysicalDeviceFeatures features{};
-	features.textureCompressionBC = bc5_fixture || bc7_fixture;
+	features.textureCompressionBC = bc5_fixture || bc_color_fixture;
 	device_info.pEnabledFeatures = &features;
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos = &queue_info;
@@ -1212,8 +1214,8 @@ int main(int argc, char **argv)
 	void *texels_mapped;
 	VkDeviceMemory texels_source_memory;
 	VkBuffer texels_source = VK_NULL_HANDLE;
-	VkDeviceSize texel_bytes = lowmip || bc5_fixture || bc7_fixture ? 80 : 16;
-	if ((bc5_fixture || bc7_fixture) && (lowmip || gpufilled)) return 1;
+	VkDeviceSize texel_bytes = lowmip || bc5_fixture || bc_color_fixture ? 80 : 16;
+	if ((bc5_fixture || bc_color_fixture) && (lowmip || gpufilled)) return 1;
 	VkBuffer texels = make_buffer(texel_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (gpufilled ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &texels_memory);
 	if (gpufilled) {
@@ -1234,9 +1236,11 @@ int main(int argc, char **argv)
 		CHECK(vk.MapMemory(device, texels_memory, 0, VK_WHOLE_SIZE, 0, &texels_mapped));
 	}
 	memset(texels_mapped, 0xff, (size_t)texel_bytes);
-	if (bc5_fixture || bc7_fixture)
+	if (bc6h_fixture)
+		memset(texels_mapped, 0, 80);
+	else if (bc5_fixture || bc_color_fixture)
 		for (unsigned block = 0; block < 5; ++block)
-			fill_dhash_block((char*)texels_mapped + block * 16, bc7_fixture, block == 4);
+			fill_dhash_block((char*)texels_mapped + block * 16, bc_color_fixture, block == 4);
 	if (unmapped && map2) {
 		PFN_vkUnmapMemory2KHR unmap_memory2 = (PFN_vkUnmapMemory2KHR)vk.GetDeviceProcAddr(device, "vkUnmapMemory2KHR");
 		VkMemoryUnmapInfoKHR unmap_info = { VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR };
@@ -1249,8 +1253,8 @@ int main(int argc, char **argv)
 	texture_info.format = VK_FORMAT_R8G8B8A8_UNORM;
 	texture_info.extent = { 2, lowmip && wide ? 1u : 2u, 1 };
 	texture_info.mipLevels = 1;
-	if (bc5_fixture || bc7_fixture) {
-		texture_info.format = bc7_fixture ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK;
+	if (bc5_fixture || bc_color_fixture) {
+		texture_info.format = bc6h_fixture ? VK_FORMAT_BC6H_UFLOAT_BLOCK : bc_color_fixture ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK;
 		texture_info.extent = {8, 8, 1};
 		texture_info.mipLevels = 2;
 	}
@@ -1333,7 +1337,7 @@ int main(int argc, char **argv)
 		copy.extent = levels[1].imageExtent;
 		if (block_copy) copy.dstSubresource.mipLevel = 1;
 		vk.CmdCopyImage(cmd, full, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-	} else if (bc5_fixture || bc7_fixture) {
+	} else if (bc5_fixture || bc_color_fixture) {
 		VkBufferImageCopy levels[2] = {texture_copy, texture_copy};
 		if (partial_fixture && !discard_mip)
 			levels[0].imageExtent.height = 4;

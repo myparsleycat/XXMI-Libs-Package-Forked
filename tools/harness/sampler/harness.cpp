@@ -493,9 +493,9 @@ static ID3D11PixelShader *filter_game_shader()
 	static const char source[] =
 		"Texture2D<float4> a : register(t2);\n"
 		"Texture2D<float4> b : register(t3);\n"
-		"Texture2D<float4> views[4] : register(t4);\n"
+		"Texture2D<float4> views[5] : register(t4);\n"
 		"float4 main(float4 pos : SV_Position) : SV_Target0 { int3 p = 0;\n"
-		"return a.Load(p) + b.Load(p) + views[0].Load(p) + views[1].Load(p) + views[2].Load(p) + views[3].Load(p); }\n";
+		"return a.Load(p) + b.Load(p) + views[0].Load(p) + views[1].Load(p) + views[2].Load(p) + views[3].Load(p) + views[4].Load(p); }\n";
 	auto code = compile_shader(source, "ps_5_0");
 	ID3D11PixelShader *shader;
 	CHECK(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &shader));
@@ -621,7 +621,7 @@ int main(int argc, char **argv)
 	CHECK(dev->CreateTexture2D(&td, NULL, &rt_staging));
 
 	D3D11_BUFFER_DESC bd = {};
-	bd.ByteWidth = 17 * 16;
+	bd.ByteWidth = 18 * 16;
 	bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
 	ID3D11Buffer *buf, *buf_staging;
 	CHECK(dev->CreateBuffer(&bd, NULL, &buf));
@@ -632,7 +632,7 @@ int main(int argc, char **argv)
 	D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
 	ud.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 	ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-	ud.Buffer.NumElements = 17;
+	ud.Buffer.NumElements = 18;
 	ID3D11UnorderedAccessView *uav;
 	CHECK(dev->CreateUnorderedAccessView(buf, &ud, &uav));
 
@@ -714,7 +714,7 @@ int main(int argc, char **argv)
 	td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	D3D11_SUBRESOURCE_DATA initial{ dark, 8 };
 	ID3D11Texture2D *updated;
-	ID3D11ShaderResourceView *checks[3];
+	ID3D11ShaderResourceView *checks[4];
 	CHECK(dev->CreateTexture2D(&td, &initial, &updated));
 	CHECK(dev->CreateShaderResourceView(updated, nullptr, &checks[0]));
 	td.Width = td.Height = 4;
@@ -727,6 +727,15 @@ int main(int argc, char **argv)
 		CHECK(dev->CreateTexture2D(&td, &data, &texture));
 		CHECK(dev->CreateShaderResourceView(texture.Get(), nullptr, &checks[i + 1]));
 	}
+	td.Width = td.Height = 16;
+	td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	struct { UINT16 r, g, b, a; } pixels[16 * 16];
+	for (UINT i = 0; i < ARRAYSIZE(pixels); ++i)
+		pixels[i] = { UINT16(i % 2 ? 0x4000 : 0), 0xbc00, 0x3800, 0x3c00 };
+	D3D11_SUBRESOURCE_DATA hdr{ pixels, 16 * sizeof(pixels[0]) };
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> hdr_texture;
+	CHECK(dev->CreateTexture2D(&td, &hdr, &hdr_texture));
+	CHECK(dev->CreateShaderResourceView(hdr_texture.Get(), nullptr, &checks[3]));
 
 	Microsoft::WRL::ComPtr<ID3D11DeviceContext> deferred;
 	Microsoft::WRL::ComPtr<ID3D11CommandList> upload;
@@ -772,6 +781,7 @@ int main(int argc, char **argv)
 		ctx->PSSetShaderResources(0, 1, &srv);
 		ctx->PSSetShaderResources(2, 2, filter_srvs);
 		ctx->PSSetShaderResources(4, ARRAYSIZE(bindings), bindings);
+		ctx->PSSetShaderResources(8, 1, &checks[3]);
 		ctx->PSSetShader(filter_game, NULL, 0);
 		ctx->CSSetShaderResources(0, 1, &srv);
 		ctx->CSSetShaderResources(8, ARRAYSIZE(mip_views), mip_views);
@@ -788,7 +798,7 @@ int main(int argc, char **argv)
 		ctx->CopyResource(rt_staging, rt);
 		ctx->CopyResource(buf_staging, buf);
 		D3D11_MAPPED_SUBRESOURCE map;
-		float px[8][4], cs[17][4];
+		float px[8][4], cs[18][4];
 		CHECK(ctx->Map(rt_staging, 0, D3D11_MAP_READ, 0, &map));
 		memcpy(px, map.pData, sizeof(px));
 		ctx->Unmap(rt_staging, 0);
@@ -824,6 +834,8 @@ int main(int argc, char **argv)
 			expect("each command list execution refreshes the fingerprint", cs[16][0] == 0);
 		if (frame == frames - 1) {
 			expect("BC5 and sRGB BC7 match the shared v1 samples", cs[16][1] == 0 && cs[16][2] == 0);
+			expect("FLOAT distance clamps cell averages and requires the view format", cs[17][0] == 0 && cs[17][1] == -1);
+			expect("only the explicit FLOAT filter replaces the view in either order", cs[17][2] == 32 && cs[17][3] == 2);
 			expect("a dHash reference has no RGBA distance", cs[16][3] == -1);
 			ID3D11ShaderResourceView *before_guard[3] = {};
 			ctx->CSGetShaderResources(20, 3, before_guard);

@@ -156,6 +156,15 @@ HRESULT DHash64Gpu::Compute(ID3D11DeviceContext *context, std::span<Job> jobs)
         context->CSSetSamplers(0, 1, sampler.GetAddressOf());
         for (UINT i = 0; i < jobs.size(); ++i) {
             auto &job = jobs[i];
+            if (fingerprint && TextureFingerprint::requires_format(job.format)) {
+                UINT flags = 0;
+                job.status = device->CheckFormatSupport(job.format, &flags);
+                if (FAILED(job.status)) continue;
+                if (!(flags & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+                    job.status = DXGI_ERROR_UNSUPPORTED;
+                    continue;
+                }
+            }
             ComPtr<ID3D11ShaderResourceView> alternate;
             auto *srv = job.view;
             if (!srv) {

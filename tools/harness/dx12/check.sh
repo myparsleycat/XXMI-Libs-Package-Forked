@@ -1590,6 +1590,39 @@ match_dhash = $digest
 			echo "filter: FAILED, $fixture original [$original], want [$replaced], got [$matched]"; ok=0
 		fi
 	done
+	# Rejected queries must leave the first qualified query uncached.
+	local black=$(printf '000000ff%.0s' {1..16})
+	got=$(filter_picture bc6h-distance "if FRAME_NUMBER < 40
+    x9 = ps-t1->FingerprintDistance(FilterOmitted)
+    y9 = ps-t1->FingerprintDistance(FilterWrong)
+else if FRAME_NUMBER == 40
+    \$first = ps-t1->FingerprintDistance(FilterFloat)
+else if \$first == -1 && ps-t1->FingerprintDistance(FilterFloat) == 0
+    ps-t0 = ResourceFilterTex
+endif
+
+[Constants]
+global \$first = -2
+
+[FilterOmitted]
+match_fingerprint = v1:$black
+
+[FilterWrong]
+match_format = R16G16B16A16_FLOAT
+match_fingerprint = v1:$black
+
+[FilterFloat]
+match_format = BC6H_UF16
+match_fingerprint = v1:$black
+" 65 bc6h-mip)
+	direct=$(filter_picture bc6h-direct "ps-t0 = ResourceFilterTex
+" 65 bc6h-mip)
+	original=$(filter_picture bc6h-original "" 65 bc6h-mip)
+	if [ -n "$original" ] && [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$original" ]; then
+		echo "filter: OK (only a qualified FLOAT query starts a readback)"
+	else
+		echo "filter: FAILED, FLOAT query original [$original], want [$direct], got [$got]"; ok=0
+	fi
 	for fixture in bc5-mip bc7-mip bc5-clamp bc5-streamed bc5-refresh bc5-other-mip dhash-rt dhash-uav-mip bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
 		local fp=$(printf 'ff4000ffdf4000ff204000ff004000ff%.0s' {1..4})
 		local expected=0
@@ -1635,33 +1668,62 @@ import subprocess
 import sys
 import tempfile
 
-with tempfile.TemporaryDirectory(dir="run") as folder:
-    root = Path(folder).resolve()
-    for file in ("harness.exe", "d3d11.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
-        shutil.copyfile(Path("run") / file, root / file)
-    (root / "d3dx.ini").write_text("""[System]
+def capture(fixture, preferred=256):
+    with tempfile.TemporaryDirectory(dir="run") as folder:
+        root = Path(folder).resolve()
+        for file in ("harness.exe", "d3d11.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
+            shutil.copyfile(Path("run") / file, root / file)
+        (root / "d3dx.ini").write_text(f"""[System]
 check_foreground_window = 0
 [Rendering]
 analyse_fingerprints = 1
+dhash_mip_size = {preferred}
 [Hunting]
 hunting = 1
 analyse_frame = NO_VK_F24
 """, encoding="utf-8")
-    subprocess.run([root / "harness.exe", "frames=30", "meshes=64", "passes=2", "test", "bc5-between-draws"],
-                   cwd=root, check=True, timeout=60)
-    logs = list(root.glob("FrameAnalysis-*/log.txt"))
-    assert logs, "missing frame analysis"
-    for log in logs:
-        lines = log.read_text().splitlines()
-        assert any("ps-t0=b090e28e " in line and "dhash=000100ff003fffff" in line for line in lines), "texture 40 dHash"
-        assert any("ps-t0=b090e28e " in line and "fingerprint=v1:" + sys.argv[1] + " fp_mip=00" in line
-                   for line in lines), "texture 40 v1"
-        before, after, next_list_t1, next_list_t0 = [line for line in lines if "8x8 format=83 " in line]
-        assert "ps-t1=" in before and "dhash=" not in before and "fingerprint=" not in before, before
-        for line in (after, next_list_t1, next_list_t0):
-            assert "dhash=000000000000ffff" in line, line
-            assert "fingerprint=v1:" + "000000ff"*16 + " fp_mip=01" in line, line
-    print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
+        subprocess.run([root / "harness.exe", "frames=30", "meshes=64", "passes=2", "test", fixture],
+                       cwd=root, check=True, timeout=60)
+        logs = list(root.glob("FrameAnalysis-*/log.txt"))
+        assert logs, fixture
+        return [log.read_text().splitlines() for log in logs]
+
+for lines in capture("bc6h-mip"):
+    bindings = [line for line in lines if "8x8 format=95 " in line]
+    assert len(bindings) == 4, bindings
+    for line in bindings:
+        assert "fp_view=1,1,0,5768" in line.split(), line
+        assert "fingerprint=v1:" + "000000ff"*16 + " fp_mip=01" in line, line
+
+for lines in capture("bc5-between-draws"):
+    assert any("ps-t0=b090e28e " in line and "dhash=000100ff003fffff" in line for line in lines), "texture 40 dHash"
+    assert any("ps-t0=b090e28e " in line and "fp_view=0,1,0,5768" in line.split()
+               and "fingerprint=v1:" + sys.argv[1] + " fp_mip=00" in line
+               for line in lines), "texture 40 v1"
+    before, after, next_list_t1, next_list_t0 = [line for line in lines if "8x8 format=83 " in line]
+    assert "ps-t1=" in before and "dhash=" not in before and "fingerprint=" not in before, before
+    assert "dhash_status=write_after_draw" in before and "fp_status=write_after_draw" in before, before
+    assert {"analyse_fingerprints=1", "dhash_mip_size=256", "track_texture_subresources=1"} <= set(lines[1].split()), lines[:2]
+    for line in (after, next_list_t1, next_list_t0):
+        assert "dhash=000000000000ffff" in line, line
+        assert "fingerprint=v1:" + "000000ff"*16 + " fp_mip=01" in line, line
+print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
+for fixture, preferred in (("bc5-array-partial", 256), ("bc5-array", 256),
+                           ("bc5-alias", 256), ("bc5-unrelated-alias", 256),
+                           ("bc5-late-top", 256), ("bc5-late-top", 4)):
+    for lines in capture(fixture, preferred):
+        bindings = [line for line in lines if "8x8 format=83 " in line]
+        assert len(bindings) == 4, bindings
+        for line in bindings:
+            if fixture == "bc5-alias":
+                assert "dhash_status=alias_barrier" in line and "fp_status=alias_barrier" in line, line
+            elif fixture == "bc5-array-partial":
+                assert "dhash_status=no_initialized_mip" in line and "fp_status=no_initialized_mip" in line, line
+            elif fixture == "bc5-late-top" and preferred == 256:
+                assert "dhash_status=write_after_draw" in line and "fp_status=write_after_draw" in line, line
+            else:
+                assert "dhash=" in line and "fingerprint=v1:" + "ff4000ffdf4000ff204000ff004000ff"*4 + " fp_mip=01" in line, line
+print("filter: OK (same-list and cross-list texture writes and aliasing)")
 EOF
 	got=$(filter_picture restore "run = SnapshotInitialTextures
 ps-t0 = ResourceFilterTex

@@ -98,7 +98,9 @@ FrameCapture &FrameCapture::Open(const char *api)
 		Dx12FinishCaptureLog(false);
 		wfopen_ensuring_access(&session.log, (session.path + L"\\log.txt").c_str(), L"w");
 		if (session.log)
-			fprintf(session.log, "%s: commands in recording order\n\n", api);
+			fprintf(session.log, "%s: commands in recording order\n"
+				"analyse_fingerprints=%d dhash_mip_size=%d dhash_allow_rehash=%d track_texture_subresources=%d\n\n",
+				api, G->analyse_fingerprints, G->dhash_mip_size, G->dhash_allow_rehash, G->track_texture_subresources);
 	}
 	return *capture;
 }

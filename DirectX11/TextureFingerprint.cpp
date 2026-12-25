@@ -1,4 +1,5 @@
 #include "TextureFingerprint.h"
+#include <DirectXTex.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -6,6 +7,18 @@
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+
+bool TextureFingerprint::supports_format(DXGI_FORMAT format)
+{
+	auto type = DirectX::FormatDataType(format);
+	return (type == DirectX::FORMAT_TYPE_UNORM || type == DirectX::FORMAT_TYPE_FLOAT) &&
+		!DirectX::IsDepthStencil(format) && !DirectX::IsPlanar(format, true);
+}
+
+bool TextureFingerprint::requires_format(DXGI_FORMAT format)
+{
+	return DirectX::FormatDataType(format) == DirectX::FORMAT_TYPE_FLOAT;
+}
 
 std::optional<TextureFingerprint> TextureFingerprint::parse(std::wstring_view text)
 {

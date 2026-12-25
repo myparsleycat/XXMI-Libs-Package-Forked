@@ -49,6 +49,7 @@ struct TextureCopy {
 const UINT64 BATCH_BYTES = 256ull << 20;
 
 static const unsigned CAPTURE_WAIT_PRESENTS = 5;
+static constexpr int dhash_field_size = sizeof(" dhash_status=no_initialized_mip") - 1;
 
 static FILE *log_file;
 static std::unordered_map<std::shared_ptr<Dx12DHashResult>, std::vector<fpos_t>> pending_hashes;
@@ -62,23 +63,23 @@ void Dx12FinishCaptureLog(bool allow_pending)
 {
 	if (!log_file)
 		return;
-	std::erase_if(pending_hashes, [](const auto &entry) {
-		TextureHash value;
+	const bool finish = !allow_pending || ++hash_presents >= CAPTURE_WAIT_PRESENTS;
+	bool timed_out = false;
+	std::erase_if(pending_hashes, [&](const auto &entry) {
 		bool pending;
-		UINT mip;
-		if (Dx12ReadTextureDHash(*entry.first, value, pending, mip)) {
-			auto field = value.log_field(mip);
-			for (const auto &pos : entry.second)
-				if (fsetpos(log_file, &pos) == 0)
-					fputs(field.c_str(), log_file);
-		}
-		return !pending;
+		auto field = Dx12CaptureHashField(*entry.first, pending);
+		if (pending && !finish)
+			return false;
+		timed_out |= pending;
+		for (const auto &pos : entry.second)
+			if (fsetpos(log_file, &pos) == 0)
+				fputs(field.c_str(), log_file);
+		return true;
 	});
-	if (allow_pending && !pending_hashes.empty() && ++hash_presents < CAPTURE_WAIT_PRESENTS)
-		return;
 	if (!pending_hashes.empty())
+		return;
+	if (timed_out)
 		DesktopAnalysis::Missing("texture fingerprints did not complete");
-	pending_hashes.clear();
 	bool saved = !ferror(log_file);
 	saved = fclose(log_file) == 0 && saved;
 	log_file = nullptr;
@@ -378,21 +379,30 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 				fprintf(log_file, "       %s-t%u=%08x %llux%u format=%u mips=%u%s", dx12_stage_names[stage], reg, hash,
 					info.desc.Width, info.desc.Height, view.format ? view.format : info.desc.Format, info.desc.MipLevels,
 					info.has_data_hash ? "" : " (hash of the description alone)");
+				if (G->analyse_fingerprints && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+					fprintf(log_file, " fp_resource=%llu", info.serial);
+					const auto *shim = static_cast<ShimShaderResourceView*>(srv);
+					if (shim->mDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+						fprintf(log_file, " fp_view=%u,%u,%u,%u", shim->mDesc.Texture2D.MostDetailedMip,
+							shim->Texture2DMipCount(info.desc.MipLevels), shim->dhash_min_mip, shim->dhash_component_mapping);
+					}
+				}
 				for (int kind = 0; kind <= int(G->analyse_fingerprints); ++kind) {
 					TextureHashQuery query{ShimViewOf(srv)->resource11, srv};
 					if (kind)
 						query.hash.value = TextureFingerprint{};
-					std::shared_ptr<Dx12DHashResult> capture;
+					Dx12HashCapture capture;
 					if (Dx12GetTextureDHash(query, G->dhash_mip_size, G->dhash_allow_rehash, &capture)) {
 						fputs(query.hash.log_field(query.sample.mip).c_str(), log_file);
-					} else if (capture) {
+					} else if (capture.result) {
 						// Reserve the field until the GPU has executed this draw's list.
 						fpos_t pos;
 						if (fgetpos(log_file, &pos) == 0) {
-							pending_hashes[capture].push_back(pos);
-							fprintf(log_file, "%*s", kind ? TextureHash::fingerprint_field_size : int(sizeof(" dhash=0000000000000000") - 1), "");
+							pending_hashes[capture.result].push_back(pos);
+							fprintf(log_file, "%*s", kind ? TextureHash::fingerprint_field_size : dhash_field_size, "");
 						}
-					}
+					} else
+						fprintf(log_file, " %s_status=%s", kind ? "fp" : "dhash", capture.failure);
 				}
 				fputc('\n', log_file);
 			}

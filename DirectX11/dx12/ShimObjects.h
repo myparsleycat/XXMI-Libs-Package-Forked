@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -453,6 +454,12 @@ public:
 	UINT dhash_component_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	UINT dhash_min_mip = 0;
 	std::weak_ptr<struct VkDHashView> dhash_view;
+
+	UINT Texture2DMipCount(UINT levels) const
+	{
+		const auto &range = mDesc.Texture2D;
+		return range.MostDetailedMip < levels ? (std::min)(range.MipLevels, levels - range.MostDetailedMip) : 0;
+	}
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11View), &__uuidof(ID3D11ShaderResourceView))
 	void STDMETHODCALLTYPE GetDesc(D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc) override

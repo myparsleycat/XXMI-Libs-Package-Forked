@@ -3857,7 +3857,7 @@ void GetTextureHashes(HackerContext *context, std::span<TextureHashQuery*> queri
 				continue;
 			key.mip_count = (std::min)(key.mip_count, desc.MipLevels - key.first_mip);
 		}
-		if (fingerprint && DirectX::FormatDataType(key.format) != DirectX::FORMAT_TYPE_UNORM)
+		if (fingerprint && (!q->accepts_format(key.format) || !TextureFingerprint::supports_format(key.format)))
 			continue;
 
 		const bool clamped = (desc.MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP) != 0;
