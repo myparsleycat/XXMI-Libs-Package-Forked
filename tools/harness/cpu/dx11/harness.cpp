@@ -90,15 +90,44 @@ static HWND window;
 
 // ------------------------------------------------- a clock and keys of ours
 
-static uint64_t virtual_us = 1000ull * 1000000;
+static std::atomic<uint64_t> virtual_us = 1000ull * 1000000;
+static thread_local bool frame_clock;
+static thread_local LARGE_INTEGER wait_start;
 static LARGE_INTEGER qpf;
 static bool key_down[256];
 
 static BOOL WINAPI my_QueryPerformanceCounter(LARGE_INTEGER *out)
 {
+	if (!frame_clock)
+		return QueryPerformanceCounter(out);
 	out->QuadPart = (LONGLONG)(virtual_us * (uint64_t)qpf.QuadPart / 1000000);
+	if (wait_start.QuadPart) {
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		out->QuadPart += now.QuadPart - wait_start.QuadPart;
+	}
 	return TRUE;
 }
+
+// A [Present] command can wait for a video's GPU fence. MSVC's wait_until
+// rechecks steady_clock after each OS timeout. Start counting real time at
+// the first timed wait, after the DLL has sampled the virtual frame time.
+static BOOL WINAPI my_SleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD timeout, ULONG flags)
+{
+	if (frame_clock && timeout != INFINITE && !wait_start.QuadPart)
+		QueryPerformanceCounter(&wait_start);
+	return SleepConditionVariableSRW(cv, lock, timeout, flags);
+}
+
+static HRESULT present()
+{
+	frame_clock = true;
+	HRESULT result = swap->Present(0, 0);
+	frame_clock = false;
+	wait_start = {};
+	return result;
+}
+
 static DWORD WINAPI my_GetTickCount() { return (DWORD)(virtual_us / 1000); }
 static ULONGLONG WINAPI my_GetTickCount64() { return virtual_us / 1000; }
 static SHORT WINAPI my_GetAsyncKeyState(int vk) { return key_down[vk & 0xff] ? (SHORT)0x8000 : 0; }
@@ -196,8 +225,9 @@ static void restore_export(HMODULE module, DWORD *slot, void *real)
 
 static void patch_imports(HMODULE module, bool clock, bool user32_test)
 {
-	struct { const char *name; void *hook; bool clock; } hooks[] = {
+	struct { const char *name; void *hook; bool clock; bool optional = false; } hooks[] = {
 		{ "QueryPerformanceCounter", my_QueryPerformanceCounter, true },
+		{ "SleepConditionVariableSRW", my_SleepConditionVariableSRW, true, true },
 		{ "GetTickCount", my_GetTickCount, true },
 		{ "GetTickCount64", my_GetTickCount64, true },
 		{ "GetCursorPos", my_GetCursorPos, true },
@@ -224,7 +254,8 @@ static void patch_imports(HMODULE module, bool clock, bool user32_test)
 				VirtualProtect(&slots->u1.Function, 8, PAGE_READWRITE, &old);
 				slots->u1.Function = (ULONGLONG)h.hook;
 				VirtualProtect(&slots->u1.Function, 8, old, &old);
-				patched++;
+				if (!h.optional)
+					patched++;
 			}
 		}
 	}
@@ -1293,7 +1324,9 @@ int main(int argc, char **argv)
 			cursor_pos_slot = redirect_export(user32, "GetCursorPos", my_GetCursorPos, &real_cursor_pos);
 			cursor_info_slot = redirect_export(user32, "GetCursorInfo", my_GetCursorInfo, &real_cursor_info);
 		}
+		frame_clock = check;
 		lib = LoadLibraryW(own_path);
+		frame_clock = false;
 		if (check) {
 			restore_export(kernel32, qpc_slot, real_qpc);
 			restore_export(user32, cursor_pos_slot, real_cursor_pos);
@@ -1369,7 +1402,7 @@ int main(int argc, char **argv)
 				virtual_us += 16667;
 			QueryPerformanceCounter(&now);
 			double since = check ? (virtual_us - dll_loaded_us) / 1e6 : (now.QuadPart - start.QuadPart) / (double)qpf.QuadPart;
-			swap->Present(0, 0);
+			present();
 			if (since > config_reload)
 				break;
 			Sleep(1);
@@ -1385,7 +1418,7 @@ int main(int argc, char **argv)
 		ID3D11Buffer *probe = forged_buffer(0xad0b1e11, 32, D3D11_BIND_CONSTANT_BUFFER);
 		ctx->VSSetConstantBuffers(0, 1, &probe);
 		probe->Release();
-		CHECK(swap->Present(0, 0), "initial Present");
+		CHECK(present(), "initial Present");
 		puts("Ready for input");
 		unsigned key, milliseconds;
 		while (scanf("%u %u", &key, &milliseconds) == 2) {
@@ -1394,7 +1427,7 @@ int main(int argc, char **argv)
 			std::fill(std::begin(key_down), std::end(key_down), false);
 			key_down[key] = key != 0;
 			virtual_us += uint64_t(milliseconds) * 1000;
-			CHECK(swap->Present(0, 0), "input Present");
+			CHECK(present(), "input Present");
 			puts("Presented input");
 		}
 		CHECK(dev->GetDeviceRemovedReason(), "device health after input");
@@ -1402,7 +1435,7 @@ int main(int argc, char **argv)
 	}
 
 	if (concurrent_bind) {
-		CHECK(swap->Present(0, 0), "initial Present");
+		CHECK(present(), "initial Present");
 		std::thread workers[4];
 		std::barrier start(std::size(workers));
 		std::atomic<unsigned> bound = 0;
@@ -1434,7 +1467,7 @@ int main(int argc, char **argv)
 	}
 
 	if (reload) {
-		CHECK(swap->Present(0, 0), "initial Present");
+		CHECK(present(), "initial Present");
 		HWND probe = nullptr;
 		HCURSOR game_cursor = nullptr;
 		RECT scaled = {};
@@ -1464,10 +1497,10 @@ int main(int argc, char **argv)
 			LARGE_INTEGER start, end;
 			key_down[VK_F10] = true;
 			QueryPerformanceCounter(&start);
-			CHECK(swap->Present(0, 0), "F10 Present");
+			CHECK(present(), "F10 Present");
 			QueryPerformanceCounter(&end);
 			key_down[VK_F10] = false;
-			CHECK(swap->Present(0, 0), "key release Present");
+			CHECK(present(), "key release Present");
 			if (user32_test) {
 				if (GetCursor() != game_cursor) {
 					puts("FAIL: retrying the partial installation lost the game's cursor");
@@ -1599,7 +1632,7 @@ int main(int argc, char **argv)
 		// The overlay renders capture paths and timestamps during Present.
 		if (log_markers)
 			trace_enable(false);
-		HRESULT present_result = swap->Present(0, 0);
+		HRESULT present_result = present();
 		if (log_markers) {
 			CHECK(present_result, "analysis replay Present");
 			trace_enable(true);
