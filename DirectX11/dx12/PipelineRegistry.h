@@ -108,7 +108,24 @@ struct Dx12ShaderInfo {
 	// or with dx12_keep_shader_bytecode.
 	const BYTE *bytecode;
 	ShaderResourceType srv_types[128] = {};
+	// Lock-free recent-usage tracking for recent-window batch DXIL capture
+	mutable volatile LONG64 last_seen_ms = 0;
+	mutable volatile LONG64 first_seen_ms = 0;
+	mutable volatile LONG64 draw_hits = 0;
 };
+
+inline void Dx12NoteShaderSeen(const Dx12ShaderInfo *shader, UINT64 now_ms)
+{
+	if (!shader)
+		return;
+	const LONG64 now = (LONG64)now_ms;
+	if (ReadNoFence64(&shader->last_seen_ms) != now) {
+		WriteNoFence64(&shader->last_seen_ms, now);
+		if (ReadNoFence64(&shader->first_seen_ms) == 0)
+			InterlockedCompareExchange64(&shader->first_seen_ms, now, 0);
+	}
+	InterlockedIncrement64(&shader->draw_hits);
+}
 
 struct Dx12RootRange {
 	D3D12_DESCRIPTOR_RANGE_TYPE type;
@@ -404,6 +421,7 @@ struct Dx12PipelineVariantDesc {
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
 		const char **why_failed, bool &retry_patch, bool preparing = false);
 const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
+void Dx12DumpRecentShaders(UINT window_seconds, const wchar_t *output_dir);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.
 // Returns false when neither PSV0 nor RDEF can be read completely.

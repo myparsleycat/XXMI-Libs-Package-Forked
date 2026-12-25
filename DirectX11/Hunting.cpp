@@ -1393,6 +1393,27 @@ static void ToggleDx12Mods(HackerDevice *device, void *private_data)
 		Dx12ToggleMods();
 }
 
+static UINT dx12_recent_dxil_window = 5;
+
+static void DumpRecentDxil(HackerDevice *device, void *private_data)
+{
+	if (!dx12_shim || VkModsHaveDevice()) {
+		LogOverlay(LOG_NOTICE, "> Recent DXIL dump is only available for D3D12 games\n");
+		return;
+	}
+	wchar_t path[MAX_PATH], subdir[MAX_PATH];
+	time_t ltime;
+	struct tm tm;
+	time(&ltime);
+	_localtime64_s(&tm, &ltime);
+	wcsftime(subdir, MAX_PATH, L"DxilCapture-%Y-%m-%d-%H%M%S", &tm);
+	if (!GetModuleFileName(migoto_handle, path, MAX_PATH))
+		return;
+	wcsrchr(path, L'\\')[1] = 0;
+	wcscat_s(path, MAX_PATH, subdir);
+	Dx12DumpRecentShaders(dx12_recent_dxil_window, path);
+}
+
 static void _AnalyseFrameStop()
 {
 	G->analyse_frame = false;
@@ -2527,6 +2548,11 @@ void ParseHuntingSection()
 	// For comparing a D3D12 game with and without what mods do to it.
 	// Like reload_config this is not only for hunting.
 	RegisterIniKeyBinding(L"Hunting", L"disable_dx12_mods", ToggleDx12Mods, NULL, noRepeat, NULL);
+	if (RegisterIniKeyBinding(L"Hunting", L"dump_recent_dxil", DumpRecentDxil, NULL, noRepeat, NULL))
+		dx12_keep_shader_bytecode = true;
+	dx12_recent_dxil_window = (UINT)GetIniInt(L"Hunting", L"dump_recent_dxil_window", 5, NULL);
+	if (dx12_recent_dxil_window < 1)
+		dx12_recent_dxil_window = 5;
 
 	// We're interested in performance measurements even in release mode
 	// (possibly even especially in release mode), particularly if we want

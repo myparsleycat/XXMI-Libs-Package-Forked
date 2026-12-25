@@ -9060,6 +9060,11 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	if (!pipeline || pipeline->shaders[DX12_STAGE_CS])
 		return false;
 	{
+		const UINT64 now_ms = GetTickCount64();
+		Dx12NoteShaderSeen(pipeline->shaders[DX12_STAGE_VS], now_ms);
+		Dx12NoteShaderSeen(pipeline->shaders[DX12_STAGE_PS], now_ms);
+	}
+	{
 		Profiling::Spike::Scope spike_filter(Profiling::Spike::DX12_FILTER);
 		reason = draw_is_boring(list, pipeline);
 	}
@@ -9240,6 +9245,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 	if (!pipeline || !pipeline->shaders[DX12_STAGE_CS])
 		return false;
+	Dx12NoteShaderSeen(pipeline->shaders[DX12_STAGE_CS], GetTickCount64());
 
 	// Settled without the lock: the dispatch may be one the engine would
 	// do nothing about, see skin_is_boring

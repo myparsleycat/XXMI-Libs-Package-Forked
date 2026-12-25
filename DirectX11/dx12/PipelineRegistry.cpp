@@ -8,11 +8,13 @@
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <thread>
 #include <wrl/client.h>
 #include <unordered_map>
 #include <type_traits>
 
 #include "util.h"
+#include "../Overlay.h"
 #include "CmdState.h"
 #include "DrawPath.h"
 #include "../globals.h"
@@ -2170,6 +2172,140 @@ void Dx12GetShaders(size_t from, std::vector<const Dx12ShaderInfo*> *found)
 	if (from < shader_list.size())
 		found->insert(found->end(), shader_list.begin() + from, shader_list.end());
 	ReleaseSRWLockShared(&shader_lock);
+}
+
+struct RecentShaderSnapshot {
+	UINT64 hash;
+	Dx12ShaderStage stage;
+	UINT size;
+	bool dxil;
+	const BYTE *bytecode;
+	UINT64 first_seen_ms;
+	UINT64 last_seen_ms;
+	UINT64 draw_hits;
+};
+
+void Dx12DumpRecentShaders(UINT window_seconds, const wchar_t *output_dir)
+{
+	static std::atomic<bool> dump_in_progress{ false };
+	bool expected = false;
+	if (!dump_in_progress.compare_exchange_strong(expected, true)) {
+		LogOverlay(LOG_NOTICE, "> Recent DXIL dump already in progress\n");
+		return;
+	}
+
+	if (!output_dir || !output_dir[0]) {
+		dump_in_progress.store(false);
+		return;
+	}
+
+	const UINT64 now_ms = GetTickCount64();
+	const UINT64 window_ms = (UINT64)window_seconds * 1000ull;
+	const UINT64 cutoff_ms = now_ms > window_ms ? now_ms - window_ms : 0;
+
+	std::vector<RecentShaderSnapshot> captured;
+	AcquireSRWLockShared(&shader_lock);
+	for (const Dx12ShaderInfo *info : shader_list) {
+		if (!info)
+			continue;
+		if (info->stage != DX12_STAGE_VS && info->stage != DX12_STAGE_PS && info->stage != DX12_STAGE_CS)
+			continue;
+		const UINT64 last_seen = (UINT64)ReadNoFence64(&info->last_seen_ms);
+		if (!last_seen || last_seen < cutoff_ms)
+			continue;
+		captured.push_back({
+			info->hash,
+			info->stage,
+			info->size,
+			info->dxil,
+			info->bytecode,
+			(UINT64)ReadNoFence64(&info->first_seen_ms),
+			last_seen,
+			(UINT64)ReadNoFence64(&info->draw_hits)
+		});
+	}
+	ReleaseSRWLockShared(&shader_lock);
+
+	if (captured.empty()) {
+		LogOverlay(LOG_INFO, "> No VS/PS/CS shaders drawn in the last %us\n", window_seconds);
+		dump_in_progress.store(false);
+		return;
+	}
+
+	std::wstring dir(output_dir);
+	std::thread([captured = std::move(captured), dir = std::move(dir), now_ms, window_ms, window_seconds]() mutable {
+		std::sort(captured.begin(), captured.end(), [now_ms, window_ms](const RecentShaderSnapshot &a, const RecentShaderSnapshot &b) {
+			const bool a_new = a.first_seen_ms >= (now_ms > window_ms ? now_ms - window_ms : 0);
+			const bool b_new = b.first_seen_ms >= (now_ms > window_ms ? now_ms - window_ms : 0);
+			if (a_new != b_new)
+				return a_new;
+			if (a.draw_hits != b.draw_hits)
+				return a.draw_hits < b.draw_hits;
+			if (a.stage != b.stage)
+				return a.stage < b.stage;
+			return a.hash < b.hash;
+		});
+
+		if (!CreateDirectoryEnsuringAccess(dir.c_str())) {
+			LogOverlayW(LOG_DIRE, L"> Failed to create DXIL capture folder: %ls\n", dir.c_str());
+			dump_in_progress.store(false);
+			return;
+		}
+
+		FILE *manifest = nullptr;
+		std::wstring manifest_path = dir + L"\\manifest.csv";
+		wfopen_ensuring_access(&manifest, manifest_path.c_str(), L"w");
+		if (manifest)
+			fprintf(manifest, "hash,stage,format,size,file,new_in_window,last_seen_ms_ago,age_ms,draw_hits\n");
+
+		UINT count_ps = 0, count_vs = 0, count_cs = 0, skipped_no_bytecode = 0;
+		for (const RecentShaderSnapshot &s : captured) {
+			const char *stage_name = dx12_stage_names[s.stage];
+			const char *ext = s.dxil ? "dxil" : "dxbc";
+			wchar_t filename[64];
+			swprintf_s(filename, L"%016llx-%S.%S", s.hash, stage_name, ext);
+			bool written = false;
+			if (s.bytecode && s.size > 0) {
+				std::wstring full_path = dir + L"\\" + filename;
+				FILE *out = nullptr;
+				wfopen_ensuring_access(&out, full_path.c_str(), L"wb");
+				if (out) {
+					written = (fwrite(s.bytecode, 1, s.size, out) == s.size);
+					fclose(out);
+				}
+			} else {
+				skipped_no_bytecode++;
+			}
+
+			if (written) {
+				if (s.stage == DX12_STAGE_PS) count_ps++;
+				else if (s.stage == DX12_STAGE_VS) count_vs++;
+				else if (s.stage == DX12_STAGE_CS) count_cs++;
+			}
+
+			if (manifest) {
+				const UINT64 last_ago = now_ms >= s.last_seen_ms ? now_ms - s.last_seen_ms : 0;
+				const UINT64 age_ms = (s.first_seen_ms && now_ms >= s.first_seen_ms) ? now_ms - s.first_seen_ms : 0;
+				const int new_in_window = (s.first_seen_ms >= (now_ms > window_ms ? now_ms - window_ms : 0)) ? 1 : 0;
+				fprintf(manifest, "%016llx,%s,%s,%u,%ls,%d,%llu,%llu,%llu\n",
+					s.hash, stage_name, ext, s.size, written ? filename : L"(missing_bytecode)",
+					new_in_window, last_ago, age_ms, s.draw_hits);
+			}
+		}
+		if (manifest)
+			fclose(manifest);
+
+		const wchar_t *leaf = wcsrchr(dir.c_str(), L'\\');
+		leaf = leaf ? leaf + 1 : dir.c_str();
+		if (skipped_no_bytecode) {
+			LogOverlayW(LOG_INFO, L"> Saved last %us shaders to %ls (PS:%u VS:%u CS:%u, missing:%u)\n",
+				window_seconds, leaf, count_ps, count_vs, count_cs, skipped_no_bytecode);
+		} else {
+			LogOverlayW(LOG_INFO, L"> Saved last %us shaders to %ls (PS:%u VS:%u CS:%u)\n",
+				window_seconds, leaf, count_ps, count_vs, count_cs);
+		}
+		dump_in_progress.store(false);
+	}).detach();
 }
 
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline)
