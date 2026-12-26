@@ -462,6 +462,9 @@ void FrameCapture::Advance()
 {
 	if (!G->analyse_frame)
 		return;
+	// A D3D12 present can precede the first Vulkan command recorded after arming.
+	if (!capture && ++idle_presents < max_idle_presents)
+		return;
 	if (DesktopAnalysis::Recording()) {
 		DesktopAnalysis::Advance();
 		idle_presents = 0;
@@ -469,8 +472,6 @@ void FrameCapture::Advance()
 		return;
 	}
 	if (!capture) {
-		if (++idle_presents < max_idle_presents)
-			return;
 		write_status("No draw or dispatch was recorded during the capture window.\n");
 		LogOverlay(LOG_NOTICE, "Frame analysis: no draw or dispatch within %u presents\n", max_idle_presents);
 	} else if (G->def_analyse_options & Options::HOLD) {
