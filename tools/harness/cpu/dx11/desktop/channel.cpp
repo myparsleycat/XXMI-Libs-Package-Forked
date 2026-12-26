@@ -27,6 +27,9 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <fstream>
+#include "../../../../../ThirdPartyLibs/nlohmann/json.hpp"
 #include <d3dcompiler.h>
 #include <math.h>
 #include <stdio.h>
@@ -308,6 +311,27 @@ static void check_analysis(HANDLE h)
 	cmd.id++;
 	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
 		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
+	cmd.id++;
+	cmd.options = (1u << 25) | 0x208;
+	cmd.max_resources = 1;
+	bool saved = capture(ANALYSIS_BEGIN);
+	for (int i = 0; saved && i < 200; ++i) {
+		saved = capture(ANALYSIS_QUERY);
+		if (result.phase != ANALYSIS_RECORDING && result.phase != ANALYSIS_SAVING)
+			break;
+	}
+	expect("metadata does not count against the buffer limit", saved && result.phase == ANALYSIS_COMPLETE
+		&& result.resources == 1 && result.options == cmd.options);
+	std::ifstream bindings(run_folder + "\\" + result.directory + "\\bindings.jsonl");
+	std::string line;
+	bool window = false;
+	while (std::getline(bindings, line)) {
+		auto row = nlohmann::json::parse(line);
+		if (row.value("slot", "") == "vs-cb0")
+			window = row["draw"] == 1 && row["dump_offset"] == 256 && row["bytes"] == 256;
+	}
+	expect("the CBV preserves the visible DX11.1 range", window);
+	cmd.max_resources = 10;
 	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
 	cmd.id++;
 	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
@@ -1387,6 +1411,13 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	device->GetImmediateContext(&other_context);
 	other_context->VSSetShader(other_vs, NULL, 0);
 	other_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ID3D11DeviceContext1 *extended;
+	CHECK(ctx->QueryInterface(IID_PPV_ARGS(&extended)));
+	ID3D11Buffer *constants;
+	D3D11_BUFFER_DESC cb = {768, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+	CHECK(dev->CreateBuffer(&cb, nullptr, &constants));
+	UINT first = 16, length = 16;
+	extended->VSSetConstantBuffers1(0, 1, &constants, &first, &length);
 	while (analysis_scene && !client_done && GetTickCount() - launch_tick < 120000) {
 		if (analysis_scene == TWO_SWAP_CHAINS) {
 			CHECK(secondary->Present(0, 0));
@@ -1399,6 +1430,8 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 		CHECK(swap->Present(0, 0));
 		InterlockedIncrement(&analysis_frames);
 	}
+	constants->Release();
+	extended->Release();
 	ctx->ClearState();
 	other_context->ClearState();
 	other_context->Release();

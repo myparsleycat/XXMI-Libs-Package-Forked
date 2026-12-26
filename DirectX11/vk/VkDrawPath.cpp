@@ -7383,7 +7383,8 @@ ID3D11InputLayout* VkScopeGameLayout()
 
 // The buffer the draw has at a binding. If the game has not been seen to set
 // one there, why not.
-static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, const BoundSets *capture = nullptr)
+static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, const BoundSets *capture = nullptr,
+		int64_t *dynamic = nullptr)
 {
 	const auto *game = capture ? capture : &scope->state;
 	const SetBinding *binding = NULL;
@@ -7409,8 +7410,11 @@ static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, cons
 			why = "the binding was not seen being written";
 		else if (binding->dynamic && binding->first_dynamic >= game->dynamic_count[slot->set])
 			why = "the offset its descriptor set was bound with is not known";
-		else if (binding->dynamic)
+		else if (binding->dynamic) {
+			if (dynamic)
+				*dynamic = game->dynamic[slot->set][binding->first_dynamic];
 			bound->offset += game->dynamic[slot->set][binding->first_dynamic];
+		}
 	}
 	ReleaseSRWLockShared(&descriptor_lock);
 	return why;
@@ -10534,7 +10538,7 @@ static void submit_early()
 	since = now;
 }
 
-static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source)
+static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, uint64_t *bytes = nullptr)
 {
 	AcquireSRWLockShared(&memory_lock);
 	auto it = buffers.find(source.buffer);
@@ -10544,6 +10548,8 @@ static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetB
 	if (source.offset >= size)
 		return {};
 	size = (std::min)(size - source.offset, source.range);
+	if (bytes)
+		*bytes = size;
 	VkBuffer dst;
 	VkBufferCopy region{source.offset, 0, size};
 	auto data = VkCaptureStorage(cmd, size, dst, region.dstOffset);
@@ -10688,7 +10694,8 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				if (!(session.options & Options::FMT_BUF_MASK))
 					continue;
 				SetBuffer source{};
-				if (auto why = bound_buffer(&view, &source, &state)) {
+				int64_t dynamic = -1;
+				if (auto why = bound_buffer(&view, &source, &state, &dynamic)) {
 					session.Missing(session.Name(name), why);
 					continue;
 				}
@@ -10697,8 +10704,18 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				bool constant = view.kind == SPIRV_UBO;
 				if (constant && view.bytes)
 					source.range = (std::min)(source.range, VkDeviceSize(view.bytes));
-				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride},
-					capture_buffer(cmd, source));
+				uint64_t bytes = 0;
+				auto data = capture_buffer(cmd, source, &bytes);
+				if (auto *batch = DesktopAnalysis::Bindings()) {
+					DesktopAnalysis::BufferBinding row{session.frame, session.number,
+						std::string(dx12_stage_names[stage]) + "-" + (constant ? "cb" : *type == L'u' ? "u" : "t") + std::to_string(i),
+						constant ? "cb" : "ssbo", bytes, 0, source.offset, constant ? 16u : view.stride};
+					row.space = view.set;
+					row.binding = view.binding;
+					row.dynamic_offset = dynamic;
+					batch->Add(std::move(row));
+				}
+				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride}, std::move(data));
 			} else {
 				SetImage bound{};
 				AcquireSRWLockShared(&descriptor_lock);
@@ -10792,10 +10809,17 @@ static void capture_draw(DrawCallInfo &call)
 		std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
 		if ((options & Options::DUMP_VB) && !VkScopeInputElements(&elements))
 			elements.clear();
+		auto *batch = DesktopAnalysis::Bindings();
+		auto layout = batch ? batch->Layout(elements) : 0;
 		session.Mesh(call, pipeline->vbs & state.vbs_bound, primitive, elements, [&](const CapturedBuffer &desc) {
-			if (desc.kind == Kind::Index)
-				return capture_buffer(cmd, {state.ib, state.ib_offset, VK_WHOLE_SIZE});
-			return capture_buffer(cmd, {state.vbs[desc.slot], state.vb_offsets[desc.slot], VK_WHOLE_SIZE});
+			bool ib = desc.kind == Kind::Index;
+			auto offset = ib ? state.ib_offset : state.vb_offsets[desc.slot];
+			uint64_t bytes = 0;
+			auto data = capture_buffer(cmd, {ib ? state.ib : state.vbs[desc.slot], offset, VK_WHOLE_SIZE}, &bytes);
+			if (batch)
+				batch->Add({session.frame, session.number, ib ? "ib" : "vb" + std::to_string(desc.slot), ib ? "ib" : "vb",
+					bytes, 0, offset, desc.stride, ib ? 0 : layout, unsigned(desc.format), unsigned(primitive)});
+			return data;
 		});
 		for (int stage = 0; stage < DX12_STAGE_CS; ++stage)
 			if (auto *shader = pipeline->layouts[stage])

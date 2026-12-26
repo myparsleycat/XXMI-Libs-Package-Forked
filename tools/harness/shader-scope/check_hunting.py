@@ -1,5 +1,6 @@
 """Exercise hunting on real draws without sending input to the desktop."""
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 from check import execute
 
 harness = Path(__file__).resolve().parents[1]
-release = harness.parents[1] / "x64" / "Release"
+release = Path(os.environ.get("XXMI_HARNESS_RELEASE", harness.parents[1] / "x64" / "Release"))
 
 
 def run(root, mode, selection, marking="skip"):
@@ -21,7 +22,8 @@ def run(root, mode, selection, marking="skip"):
     for name in ("d3d11.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
         shutil.copyfile(release / name, root / name)
     exe = root / "harness.exe"
-    shutil.copyfile(source / exe.name, exe)
+    key = "XXMI_VK_HARNESS" if vulkan else "XXMI_DX12_HARNESS"
+    shutil.copyfile(os.environ.get(key, source / exe.name), exe)
     for shader in source.glob("*.spv"):
         shutil.copyfile(shader, root / shader.name)
 

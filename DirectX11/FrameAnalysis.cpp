@@ -2413,35 +2413,52 @@ void FrameAnalysisContext::_DumpTextures(char shader_type, bool compute,
 
 void FrameAnalysisContext::DumpCBs(bool compute)
 {
-	ID3D11Buffer *buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
+	constexpr UINT count = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+	ID3D11Buffer *buffers[count];
+	auto *context = GetPassThroughOrigContext1();
+	auto *batch = DesktopAnalysis::Bindings();
+	ID3D11DeviceContext1 *extended = nullptr;
+	if (batch)
+		context->QueryInterface(IID_PPV_ARGS(&extended));
+	auto dump = [&](char stage, auto get, auto get_range) {
+		if (extended) {
+			UINT first[count]{}, lengths[count]{};
+			(extended->*get_range)(0, count, buffers, first, lengths);
+			for (UINT i = 0; i < count; ++i) {
+				if (!buffers[i])
+					continue;
+				D3D11_BUFFER_DESC desc{};
+				buffers[i]->GetDesc(&desc);
+				uint64_t offset = uint64_t(first[i]) * 16;
+				uint64_t bytes = offset < desc.ByteWidth ? (std::min)(desc.ByteWidth - offset, uint64_t(lengths[i]) * 16) : 0;
+				DesktopAnalysis::BufferBinding row{G->analyse_frame_no, draw_call,
+					std::string(1, stage) + "s-cb" + std::to_string(i), "cb", bytes, offset, offset, 16};
+				row.space = 0;
+				row.binding = i;
+				batch->Add(std::move(row));
+			}
+		} else {
+			(context->*get)(0, count, buffers);
+		}
+		_DumpCBs(stage, compute, buffers);
+	};
 	if (compute) {
-		if (mCurrentComputeShader) {
-			GetPassThroughOrigContext1()->CSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('c', compute, buffers);
-		}
+		if (mCurrentComputeShader)
+			dump('c', &ID3D11DeviceContext::CSGetConstantBuffers, &ID3D11DeviceContext1::CSGetConstantBuffers1);
 	} else {
-		if (mCurrentVertexShader) {
-			GetPassThroughOrigContext1()->VSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('v', compute, buffers);
-		}
-		if (mCurrentHullShader) {
-			GetPassThroughOrigContext1()->HSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('h', compute, buffers);
-		}
-		if (mCurrentDomainShader) {
-			GetPassThroughOrigContext1()->DSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('d', compute, buffers);
-		}
-		if (mCurrentGeometryShader) {
-			GetPassThroughOrigContext1()->GSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('g', compute, buffers);
-		}
-		if (mCurrentPixelShader) {
-			GetPassThroughOrigContext1()->PSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('p', compute, buffers);
-		}
+		if (mCurrentVertexShader)
+			dump('v', &ID3D11DeviceContext::VSGetConstantBuffers, &ID3D11DeviceContext1::VSGetConstantBuffers1);
+		if (mCurrentHullShader)
+			dump('h', &ID3D11DeviceContext::HSGetConstantBuffers, &ID3D11DeviceContext1::HSGetConstantBuffers1);
+		if (mCurrentDomainShader)
+			dump('d', &ID3D11DeviceContext::DSGetConstantBuffers, &ID3D11DeviceContext1::DSGetConstantBuffers1);
+		if (mCurrentGeometryShader)
+			dump('g', &ID3D11DeviceContext::GSGetConstantBuffers, &ID3D11DeviceContext1::GSGetConstantBuffers1);
+		if (mCurrentPixelShader)
+			dump('p', &ID3D11DeviceContext::PSGetConstantBuffers, &ID3D11DeviceContext1::PSGetConstantBuffers1);
 	}
+	if (extended)
+		extended->Release();
 }
 
 void FrameAnalysisContext::DumpMesh(DrawCallInfo *call_info)
@@ -2512,6 +2529,8 @@ void FrameAnalysisContext::DumpVBs(DrawCallInfo *call_info, ID3D11Buffer *staged
 
 	GetPassThroughOrigContext1()->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
 	GetPassThroughOrigContext1()->IAGetPrimitiveTopology(&topology);
+	auto *batch = DesktopAnalysis::Bindings();
+	auto layout_id = batch && layout ? batch->Layout({layout->GetElements(), layout->GetElementCount()}) : 0;
 
 	for (i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
 
@@ -2522,6 +2541,13 @@ void FrameAnalysisContext::DumpVBs(DrawCallInfo *call_info, ID3D11Buffer *staged
 		// Skip this vertex buffer if it is not used in the IA layout:
 		if (!vb_slot_in_layout(i, layout))
 			goto continue_release;
+		if (batch) {
+			D3D11_BUFFER_DESC desc{};
+			buffers[i]->GetDesc(&desc);
+			batch->Add({G->analyse_frame_no, draw_call, "vb" + std::to_string(i), "vb",
+				desc.ByteWidth - (std::min)(offsets[i], desc.ByteWidth), offsets[i], offsets[i], strides[i],
+				layout_id, 0, unsigned(topology)});
+		}
 		if (G->track_region_hashes && strides[i]) {
 			UINT region_offset = GetVertexBufferRegionOffset(strides[i], call_info, offsets[i]);
 			UINT region_size = GetVertexBufferRegionSize(strides[i], call_info);
@@ -2562,6 +2588,12 @@ void FrameAnalysisContext::DumpIB(DrawCallInfo *call_info, ID3D11Buffer **staged
 	if (!buffer)
 		return;
 	GetPassThroughOrigContext1()->IAGetPrimitiveTopology(&topology);
+	if (auto *batch = DesktopAnalysis::Bindings()) {
+		D3D11_BUFFER_DESC desc{};
+		buffer->GetDesc(&desc);
+		batch->Add({G->analyse_frame_no, draw_call, "ib", "ib", desc.ByteWidth - (std::min)(*offset, desc.ByteWidth),
+			*offset, *offset, 0, 0, unsigned(*format), unsigned(topology)});
+	}
 
 	uint32_t region_hash = 0;
 	if (G->track_region_hashes) {
