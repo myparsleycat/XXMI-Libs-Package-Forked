@@ -74,9 +74,9 @@ The native cache regression needs only MSVC and the Windows SDK:
   -Output build/vk-spirv-patch-cache
 ```
 
-It uses isolated settings and cache files to check that a rejected cache cannot
-be loaded again when Windows denies deletion or the file is recreated. Other
-cache entries must remain usable. It checks saving, loading and deleting
+The test denies deletion of a rejected file while allowing reads. The worker
+must ignore that revision and accept a new file at the same path, including a
+concurrent replacement. Other cache entries must remain usable. It checks saving, loading and deleting
 entries when the temporary or final path exceeds MAX_PATH, and verifies that
 a blocked replacement preserves the original file. `-CacheSource` accepts a saved cache `.cpp`
 implementation for verifying the same assertions before a fix.

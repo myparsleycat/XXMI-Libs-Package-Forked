@@ -522,11 +522,15 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
     if (api == L"dx11-signal" || api == L"dx11-mrt") secondary = DXGI_FORMAT_R8G8B8A8_UNORM;
     else if (api == L"dx11-mrt-uint") secondary = DXGI_FORMAT_R8G8B8A8_UINT;
     else if (!d3d12 && api != L"dx11" && api != L"dx11-early" && api != L"dx11-reload" && api != L"dx11-music" &&
-             api != L"dx11-sync" && api != L"dx11-collision" && api != L"dx11-collision-reload")
+             api != L"dx11-sync" && api != L"dx11-cache" && api != L"dx11-collision" && api != L"dx11-collision-reload")
         throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
     HWND w = window();
     Pixels p = d3d12 ? dx12(w, argv[3], constants, slices, indirect, api) : dx11(w, argv[3], secondary, api);
+    if (api == L"dx11-cache") {
+        std::cout << "sync" << std::endl;
+        std::cin.get();
+    }
     DestroyWindow(w);
     std::cout << "{\"red\":" << p.red << ",\"green\":" << p.green << ",\"black\":" << p.black << ",\"other\":" << p.other << "}\n"; return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; } }

@@ -12734,8 +12734,6 @@ bool ParseCommandListResourceCopyTargetDirective(
 		// Vertex Buffer Layout Override
 		// vb0->ElementFormat(BLENDINDICES, 0) = R16G16B16A16_FLOAT
 		operation = parse_layout_operation(section, dst, val, command_list, ini_namespace);
-		// On D3D12 the layout takes making a pipeline of the game again
-		dx12_keep_shader_bytecode = true;
 		break;
 
 	case ResourceCopyTargetEvaluationMode::VARIABLE:

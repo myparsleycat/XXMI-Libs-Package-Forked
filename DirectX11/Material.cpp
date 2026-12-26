@@ -1483,7 +1483,6 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 	group.dx11_hash = group.text_hash;
 	*hash = crc32c_hw(*hash, &group.text_hash, sizeof(group.text_hash));
 	shader_regex_d3d_groups = shader_regex_dxil_groups = true;
-	dx12_keep_shader_bytecode = true;
 	G->iniParamsReserved = (std::max)(G->iniParamsReserved, static_cast<int>(patch.signal_index() + patch.signal));
 	material_effects = true;
 	return &*group.pixel_map;

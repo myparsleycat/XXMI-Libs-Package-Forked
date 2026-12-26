@@ -6,7 +6,7 @@
 #include "../ShaderPatch.h"
 
 DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<const ShaderRegexGroup*> &groups,
-		std::span<const MaterialAlias> aliases)
+		const MaterialSlots &materials)
 	: candidates(groups)
 {
 	if (!shader.dxil || !G->dx12_cache_patched_shaders || !G->SHADER_CACHE_PATH[0])
@@ -14,7 +14,10 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 	auto environment = Dx12DxcCacheIdentity();
 	if (!environment)
 		return;
-	uint32_t configuration = aliases.empty() ? 0 : crc32c_hw(0, aliases.data(), aliases.size_bytes());
+	const auto aliases = materials.aliases();
+	uint32_t configuration = crc32c_hw(shader.checksum, materials.words.data(), sizeof(materials.words));
+	if (!aliases.empty())
+		configuration = crc32c_hw(configuration, aliases.data(), aliases.size_bytes());
 	for (const auto *group : groups) {
 		configuration = crc32c_hw(configuration, group->ini_section.c_str(), (group->ini_section.size() + 1) * sizeof(wchar_t));
 		configuration = crc32c_hw(configuration, &group->text_hash, sizeof(group->text_hash));

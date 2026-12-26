@@ -332,6 +332,7 @@
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ResourceLoading.h" />
     <ClInclude Include="ShaderStats.h" />
+    <ClInclude Include="ShaderRecovery.h" />
     <ClInclude Include="ShaderCache.h" />
     <ClInclude Include="ShaderDeclarations.h" />
     <ClInclude Include="ShaderPatch.h" />

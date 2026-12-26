@@ -4,7 +4,7 @@
 // buffer, an indexed draw into a swap chain. For checking the Vulkan side of
 // d3d11.dll without a game.
 //
-//   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
+//   harness.exe [seconds] [--instance] [--immediate] [--pool] [--nodll] [--noext] [--draws N]
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
@@ -66,7 +66,7 @@
 	X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
 	X(GetPhysicalDeviceMemoryProperties) X(CreateDevice) X(GetDeviceProcAddr) X(CreateWin32SurfaceKHR) \
 	X(DestroySurfaceKHR) X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
-	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
+	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
 
 #define DEVICE_FUNCS(X) \
 	X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
@@ -256,6 +256,7 @@ int main(int argc, char **argv)
 	bool rewrite = false;
 	// The red and green channels on separate pages identify the frame each SRV read.
 	bool bonetick = false;
+	bool immediate = false;
 	bool pool_transfer = false, pool_no_transfer = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
@@ -299,6 +300,8 @@ int main(int argc, char **argv)
 			switch_ini = true;
 		else if (!strcmp(argv[i], "--late-entry"))
 			late_entry = true;
+		else if (!strcmp(argv[i], "--immediate"))
+			immediate = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -825,6 +828,14 @@ int main(int argc, char **argv)
 	swapchain_info.preTransform = capabilities.currentTransform;
 	swapchain_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	swapchain_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+	if (immediate) {
+		VkPresentModeKHR modes[16];
+		uint32_t count = ARRAYSIZE(modes);
+		if (vk.GetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &count, modes) >= 0)
+			for (uint32_t i = 0; i < count; ++i)
+				if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+					swapchain_info.presentMode = modes[i];
+	}
 	swapchain_info.clipped = VK_TRUE;
 	VkSwapchainLatencyCreateInfoNV latency_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
 	latency_info.latencyModeEnable = VK_TRUE;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
+#include <mutex>
 #include <atomic>
 #include <deque>
 #include <optional>
@@ -10,6 +12,7 @@
 
 #include "Dx12Common.h"
 #include "DxilMetadata.h"
+#include "../ShaderRecovery.h"
 #include "../../ShaderFingerprint/Container.h"
 
 std::span<const BYTE> Dx12DxilProgram(const D3D12_SHADER_BYTECODE &bytecode);
@@ -54,8 +57,9 @@ struct Dx12RawRead {
 // Returns the target count, with all slots marked writable if the signature is missing.
 UINT Dx12ReadPixelTargets(const void *bytecode, size_t size, UINT &mask);
 
-// One per distinct bytecode, never freed
 struct Dx12ShaderInfo {
+	struct Dx12ShaderSource *source = nullptr;
+	UINT32 checksum = 0;
 	struct DxilPatchState *patch_state = nullptr;
 	UINT64 hash;
 	Dx12ShaderStage stage;
@@ -103,9 +107,6 @@ struct Dx12ShaderInfo {
 	UINT target_mask = 0xff;
 	DxilInputRows input_rows;
 	DxilTargetIds target_ids;
-	// A copy of the shader as the game gave it, size bytes. Only kept
-	// with hunting on, for marking a shader to write it to ShaderFixes,
-	// or with dx12_keep_shader_bytecode.
 	const BYTE *bytecode;
 	ShaderResourceType srv_types[128] = {};
 };
@@ -195,6 +196,14 @@ struct Dx12RootSignatureInfo {
 	// A draw keeps a pointer while the preparation worker can append another entry.
 	mutable std::deque<Dx12ExtendedSignature> extended;
 	mutable std::vector<Dx12ExtensionLayout> invalid_layouts;
+	struct FailedLayout {
+		Dx12ExtensionLayout layout;
+		std::unique_ptr<ShaderRecovery::Ticket> retry;
+	};
+	mutable std::vector<FailedLayout> failed_layouts;
+	mutable std::mutex extension_lock;
+	mutable std::condition_variable extension_ready;
+	mutable bool extending = false;
 	// Shader combinations can outnumber layouts. Evicting a lookup never releases a signature.
 	struct ExtensionLookup {
 		UINT64 key;
@@ -208,6 +217,7 @@ struct Dx12RootSignatureInfo {
 };
 
 // S_FALSE means the original signature already covers the requested layout.
+ShaderRecovery::Failure Dx12CreationFailure(HRESULT hr);
 HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
 std::optional<bool> Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
 
@@ -303,6 +313,8 @@ inline UINT Dx12ColorWriteMask(const auto &blend)
 }
 
 struct Dx12PipelineInfo {
+	std::shared_ptr<const Dx12ShaderInfo> sources[DX12_STAGE_COUNT];
+	std::shared_ptr<ShaderRecovery::Queue> recovery;
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];
 	Dx12DepthStencilAccess depth_stencil;
 	UINT color_writes = 0xff;
@@ -336,30 +348,29 @@ struct Dx12PipelineInfo {
 		ID3D12PipelineState *pipeline;
 		bool creating;
 		bool prepared = false;
+		std::unique_ptr<ShaderRecovery::Ticket> retry;
 	};
-	mutable SRWLOCK variants_lock = SRWLOCK_INIT;
-	mutable CONDITION_VARIABLE variant_ready = CONDITION_VARIABLE_INIT;
+	mutable std::mutex variants_lock;
+	mutable std::condition_variable variant_ready;
 	mutable std::vector<Variant> variants;
 	unsigned queued_generation = UINT_MAX;
 
 	~Dx12PipelineInfo();
 };
 
-// Set by whatever needs shaders of the game's pipelines kept as the game gave
-// them (Dx12ShaderInfo::bytecode) without hunting being on. DXIL shaders are
-// also kept until the mods have first been loaded, dx12_config_loaded.
-extern volatile bool dx12_keep_shader_bytecode;
 extern std::atomic<unsigned> dx12_patch_queue_limit;
 extern std::atomic<unsigned> dx12_access_stages;
 void Dx12PrepareExistingPipelines();
-extern volatile bool dx12_config_loaded;
 
 // For the methods creating these objects, on success. ppv is what the game
 // asked for, which may be nothing at all.
 void Dx12RegisterRootSignature(void **ppvRootSignature, const void *blob, SIZE_T size);
-void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc);
-void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc);
-void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STREAM_DESC *desc);
+void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+	const std::shared_ptr<ShaderRecovery::Queue> &recovery);
+void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+	const std::shared_ptr<ShaderRecovery::Queue> &recovery);
+void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STREAM_DESC *desc,
+	const std::shared_ptr<ShaderRecovery::Queue> &recovery);
 
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline);
 // What a pipeline of the game is made again with. Where nothing is given the
@@ -403,7 +414,10 @@ struct Dx12PipelineVariantDesc {
 // shaders were not kept, with why in why_failed if that is given.
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
 		const char **why_failed, bool &retry_patch, bool preparing = false);
-const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
+std::shared_ptr<const Dx12ShaderInfo> Dx12FindShader(UINT64 hash);
+std::weak_ptr<const Dx12ShaderInfo> Dx12ShaderOwner(const Dx12ShaderInfo &shader);
+std::shared_ptr<ShaderRecovery::Queue> Dx12ShaderQueue(const Dx12ShaderInfo &shader);
+const Dx12ShaderInfo *Dx12AnalyzeShader(const Dx12ShaderInfo *shader);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.
 // Returns false when neither PSV0 nor RDEF can be read completely.
@@ -414,9 +428,7 @@ UINT Dx12TexcoordRegister(const std::vector<Dx12SignatureElement> &inputs, UINT 
 // Whether any shader the game has made a graphics pipeline of so far is DXIL,
 // which a shader of a mod drawn with that pipeline has to be as well
 bool Dx12GameHasDxilShaders();
-// Appends the shaders seen since the first from of them, in the order they
-// were first seen in
-void Dx12GetShaders(size_t from, std::vector<const Dx12ShaderInfo*> *found);
+size_t Dx12GetShaders(size_t cursor, std::vector<std::shared_ptr<const Dx12ShaderInfo>> *found);
 const Dx12RootSignatureInfo* Dx12FindRootSignature(ID3D12RootSignature *signature);
 void Dx12ReleaseRetiredRootSignatures();
 

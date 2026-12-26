@@ -897,6 +897,9 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 			result.classified = true;
 		}
 		group.link_command_lists_and_filter_index(hash);
+		if (ShaderStats::enabled || RenderTrace::enabled())
+			RenderTrace::shader({shader ? "DX12.Link" : "Vulkan.Link", G->frame_no.load(), hash, 0, 0, 0, 0, 0, 0, 0,
+				name.c_str(), G->mShaderOverrideMap.at(hash).filter_index});
 		result.linked = true;
 	}
 	return result;
@@ -968,104 +971,100 @@ static void order_dxbc_patches(auto &groups)
 	});
 }
 
-static ShaderCache::File shader_source_file(const ShaderRegexGroup &group)
-{
-	uint64_t variant = group.sample_observation.context;
-	for (const auto &model : group.shader_models)
-		variant = fnv_64_buf(model.c_str(), model.size() + 1, variant);
-	for (const auto &temp : group.temp_regs)
-		variant = fnv_64_buf(temp.c_str(), temp.size() + 1, variant);
-	const bool vertex = group.inference == ShaderRegexGroup::MatrixProduct;
-	return {G->SHADER_CACHE_PATH, ShaderCache::Kind::DX11,
-		{group.dx11_hash, ShaderCache::fxc_identity(), ShaderPatchInference::observation_version, variant,
-			uint32_t(vertex ? 'VMUL' : group.observes_sample() ? 'SAMP' : 'GARD'), uint32_t(vertex ? sizeof(VertexSource) : sizeof(uint64_t))}};
-}
+struct ShaderObservation {
+	enum class Kind : uint32_t { None, Guard, Sample, Vertex };
+	struct Key {
+		uint64_t rule, context;
+		Kind kind;
+		VertexSource::Key vertex;
+		uint32_t version = ShaderPatchInference::observation_version;
+		auto operator<=>(const Key &) const = default;
+	} key;
+	struct Value {
+		uint64_t signature;
+		VertexSource::Lanes lanes;
+		unsigned index_slot;
+		bool operator==(const Value &) const = default;
+	} value;
 
-static uint64_t load_source_signature(ShaderCache::File &file)
-{
-	std::vector<BYTE> bytes;
-	std::vector<uint32_t> groups;
-	uint64_t source = 0;
-	if (file.load(bytes, groups, 0) && bytes.size() == sizeof(source))
-		memcpy(&source, bytes.data(), sizeof(source));
-	return source;
-}
-
-static std::vector<VertexSource> load_vertex_sources(ShaderCache::File &file)
-{
-	static_assert(std::has_unique_object_representations_v<VertexSource>);
-	std::vector<BYTE> bytes;
-	std::vector<uint32_t> groups;
-	if (!file.load(bytes, groups, 0) || bytes.empty() || bytes.size() % sizeof(VertexSource))
-		return {};
-	std::vector<VertexSource> sources(bytes.size() / sizeof(VertexSource));
-	memcpy(sources.data(), bytes.data(), bytes.size());
-	for (size_t i = 0; i < sources.size(); ++i)
-		if (sources[i].lanes > VertexSource::Lanes::IndexedZ ||
-		    sources[i].index_slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ||
-		    (i && sources[i - 1].key >= sources[i].key))
-			return {};
-	return sources;
-}
-
-static void observe_shader_sources(const ShaderRegexCandidates &candidates, const ShaderRegexResult &result,
-	const void *data, size_t size, std::span<const uint64_t> sample_sources)
-{
-	std::string assembly;
-	for (auto index : result.match_ids) {
-		auto &group = *candidates.groups[index];
-		const bool vertex = group.inference == ShaderRegexGroup::MatrixProduct;
-		uint64_t source = 0;
-		if (group.observes_sample()) {
-			source = sample_sources.front();
-			sample_sources = sample_sources.subspan(1);
-			if (!source)
-				continue;
-		} else {
-			if (!vertex && (!group.needs_guard_source() || group.guard_source == UINT64_MAX))
-				continue;
-			if (assembly.empty())
-				assembly = disassemble_shader_regex(data, size);
-			if (assembly.empty())
-				continue;
-		}
-		// Several DX11 analysis jobs can finish for one rule. A conflict must survive later matches.
-		static std::mutex mutex;
-		auto file = shader_source_file(group);
-		if (vertex) {
-			auto observed = ShaderPatchInference::observe_vertex(assembly, group, data, size);
-			if (!observed)
-				continue;
-			std::lock_guard lock(mutex);
-			auto sources = load_vertex_sources(file);
-			auto it = std::ranges::lower_bound(sources, observed->key, {}, &VertexSource::key);
-			if (it == sources.end() || it->key != observed->key)
-				sources.insert(it, *observed);
-			else if (*it == *observed || it->lanes == VertexSource::Lanes::Conflict)
-				continue;
-			else
-				it->lanes = VertexSource::Lanes::Conflict;
-			file.save({reinterpret_cast<const BYTE *>(sources.data()), sources.size() * sizeof(VertexSource)}, {});
-			continue;
-		}
-		if (!source)
-			source = ShaderPatchInference::observe_guard(assembly, group);
-		if (!source)
-			continue;
-		std::lock_guard lock(mutex);
-		auto stored = load_source_signature(file);
-		if (group.observes_sample()) {
-			// Disk eviction can remove the rule record between two DXBC hits.
-			auto &observation = group.sample_observation;
-			observation.merge(stored);
-			observation.merge(source);
-			source = observation.accumulated;
-		} else if (stored && stored != source)
-			source = UINT64_MAX;
-		if (stored == source)
-			continue;
-		file.save({reinterpret_cast<const BYTE *>(&source), sizeof(source)}, {});
+	static Kind kind(const ShaderRegexGroup &group)
+	{
+		if (group.observes_sample())
+			return Kind::Sample;
+		if (group.inference == ShaderRegexGroup::MatrixProduct)
+			return Kind::Vertex;
+		return group.needs_guard_source() ? Kind::Guard : Kind::None;
 	}
+
+	bool valid() const
+	{
+		return key.version == ShaderPatchInference::observation_version && key.kind > Kind::None && key.kind <= Kind::Vertex &&
+			value.lanes <= VertexSource::Lanes::IndexedZ && value.index_slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+	}
+};
+static_assert(std::has_unique_object_representations_v<ShaderObservation>);
+
+using Evidence = std::map<ShaderObservation::Key, ShaderObservation::Value>;
+static Evidence accumulated;
+static std::wstring evidence_profile;
+static std::mutex evidence_mutex;
+
+static ShaderCache::File evidence_file()
+{
+	return {G->SHADER_CACHE_PATH, ShaderCache::Kind::Evidence,
+		{0, ShaderCache::fxc_identity(), ShaderPatchInference::observation_version, 0, 0, sizeof(ShaderObservation)}};
+}
+
+static void merge_observations(std::span<const ShaderObservation> observations)
+{
+	for (const auto &[key, value] : observations) {
+		if (!value.signature)
+			continue;
+		auto [found, added] = accumulated.emplace(key, value);
+		if (!added && found->second != value)
+			found->second = {UINT64_MAX, VertexSource::Lanes::Conflict, 0};
+	}
+}
+
+static std::vector<ShaderObservation> read_evidence(ShaderCache::File &file)
+{
+	std::vector<BYTE> bytes;
+	std::vector<uint32_t> groups;
+	if (!file.load(bytes, groups, 0) || bytes.empty() || bytes.size() % sizeof(ShaderObservation))
+		return {};
+	std::vector<ShaderObservation> records(bytes.size() / sizeof(ShaderObservation));
+	memcpy(records.data(), bytes.data(), bytes.size());
+	if (!std::ranges::all_of(records, &ShaderObservation::valid))
+		return {};
+	return records;
+}
+
+static void publish_evidence(std::span<const ShaderObservation> observations)
+{
+	if (observations.empty())
+		return;
+	std::lock_guard lock(evidence_mutex);
+	merge_observations(observations);
+	auto file = evidence_file();
+	const auto mutex = CreateMutexW(nullptr, FALSE, L"Local\\XXMI.ShaderObservations");
+	if (!mutex)
+		return;
+	const auto wait = WaitForSingleObject(mutex, INFINITE);
+	if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+		CloseHandle(mutex);
+		return;
+	}
+	const auto release = [](HANDLE handle) { ReleaseMutex(handle); CloseHandle(handle); };
+	std::unique_ptr<void, decltype(release)> guard(mutex, release);
+	auto stored = read_evidence(file);
+	merge_observations(stored);
+	std::vector<ShaderObservation> snapshot;
+	snapshot.reserve(accumulated.size());
+	for (const auto &[key, value] : accumulated)
+		snapshot.push_back({key, value});
+	const auto bytes = snapshot.size() * sizeof(ShaderObservation);
+	if (bytes && (stored.size() != snapshot.size() || memcmp(stored.data(), snapshot.data(), bytes)))
+		file.save({reinterpret_cast<const BYTE*>(snapshot.data()), bytes}, {});
 }
 
 void index_shader_regex_groups(uint32_t settings)
@@ -1074,12 +1073,12 @@ void index_shader_regex_groups(uint32_t settings)
 	for (auto &[name, group] : shader_regex_groups) {
 		if (name.starts_with(L"ShaderRegex\\"))
 			LogInfoW(L"ShaderRegex: [%ls] source %ls\n", name.c_str(), GetIniSectionSource(name.c_str()).c_str());
-		group.sample_observation = {};
-		if ((group.dxil() && group.projection) || group.translated || group.inference)
-			G->pending_dxil_access_stages |= 1u << (group.shader_models.contains("vs_5_0") ? DX12_STAGE_VS : DX12_STAGE_PS);
-		if (group.spirv() || (group.dxil() && group.patterns.empty()))
-			continue;
-		const bool needs_access = group.pixel_map || (!group.dxil() && group.declaration_only());
+		group.observation_context = 0;
+		group.sample_source = group.guard_source = 0;
+		group.vertex_sources.clear();
+		const bool dxbc = !group.spirv() && (!group.dxil() || !group.patterns.empty());
+		const bool needs_access = (group.dxil() && group.projection) || group.translated || group.inference ||
+			(dxbc && (group.pixel_map || (!group.dxil() && group.declaration_only())));
 		for (const auto &model : group.shader_models) {
 			if (needs_access) {
 				if (model.starts_with("vs_"))
@@ -1087,6 +1086,8 @@ void index_shader_regex_groups(uint32_t settings)
 				if (model.starts_with("ps_"))
 					G->pending_dxil_access_stages |= 1u << DX12_STAGE_PS;
 			}
+			if (!dxbc)
+				continue;
 			auto &candidates = shader_regex_candidates[model];
 			candidates.needs_text |= !group.patterns.empty();
 			candidates.fingerprints |= !!group.fingerprint;
@@ -1103,41 +1104,56 @@ void index_shader_regex_groups(uint32_t settings)
 		for (auto *group : candidates.groups) {
 			const auto &name = group->ini_section;
 			uint64_t key = fnv_64_buf(name.c_str(), (name.size() + 1) * sizeof(wchar_t), group->dx11_hash);
-			if (group->observes_sample()) {
+			if (ShaderObservation::kind(*group) != ShaderObservation::Kind::None) {
 				// A rule sees the edits of preceding groups in each of its shader models.
-				auto &context = group->sample_observation.context;
+				auto &context = group->observation_context;
 				context = fnv_64_buf(&prefix, sizeof(prefix), context);
 				key = fnv_64_buf(&ShaderPatchInference::observation_version, sizeof(ShaderPatchInference::observation_version), key);
 			}
 			for (const auto &temp : group->temp_regs)
 				key = fnv_64_buf(temp.c_str(), temp.size() + 1, key);
+			if (ShaderObservation::kind(*group) != ShaderObservation::Kind::None)
+				group->observation_context = fnv_64_buf(&key, sizeof(key), group->observation_context);
 			candidates.configuration = fnv_64_buf(&key, sizeof(key), candidates.configuration);
 			if (!group->declarations.empty() || std::ranges::any_of(group->patterns, [](const auto &p) { return p.second.do_replace; }))
 				prefix = fnv_64_buf(&key, sizeof(key), prefix);
 		}
 	}
 
-	// Keep one immutable snapshot for all native pipelines in this configuration.
+	ShaderStats::evidence_revision = 0;
 	if (!G->CACHE_SHADERS || !G->SHADER_CACHE_PATH[0] || !ShaderCache::fxc_identity())
 		return;
+	std::lock_guard lock(evidence_mutex);
+	auto file = evidence_file();
+	if (evidence_profile != file.filename()) {
+		evidence_profile = file.filename();
+		accumulated.clear();
+	}
+	merge_observations(read_evidence(file));
+	uint64_t revision = 0;
+	for (const auto &[key, value] : accumulated) {
+		revision = fnv_64_buf(&key, sizeof(key), revision);
+		revision = fnv_64_buf(&value, sizeof(value), revision);
+	}
+	ShaderStats::evidence_revision = revision;
 	for (auto &group : shader_regex_groups | std::views::values) {
-		if (!group.needs_guard_source() && group.inference != ShaderRegexGroup::MatrixProduct && !group.observes_sample())
+		const auto kind = ShaderObservation::kind(group);
+		if (kind == ShaderObservation::Kind::None)
 			continue;
-		auto file = shader_source_file(group);
-		auto include = [&](const void *data, size_t bytes) {
-			group.text_hash = crc32c_hw(group.text_hash, data, bytes);
-			shader_regex_hash = crc32c_hw(shader_regex_hash, data, bytes);
-		};
-		if (group.inference == ShaderRegexGroup::MatrixProduct) {
-			group.vertex_sources = load_vertex_sources(file);
-			if (!group.vertex_sources.empty())
-				include(group.vertex_sources.data(), group.vertex_sources.size() * sizeof(VertexSource));
-		} else {
-			auto &signature = group.observes_sample() ? group.sample_observation.snapshot : group.guard_source;
-			signature = load_source_signature(file);
-			if (group.observes_sample())
-				group.sample_observation.accumulated = signature;
-			include(&signature, sizeof(signature));
+		ShaderObservation::Key prefix{group.dx11_hash, group.observation_context, kind};
+		for (auto it = accumulated.lower_bound(prefix); it != accumulated.end(); ++it) {
+			const auto &[key, value] = *it;
+			if (key.rule != prefix.rule || key.context != prefix.context || key.kind != kind)
+				break;
+			if (kind == ShaderObservation::Kind::Vertex)
+				group.vertex_sources.push_back({key.vertex, value.lanes, value.index_slot});
+			else if (kind == ShaderObservation::Kind::Sample)
+				group.sample_source = value.signature;
+			else
+				group.guard_source = value.signature;
+			const ShaderObservation observation{key, value};
+			group.text_hash = crc32c_hw(group.text_hash, &observation, sizeof(observation));
+			shader_regex_hash = crc32c_hw(shader_regex_hash, &observation, sizeof(observation));
 		}
 	}
 }
@@ -1181,7 +1197,7 @@ static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *
 	result->regex_hash = shader_regex_hash;
 	result->shader_type = type;
 	result->tagline = L"//";
-	std::vector<uint64_t> sample_sources;
+	std::vector<ShaderObservation> observations;
 	if (result->patched) {
 		// A signature parser change only invalidates results that were assembled.
 		auto &code = result->patched_bytecode;
@@ -1191,15 +1207,27 @@ static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *
 			return false;
 		}
 		code.resize(code.size() - sizeof(revision));
-		// One signature per matched sample rule, including zero for an unrecognized blend.
-		const auto count = std::ranges::count_if(result->match_ids, [&](auto id) { return candidates.groups[id]->observes_sample(); });
-		const auto bytes = count * sizeof(uint64_t);
+		const auto count = std::ranges::count_if(result->match_ids, [&](auto id) {
+			return ShaderObservation::kind(*candidates.groups[id]) != ShaderObservation::Kind::None;
+		});
+		const auto bytes = count * sizeof(ShaderObservation);
 		if (code.size() <= bytes)
 			return false;
 		if (bytes) {
-			sample_sources.resize(count);
-			memcpy(sample_sources.data(), code.data() + code.size() - bytes, bytes);
+			observations.resize(count);
+			memcpy(observations.data(), code.data() + code.size() - bytes, bytes);
 			code.resize(code.size() - bytes);
+			auto next = observations.begin();
+			for (auto id : result->match_ids) {
+				auto &group = *candidates.groups[id];
+				const auto kind = ShaderObservation::kind(group);
+				if (kind == ShaderObservation::Kind::None)
+					continue;
+				const auto &record = *next++;
+				if (!record.valid() || record.key.kind != kind || record.key.rule != group.dx11_hash ||
+				    record.key.context != group.observation_context)
+					return false;
+			}
 		}
 		std::string model;
 		if (result->match_ids.empty() || !get_shader_model_from_bytecode(result->patched_bytecode.data(),
@@ -1208,11 +1236,7 @@ static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *
 		for (uint32_t id : result->match_ids)
 			result->tagline += L"[" + candidates.groups[id]->ini_section + L"]";
 	}
-	if (!sample_sources.empty() || (result->patched && std::ranges::any_of(result->match_ids, [&](auto index) {
-			auto &group = *candidates.groups[index];
-			return group.inference == ShaderRegexGroup::MatrixProduct || (group.needs_guard_source() && !group.guard_source);
-		})))
-		observe_shader_sources(candidates, *result, original->GetBufferPointer(), original->GetBufferSize(), sample_sources);
+	publish_evidence(observations);
 	cache_read.result = "hit";
 	ShaderStats::disk_hits.add();
 	return true;
@@ -1374,7 +1398,7 @@ bool PatchMaterialDxbc(const Dx12ShaderInfo &shader, std::vector<const ShaderReg
 
 bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
 		std::span<const BYTE> bytecode, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out,
-		std::vector<uint64_t> *sample_sources)
+		std::vector<ShaderObservation> *observations)
 {
 	ShaderRegexScratch scratch;
 	bool patched = false;
@@ -1406,13 +1430,22 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 		// Match/patch only ShaderRegEx with Pattern.
 		if (!group->patterns.empty()) {
 			// Run patch.
-			uint64_t source = 0;
-			const bool observe = sample_sources && group->observes_sample();
-			group->apply_regex_patterns(asm_text, &match, &patch, scratch, texcoord, samples, observe ? &source : nullptr);
+			const auto kind = observations ? ShaderObservation::kind(*group) : ShaderObservation::Kind::None;
+			ShaderObservation observation{{group->dx11_hash, group->observation_context, kind}};
+			if (kind == ShaderObservation::Kind::Guard)
+				observation.value.signature = ShaderPatchInference::observe_guard(*asm_text, *group);
+			if (kind == ShaderObservation::Kind::Vertex) {
+				if (auto observed = ShaderPatchInference::observe_vertex(*asm_text, *group, bytecode.data(), bytecode.size())) {
+					observation.key.vertex = observed->key;
+					observation.value = {1, observed->lanes, observed->index_slot};
+				}
+			}
+			group->apply_regex_patterns(asm_text, &match, &patch, scratch, texcoord, samples,
+				kind == ShaderObservation::Kind::Sample ? &observation.value.signature : nullptr);
 			if (!match)
 				continue;
-			if (observe)
-				sample_sources->push_back(source);
+			if (kind != ShaderObservation::Kind::None)
+				observations->push_back(observation);
 
 			LogInfo("ShaderRegex: %s %016I64x matches [%S]\n", shader_model.c_str(), hash, group->ini_section.c_str());
 			patched = patched || patch;
@@ -1440,7 +1473,7 @@ static ShaderRegexResult* store_shader_regex_result(UINT64 hash, ShaderRegexResu
 }
 
 static bool build_shader_regex_result(UINT64 hash, const wchar_t *shader_type, const void *bytecode, size_t bytecode_size,
-		const ShaderRegexCandidates &candidates, ShaderRegexResult *result, std::vector<uint64_t> *sample_sources)
+		const ShaderRegexCandidates &candidates, ShaderRegexResult *result, std::vector<ShaderObservation> *observations)
 {
 	bool patch_regex = false;
 	string asm_text;
@@ -1463,7 +1496,7 @@ static bool build_shader_regex_result(UINT64 hash, const wchar_t *shader_type, c
 	// Apply patches from ShaderRegex with Patterns (and Templates).
 	try {
 		patch_regex = apply_shader_regex_groups(&asm_text, shader_type, result->model,
-			{static_cast<const BYTE*>(bytecode), bytecode_size}, hash, &result->tagline, &result->match_ids, sample_sources);
+			{static_cast<const BYTE*>(bytecode), bytecode_size}, hash, &result->tagline, &result->match_ids, observations);
 	} catch (...) {
 		LogInfo("    *** Exception while patching shader\n");
 		return false;
@@ -1503,8 +1536,8 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, cons
 	const auto &candidates = candidates_for(result->model);
 	const auto start = RenderTrace::now();
 	const bool cache = G->CACHE_SHADERS && G->SHADER_CACHE_PATH[0] && ShaderCache::fxc_identity();
-	std::vector<uint64_t> sample_sources;
-	const bool success = build_shader_regex_result(hash, type, data, size, candidates, result, cache ? &sample_sources : nullptr);
+	std::vector<ShaderObservation> observations;
+	const bool success = build_shader_regex_result(hash, type, data, size, candidates, result, cache ? &observations : nullptr);
 	RenderTrace::record(start, "DX11.ShaderPatch", hash, size,
 		!success ? "failed" : result->patched ? "patched" : "unchanged");
 	if (!success)
@@ -1512,11 +1545,11 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, cons
 	if (cache) {
 		std::vector<BYTE> code;
 		if (result->patched) {
-			observe_shader_sources(candidates, *result, data, size, sample_sources);
+			publish_evidence(observations);
 			const auto revision = ShaderCache::Compatibility::Assembly;
-			code.reserve(result->patched_bytecode.size() + sample_sources.size() * sizeof(uint64_t) + sizeof(revision));
+			code.reserve(result->patched_bytecode.size() + observations.size() * sizeof(ShaderObservation) + sizeof(revision));
 			code.append_range(result->patched_bytecode);
-			for (auto source : sample_sources)
+			for (auto source : observations)
 				code.append_range(std::bit_cast<std::array<BYTE, sizeof(source)>>(source));
 			code.append_range(std::bit_cast<std::array<BYTE, sizeof(revision)>>(revision));
 		}

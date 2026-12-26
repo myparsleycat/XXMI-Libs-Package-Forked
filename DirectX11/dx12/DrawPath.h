@@ -124,6 +124,8 @@ void Dx12BundleExecuted(Dx12GraphicsCommandList *list, Dx12GraphicsCommandList *
 // Once per frame of the game (dx12/PresentPass.cpp), with the lock of Bridge.h
 // held
 void Dx12DrawPathFrameEnded();
+void Dx12ClearVisitedShaders();
+void Dx12RelinkShader(const struct Dx12ShaderInfo *shader);
 // After the configuration was read again, which threw away what was worked
 // out for the game's shaders
 void Dx12DrawPathConfigReloaded();

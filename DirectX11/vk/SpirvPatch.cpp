@@ -1942,19 +1942,30 @@ bool make_prelude(const Module &module, const std::vector<std::string> &lines,
 	return true;
 }
 
+SpirvPatchOutcome patch_failure(SpirvError error)
+{
+	return error == SpirvError::Transient ? SpirvPatchOutcome::TRANSIENT : SpirvPatchOutcome::FAILED;
+}
+
 // How the module passes the validator, if it does at all
-std::expected<SpirvLayoutRules, std::string> layout_rules_of(std::span<const uint32_t> code)
+std::expected<SpirvLayoutRules, SpirvPatchOutcome> layout_rules_of(std::span<const uint32_t> code, std::string &why)
 {
 	std::string error, first;
 
 	for (int i = 0; i < SPIRV_LAYOUT_COUNT; i++) {
 		auto rules = static_cast<SpirvLayoutRules>(i);
-		if (SpirvValidate(code.data(), code.size(), rules, &error))
+		auto status = SpirvValidate(code.data(), code.size(), rules, &error);
+		if (status)
 			return rules;
+		if (status.error() == SpirvError::Transient) {
+			why = std::move(error);
+			return std::unexpected(SpirvPatchOutcome::TRANSIENT);
+		}
 		if (first.empty())
 			first = error;
 	}
-	return std::unexpected("the shader as it is does not pass the validator: " + first);
+	why = "the shader as it is does not pass the validator: " + first;
+	return std::unexpected(SpirvPatchOutcome::FAILED);
 }
 
 bool patch_sample(std::string &text, uint32_t result_id, const ShaderRegexPattern &pattern,
@@ -2040,9 +2051,9 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 		return SpirvPatchOutcome::FAILED;
 	}
 	Module &module = *parsed;
-	if (!SpirvDisassemble(code.data(), code.size(), false, &raw, &error)) {
+	if (auto status = SpirvDisassemble(code.data(), code.size(), false, &raw, &error); !status) {
 		*why = "could not be disassembled: " + error;
-		return SpirvPatchOutcome::FAILED;
+		return patch_failure(status.error());
 	}
 	for (start = 0; start < raw.size(); start = end + 1) {
 		end = raw.find('\n', start);
@@ -2339,14 +2350,12 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	if (keep_text)
 		patched->after = out;
 
-	auto rules = layout_rules_of(code);
-	if (!rules) {
-		*why = std::move(rules).error();
-		return SpirvPatchOutcome::FAILED;
-	}
-	if (!SpirvAssemble(out, code[1], true, &patched->code, &error)) {
+	auto rules = layout_rules_of(code, *why);
+	if (!rules)
+		return rules.error();
+	if (auto status = SpirvAssemble(out, code[1], true, &patched->code, &error); !status) {
 		*why = "could not be assembled: " + error;
-		return SpirvPatchOutcome::FAILED;
+		return patch_failure(status.error());
 	}
 	for (start = 5; start < patched->code.size(); start += patched->code[start] >> 16) {
 		const uint32_t *word = &patched->code[start];
@@ -2359,9 +2368,9 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 			patched->code[start + 3] = 0;
 		}
 	}
-	if (!SpirvValidate(patched->code.data(), patched->code.size(), *rules, &error)) {
+	if (auto status = SpirvValidate(patched->code.data(), patched->code.size(), *rules, &error); !status) {
 		*why = "the patched shader does not pass the validator: " + error;
-		return SpirvPatchOutcome::FAILED;
+		return patch_failure(status.error());
 	}
 	// The prelude includes every candidate. Projected updates can use a subset of their declarations.
 	for (const SpirvDeclaration &declaration : declarations) {
@@ -2490,6 +2499,16 @@ SpirvPatchCandidates SpirvStageGroups(const char *stage)
 	return candidates;
 }
 
+SpirvPatchOutcome SpirvValidatePatch(std::span<const uint32_t> code, const SpirvPatched &patched)
+{
+	std::string error;
+	auto rules = layout_rules_of(code, error);
+	if (!rules)
+		return rules.error();
+	auto status = SpirvValidate(patched.code.data(), patched.code.size(), *rules, &error);
+	return status ? SpirvPatchOutcome::PATCHED : patch_failure(status.error());
+}
+
 uint64_t SpirvPatchGroupsKey(const SpirvPatchCandidates &candidates, MaterialSlots materials)
 {
 	uint64_t key = 0xcbf29ce484222325;
@@ -2516,6 +2535,7 @@ uint64_t SpirvPatchGroupsKey(const SpirvPatchCandidates &candidates, MaterialSlo
 				if (!hash_group(provider))
 					return 0;
 	}
+	key = SpirvPatchCacheHash(materials.words.data(), sizeof(materials.words), key);
 	if (auto aliases = materials.aliases(); !aliases.empty())
 		key = SpirvPatchCacheHash(aliases.data(), aliases.size_bytes(), key);
 	return key ? key : 1;
@@ -2600,9 +2620,9 @@ extern "C" __declspec(dllexport) int VkSpirvPatchFile(const wchar_t *in_path, in
 		return answer(again == code ? 0 : 1, again == code ? "same" : "different words");
 	}
 	if (mode == 1) {
-		auto rules = layout_rules_of(code);
+		auto rules = layout_rules_of(code, error);
 		if (!rules)
-			return answer(-1, rules.error());
+			return answer(-1, error);
 		return answer(static_cast<int>(*rules), "valid");
 	}
 

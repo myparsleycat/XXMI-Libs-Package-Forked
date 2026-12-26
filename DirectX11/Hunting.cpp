@@ -1218,7 +1218,7 @@ static void DumpMarkedShader(UINT64 hash, const char *type)
 	}
 
 	const bool vulkan = VkModsHaveDevice();
-	const Dx12ShaderInfo *shader = vulkan ? nullptr : Dx12FindShader(hash);
+	auto shader = vulkan ? nullptr : Dx12FindShader(hash);
 	auto spirv = vulkan ? VkShaderCode(hash) : nullptr;
 	if (!spirv && (!shader || !shader->bytecode)) {
 		LogOverlay(LOG_INFO, "> Original %s bytecode unavailable for %016llx-%s\n",
@@ -1250,7 +1250,7 @@ static void DumpMarkedShader(UINT64 hash, const char *type)
 	if (check_shader_file_already_exists(path.data(), ShaderFile::Reference))
 		return;
 	string assembly, error;
-	bool success = spirv ? SpirvDisassemble(spirv->data(), spirv->size(), false, &assembly, &error)
+	bool success = spirv ? SpirvDisassemble(spirv->data(), spirv->size(), false, &assembly, &error).has_value()
 		: Dx12DxcDisassemble(shader->bytecode, shader->size, &assembly, &error);
 	if (success)
 		WriteMarkedFile(path, assembly.data(), assembly.size());
@@ -2151,6 +2151,7 @@ void TimeoutHuntingBuffers()
 {
 	G->mVisitedVertexBuffers.clear();
 	G->mVisitedIndexBuffers.clear();
+	Dx12ClearVisitedShaders();
 	G->mVisitedVertexShaders.clear();
 	G->mVisitedPixelShaders.clear();
 	G->mVisitedComputeShaders.clear();

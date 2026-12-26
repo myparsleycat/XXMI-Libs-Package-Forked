@@ -190,6 +190,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
+		mQueue->mDevice->mShaderRecovery->frame++;
 		serial = Dx12PresentBegin(this);
 		Dx12FramePresented();
 		Dx12RayFramePresented(mQueue->mDevice);
@@ -200,6 +201,8 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	}
 	if (SUCCEEDED(hr))
 		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
+	else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+		mQueue->mDevice->mShaderRecovery->lost = true;
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 	if (serial)
 		Dx12PresentEnd(this, serial, hr);
@@ -218,6 +221,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
+		mQueue->mDevice->mShaderRecovery->frame++;
 		serial = Dx12PresentBegin(this);
 		Dx12FramePresented();
 		Dx12RayFramePresented(mQueue->mDevice);
@@ -228,6 +232,8 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 	}
 	if (SUCCEEDED(hr))
 		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
+	else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+		mQueue->mDevice->mShaderRecovery->lost = true;
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 	if (serial)
 		Dx12PresentEnd(this, serial, hr);

@@ -1930,6 +1930,8 @@ struct Dx12DrawScope {
 	UINT patched_stages;
 	bool pixel_patch_only;
 	UINT64 patched_srvs[DX12_STAGE_COUNT][2];
+	TextureSlots bound_srvs[DX12_STAGE_COUNT];
+	const char *fallback;
 	// A mod's shaders could not be given to the draw being applied
 	bool custom_failed;
 	// The game's root signature extended for the registers of those that it
@@ -4279,6 +4281,7 @@ static bool write_added_srv(const ShimState *mod, Dx12ShaderStage stage, UINT sl
 			return false;
 		if (view && !view->resource->foreign && view->handle.ptr && Dx12ShimUseOnGameList(view->resource, scope->list)) {
 			dx12_shim->device->CopyDescriptorsSimple(1, descriptor, view->handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			scope->bound_srvs[stage].include(slot);
 			return true;
 		}
 	}
@@ -4403,6 +4406,8 @@ static bool apply_shader_resources(const ShimState *mod, std::optional<Dx12GameL
 				continue;
 			if (!patch_srv_descriptor(stage, srv, &descriptor) || !write_raw_read(mod, uav, descriptor))
 				return false;
+			if (mod->om_uavs[uav])
+				scope->bound_srvs[stage].include(srv);
 		}
 		for (word = 0; word < ARRAYSIZE(mod->stages[stage].srv_mask); word++) {
 			UINT64 required = textures[word / 2];
@@ -4524,6 +4529,8 @@ static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE
 					if (binding != shader->raw_reads.end()) {
 						if (!write_raw_read(mod, binding->uav, cpu))
 							return false;
+						if (mod->om_uavs[binding->uav])
+							scope->bound_srvs[stage].include(reg);
 						cpu.ptr += dx12_shim_view_increment;
 						continue;
 					}
@@ -6600,10 +6607,11 @@ static bool extra_sampler(Dx12ShaderStage stage, UINT reg, const ShimState *mod,
 // Only the extra registers and static samplers affect serialization. The shader
 // key skips register resolution on repeat draws, independently of the layout limit.
 static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc *variant, UINT stages,
-		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool *can_prepare)
+		const Dx12RootSignatureInfo *signature, ID3D12Device *device, const std::shared_ptr<ShaderRecovery::Queue> &queue,
+		bool preparing, const char *&failure)
 {
-	const bool preparing = can_prepare != nullptr;
-	static bool too_many;
+	failure = "incompatible root signature";
+	static std::atomic_flag too_many;
 	auto &extended = signature->extended;
 	Dx12ExtendedSignature entry = {};
 	Dx12RegisterLocation location;
@@ -6631,8 +6639,8 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 	}
 	// Reload takes the shim lock before the worker's configuration lock.
 	// The worker may only use immutable signature data and this cache.
-	static std::mutex extension_lock;
-	std::lock_guard guard(extension_lock);
+	std::unique_lock guard(signature->extension_lock);
+	signature->extension_ready.wait(guard, [&] { return !signature->extending; });
 	constexpr size_t layout_limit = 64;
 	constexpr size_t lookup_count = 2 * layout_limit;
 	auto &lookups = signature->extension_lookup;
@@ -6640,9 +6648,9 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 		lookups.resize(lookup_count);
 	auto &lookup = lookups[key % lookup_count];
 	if (lookup.valid && lookup.key == key) {
-		if (preparing)
-			*can_prepare = lookup.original;
-		else if (lookup.extension)
+		if (lookup.original || lookup.extension)
+			failure = nullptr;
+		if (!preparing && lookup.extension)
 			lookup.extension->prepared = false;
 		return lookup.extension;
 	}
@@ -6686,22 +6694,65 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			if (existing == entry) {
 				if (!preparing)
 					existing.prepared = false;
+				failure = nullptr;
 				lookup = {key, &existing, false, true};
 				return &existing;
 			}
 			used += !existing.prepared;
 		}
-		if (preparing && extended.size() >= layout_limit)
-			return NULL;
-		if (!preparing && used >= layout_limit) {
-			log_once(&too_many, "Too many distinct root signature extensions.");
-			goto unextended;
+		if ((preparing ? extended.size() : used) >= layout_limit) {
+			ShaderStats::layout_full.add();
+			failure = "root signature extension limit";
+			if (!preparing && !too_many.test_and_set())
+				Dx12DumpNote("*** Too many distinct root signature extensions.\n");
+			return nullptr;
 		}
 		auto &invalid = signature->invalid_layouts;
 		if (std::ranges::find(invalid, entry) != invalid.end())
 			goto unextended;
-		const HRESULT hr = Dx12ExtendRootSignature(signature, device, &entry);
+		auto &failures = signature->failed_layouts;
+		auto failed = std::ranges::find(failures, entry, &Dx12RootSignatureInfo::FailedLayout::layout);
+		if (queue->lost || (failed != failures.end() && !failed->retry->claim())) {
+			failure = "root signature unavailable";
+			return nullptr;
+		}
+		signature->extending = true;
+		guard.unlock();
+		HRESULT hr;
+		try {
+			hr = Dx12ExtendRootSignature(signature, device, &entry);
+		} catch (const std::bad_alloc &) {
+			hr = E_OUTOFMEMORY;
+		}
+		guard.lock();
+		signature->extending = false;
+		signature->extension_ready.notify_all();
+		const auto attempt = failed == failures.end() ? 1 : failed->retry->attempts + 1;
+		if (failed != failures.end())
+			ShaderStats::retries.add();
+		if (FAILED(hr) && hr != E_INVALIDARG) {
+			ShaderStats::failures.add();
+			if (failed == failures.end()) {
+				failures.push_back({entry, std::make_unique<ShaderRecovery::Ticket>(queue)});
+				failed = failures.end() - 1;
+			}
+			failed->retry->fail(Dx12CreationFailure(hr));
+			if (ShaderStats::enabled || RenderTrace::enabled())
+				RenderTrace::shader({preparing ? "DX12.PrepareLayout" : "DX12.DrawLayout", queue->frame.load(),
+					0, 0, key, hr, attempt, failed->retry->due, queue->pending()});
+			failure = "root signature creation failed";
+			return nullptr;
+		}
+		if (failed != failures.end()) {
+			if (SUCCEEDED(hr))
+				ShaderStats::recovered.add();
+			if (ShaderStats::enabled || RenderTrace::enabled())
+				RenderTrace::shader({preparing ? "DX12.PrepareLayout" : "DX12.DrawLayout", queue->frame.load(),
+					0, 0, key, hr, attempt, 0, queue->pending()});
+			failures.erase(failed);
+		}
 		if (hr == S_OK) {
+			failure = nullptr;
 			entry.prepared = preparing;
 			extended.push_back(std::move(entry));
 			lookup = {key, &extended.back(), false, true};
@@ -6719,9 +6770,9 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 	} else
 		original = true;
 unextended:
-	if (preparing)
-		*can_prepare = original;
-	else
+	if (original)
+		failure = nullptr;
+	if (!preparing)
 		lookup = {key, nullptr, original, true};
 	return NULL;
 }
@@ -6748,11 +6799,11 @@ void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild 
 	if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device))))
 		return;
 	if (auto signature = Dx12FindRootSignature(info->root_signature)) {
-		bool original = false;
-		if (auto extension = extension_for(&variant, stages, signature, device.Get(), &original)) {
+		const char *failure;
+		if (auto extension = extension_for(&variant, stages, signature, device.Get(), info->recovery, true, failure)) {
 			variant.root_signature = extension->signature;
 			variant.root_hash = extension->blob_hash;
-		} else if (!original)
+		} else if (failure)
 			return;
 	} else if (info->root_signature)
 		return;
@@ -6761,7 +6812,7 @@ void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild 
 	Dx12PipelineVariant(info, device.Get(), &variant, nullptr, retry, true);
 }
 
-enum class PipelineMode { ExtendSignature, OriginalSignature, OriginalShaders };
+enum class PipelineMode { ExtendSignature, OriginalShaders };
 
 // An input layout of a mod is what the engine set that is not the game's, and
 // shaders of a mod are what it set for a draw of its own. On D3D12 either
@@ -6904,13 +6955,18 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 		}
 	}
 
-	if (mode == PipelineMode::OriginalSignature && (patched_stages & 1u << DX12_STAGE_PS) && wanted.shaders[DX12_STAGE_PS]->uav) {
-		wanted.shaders[DX12_STAGE_PS] = nullptr;
-		patched_stages &= ~(1u << DX12_STAGE_PS);
-	}
 	variant_stages = stages | patched_stages;
-	if (variant_stages && mode == PipelineMode::ExtendSignature && scope->signature)
-		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, nullptr);
+	if (variant_stages && mode == PipelineMode::ExtendSignature && scope->signature) {
+		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, scope->pipeline->recovery, false, why);
+		if (why) {
+			scope->fallback = why;
+			if (stages || wanted.removed_stages) {
+				stats.custom_failed++;
+				scope->custom_failed = true;
+			}
+			return apply_pipeline(mod, mod_draw, PipelineMode::OriginalShaders, targets);
+		}
+	}
 	if (extension) {
 		wanted.root_signature = extension->signature;
 		wanted.root_hash = extension->blob_hash;
@@ -6936,6 +6992,8 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 	}
 	if (retry_patch)
 		return apply_pipeline(mod, mod_draw, mode, targets);
+	if (!variant && why)
+		scope->fallback = why;
 	scope->blend_overridden = variant && wanted.blend_override;
 	scope->depth_stencil_overridden = variant && wanted.depth_stencil_override;
 	if (variant && extension)
@@ -7033,17 +7091,27 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 	restore_overrides();
 	// Before the bindings, which go by the shaders of the draw
 	scope->custom_failed = false;
+	scope->fallback = "";
+	std::ranges::fill(scope->bound_srvs, TextureSlots{});
+	if (RenderTrace::enabled())
+		memset(scope->patched_srvs, 0, sizeof(scope->patched_srvs));
 	apply_pipeline(mod, mod_draw, PipelineMode::ExtendSignature, targets);
-	if (scope->extension.signature && !write_extra_tables(mod, extra_tables, writes)) {
-		static bool no_room;
-
-		log_once(&no_room, "Descriptors for registers of a mod's shaders the game's root signature has nothing for were unavailable, or a writable UAV was bound. The draw was made with the game's shaders.");
+	auto discard_custom_pipeline = [&] {
 		writes.reset();
 		if (scope->custom_stages) {
 			stats.custom_draws--;
-			stats.custom_extended--;
+			stats.custom_extended -= scope->extension.signature != nullptr;
+			stats.custom_failed++;
+			scope->custom_failed = true;
 		}
-		apply_pipeline(mod, mod_draw, PipelineMode::OriginalSignature, targets);
+	};
+	if (scope->extension.signature && !write_extra_tables(mod, extra_tables, writes)) {
+		static bool no_room;
+
+		log_once(&no_room, "Extra descriptors for the mod's shaders were unavailable or a writable UAV was bound.");
+		discard_custom_pipeline();
+		scope->fallback = "extension bindings unavailable";
+		apply_pipeline(mod, mod_draw, PipelineMode::OriginalShaders, targets);
 	}
 	// With the game's heaps and tables the draw reads all it would have,
 	// but for what a mod binds through a table
@@ -7055,12 +7123,9 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 		scope->side_impossible = true;
 		// Those are in the side heap as well
 		if (scope->extension.signature) {
-			writes.reset();
-			if (scope->custom_stages) {
-				stats.custom_draws--;
-				stats.custom_extended--;
-			}
-			apply_pipeline(mod, mod_draw, PipelineMode::OriginalSignature, targets);
+			discard_custom_pipeline();
+			scope->fallback = "descriptor heap unavailable";
+			apply_pipeline(mod, mod_draw, PipelineMode::OriginalShaders, targets);
 		}
 	}
 	use_root_signature(scope->extension.signature);
@@ -7071,14 +7136,10 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 
 	bool ready = apply_bound_resources(mod, writes);
 	if (ready && (scope->custom_stages || scope->patched_stages) && !apply_shader_resources(mod, writes)) {
-		writes.reset();
-		if (scope->custom_stages) {
-			stats.custom_draws--;
-			stats.custom_extended -= scope->extension.signature != nullptr;
-			stats.custom_failed++;
-		}
+		discard_custom_pipeline();
 		restore_list();
 		scope->custom_failed = true;
+		scope->fallback = "patch bindings unavailable";
 		apply_pipeline(mod, mod_draw, PipelineMode::OriginalShaders, targets);
 		ready = apply_bound_resources(mod, writes);
 	}
@@ -7464,6 +7525,26 @@ static bool check_mod_indices(std::span<const ModDraw> draws, bool game_target)
 	return true;
 }
 
+static void trace_shader_draw()
+{
+	if (!RenderTrace::enabled())
+		return;
+	auto &game = scope->list->mState;
+	for (auto stage : graphics_stages) {
+		const auto *original = scope->pipeline->shaders[stage];
+		const auto *active = scope->variant ? scope->shaders[stage] : original;
+		if (!original && !active)
+			continue;
+		const auto &bound = scope->bound_srvs[stage].words;
+		const bool patched = scope->variant && (scope->patched_stages & (1u << stage));
+		RenderTrace::draw(scope->pipeline->recovery->frame.load(), {
+			original ? original->hash : 0, active ? active->hash : 0, UINT64(scope->variant ? scope->variant : game.pipeline),
+			UINT64(scope->root_signature ? scope->root_signature : game.graphics.signature),
+			{scope->patched_srvs[stage][0], scope->patched_srvs[stage][1]},
+			{patched ? bound[0] : 0, patched ? bound[1] : 0}, scope->fallback, unsigned(stage)});
+	}
+}
+
 static bool record_mod_draw(bool indexed, const ModDraw &draw);
 
 static bool draw_has_samples(const ShimState &mod, bool inherit_pipeline)
@@ -7733,6 +7814,7 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 		list->DrawIndexedInstanced(draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
 	else
 		return false;
+	trace_shader_draw();
 	const auto &mod = *dx12_shim->shim_context->mState;
 	const bool game_target = !has_draw_targets(mod);
 	if (G->analyse_frame) {
@@ -7914,9 +7996,11 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	memcpy(opened->shaders, pipeline->shaders, sizeof(opened->shaders));
 	opened->custom_stages = 0;
 	opened->patched_stages = 0;
+	memset(opened->patched_srvs, 0, sizeof(opened->patched_srvs));
 	opened->custom_failed = false;
 	opened->extension.signature = NULL;
 	opened->root_signature = NULL;
+	opened->fallback = "";
 	opened->vbs_changed = 0;
 	opened->index_replacement = {};
 	opened->rejected_indices = false;
@@ -8932,6 +9016,26 @@ static void prime_filter(const Dx12PipelineInfo *pipeline)
 // -----------------------------------------------------------------------------
 // The calls of the game
 
+// Keep the same lifetime as the visited sets, including after a PSO is released.
+static std::vector<std::shared_ptr<const Dx12ShaderInfo>> visited_shaders;
+
+static void visit_shader(std::set<UINT64> &visited, UINT64 hash)
+{
+	if (!hash || !visited.insert(hash).second)
+		return;
+	auto shader = Dx12FindShader(hash);
+	if (shader && shader->bytecode) {
+		visited_shaders.push_back(shader);
+		ShaderStats::pinned_source_bytes += shader->size;
+	}
+}
+
+void Dx12ClearVisitedShaders()
+{
+	visited_shaders.clear();
+	ShaderStats::pinned_source_bytes = 0;
+}
+
 void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes, bool hunting_only)
 {
 	// The draws that were not stopped for count as well
@@ -8967,16 +9071,11 @@ void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashe
 		RegisterVisitedIndexBufferNoLock(mCurrentIndexBuffer);
 		for (slot = 0; slot < ARRAYSIZE(mCurrentVertexBuffers); slot++)
 			RegisterVisitedVertexBufferNoLock(mCurrentVertexBuffers[slot], slot);
-		if (mCurrentVertexShader)
-			G->mVisitedVertexShaders.insert(mCurrentVertexShader);
-		if (mCurrentPixelShader)
-			G->mVisitedPixelShaders.insert(mCurrentPixelShader);
-		if (mCurrentGeometryShader)
-			G->mVisitedGeometryShaders.insert(mCurrentGeometryShader);
-		if (mCurrentHullShader)
-			G->mVisitedHullShaders.insert(mCurrentHullShader);
-		if (mCurrentDomainShader)
-			G->mVisitedDomainShaders.insert(mCurrentDomainShader);
+		visit_shader(G->mVisitedVertexShaders, mCurrentVertexShader);
+		visit_shader(G->mVisitedPixelShaders, mCurrentPixelShader);
+		visit_shader(G->mVisitedGeometryShaders, mCurrentGeometryShader);
+		visit_shader(G->mVisitedHullShaders, mCurrentHullShader);
+		visit_shader(G->mVisitedDomainShaders, mCurrentDomainShader);
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
@@ -9022,7 +9121,7 @@ const ShaderBindings* HackerContext::Dx12CurrentShaderBindings(wchar_t shader_ty
 		return VkScopeShaderBindings(stage);
 	if (scope->skin && stage == DX12_STAGE_VS)
 		stage = DX12_STAGE_CS;
-	const auto *shader = scope->pipeline->shaders[stage];
+	const auto *shader = Dx12AnalyzeShader(scope->pipeline->shaders[stage]);
 	return shader ? shader->bindings : nullptr;
 }
 
@@ -9032,7 +9131,7 @@ bool HackerContext::Dx12BeforeDispatch(DispatchContext *context, UINT64 shader_h
 
 	if (G->hunting == HUNTING_MODE_ENABLED && shader_hash) {
 		EnterCriticalSectionPretty(&G->mCriticalSection);
-		G->mVisitedComputeShaders.insert(shader_hash);
+		visit_shader(G->mVisitedComputeShaders, shader_hash);
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
@@ -9142,6 +9241,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	const bool index_unbound = indexed && dx12_shim->shim_context->mState->ib_unbound;
 	const bool skip_draw = c.call_info.skip || index_unbound;
 	const auto draw_game = [&] {
+		trace_shader_draw();
 		if (indexed) {
 			const bool raster = list->mRays.TracksCommands() && !skip_draw && !scope->rejected_indices && !scope->mod_draw_submitted &&
 				!scope->vbs_changed && !scope->index_replacement.BufferLocation && !scope->topology_changed &&
@@ -9308,7 +9408,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		if (G->hunting == HUNTING_MODE_ENABLED) {
 			CriticalSectionGuard(&G->mCriticalSection);
 			UINT64 hash = hashes[DX12_STAGE_VS];
-			G->mVisitedComputeShaders.insert(hash);
+			visit_shader(G->mVisitedComputeShaders, hash);
 			skip_dispatch = G->mSelectedComputeShader == hash && G->marking_mode == MarkingMode::SKIP;
 		}
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
@@ -9422,6 +9522,7 @@ static void log_selected_shaders()
 // here, so the ones it has made pipelines of since the last frame are linked
 // up now.
 static size_t regex_linked_shaders;
+static std::unordered_map<UINT64, std::weak_ptr<const Dx12ShaderInfo>> completed_shaders;
 static HashSet patches_without_callbacks;
 static bool patches_changed;
 static LONGLONG regex_config_ready;
@@ -9430,9 +9531,9 @@ void Dx12DrawPathConfigReloaded()
 {
 	refresh_skin_state();
 	regex_linked_shaders = 0;
+	completed_shaders.clear();
 	patches_changed |= !patches_without_callbacks.empty();
 	patches_without_callbacks.clear();
-	DxilForgetOldPatches();
 	regex_config_ready = shader_regex_dxil_groups ? ShaderStats::now() : 0;
 	Dx12PrepareExistingPipelines();
 	forget_unpacked_buffers();
@@ -9504,27 +9605,37 @@ static void note_memory()
 	dx12_memory.game_restores = dx12_memory.game_restore_failures = 0;
 }
 
+void Dx12RelinkShader(const Dx12ShaderInfo *shader)
+{
+	completed_shaders.insert_or_assign(shader->hash, Dx12ShaderOwner(*shader));
+}
+
 static void link_shader_regex()
 {
-	std::vector<const Dx12ShaderInfo*> found;
-
-	Dx12GetShaders(regex_linked_shaders, &found);
-	regex_linked_shaders += found.size();
-	if (!shader_regex_d3d_groups && !shader_regex_dxil_groups)
-		return;
-
-	for (const Dx12ShaderInfo *shader : found) {
+	std::vector<std::shared_ptr<const Dx12ShaderInfo>> found;
+	regex_linked_shaders = Dx12GetShaders(regex_linked_shaders, &found);
+	for (const auto &source : found)
+		completed_shaders.insert_or_assign(source->hash, source);
+	for (auto &[hash, owner] : completed_shaders) {
+		auto source = owner.lock();
+		if (!source)
+			continue;
+		auto shader = Dx12AnalyzeShader(source.get());
+		if (!shader || (!shader_regex_d3d_groups && !shader_regex_dxil_groups))
+			continue;
 		auto matches = DxilMatchedGroups(shader);
-		auto links = link_shader_regex_groups(dx12_stage_names[shader->stage], shader->hash, shader->declarations, shader, matches);
-		// Callback-free patches have no ShaderOverride to select this pipeline.
+		if (unlink_shader_regex_command_lists_and_filter_index(hash))
+			++G->shader_override_generation;
+		auto links = link_shader_regex_groups(dx12_stage_names[shader->stage], hash, shader->declarations, shader, matches);
 		if (!matches.empty() && !links.linked)
-			patches_changed |= patches_without_callbacks.insert(shader->hash).second;
+			patches_changed |= patches_without_callbacks.insert(hash).second;
+		else
+			patches_changed |= patches_without_callbacks.erase(hash) != 0;
 
-		// The engine is shown a dispatch that skins as a draw with this
-		// shader for its vertex shader, see Dx12Dispatch
-		if (is_skinning_shader(shader) && link_shader_regex_groups("vs", shader->hash, nullptr).linked)
-			Dx12DumpNote("Skinning: compute shader %016llx is taken to skin meshes, its dispatches are draws to the mods\n", shader->hash);
+		if (is_skinning_shader(shader) && link_shader_regex_groups("vs", hash, nullptr).linked)
+			Dx12DumpNote("Skinning: compute shader %016llx is taken to skin meshes, its dispatches are draws to the mods\n", hash);
 	}
+	completed_shaders.clear();
 }
 
 void Dx12DrawPathFrameEnded()

@@ -1,11 +1,14 @@
 """Compare material and translated shader commands with direct bindings on the same draws."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import sys
+import time
 
 from check import execute, fnv64, text
 
@@ -1740,18 +1743,55 @@ fabric = ResourceGreen
                     shutil.copy2(out / (f"{api}-{source}.shdr" if product else "vs.bin"), directory / "vs.bin")
                     pixel = f"{api}-{source}.shdr" if observed else "ps.bin" if product else f"prior-{source}.bin"
                     shutil.copy2(out / pixel, directory / "ps.bin")
-                    if case != "pair_update_evicted" or source == "left":
+                    if case == "prior_conflict":
+                        shader_hash = fnv64((directory / "ps.bin").read_bytes())
+                        with paused_harness([seed, "dx11-cache", directory / "d3d11.dll", directory], directory):
+                            deadline = time.monotonic() + 5
+                            while not any((directory / "ShaderCache").rglob(f"{shader_hash}-00000070-*.bin")):
+                                if time.monotonic() > deadline:
+                                    raise AssertionError(f"Missing cached guard shader {source}")
+                                time.sleep(0.01)
+                    elif case != "pair_update_evicted" or source == "left":
                         execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
                     if case not in ("pair_update_evicted", "pair_update_observed"):
                         continue
-                    observation, = (directory / "ShaderCache").rglob("*-53414d50-*.bin")
+                    observation = directory / "ShaderCache/Observations/dx11.bin"
                     if case == "pair_update_evicted" and source == "left":
                         observation.unlink()
                         execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
                     else:
-                        # Evict SAMP after configuration loading, before the cached left or conflicting right shader.
+                        # Remove the snapshot between configuration loading and the cached left or conflicting right shader.
                         with paused_harness([seed, "dx11-sync", directory / "d3d11.dll", directory], directory):
                             observation.unlink()
+                if case == "prior_conflict":
+                    cache = directory / "ShaderCache"
+                    snapshot = cache / "Observations/dx11.bin"
+                    entries = list(cache.rglob("*-00000070-*.bin"))
+                    if len(entries) != 2:
+                        raise AssertionError("Expected both DX11 guard shaders to be cached")
+                    cold = snapshot.read_bytes()
+                    for order in (sources, sources[::-1]):
+                        snapshot.unlink()
+                        for source in (*order, order[0]):
+                            shutil.copy2(out / f"prior-{source}.bin", directory / "ps.bin")
+                            execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
+                        if snapshot.read_bytes() != cold:
+                            raise AssertionError(f"{api}: warm guard conflict changed in order {order}")
+                    snapshot.unlink()
+                    ready = Barrier(len(sources), timeout=30)
+
+                    def replay(source):
+                        inputs = directory / source
+                        inputs.mkdir(exist_ok=True)
+                        shutil.copy2(out / "vs.bin", inputs)
+                        shutil.copy2(out / f"prior-{source}.bin", inputs / "ps.bin")
+                        with paused_harness([seed, "dx11-sync", directory / "d3d11.dll", inputs], directory):
+                            ready.wait()
+
+                    with ThreadPoolExecutor(len(sources)) as pool:
+                        list(pool.map(replay, sources))
+                    if snapshot.read_bytes() != cold:
+                        raise AssertionError(f"{api}: concurrent guard replay lost evidence")
                 if case == "prior_changed":
                     rule = mods / "prior.ini"
                     text(rule, rule.read_text().replace("if_z $flag.x", "if_nz $flag.x"))
@@ -1866,7 +1906,7 @@ dcl_resource_texture2d (float,float,float,float) t127
                     shader = "ps_normal.spv" if case == "inferred_normal" else "ps_ambiguous.spv"
                     shutil.copy2(harness / "vk/bin" / shader, directory / "ps.spv")
                 # Vulkan compiles patched pipelines asynchronously after the first draw.
-                options = ["--pool", "--frames", "60", "--min-seconds", "0.5"]
+                options = ["--pool", "--immediate", "--frames", "60", "--min-seconds", "0.5"]
                 if case.startswith("uv_"):
                     shutil.copy2(harness / "vk/bin/ps_uv.spv", directory / "ps.spv")
                 if case.startswith(("guard_", "predicate_", "combined_", "prior_", "offset_", "dither_", "limits_", "unit_", "matrix_", "view_")):
@@ -2986,6 +3026,25 @@ normal_slot = 128
                         subprocess.run(write_config, check=True)
                     if (directory / "reload.bmp").read_bytes() != images[case]:
                         raise AssertionError(f"DXIL: {case} did not patch the existing pipeline after reload")
+                    if case == "translated_tint":
+                        for hunting in (0, 2):
+                            for stream in (False, True):
+                                config = [*write_config, f"Hunting.hunting={hunting}"]
+                                subprocess.run([*config, "Hunting.reload_config=NO_VK_F22"], check=True)
+                                provider = mods / "translate.ini"
+                                disabled = provider.rename(provider.with_suffix(".off"))
+                                reload_command = [exe, *options, "geometry", "sync=2", "dump=reload.bmp"]
+                                if stream:
+                                    reload_command.append("stream")
+                                with paused_harness(reload_command, directory):
+                                    disabled.rename(provider)
+                                    subprocess.run(config, check=True)
+                                if (directory / "reload.bmp").read_bytes() != images[case]:
+                                    raise AssertionError(f"DXIL: late provider failed with hunting={hunting}, stream={stream}")
+                        subprocess.run([*write_config, "Hunting.hunting=0"], check=True)
+                        execute(exe, [*options, "recreate-pipelines", "dump=recreated.bmp"], directory)
+                        if (directory / "recreated.bmp").read_bytes() != images[case]:
+                            raise AssertionError("DXIL: re-registered shader lost its patch or commands")
         if api in ("dxil", "vk") and images["modulated_rotate_reference"] == images["modulated_red"]:
             raise AssertionError(f"{api}: the rotation reference did not move the geometry")
         if api in ("dxil", "vk") and images["modulated_vertex_reference"] == images["modulated_red"]:

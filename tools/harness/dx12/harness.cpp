@@ -8,7 +8,7 @@
 //             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N] [pipelines=8]
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
-//             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv | unset-srv-table | shared-srv] [rootconst]
+//             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv | unset-srv-table | shared-srv] [rootconst | full-root]
 //             [debug] [threads=1] [rereach=K] [contend] [generated=N]
 //             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
@@ -38,6 +38,8 @@
 //                 four more devices before creating the rendering device
 //   concurrent-init  create the rendering device while DXGI reads d3dx.ini
 //   uploads, churn the buffers handed out from the upload ring each frame
+//   geometry       pass triangles through an unchanged geometry shader
+//   recreate-pipelines   release and recreate the pipelines before recording any draws
 //   pipelines=N    cycle through N pipelines in draw order instead of the default material pattern
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
 //   video          a 1080p texture written whole every frame
@@ -52,6 +54,7 @@
 //   upload-queue=copy  the copies of planes, streaming and buffers on a copy queue
 //   dxil           the game's shaders compiled to DXIL (dxcompiler.dll next to it)
 //   rootconst      root constants in the root signature
+//   full-root      leave no room for another descriptor table
 //   direct-heap    the root signature 1.1 with CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
 //                  which the shaders do not use
 //   bundle         the state of each mesh's draw set by a bundle the list
@@ -553,6 +556,8 @@ static UINT64 signal()
 
 static bool use_dxil;
 static bool late_pipelines;
+static bool recreate_pipelines;
+static bool geometry;
 static bool use_dxbc_51;
 static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
@@ -571,7 +576,7 @@ static const char *material_pair;
 // rootconst: the pixel shaders scale their colour by root constants (b1) set
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
-static bool root_constants;
+static UINT root_constants;
 static bool root_signature_11;
 static bool root_signature_12;
 static bool root_signature_gap;
@@ -1166,6 +1171,7 @@ static void create_game_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
 		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
 		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> gs;
 		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
 		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth_stencil;
 		StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_stencil_format;
@@ -1186,6 +1192,7 @@ static void create_game_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 	stream.topology.value = desc.PrimitiveTopologyType;
 	stream.vs.value = desc.VS;
 	stream.ps.value = desc.PS;
+	stream.gs.value = desc.GS;
 	stream.blend.value = desc.BlendState;
 	memcpy(&stream.depth_stencil.value, &desc.DepthStencilState, sizeof(desc.DepthStencilState));
 	stream.depth_stencil_format.value = desc.DSVFormat;
@@ -1232,7 +1239,7 @@ static void create_pipelines()
 	sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[2].Constants.ShaderRegister = 1;
-	parameters[2].Constants.Num32BitValues = 4;
+	parameters[2].Constants.Num32BitValues = root_constants;
 	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	signature.NumParameters = root_constants ? 3 : 2;
 	signature.pParameters = parameters;
@@ -1392,7 +1399,15 @@ static void create_pipelines()
 			desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
 			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
 		}
+		ID3DBlob *gs = nullptr;
+		if (geometry) {
+			gs = compile((source + "\n[maxvertexcount(3)] void gs(triangle VSOut vertices[3], inout TriangleStream<VSOut> output) {"
+				"output.Append(vertices[0]); output.Append(vertices[1]); output.Append(vertices[2]); }").c_str(), "gs", "gs_5_0", i);
+			desc.GS = { gs->GetBufferPointer(), gs->GetBufferSize() };
+		}
 		create_game_pipeline(desc, &pipelines[i]);
+		if (gs)
+			gs->Release();
 		vs->Release();
 		ps->Release();
 	}
@@ -2000,6 +2015,8 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[a], "dhash-uav")) { uav_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-uav-mip")) { uav_fixture = uav_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-between-draws")) { bc5_fixture = between_draws_fixture = true; continue; }
+		if (!strcmp(argv[a], "recreate-pipelines")) { recreate_pipelines = true; continue; }
+		if (!strcmp(argv[a], "geometry")) { geometry = true; continue; }
 		if (!strcmp(argv[a], "unset-srv-table")) {
 			no_srv = unset_srv_table = true;
 			continue;
@@ -2165,7 +2182,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
 		else if (!strcmp(argv[a], "red-only")) red_only = true;
-		else if (!strcmp(argv[a], "rootconst")) root_constants = true;
+		else if (!strcmp(argv[a], "rootconst")) root_constants = 4;
+		else if (!strcmp(argv[a], "full-root")) root_constants = D3D12_MAX_ROOT_COST - 3;
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
 		else if (!strcmp(argv[a], "rootsig12")) root_signature_11 = root_signature_12 = true;
 		else if (!strcmp(argv[a], "rootsig11-gap")) root_signature_11 = root_signature_gap = true;
@@ -2500,6 +2518,14 @@ int main(int argc, char **argv)
 	if (late_pipelines)
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
 	create_pipelines();
+	if (recreate_pipelines) {
+		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		for (auto *pipeline : pipelines)
+			pipeline->Release();
+		root_signature->Release();
+		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		create_pipelines();
+	}
 	if (probe_shader)
 		register_probe_shader();
 	create_scene(mesh_count);

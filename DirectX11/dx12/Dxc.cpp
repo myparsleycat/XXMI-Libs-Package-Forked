@@ -25,7 +25,8 @@
 using Microsoft::WRL::ComPtr;
 
 static DxcCreateInstanceProc create_instance;
-static HMODULE compiler_module, validator_module;
+static HMODULE compiler_module;
+static std::atomic<HMODULE> validator_module;
 
 static bool load()
 {
@@ -45,7 +46,13 @@ static bool load()
 	// finds it once it is loaded. Without it the DXIL is not signed and
 	// D3D12 does not take it.
 	wcscpy_s(path + dir, MAX_PATH - dir, L"dxil.dll");
-	HMODULE validator = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+	HMODULE validator = validator_module.load();
+	if (!validator) {
+		validator = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+		validator_module.store(validator);
+	}
+	if (compiler_module)
+		return true;
 	if (!validator)
 		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL\n", path);
 	wcscpy_s(path + dir, MAX_PATH - dir, L"dxcompiler.dll");
@@ -56,28 +63,40 @@ static bool load()
 	}
 	create = (DxcCreateInstanceProc)GetProcAddress(dll, "DxcCreateInstance");
 	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
+		utils.Reset();
+		compiler.Reset();
+		FreeLibrary(dll);
 		Dx12DumpNote("*** %S could not be set up: the shaders of mods cannot be compiled to DXIL or SPIR-V\n", path);
 		return false;
 	}
 	create_instance = create;
 	compiler_module = dll;
-	validator_module = validator;
 	Dx12DumpNote("Loaded %S\n", path);
 	return true;
 }
 
 bool Dx12DxcAvailable()
 {
-	static const bool available = load();
-	return available;
+	static std::mutex mutex;
+	static std::atomic<bool> available{};
+	static std::atomic<uint64_t> last_probe{UINT64_MAX};
+	const auto reload = ShaderRecovery::explicit_reload.load();
+	if (last_probe.load() != reload && (!available.load() || !validator_module.load())) {
+		std::lock_guard lock(mutex);
+		if (last_probe.load() != reload) {
+			available.store(load());
+			last_probe.store(reload);
+		}
+	}
+	return available.load();
 }
 
 uint64_t Dx12DxcCacheIdentity()
 {
+	if (!Dx12DxcAvailable() || !validator_module.load())
+		return 0;
 	static const uint64_t identity = []() -> uint64_t {
-		if (!Dx12DxcAvailable() || !validator_module)
-			return 0;
-		const uint64_t tools[] = {ShaderCache::module_identity(compiler_module), ShaderCache::module_identity(validator_module)};
+		const uint64_t tools[] = {ShaderCache::module_identity(compiler_module), ShaderCache::module_identity(validator_module.load())};
 		return tools[0] && tools[1] ? fnv_64_buf(tools, sizeof(tools)) : 0;
 	}();
 	return identity;
@@ -141,14 +160,16 @@ out:
 	return success;
 }
 
-bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors)
+bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors, HRESULT *failure)
 {
+	if (failure)
+		*failure = E_FAIL;
 	ShaderStats::Timer timer(ShaderStats::assembly);
 	IDxcBlobEncoding *source = NULL, *diagnostics = NULL;
 	IDxcBlob *object = NULL, *validated = NULL;
 	IDxcBlobEncoding *validation_diagnostics = NULL;
 	IDxcOperationResult *result = NULL, *validation = NULL;
-	HRESULT hr, status = E_FAIL;
+	HRESULT hr = E_FAIL, status = E_FAIL;
 	bool success = false;
 
 	bytecode->clear();
@@ -178,12 +199,15 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 		errors->assign("DXC could not assemble the patched shader");
 		goto out;
 	}
-	result->GetStatus(&status);
+	hr = result->GetStatus(&status);
+	if (FAILED(hr))
+		goto out;
 	if (FAILED(result->GetErrorBuffer(&diagnostics)) && FAILED(status))
 		diagnostics = NULL;
 	if (diagnostics && diagnostics->GetBufferSize())
 		errors->assign((const char*)diagnostics->GetBufferPointer(), diagnostics->GetBufferSize());
-	if (FAILED(status) || FAILED(result->GetResult(&object)) || !object) {
+	hr = FAILED(status) ? (status == E_OUTOFMEMORY ? status : E_INVALIDARG) : result->GetResult(&object);
+	if (FAILED(hr) || !object) {
 		if (errors->empty())
 			errors->assign("DXC rejected the patched shader");
 		goto out;
@@ -193,14 +217,17 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 		errors->append("\nthe DXIL validator could not run");
 		goto out;
 	}
-	validation->GetStatus(&status);
+	hr = validation->GetStatus(&status);
+	if (FAILED(hr))
+		goto out;
 	if (SUCCEEDED(validation->GetErrorBuffer(&validation_diagnostics)) && validation_diagnostics
 	    && validation_diagnostics->GetBufferSize()) {
 		if (!errors->empty())
 			errors->push_back('\n');
 		errors->append((const char*)validation_diagnostics->GetBufferPointer(), validation_diagnostics->GetBufferSize());
 	}
-	if (FAILED(status) || FAILED(validation->GetResult(&validated)) || !validated) {
+	hr = FAILED(status) ? (status == E_OUTOFMEMORY ? status : E_INVALIDARG) : validation->GetResult(&validated);
+	if (FAILED(hr) || !validated) {
 		if (errors->empty())
 			errors->assign("the DXIL validator rejected the patched shader");
 		goto out;
@@ -209,6 +236,8 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 	success = true;
 
 out:
+	if (failure && !success)
+		*failure = FAILED(hr) ? hr : E_FAIL;
 	if (validation_diagnostics)
 		validation_diagnostics->Release();
 	if (validated)

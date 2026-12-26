@@ -130,7 +130,21 @@ The `prior_` cases run the D3D11 and native harnesses in one cache
 directory. Two D3D11 shaders retain different inputs when the same
 limit is skipped. Both must produce red with their respective inputs.
 A missing record, a changed replacement, conflicting D3D11 observations
-or a cleared flag must preserve green.
+or a cleared flag must preserve green. The conflict case removes the
+profile snapshot and reconstructs it from both warm entries, reversing
+the order, repeating a shader and synchronizing two writer processes.
+Every reconstruction must equal the cold snapshot byte for byte.
+
+The DXIL tint case removes the translation provider before late pipeline
+registration. It restores the file while the harness is paused, reloads
+with hunting 0 and 2, and compares descriptor and stream creation with
+an unchanged geometry shader. A separate run drops and recreates the
+pipelines before recording draws to check registration after discovery.
+
+`build.bat` also runs `recovery.exe`. It exercises retry deadlines across
+the 32-bit frame boundary, equal-deadline ordering, cancellation, inactive
+pipelines, competition between compiler and driver work, explicit reload
+and device loss.
 
 The `modulated_chain_` cases use three distinct direct bindings as
 references. They check a later pattern that wraps a successful automatic

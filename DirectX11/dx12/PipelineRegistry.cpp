@@ -7,6 +7,8 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <map>
 #include <ranges>
 #include <wrl/client.h>
 #include <unordered_map>
@@ -31,15 +33,9 @@
 
 const char *const dx12_stage_names[DX12_STAGE_COUNT] = { "vs", "ps", "gs", "hs", "ds", "cs" };
 
-static SRWLOCK shader_lock = SRWLOCK_INIT;
-static std::unordered_map<UINT64, Dx12ShaderInfo*> shaders;
-static std::vector<const Dx12ShaderInfo*> shader_list;
-
 static SRWLOCK pipeline_lock = SRWLOCK_INIT;
 static std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Dx12PipelineInfo>> pipelines;
 
-volatile bool dx12_keep_shader_bytecode;
-volatile bool dx12_config_loaded;
 std::atomic<unsigned> dx12_access_stages;
 static volatile bool graphics_dxil;
 
@@ -387,16 +383,51 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 struct GameShader : Dx12ShaderInfo {
 	DxilPatchState patch;
 	ShaderBindings declared;
+	ShaderSamplers sampler_modes;
+	std::weak_ptr<struct Dx12ShaderSource> live;
+	size_t cursor{};
+};
+
+struct ShaderAccess : Dx12ShaderInfo {
+	ShaderBindings accessed;
 	std::string text;
 };
 
+struct Dx12ShaderSource : Dx12ShaderInfo, std::enable_shared_from_this<Dx12ShaderSource> {
+	std::shared_ptr<ShaderRecovery::Queue> recovery;
+	std::unique_ptr<BYTE[]> bytes;
+	ShaderSamplers sampler_modes;
+	std::mutex analysis_lock;
+	std::unique_ptr<ShaderAccess> access;
+	std::atomic<const Dx12ShaderInfo*> analyzed{};
+	std::unique_ptr<ShaderRecovery::Ticket> retry;
+
+	~Dx12ShaderSource()
+	{
+		if (bytes)
+			ShaderStats::source_bytes -= size;
+	}
+};
+
+static std::shared_mutex shader_lock;
+static std::unordered_multimap<UINT64, std::unique_ptr<GameShader>> shaders;
+static std::map<size_t, GameShader*> shader_list;
+static size_t shader_cursor;
+
+std::weak_ptr<const Dx12ShaderInfo> Dx12ShaderOwner(const Dx12ShaderInfo &shader)
+{
+	return shader.source ? shader.source->weak_from_this() : std::weak_ptr<const Dx12ShaderInfo>{};
+}
+
+std::shared_ptr<ShaderRecovery::Queue> Dx12ShaderQueue(const Dx12ShaderInfo &shader)
+{
+	return shader.source ? shader.source->recovery : nullptr;
+}
+
 // The DXC disassembly names handles by SSA value. An indirect handle or
 // unsupported load cannot establish a DX11 register and vector count.
-static bool dxil_accesses(Blob code, ShaderBindings &bindings, const DxilTargetIds &target_ids)
+static bool dxil_accesses(const std::string &assembly, ShaderBindings &bindings, const DxilTargetIds &target_ids)
 {
-	std::string assembly, errors;
-	if (!Dx12DxcDisassemble(code.data, code.size, &assembly, &errors))
-		return false;
 
 	std::unordered_map<UINT, UINT> constants, textures;
 	decltype(bindings.constant_buffers) accessed{};
@@ -561,7 +592,7 @@ static void reflect_bindings(GameShader &shader, Blob code, ShaderSamplers &samp
 	shader.bindings = &bindings;
 }
 
-static std::string shader_declarations(const GameShader &shader, Blob code, const ShaderSamplers &samplers)
+static std::string shader_declarations(const Dx12ShaderInfo &shader, Blob code, const ShaderSamplers &samplers)
 {
 	ShaderDeclarations declarations(dx12_stage_names[shader.stage]);
 	const auto &bindings = *shader.bindings;
@@ -601,98 +632,198 @@ static std::string shader_declarations(const GameShader &shader, Blob code, cons
 	return declarations.finish();
 }
 
-static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHADER_BYTECODE *bytecode)
+static const Dx12ShaderInfo *analyze_shader(Dx12ShaderSource &source)
 {
-	Dx12ShaderInfo *existing = NULL;
-	Blob container, part;
-	BYTE *copy = NULL;
+	ShaderStats::Timer timer(ShaderStats::access_analysis);
+	using enum ShaderRecovery::Failure;
+	auto reason = Unsupported;
+	const char *operation = "DX12.UnsupportedBindings";
+	const auto attempt = source.retry ? source.retry->attempts + 1 : 1;
+	if (source.retry)
+		ShaderStats::retries.add();
+	try {
+		if (source.bytecode && source.bindings && !source.unmasked && !source.unbounded_srv) {
+			auto result = std::make_unique<ShaderAccess>();
+			static_cast<Dx12ShaderInfo&>(*result) = source;
+			std::string assembly, errors;
+			const Blob code{source.bytecode, source.size};
+			operation = "DX12.Analyze";
+			if (source.dxil && !Dx12DxcDisassemble(code.data, code.size, &assembly, &errors))
+				reason = Dx12DxcAvailable() ? Transient : Dependency;
+			else {
+				result->accessed = *source.bindings;
+				result->bindings = &result->accessed;
+				if (!source.dxil || dxil_accesses(assembly, result->accessed, source.target_ids)) {
+					result->text = shader_declarations(*result, code, source.sampler_modes);
+					if (!result->text.empty()) {
+						result->declarations = &result->text;
+						source.access = std::move(result);
+						reason = None;
+					} else
+						operation = "DX12.UnsupportedSignature";
+				} else
+					operation = "DX12.UnsupportedAccess";
+			}
+		}
+	} catch (const std::bad_alloc &) {
+		reason = Transient;
+	}
+	if (reason == Transient || reason == Dependency) {
+		ShaderStats::failures.add();
+		if (!source.retry)
+			source.retry = std::make_unique<ShaderRecovery::Ticket>(source.recovery);
+		source.retry->fail(reason, [owner = source.weak_from_this()] {
+			auto live = owner.lock();
+			if (!live || live->recovery->lost)
+				return;
+			{
+				std::lock_guard lock(live->analysis_lock);
+				if (!analyze_shader(*live))
+					return;
+			}
+			Dx12RelinkShader(live.get());
+		});
+	} else {
+		if (source.retry && reason == None)
+			ShaderStats::recovered.add();
+		source.retry.reset();
+		source.analyzed.store(source.access ? static_cast<Dx12ShaderInfo*>(source.access.get()) : &source);
+	}
+	if (RenderTrace::enabled() || ShaderStats::enabled)
+		RenderTrace::shader({operation, source.recovery->frame.load(), source.hash, 0, 0, LONG(reason), attempt,
+			source.retry ? source.retry->due : 0, source.recovery->pending()});
+	return source.analyzed.load();
+}
+
+const Dx12ShaderInfo *Dx12AnalyzeShader(const Dx12ShaderInfo *shader)
+{
+	if (!shader || !shader->source || (shader->stage != DX12_STAGE_VS && shader->stage != DX12_STAGE_PS) ||
+	    (shader->dxil && !(dx12_access_stages.load() & (1u << shader->stage))))
+		return shader;
+	auto &source = *shader->source;
+	if (auto *ready = source.analyzed.load())
+		return ready;
+	std::lock_guard lock(source.analysis_lock);
+	if (auto *ready = source.analyzed.load())
+		return ready;
+	if (source.retry && source.retry->due != UINT64_MAX)
+		return nullptr;
+	if (source.retry && !source.retry->claim())
+		return nullptr;
+	return analyze_shader(source);
+}
+
+static const Dx12ShaderInfo *shader_info(Dx12PipelineInfo &pipeline, Dx12ShaderStage stage, const D3D12_SHADER_BYTECODE *bytecode)
+{
+	if (!bytecode->pShaderBytecode || !bytecode->BytecodeLength || bytecode->BytecodeLength > UINT32_MAX)
+		return nullptr;
+	const Blob container{static_cast<const BYTE*>(bytecode->pShaderBytecode), bytecode->BytecodeLength};
+	Blob part;
 	UINT64 hash;
-
-	if (!bytecode->pShaderBytecode || !bytecode->BytecodeLength)
-		return NULL;
-
-	// The same hash HackerDevice gives a D3D11 shader with the default
-	// shader_hash setting
+	UINT32 checksum;
 	{
 		Dx12ShaderTimer timer(dx12_shader_stats.hash);
-		hash = fnv_64_buf(bytecode->pShaderBytecode, bytecode->BytecodeLength);
+		hash = fnv_64_buf(container.data, container.size);
+		checksum = crc32c_hw(0, container.data, container.size);
 	}
-
 	const bool observed = ShaderRecords::enabled.load(std::memory_order_relaxed);
 	if (observed)
-		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
-	AcquireSRWLockShared(&shader_lock);
-	auto i = shaders.find(hash);
-	if (i != shaders.end())
-		existing = i->second;
-	ReleaseSRWLockShared(&shader_lock);
-	if (existing)
-		return existing;
-
-	auto *info = new GameShader();
-	info->patch_state = &info->patch;
-	info->hash = hash;
-	info->stage = stage;
-	info->size = (UINT32)bytecode->BytecodeLength;
-
-	container.data = (const BYTE*)bytecode->pShaderBytecode;
-	container.size = bytecode->BytecodeLength;
-	info->dxil = find_part(container, "DXIL", &part);
-	if (stage == DX12_STAGE_VS) {
-		std::vector<Dx12SignatureElement> inputs;
-		if (Dx12ReadSignature(bytecode->pShaderBytecode, bytecode->BytecodeLength, false, &inputs)) {
-			for (const auto &input : inputs) {
-				if (!_stricmp(input.name, "POSITION") && input.index == 0 && input.read_write_mask)
-					info->reads_position = true;
+		ShaderRecords::Observe(hash, container.data, container.size);
+	auto lookup = [&]() -> GameShader* {
+		auto [i, end] = shaders.equal_range(hash);
+		for (; i != end; ++i) {
+			auto *record = i->second.get();
+			if (record->stage != stage || record->size != container.size || record->checksum != checksum)
+				continue;
+			auto live = record->live.lock();
+			if (live && live->bytecode && memcmp(live->bytecode, container.data, container.size))
+				continue;
+			return record;
+		}
+		return nullptr;
+	};
+	auto &owner = pipeline.sources[stage];
+	GameShader *existing;
+	{
+		std::shared_lock lock(shader_lock);
+		existing = lookup();
+		if (existing) {
+			auto live = existing->live.lock();
+			if (live && live->recovery == pipeline.recovery && live->bytecode) {
+				owner = std::move(live);
+				return owner.get();
 			}
 		}
 	}
-	if (stage == DX12_STAGE_PS)
-		info->targets = Dx12ReadPixelTargets(container.data, container.size, info->target_mask);
-	{
-		Dx12ShaderTimer timer(dx12_shader_stats.reflection);
-		ShaderSamplers samplers;
-		Dx12ReflectShaderResources(container.data, container.size, info, nullptr, &samplers);
-		reflect_bindings(*info, container, samplers);
-		const bool need_declarations = !info->dxil || !dx12_config_loaded || (dx12_access_stages.load() & (1u << stage));
-		if (need_declarations && (stage == DX12_STAGE_VS || stage == DX12_STAGE_PS) &&
-		    info->bindings && !info->unmasked && !info->unbounded_srv &&
-		    (!info->dxil || dxil_accesses(container, info->declared, info->target_ids))) {
-			info->text = shader_declarations(*info, container, samplers);
-			info->declarations = &info->text;
+
+	std::unique_ptr<GameShader> info;
+	if (!existing) {
+		info = std::make_unique<GameShader>();
+		info->checksum = checksum;
+		info->patch_state = &info->patch;
+		info->hash = hash;
+		info->stage = stage;
+		info->size = (UINT32)bytecode->BytecodeLength;
+
+		info->dxil = find_part(container, "DXIL", &part);
+		if (stage == DX12_STAGE_VS) {
+			std::vector<Dx12SignatureElement> inputs;
+			if (Dx12ReadSignature(bytecode->pShaderBytecode, bytecode->BytecodeLength, false, &inputs)) {
+				for (const auto &input : inputs) {
+					if (!_stricmp(input.name, "POSITION") && input.index == 0 && input.read_write_mask)
+						info->reads_position = true;
+				}
+			}
 		}
 		if (stage == DX12_STAGE_PS)
-			info->declared.index_texture_ranges();
+			info->targets = Dx12ReadPixelTargets(container.data, container.size, info->target_mask);
+		{
+			Dx12ShaderTimer timer(dx12_shader_stats.reflection);
+			Dx12ReflectShaderResources(container.data, container.size, info.get(), nullptr, &info->sampler_modes);
+			reflect_bindings(*info, container, info->sampler_modes);
+			if (stage == DX12_STAGE_PS)
+				info->declared.index_texture_ranges();
+		}
 	}
 
-	// DXIL ShaderRegex groups patch shaders the game made before the mods
-	// were loaded, at the first present. A group added by a later reload only
-	// reaches those made after.
-	if (((info->dxil || stage == DX12_STAGE_PS) && !dx12_config_loaded) || G->hunting || dx12_keep_shader_bytecode) {
-		copy = (BYTE*)malloc(info->size);
-		if (copy)
-			memcpy(copy, bytecode->pShaderBytecode, info->size);
-		info->bytecode = copy;
+	auto source = std::make_shared<Dx12ShaderSource>();
+	source->recovery = pipeline.recovery;
+	source->size = UINT32(container.size);
+	// Deferred includes can introduce the first fingerprint selector for a live compute PSO.
+	source->bytes.reset(new (std::nothrow) BYTE[container.size]);
+	if (source->bytes) {
+		memcpy(source->bytes.get(), container.data, container.size);
+		auto live = ShaderStats::source_bytes.fetch_add(container.size) + container.size;
+		auto peak = ShaderStats::peak_source_bytes.load();
+		while (live > peak && !ShaderStats::peak_source_bytes.compare_exchange_weak(peak, live)) {}
+	} else
+		ShaderStats::missing_sources.add();
+	{
+		std::unique_lock lock(shader_lock);
+		auto *record = existing ? existing : lookup();
+		if (!record)
+			record = shaders.emplace(hash, std::move(info))->second.get();
+		auto live = record->live.lock();
+		if (live && live->recovery == pipeline.recovery && (live->bytecode || !source->bytes))
+			source = std::move(live);
+		else {
+			static_cast<Dx12ShaderInfo&>(*source) = *record;
+			source->bytecode = source->bytes.get();
+			source->source = source.get();
+			source->sampler_modes = record->sampler_modes;
+			record->live = source;
+			shader_list.erase(record->cursor);
+			record->cursor = ++shader_cursor;
+			shader_list.emplace(record->cursor, record);
+		}
 	}
-
-	AcquireSRWLockExclusive(&shader_lock);
-	auto inserted = shaders.emplace(hash, info);
-	if (inserted.second)
-		shader_list.push_back(info);
-	ReleaseSRWLockExclusive(&shader_lock);
-
+	owner = source;
 	if (!observed && ShaderRecords::enabled.load(std::memory_order_relaxed))
-		ShaderRecords::Observe(hash, bytecode->pShaderBytecode, bytecode->BytecodeLength);
-	if (!inserted.second) {
-		free(copy);
-		delete info;
-		return inserted.first->second;
-	}
-	if (info->dxil && stage != DX12_STAGE_CS)
+		ShaderRecords::Observe(hash, container.data, container.size);
+	if (source->dxil && stage != DX12_STAGE_CS)
 		graphics_dxil = true;
-
-	Dx12DumpShader(stage, info);
-	return info;
+	Dx12DumpShader(stage, source.get());
+	return source.get();
 }
 
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size)
@@ -1045,7 +1176,14 @@ static HRESULT serialize_extended(const Desc *game, VersionedSerializer serializ
 		parameters.push_back(table);
 		desc.Flags &= ~extra_denied[stage];
 	}
-	if (parameters.size() > DX12_MAX_ROOT_ARGUMENTS)
+	UINT cost = 0;
+	for (const auto &parameter : parameters) {
+		if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+			cost += parameter.Constants.Num32BitValues;
+		else
+			cost += parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1 : 2;
+	}
+	if (cost > D3D12_MAX_ROOT_COST)
 		return E_INVALIDARG;
 	// Recreating an unchanged signature can retain the original in its own extension cache.
 	if (parameters.size() == game->NumParameters && samplers.size() == game->NumStaticSamplers)
@@ -1106,9 +1244,7 @@ bool Dx12ExtensionLayout::operator==(const Dx12ExtensionLayout &other) const
 
 HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended)
 {
-	static HRESULT (WINAPI *deserialize)(LPCVOID, SIZE_T, REFIID, void**);
-	static VersionedSerializer serialize;
-	static bool loaded;
+	using Deserialize = HRESULT (WINAPI *)(LPCVOID, SIZE_T, REFIID, void**);
 	ID3D12VersionedRootSignatureDeserializer *deserializer = NULL;
 	const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *game = NULL;
 	ID3DBlob *blob = NULL, *errors = NULL;
@@ -1120,14 +1256,9 @@ HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device 
 	if (info->blob.empty())
 		return E_INVALIDARG;
 
-	if (!loaded) {
-		// Not linked against, see Dx12ShimPipelineInit
-		HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-
-		*(FARPROC*)&deserialize = d3d12 ? GetProcAddress(d3d12, "D3D12CreateVersionedRootSignatureDeserializer") : NULL;
-		*(FARPROC*)&serialize = d3d12 ? GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature") : NULL;
-		loaded = true;
-	}
+	HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+	auto deserialize = d3d12 ? (Deserialize)GetProcAddress(d3d12, "D3D12CreateVersionedRootSignatureDeserializer") : nullptr;
+	auto serialize = d3d12 ? (VersionedSerializer)GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature") : nullptr;
 	if (!deserialize || !serialize)
 		return E_NOTIMPL;
 
@@ -1245,7 +1376,7 @@ void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 		RenderTrace::record(job.trace_queued, Driver ? "DX12.DriverQueueDelay" : "DX12.QueueDelay", UINT64(info.get()));
 		RenderTrace::Span worker(Driver ? "DX12.DriverWorker" : "DX12.Worker", UINT64(info.get()));
 		ShaderRegexConfigRead config;
-		if (job.generation != custom_shaders_generation.load() || !shader_regex_dxil_groups)
+		if (info->recovery->lost || job.generation != custom_shaders_generation.load() || !shader_regex_dxil_groups)
 			continue;
 		if constexpr (Driver) {
 			Dx12PreparePatchedPipeline(info.get(), job.owner.Get());
@@ -1399,44 +1530,49 @@ Dx12PipelineInfo::~Dx12PipelineInfo()
 		root_signature->Release();
 }
 
-static void keep_creation(Dx12PipelineInfo *info, const void *creation, size_t size, bool stream, ID3D12RootSignature *signature)
-{
-	info->creation.assign((const BYTE*)creation, (const BYTE*)creation + size);
-	info->creation_stream = stream;
-	info->root_signature = signature;
-	if (signature)
-		signature->AddRef();
-}
-
-void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
+void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+	const std::shared_ptr<ShaderRecovery::Queue> &recovery)
 {
 	if (!desc)
 		return;
 
 	auto info = std::make_shared<Dx12PipelineInfo>();
-	info->shaders[DX12_STAGE_VS] = shader_info(DX12_STAGE_VS, &desc->VS);
-	info->shaders[DX12_STAGE_PS] = shader_info(DX12_STAGE_PS, &desc->PS);
-	info->shaders[DX12_STAGE_GS] = shader_info(DX12_STAGE_GS, &desc->GS);
-	info->shaders[DX12_STAGE_HS] = shader_info(DX12_STAGE_HS, &desc->HS);
-	info->shaders[DX12_STAGE_DS] = shader_info(DX12_STAGE_DS, &desc->DS);
+	info->recovery = recovery;
+	info->shaders[DX12_STAGE_VS] = shader_info(*info, DX12_STAGE_VS, &desc->VS);
+	info->shaders[DX12_STAGE_PS] = shader_info(*info, DX12_STAGE_PS, &desc->PS);
+	info->shaders[DX12_STAGE_GS] = shader_info(*info, DX12_STAGE_GS, &desc->GS);
+	info->shaders[DX12_STAGE_HS] = shader_info(*info, DX12_STAGE_HS, &desc->HS);
+	info->shaders[DX12_STAGE_DS] = shader_info(*info, DX12_STAGE_DS, &desc->DS);
 	info->depth_stencil = Dx12DepthStencilAccess::From(desc->DepthStencilState);
 	info->color_writes = Dx12ColorWriteMask(desc->BlendState);
 	info->blend_offset = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, BlendState);
 	info->sample_mask = desc->SampleMask;
 	set_input_layout(info.get(), &desc->InputLayout);
 	set_input_slots_read(info.get(), &desc->VS);
-	keep_creation(info.get(), desc, sizeof(*desc), false, desc->pRootSignature);
+	auto saved = *desc;
+	saved.VS.pShaderBytecode = saved.PS.pShaderBytecode = saved.GS.pShaderBytecode = nullptr;
+	saved.HS.pShaderBytecode = saved.DS.pShaderBytecode = nullptr;
+	saved.InputLayout.pInputElementDescs = nullptr;
+	saved.CachedPSO = {};
+	saved.StreamOutput.pSODeclaration = nullptr;
+	saved.StreamOutput.pBufferStrides = nullptr;
+	info->creation.resize(sizeof(saved));
+	memcpy(info->creation.data(), &saved, sizeof(saved));
+	if ((info->root_signature = desc->pRootSignature))
+		info->root_signature->AddRef();
 
 	register_pipeline(ppPipelineState, info);
 }
 
-void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc)
+void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc,
+	const std::shared_ptr<ShaderRecovery::Queue> &recovery)
 {
 	if (!desc)
 		return;
 
 	auto info = std::make_shared<Dx12PipelineInfo>();
-	info->shaders[DX12_STAGE_CS] = shader_info(DX12_STAGE_CS, &desc->CS);
+	info->recovery = recovery;
+	info->shaders[DX12_STAGE_CS] = shader_info(*info, DX12_STAGE_CS, &desc->CS);
 
 	register_pipeline(ppPipelineState, info);
 }
@@ -1570,7 +1706,8 @@ static Dx12ShaderStage subobject_stage(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
 	return DX12_STAGE_COUNT;
 }
 
-void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STREAM_DESC *desc)
+void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STREAM_DESC *desc,
+	const std::shared_ptr<ShaderRecovery::Queue> &recovery)
 {
 	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
 	ID3D12RootSignature *signature = NULL;
@@ -1583,7 +1720,10 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 		return;
 
 	auto info = std::make_shared<Dx12PipelineInfo>();
+	info->recovery = recovery;
 	stream = (const BYTE*)desc->pPipelineStateSubobjectStream;
+	info->creation_stream = true;
+	info->creation.assign(stream, stream + desc->SizeInBytes);
 
 	while (desc->SizeInBytes - pos >= sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)) {
 		type = *(const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*)(stream + pos);
@@ -1595,9 +1735,23 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			break;
 
 		value = stream + pos + STREAM_VALUE;
+		auto saved = info->creation.data() + pos;
 		stage = subobject_stage(type);
+		if (stage != DX12_STAGE_COUNT || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
+			stream_value<D3D12_SHADER_BYTECODE>(saved)->pShaderBytecode = nullptr;
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)
+			stream_value<D3D12_INPUT_LAYOUT_DESC>(saved)->pInputElementDescs = nullptr;
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO)
+			*stream_value<D3D12_CACHED_PIPELINE_STATE>(saved) = {};
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT) {
+			auto output = stream_value<D3D12_STREAM_OUTPUT_DESC>(saved);
+			output->pSODeclaration = nullptr;
+			output->pBufferStrides = nullptr;
+		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING)
+			stream_value<D3D12_VIEW_INSTANCING_DESC>(saved)->pViewInstanceLocations = nullptr;
+
 		if (stage != DX12_STAGE_COUNT) {
-			info->shaders[stage] = shader_info(stage, (const D3D12_SHADER_BYTECODE*)value);
+			info->shaders[stage] = shader_info(*info, stage, (const D3D12_SHADER_BYTECODE*)value);
 			if (stage == DX12_STAGE_VS)
 				vs = *(const D3D12_SHADER_BYTECODE*)value;
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS)
@@ -1626,23 +1780,27 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 	if (desc->SizeInBytes - pos >= sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)) {
 		info->stream_stopped_at = *(const UINT*)(stream + pos);
 		info->shaders_known = false;
-	} else if (!info->shaders[DX12_STAGE_CS]) {
-		keep_creation(info.get(), stream, pos, true, signature);
+	}
+	if (!info->shaders_known || info->shaders[DX12_STAGE_CS])
+		info->creation.clear();
+	else {
+		info->creation.resize(pos);
+		info->root_signature = signature;
+		if (signature)
+			signature->AddRef();
 	}
 
 	register_pipeline(ppPipelineState, info);
 }
 
-// The copy of what a pipeline was created from has the game's pointer to a
-// shader, which is gone. A shader of a mod goes in whether the game had one
-// for the stage or not, and so does none where a mod wants none.
+// The saved descriptor retains the length for missing inputs, never the application's pointer.
 static bool revive_shader(D3D12_SHADER_BYTECODE *bytecode, const Dx12ShaderInfo *shader, bool mod, bool removed)
 {
 	if (removed) {
 		*bytecode = {};
 		return true;
 	}
-	if (!mod && (!bytecode->pShaderBytecode || !bytecode->BytecodeLength))
+	if (!mod && !bytecode->BytecodeLength)
 		return true;
 	if (!shader || !shader->bytecode)
 		return false;
@@ -1688,21 +1846,37 @@ static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
 	UINT64 key = variant->layout_hash;
 	if (variant->topology)
 		key = key * 0x9e3779b97f4a7c15ull ^ (UINT64(variant->topology) << 32) ^ variant->strip_cut;
-	if (variant->targets)
-		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(variant->targets, sizeof(*variant->targets));
+	if (auto targets = variant->targets) {
+		const auto &colors = targets->colors;
+		key = fnv_64_buf(&colors.NumRenderTargets, sizeof(colors.NumRenderTargets), key);
+		key = fnv_64_buf(colors.RTFormats, colors.NumRenderTargets * sizeof(DXGI_FORMAT), key);
+		key = fnv_64_buf(&targets->samples, sizeof(targets->samples), key);
+		key = fnv_64_buf(&targets->depth, sizeof(targets->depth), key);
+		key = fnv_64_buf(&targets->rasterizer, sizeof(targets->rasterizer), key);
+	}
 	for (auto shader : variant->shaders)
 		key = key * 0x9e3779b97f4a7c15ull ^ (shader ? shader->hash : 0);
 	key = key * 0x9e3779b97f4a7c15ull ^ variant->removed_stages;
-	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)(uintptr_t)variant->root_signature;
+	key = key * 0x9e3779b97f4a7c15ull ^ (variant->root_hash ? variant->root_hash : UINT64(variant->root_signature));
 	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->blend_override;
-	if (variant->blend_override)
-		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->blend, sizeof(variant->blend));
+	if (variant->blend_override) {
+		const auto &blend = variant->blend;
+		key = fnv_64_buf(&blend.AlphaToCoverageEnable, sizeof(BOOL), key);
+		key = fnv_64_buf(&blend.IndependentBlendEnable, sizeof(BOOL), key);
+		const UINT count = blend.IndependentBlendEnable ? D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT : 1;
+		for (UINT i = 0; i < count; ++i)
+			key = fnv_64_buf(&blend.RenderTarget[i], offsetof(D3D12_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask) + sizeof(UINT8), key);
+	}
 	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->sample_mask_override;
 	if (variant->sample_mask_override)
 		key = key * 0x9e3779b97f4a7c15ull ^ variant->sample_mask;
 	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->depth_stencil_override;
-	if (variant->depth_stencil_override)
-		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->depth_stencil, sizeof(variant->depth_stencil));
+	if (variant->depth_stencil_override) {
+		const auto &depth = variant->depth_stencil;
+		key = fnv_64_buf(&depth, offsetof(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask) + sizeof(UINT8), key);
+		key = fnv_64_buf(&depth.FrontFace, sizeof(depth.FrontFace), key);
+		key = fnv_64_buf(&depth.BackFace, sizeof(depth.BackFace), key);
+	}
 	return key;
 }
 
@@ -1817,6 +1991,28 @@ static std::optional<ShaderCache::File> pipeline_cache(ID3D12Device *device, con
 		{code, adapter, root, fnv_64_buf(state.data(), state.size(), layout), info->creation_stream, UINT(state.size())});
 }
 
+ShaderRecovery::Failure Dx12CreationFailure(HRESULT hr)
+{
+	using enum ShaderRecovery::Failure;
+	switch (hr) {
+	case E_OUTOFMEMORY:
+	case DXGI_ERROR_WAS_STILL_DRAWING:
+		return Transient;
+	case DXGI_ERROR_DEVICE_REMOVED:
+	case DXGI_ERROR_DEVICE_RESET:
+	case DXGI_ERROR_DEVICE_HUNG:
+		return DeviceLost;
+	case E_NOTIMPL:
+		return Dependency;
+	case E_INVALIDARG:
+	case E_NOINTERFACE:
+	case DXGI_ERROR_UNSUPPORTED:
+		return Unsupported;
+	default:
+		return Unknown;
+	}
+}
+
 template<typename Create>
 static HRESULT create_pipeline(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
 		const std::vector<BYTE> &creation, D3D12_CACHED_PIPELINE_STATE *cached, ID3D12PipelineState **pipeline, Create create)
@@ -1837,7 +2033,8 @@ static HRESULT create_pipeline(const Dx12PipelineInfo *info, ID3D12Device *devic
 		RenderTrace::record(start, "DX12.DriverPSO", UINT64(info), 0, "hit");
 		return hr;
 	}
-	if (loaded) {
+	if (loaded && Dx12CreationFailure(hr) != ShaderRecovery::Failure::DeviceLost &&
+	    Dx12CreationFailure(hr) != ShaderRecovery::Failure::Transient) {
 		*cached = {};
 		hr = create();
 	}
@@ -1848,12 +2045,10 @@ static HRESULT create_pipeline(const Dx12PipelineInfo *info, ID3D12Device *devic
 }
 
 static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
-		const char **why_failed, bool &retry_patch, bool preparing)
+		const char **why_failed, bool &retry_patch, bool preparing, HRESULT &hr, bool clean)
 {
-	static UINT reported;
+	static std::atomic<UINT> reported;
 	std::vector<BYTE> creation;
-	// The game's layout where the variant keeps it: the pointer in the copy
-	// is the game's and gone
 	std::vector<D3D12_INPUT_ELEMENT_DESC> game_elements;
 	const D3D12_INPUT_ELEMENT_DESC *elements = variant->elements;
 	UINT count = variant->element_count;
@@ -1866,9 +2061,9 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 	char stages[32];
 	size_t pos, size;
 	bool has_signature = false;
-	const bool cache = G->CACHE_SHADERS && G->dx12_cache_pipelines && G->SHADER_CACHE_PATH[0];
+	const bool cache = !clean && G->CACHE_SHADERS && G->dx12_cache_pipelines && G->SHADER_CACHE_PATH[0];
 	bool changed_states = variant->targets || variant->topology || variant->blend_override || variant->sample_mask_override || variant->depth_stencil_override;
-	HRESULT hr = S_OK;
+	hr = S_OK;
 
 	for (stage = DX12_STAGE_VS; stage < DX12_STAGE_COUNT; stage = (Dx12ShaderStage)(stage + 1)) {
 		shaders[stage] = variant->shaders[stage] ? variant->shaders[stage] : info->shaders[stage];
@@ -2063,9 +2258,11 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			device2->Release();
 	}
 
-	if (FAILED(hr) && !variant->quiet) {
+	if (failed)
+		hr = E_INVALIDARG;
+	if (!failed && hr == E_INVALIDARG && (preparing || !variant->quiet)) {
 		for (UINT i = 0; i < DX12_STAGE_COUNT; ++i)
-			if (variant->shaders[i] && info->shaders[i] && DxilRetryCachedShader(info->shaders[i], variant->shaders[i]))
+			if (variant->shaders[i] && info->shaders[i] && DxilRetryCachedShader(info->shaders[i], variant->shaders[i], preparing))
 				retry_patch = true;
 		if (retry_patch)
 			return nullptr;
@@ -2113,63 +2310,92 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 {
 	const auto key = variant_key(variant);
 	auto &variants = info->variants;
-	AcquireSRWLockExclusive(&info->variants_lock);
+	auto &queue = *info->recovery;
+	std::unique_ptr<ShaderRecovery::Ticket> retry;
+	std::unique_lock lock(info->variants_lock);
 	for (;;) {
 		auto entry = std::ranges::find(variants, key, &Dx12PipelineInfo::Variant::key);
-		if (entry == variants.end())
+		if (entry == variants.end()) {
+			if (queue.lost)
+				return nullptr;
+			variants.push_back({key, nullptr, true});
 			break;
+		}
+		if (!entry->creating && entry->retry && entry->retry->claim()) {
+			ShaderStats::retries.add();
+			retry = std::move(entry->retry);
+			entry->creating = true;
+			break;
+		}
 		if (!entry->creating || preparing) {
-			auto pipeline = entry->pipeline;
 			if (!preparing && entry->prepared) {
 				entry->prepared = false;
 				ShaderStats::pipeline_hits.add();
 			}
-			ReleaseSRWLockExclusive(&info->variants_lock);
-			if (why_failed && !pipeline && !preparing)
-				*why_failed = "it could not be made before";
-			return pipeline;
+			if (why_failed && !entry->pipeline)
+				*why_failed = entry->retry && entry->retry->due != UINT64_MAX ? "pipeline retry pending" : "pipeline unavailable";
+			return entry->pipeline;
 		}
 		ShaderStats::Timer wait(ShaderStats::draw_wait);
 		RenderTrace::Span waiting("DX12.PipelineWait", UINT64(info), key);
-		SleepConditionVariableSRW(&info->variant_ready, &info->variants_lock, INFINITE, 0);
+		info->variant_ready.wait(lock);
 	}
-	variants.push_back({key, nullptr, true});
-	ReleaseSRWLockExclusive(&info->variants_lock);
+	lock.unlock();
 
 	RenderTrace::Span creation(preparing ? "DX12.PreparePSO" : "DX12.DrawPSO", UINT64(info), key);
-	auto pipeline = make_variant(info, device, variant, why_failed, retry_patch, preparing);
+	HRESULT hr = S_OK;
+	ID3D12PipelineState *pipeline = nullptr;
+	const auto attempt = retry ? retry->attempts + 1 : 1u;
+	try {
+		pipeline = make_variant(info, device, variant, why_failed, retry_patch, preparing, hr,
+			retry && retry->failure == ShaderRecovery::Failure::Unknown);
+	} catch (const std::bad_alloc &) {
+		hr = E_OUTOFMEMORY;
+	}
 	creation.result = pipeline ? "created" : retry_patch ? "retry" : "failed";
+	if (!pipeline && !retry_patch) {
+		ShaderStats::failures.add();
+		try {
+			if (!retry)
+				retry = std::make_unique<ShaderRecovery::Ticket>(info->recovery);
+			retry->fail(Dx12CreationFailure(hr));
+		} catch (const std::bad_alloc &) {
+			retry.reset();
+		}
+	} else if (pipeline && retry)
+		ShaderStats::recovered.add();
+	if (RenderTrace::enabled() || ShaderStats::enabled) {
+		const auto stage = variant->shaders[DX12_STAGE_PS] ? DX12_STAGE_PS : DX12_STAGE_VS;
+		RenderTrace::shader({preparing ? "DX12.PreparePSO" : "DX12.DrawPSO", queue.frame.load(),
+			info->shaders[stage] ? info->shaders[stage]->hash : 0, variant->shaders[stage] ? variant->shaders[stage]->hash : 0,
+			key, hr, attempt, !pipeline && retry ? retry->due : 0, queue.pending()});
+	}
 
-	AcquireSRWLockExclusive(&info->variants_lock);
+	lock.lock();
 	auto entry = std::ranges::find(variants, key, &Dx12PipelineInfo::Variant::key);
-	if (retry_patch || (!pipeline && preparing))
+	if (!pipeline && (retry_patch || !retry))
 		variants.erase(entry);
 	else
-		*entry = {key, pipeline, false, preparing};
-	ReleaseSRWLockExclusive(&info->variants_lock);
-	WakeAllConditionVariable(&info->variant_ready);
+		*entry = {key, pipeline, false, preparing && pipeline, pipeline ? nullptr : std::move(retry)};
+	lock.unlock();
+	info->variant_ready.notify_all();
 	return pipeline;
 }
 
-const Dx12ShaderInfo* Dx12FindShader(UINT64 hash)
+std::shared_ptr<const Dx12ShaderInfo> Dx12FindShader(UINT64 hash)
 {
-	const Dx12ShaderInfo *info = NULL;
-
-	AcquireSRWLockShared(&shader_lock);
-	auto i = shaders.find(hash);
-	if (i != shaders.end())
-		info = i->second;
-	ReleaseSRWLockShared(&shader_lock);
-
-	return info;
+	std::shared_lock lock(shader_lock);
+	auto it = shaders.find(hash);
+	return it == shaders.end() || shaders.count(hash) != 1 ? nullptr : it->second->live.lock();
 }
 
-void Dx12GetShaders(size_t from, std::vector<const Dx12ShaderInfo*> *found)
+size_t Dx12GetShaders(size_t cursor, std::vector<std::shared_ptr<const Dx12ShaderInfo>> *found)
 {
-	AcquireSRWLockShared(&shader_lock);
-	if (from < shader_list.size())
-		found->insert(found->end(), shader_list.begin() + from, shader_list.end());
-	ReleaseSRWLockShared(&shader_lock);
+	std::shared_lock lock(shader_lock);
+	for (auto i = shader_list.upper_bound(cursor); i != shader_list.end(); ++i)
+		if (auto source = i->second->live.lock())
+			found->push_back(std::move(source));
+	return shader_cursor;
 }
 
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline)
@@ -2195,7 +2421,6 @@ void Dx12GetPipelineCounts(size_t *pipeline_count, size_t *signature_count, size
 	*signature_count = signatures.size();
 	ReleaseSRWLockShared(&signature_lock);
 
-	AcquireSRWLockShared(&shader_lock);
+	std::shared_lock lock(shader_lock);
 	*shader_count = shaders.size();
-	ReleaseSRWLockShared(&shader_lock);
 }

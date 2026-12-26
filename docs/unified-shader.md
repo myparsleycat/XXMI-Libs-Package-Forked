@@ -132,11 +132,18 @@ edited after earlier rules ran. The record depends on the order and
 contents of preceding rules that can change the shader. Restoring those
 rules restores access to their previous observations.
 
-Each successfully patched DXBC cache entry retains its observations.
-If the rule record is evicted, a cache hit merges that evidence with the
-observations retained in memory. Conflicting observations disable the
-bonus for that configuration. Reload the configuration to pick up new
-evidence. A change in evidence changes the native patch cache key.
+Each successfully patched DXBC cache entry retains its sample, guard and
+vertex observations. Fresh analysis and cache hits merge the same records.
+The profile snapshot lives in `Observations/dx11.bin` under `cache_directory`,
+outside the compiled shader eviction budget. Writers merge the latest file
+before replacing it. Replaying a shader cannot undo a conflict. Conflicts
+remove the sample bonus or prevent selection of the affected guard or
+vertex input. An unrelated vertex input remains eligible.
+
+A configuration uses a fixed snapshot. Press **F10** after collecting new
+D3D11 evidence to use it. The next launch also reads the snapshot. Changes
+to relevant evidence invalidate the corresponding native patch keys.
+Older summaries without verifiable context require fresh D3D11 evidence.
 
 A sequence competes as a complete edit. If the original input declaration
 and a projection restricted to XY produce the same edit on the same
@@ -150,6 +157,28 @@ candidate count, two leading scores, actual lead, thresholds and decision
 for competing matches.
 The cumulative report separates tied and weak matches from failures to
 emit a selected patch.
+
+### Reload and recovery
+
+D3D12 retains the original graphics stages while a pipeline is live. A
+rule added after pipeline creation can request access analysis on reload.
+Hunting retains visited programs until the visited list is cleared.
+Changing the rules rebuilds command links and filter decisions against
+the current configuration.
+
+D3D12 and Vulkan can draw the original shader while a patch or a pipeline
+is unavailable. Temporary failures retry after 1, 2, 4, 8, 16, 32 and
+then 60 presented frames. A device admits one due retry per frame. An
+inactive pipeline waits for its next use. A repeated unknown driver
+failure suspends that variant after one clean retry. **F10** allows a
+new attempt and rechecks missing compiler dependencies. An unchanged
+reload keeps the delay for transient failures.
+
+Enable `shader_cache_stats` in `[Logging]` to inspect the evidence
+revision, rule matches, callbacks, native creation results and retry
+deadlines. The [render trace](../tools/harness/etw/README.md#xxmi-event-fields)
+also records the actual pipeline, shader and SRV masks for traced draws.
+A match alone does not establish that the effect reached the draw.
 
 ### Limits
 

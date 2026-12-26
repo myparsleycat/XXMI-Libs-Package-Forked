@@ -268,6 +268,10 @@ uint64_t module_identity(HMODULE module)
 
 File::File(const wchar_t *directory, Kind kind, Key input) : kind(kind), key(input)
 {
+	if (kind == Kind::Evidence) {
+		path = long_path_for_open(std::wstring(directory) + L"\\Observations\\dx11.bin");
+		return;
+	}
 	static constexpr uint64_t revisions[] = {
 		Compatibility::DX11, Compatibility::DX12, Compatibility::Vulkan,
 		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1, 1
@@ -344,6 +348,8 @@ std::shared_ptr<Write> File::pending(std::vector<BYTE> &code) const
 std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups,
 	ID3D12PipelineState *pipeline) const
 {
+	if (kind == Kind::Evidence)
+		return {};
 	std::lock_guard guard(writer_mutex);
 	auto found = pending_paths.find(path);
 	if (found != pending_paths.end() && found->second->write->file.key == key) {
@@ -378,7 +384,7 @@ size_t File::max_payload_bytes()
 
 bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) const
 {
-	const size_t limit = max_payload_bytes();
+	const size_t limit = kind == Kind::Evidence ? max_bytes - sizeof(Header) : max_payload_bytes();
 	if (code.size() > limit || groups.size() > (limit - code.size()) / sizeof(uint32_t))
 		return false;
 	ShaderStats::Timer timer(ShaderStats::writes);
@@ -411,7 +417,7 @@ bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) co
 	std::lock_guard guard(publication_mutex);
 	DiskReservation reservation;
 	FILE_DISPOSITION_INFO keep{FALSE};
-	complete = complete && reservation.reserve(destination, sizeof(header) + groups.size_bytes() + code.size())
+	complete = complete && (kind == Kind::Evidence || reservation.reserve(destination, sizeof(header) + groups.size_bytes() + code.size()))
 		&& SetFileInformationByHandle(file, FileDispositionInfo, &keep, sizeof(keep));
 	CloseHandle(file);
 	if (complete && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))

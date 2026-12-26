@@ -15,6 +15,7 @@
 
 void ShaderStats::report(unsigned frame)
 {
+	RenderTrace::flush_draws();
 	if (auto start = RenderTrace::now())
 		RenderTrace::record(start, "Shader.MemoryHits", frame, RenderTrace::regex_hits.exchange(0, std::memory_order_relaxed));
 	if (!enabled.load(std::memory_order_relaxed) || (frame > 4 && frame % 300))
@@ -36,6 +37,10 @@ void ShaderStats::report(unsigned frame)
 		if (auto count = metric.count.load())
 			LogInfo("  Shader %s: %llu (%.3f ms)\n", name, count, metric.ticks.load() * 1000.0 / frequency.QuadPart);
 	};
+	LogInfo("  Shader recovery: failed %llu, retried %llu, recovered %llu, layout full %llu, missing source %llu, evidence %016llx\n",
+		failures.count.load(), retries.count.load(), recovered.count.load(), layout_full.count.load(), missing_sources.count.load(), evidence_revision.load());
+	LogInfo("  Shader source bytes: live %llu, pinned %llu, peak %llu\n", source_bytes.load(), pinned_source_bytes.load(), peak_source_bytes.load());
+	log("access analysis", access_analysis);
 	log("read", reads);
 	log("write", writes);
 	log("preprocess", preprocess);

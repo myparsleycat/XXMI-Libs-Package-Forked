@@ -20,7 +20,7 @@ bool Dx12DxcValidate(const std::vector<BYTE> &bytecode);
 // Disassemble and assemble a DXIL container for ShaderRegex patches, then
 // validate and sign the assembled container for D3D12.
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors);
-bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors);
+bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors, HRESULT *failure = nullptr);
 
 enum class Dx12HlslInput { Original, Recursive, Preprocessed };
 struct ShaderIncludeFile;
