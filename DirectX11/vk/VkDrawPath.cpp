@@ -5491,6 +5491,7 @@ struct BoundSets {
 struct CmdState : BoundSets {
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
+	VkFramebuffer last_framebuffer;
 	std::optional<std::array<float, 4>> blend_constants;
 	bool blend_constants_unknown;
 	bool restart_disabled;
@@ -5560,6 +5561,7 @@ static CmdState* cmd_state(VkCommandBuffer cmd)
 void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents)
 {
 	auto *state = cmd_state(cmd);
+	state->last_framebuffer = info.framebuffer;
 	state->restart_disabled = false;
 	auto &pass = state->pass;
 	pass = {};
@@ -11245,6 +11247,31 @@ static void frame_over()
 		release_patch_sets(VK_NULL_HANDLE);
 		destroy_retired_objects(false);
 	}
+}
+
+VkFramebuffer VkModsLastFramebuffer(VkCommandBuffer cmd)
+{
+	auto *state = known_cmd_state(cmd);
+	return state ? state->last_framebuffer : VK_NULL_HANDLE;
+}
+
+// A present hook can draw after the game's render-finished signal without
+// signalling a semaphore of its own. Only join work on the image being presented.
+VkResult VkModsSignalOverlay(VkQueue queue, VkFramebuffer framebuffer, const VkPresentInfoKHR &present, VkSemaphore *signal)
+{
+	Dx12ShimLock();
+	auto fb = framebuffers.find(framebuffer);
+	VkResult result = VK_SUCCESS;
+	if (queue_families.contains(queue) && fb != framebuffers.end() && fb->second.size() == 1) {
+		AcquireSRWLockShared(&image_lock);
+		auto view = game_views.find(fb->second[0]);
+		VkImage image = view != game_views.end() ? view->second.image : VK_NULL_HANDLE;
+		ReleaseSRWLockShared(&image_lock);
+		if (image)
+			result = VkShimSignalOverlay(api, mods_device, queue, present, image, signal);
+	}
+	Dx12ShimUnlock();
+	return result;
 }
 
 void VkModsPresent(VkQueue queue)

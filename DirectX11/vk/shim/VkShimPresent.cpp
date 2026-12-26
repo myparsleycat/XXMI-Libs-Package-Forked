@@ -14,6 +14,7 @@ struct Image {
 	VkImage image{};
 	ShimTexture2D *texture{};
 	VkSemaphore done{};
+	VkSemaphore overlay_done{};
 };
 
 struct Presenter final : FramePresenter {
@@ -24,6 +25,7 @@ struct Presenter final : FramePresenter {
 	VkFormat format{};
 	DXGI_FORMAT dxgi{};
 	VkImageUsageFlags usage{};
+	PFN_vkDestroySemaphore destroy_semaphore{};
 	std::vector<Image> images;
 	uint32_t index{};
 
@@ -218,6 +220,35 @@ void VkShimSwapchainImages(VkDevice device, VkSwapchainKHR chain, uint32_t count
 	Dx12ShimUnlock();
 }
 
+// The caller holds the bridge lock.
+VkResult VkShimSignalOverlay(const VkModsApi &api, VkDevice device, VkQueue queue, const VkPresentInfoKHR &present,
+		VkImage image, VkSemaphore *signal)
+{
+	auto it = chains.find({device, present.pSwapchains[0]});
+	const auto index = present.pImageIndices[0];
+	if (it == chains.end() || index >= it->second.images.size())
+		return VK_SUCCESS;
+	auto &slot = it->second.images[index];
+	if (slot.image != image)
+		return VK_SUCCESS;
+
+	// Reacquiring this image allows its previous present wait to be reused.
+	if (!slot.overlay_done) {
+		VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+		VkSemaphore done;
+		auto result = api.CreateSemaphore(device, &ci, nullptr, &done);
+		if (result != VK_SUCCESS)
+			return result;
+		slot.overlay_done = done;
+		it->second.destroy_semaphore = api.DestroySemaphore;
+	}
+	*signal = slot.overlay_done;
+	VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	submit.signalSemaphoreCount = 1;
+	submit.pSignalSemaphores = signal;
+	return api.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+}
+
 void VkShimDestroySwapchain(VkDevice device, VkSwapchainKHR chain)
 {
 	Dx12ShimLock();
@@ -228,9 +259,12 @@ void VkShimDestroySwapchain(VkDevice device, VkSwapchainKHR chain)
 			FramePresenterReleased(active);
 			active = nullptr;
 		}
-		for (auto &slot : p.images)
+		for (auto &slot : p.images) {
 			if (slot.image)
 				VkModsForgetImage(slot.image);
+			if (slot.overlay_done)
+				p.destroy_semaphore(device, slot.overlay_done, nullptr);
+		}
 		if (p.runtime && p.runtime == vkshim) {
 			// Only the present phase can record uses of these images. Post may
 			// have queued unrelated work, with no queue owned by this thread.

@@ -109,6 +109,9 @@ HWND VkShimPresentWindow();
 VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 		const VkAllocationCallbacks *allocator, VkSwapchainKHR *out, PFN_vkCreateSwapchainKHR next);
 void VkShimSwapchainImages(VkDevice device, VkSwapchainKHR chain, uint32_t count, const VkImage *images);
+struct VkModsApi;
+VkResult VkShimSignalOverlay(const VkModsApi &api, VkDevice device, VkQueue queue, const VkPresentInfoKHR &present,
+		VkImage image, VkSemaphore *signal);
 void VkShimDestroySwapchain(VkDevice device, VkSwapchainKHR chain);
 // The game's draws, counted as their command buffers are submitted, tell the
 // presents of its frames from those frame generation adds

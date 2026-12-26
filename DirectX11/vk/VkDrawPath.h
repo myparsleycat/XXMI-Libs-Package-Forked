@@ -280,6 +280,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed);
 
 void VkModsPresent(VkQueue queue);
+VkFramebuffer VkModsLastFramebuffer(VkCommandBuffer cmd);
+VkResult VkModsSignalOverlay(VkQueue queue, VkFramebuffer framebuffer, const VkPresentInfoKHR &present, VkSemaphore *signal);
 // vkSetLatencyMarkerNV with VK_LATENCY_MARKER_PRESENT_START_NV
 void VkModsLatencyMarker(VkDevice device, uint64_t present_id);
 
