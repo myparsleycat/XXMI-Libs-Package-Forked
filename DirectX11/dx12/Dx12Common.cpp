@@ -63,23 +63,19 @@ static void copy_write_combined_avx2(BYTE *dst, const BYTE *src, size_t count)
 	memcpy(dst + i, src + i, count - i);
 }
 
+void Dx12CopyWriteCombined(BYTE *dst, const BYTE *src, size_t count)
+{
+	if (avx2_available)
+		copy_write_combined_avx2(dst, src, count);
+	else
+		copy_write_combined_sse41(dst, src, count);
+}
+
 uint32_t Dx12Crc32cWriteCombined(uint32_t hash, const BYTE *src, size_t length)
 {
-	__declspec(align(32)) BYTE chunk[16 * 1024];
-	size_t count;
-
-	while (length) {
-		count = length < sizeof(chunk) ? length : sizeof(chunk);
-		if (avx2_available)
-			copy_write_combined_avx2(chunk, src, count);
-		else
-			copy_write_combined_sse41(chunk, src, count);
-
+	Dx12ReadWriteCombined(src, length, [&](const BYTE *chunk, size_t count) {
 		hash = crc32c_hw(hash, chunk, count);
-		src += count;
-		length -= count;
-	}
-
+	});
 	return hash;
 }
 

@@ -164,7 +164,19 @@ void Dx12FramePresented();
 
 bool Dx12HasAvx2();
 
-// crc32c_hw for memory that may be an upload heap. Those are write combined,
-// where ordinary reads are an order of magnitude slower than the streaming
-// loads this uses.
+// Upload heaps may be write combined, where ordinary reads are much slower than streaming loads.
+void Dx12CopyWriteCombined(BYTE *dst, const BYTE *src, size_t count);
+
+inline void Dx12ReadWriteCombined(const BYTE *src, size_t length, auto consume)
+{
+	alignas(32) BYTE chunk[16 * 1024];
+	while (length) {
+		size_t count = length < sizeof(chunk) ? length : sizeof(chunk);
+		Dx12CopyWriteCombined(chunk, src, count);
+		consume(chunk, count);
+		src += count;
+		length -= count;
+	}
+}
+
 uint32_t Dx12Crc32cWriteCombined(uint32_t hash, const BYTE *src, size_t length);

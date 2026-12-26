@@ -56,7 +56,6 @@ struct Track {
 	Sources source;
 	std::vector<Parts> path;
 	size_t level = 0;
-	bool returning = false;
 	std::map<Part, LodCapture::IndexRange> ranges;
 	std::map<Part, LodCapture::BlendSample> blends;
 	enum class Phase { Empty, Near, Far, Returned, Conflict } phase = Phase::Empty;
@@ -114,14 +113,17 @@ struct Track {
 			}
 			if (level && path[level - 1] == far_parts)
 				return recheck;
-			if (phase == Phase::Returned && std::ranges::find(path, far_parts) != path.end())
+			auto existing = std::ranges::find(path, far_parts);
+			if (existing != path.end()) {
+				size_t next = existing - path.begin() + 1;
+				if (phase != Phase::Returned && next + 1 != level) {
+					phase = Phase::Conflict;
+					return false;
+				}
+				level = next;
 				return recheck;
-			if (level > 1 && path[level - 2] == far_parts) {
-				returning = true;
-				--level;
-				return false;
 			}
-			if (returning || path.size() == 8 || std::ranges::find(path, far_parts) != path.end()) {
+			if (level != path.size() || path.size() == 8) {
 				phase = Phase::Conflict;
 				return false;
 			}
@@ -187,6 +189,8 @@ inline std::optional<Palette> infer_rows(const LodCapture::BlendSample &source, 
 	Palette rows;
 	rows.rows.resize(256, UINT32_MAX);
 	std::array<unsigned, 256> votes{};
+	using LodCapture::VertexWeights;
+	std::vector<std::pair<const VertexWeights *, const VertexWeights *>> ambiguous;
 	auto other = target.vertices.begin();
 	for (const auto &vertex : source.vertices) {
 		while (other != target.vertices.end() && other->vertex < vertex.vertex)
@@ -199,14 +203,35 @@ inline std::optional<Palette> infer_rows(const LodCapture::BlendSample &source, 
 			return {};
 		for (unsigned i = 0; i < vertex.weights.size(); ++i) {
 			auto weight = vertex.weights[i];
-			if (!weight || std::ranges::count(vertex.weights, weight) != 1)
+			if (!weight)
 				continue;
+			if (std::ranges::count(vertex.weights, weight) != 1) {
+				if (ambiguous.empty() || ambiguous.back().first != &vertex)
+					ambiguous.emplace_back(&vertex, &*other);
+				continue;
+			}
 			auto from = vertex.bones[i];
 			auto to = other->bones[std::ranges::find(other->weights, weight) - other->weights.begin()];
 			if (votes[from] && rows.rows[from] != to)
 				return {};
 			rows.rows[from] = to;
 			++votes[from];
+		}
+	}
+	// Equal weights cannot cast votes, but must admit the rows inferred from other vertices.
+	for (auto [from, to] : ambiguous) {
+		auto available = to->weights;
+		for (unsigned i = 0; i < from->weights.size(); ++i) {
+			auto weight = from->weights[i];
+			auto row = rows.rows[from->bones[i]];
+			if (!weight || row == UINT32_MAX)
+				continue;
+			unsigned j = 0;
+			while (j < available.size() && (available[j] != weight || to->bones[j] != row))
+				++j;
+			if (j == available.size())
+				return {};
+			available[j] = 0;
 		}
 	}
 	for (unsigned i = 0; i < votes.size(); ++i)

@@ -107,6 +107,8 @@ filename = tri_ib.buf
         args = ["--lod-blend" if blend else "--lod", "--frames", str(frames)]
         if scenario == "bounded":
             args.append("--vb2")
+        if scenario in ("disjoint", "budget"):
+            args.append(f"--lod-{scenario}")
         if not readback:
             args.append("--pool")
         options.append("Rendering.vk_backend=" + backend)
@@ -174,10 +176,10 @@ def compare(backend):
             occupied, far = run("observe", 1)
             assert occupied == original and not any(row["mod_draw"] for row in far)
         else:
-            for scenario in ("run", "toggle", "bounded"):
-                _, far = run(scenario, 1, scenario=scenario)
+            for scenario in ("run", "toggle", "bounded", "disjoint", "budget"):
+                _, far = run(scenario, 1, readback=scenario == "budget", scenario=scenario)
                 assert far and not far[0]["mod_draw"], scenario
-                if scenario == "bounded":
+                if scenario in ("bounded", "disjoint"):
                     assert not any(row["mod_draw"] or row["skipped"] for row in far)
                 else:
                     assert far[-1]["mod_draw"] and far[-1]["skipped"], scenario

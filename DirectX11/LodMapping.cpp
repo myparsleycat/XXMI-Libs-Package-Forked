@@ -13,6 +13,23 @@
 #include <ranges>
 #include <mutex>
 
+void LodCapture::IndexRange::append(std::span<const uint8_t> bytes, unsigned width)
+{
+	hash = crc32c_hw(hash, bytes.data(), bytes.size());
+	auto scan = [&]<typename Index>() {
+		for (size_t i = 0; i < bytes.size(); i += sizeof(Index)) {
+			Index value;
+			memcpy(&value, bytes.data() + i, sizeof(value));
+			low = (std::min)(low, unsigned(value));
+			high = (std::max)(high, unsigned(value));
+		}
+	};
+	if (width == 2)
+		scan.operator()<uint16_t>();
+	else
+		scan.operator()<uint32_t>();
+}
+
 namespace LodMapping {
 using LodCapture::BlendSample;
 using LodCapture::IndexProbe;
@@ -467,13 +484,8 @@ static void poll()
 		const auto &key = probe->key;
 		if (bytes.size() != key.bytes)
 			return false;
-		IndexRange bounds{crc32c_hw(0, bytes.data(), bytes.size()), UINT_MAX, 0};
-		for (size_t i = 0; i < bytes.size(); i += key.width) {
-			unsigned value = 0;
-			memcpy(&value, bytes.data() + i, key.width);
-			bounds.low = (std::min)(bounds.low, value);
-			bounds.high = (std::max)(bounds.high, value);
-		}
+		IndexRange bounds;
+		bounds.append(bytes, key.width);
 		if (completed.size() >= 1024)
 			completed.erase(completed.begin());
 		completed[key] = bounds;

@@ -10897,7 +10897,7 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 static void observe_blend(CmdRecording *state, LodCapture::Draw &draw, const BYTE *indices)
 {
 	const auto slot = state->pipeline->blend_slot;
-	if (!LodMapping::enabled() || slot == UINT_MAX || draw.streams.size() < 2 || draw.width > 4)
+	if (slot == UINT_MAX || draw.streams.size() < 2)
 		return;
 	auto &sample = draw.blend;
 	const auto limit = (std::min)(draw.count, 256u);
@@ -10952,9 +10952,11 @@ static void observe_indexed(CmdRecording *state, uint64_t session, UINT count, U
 	VkDeviceSize offset;
 	UINT bytes;
 	bool region = count && draw_indices(state, count, first, &offset, &bytes) && offset >= draw.offset;
+	bool transferable = false;
 	AcquireSRWLockShared(&memory_lock);
 	if (auto it = buffers.find(state->ib); it != buffers.end()) {
 		draw.ib = it->second.serial;
+		transferable = (it->second.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) != 0;
 		region = region && offset <= it->second.size && bytes <= it->second.size - offset;
 	} else {
 		region = false;
@@ -10973,8 +10975,15 @@ static void observe_indexed(CmdRecording *state, uint64_t session, UINT count, U
 			region = false;
 		else if (auto data = mapped_bytes(state->ib, offset, bytes)) {
 			if (LodCapture::reserve_mapped_bytes(bytes)) {
-				draw.index_hash = Dx12Crc32cWriteCombined(0, data, bytes);
-				observe_blend(state, draw, data);
+				if (LodMapping::enabled()) {
+					Dx12ReadWriteCombined(data, bytes, [&](const BYTE *chunk, size_t size) {
+						draw.range.append({chunk, size}, draw.width);
+					});
+					draw.index_hash = draw.range.hash;
+					observe_blend(state, draw, data);
+				} else {
+					draw.index_hash = Dx12Crc32cWriteCombined(0, data, bytes);
+				}
 			}
 			region = false;
 		}
@@ -10995,7 +11004,7 @@ static void observe_indexed(CmdRecording *state, uint64_t session, UINT count, U
 			}
 		}
 	}
-	if (state->pass.renderPass && !state->restart_disabled && region && LodMapping::request(draw))
+	if (region && transferable && state->pass.renderPass && !state->restart_disabled && LodMapping::request(draw))
 		state->lod_probes.emplace_back(state->ib, draw.probe);
 	LodCapture::record(state->lod, session, std::move(draw));
 }

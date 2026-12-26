@@ -264,6 +264,7 @@ int main(int argc, char **argv)
 	bool immediate = false;
 	bool pool_transfer = false, pool_no_transfer = false;
 	bool lod = false, lod_blend = false;
+	bool lod_disjoint = false, lod_budget = false;
 	bool lod_stats = false;
 	bool split_near = false, split_far = false;
 	// --cbring N: the constants move to another of N places every frame, as
@@ -312,6 +313,10 @@ int main(int argc, char **argv)
 			lod = true;
 		else if (!strcmp(argv[i], "--lod-blend"))
 			lod = lod_blend = true;
+		else if (!strcmp(argv[i], "--lod-disjoint"))
+			lod = pool_path = lod_disjoint = true;
+		else if (!strcmp(argv[i], "--lod-budget"))
+			lod = lod_budget = true;
 		else if (!strcmp(argv[i], "--lod-stats"))
 			lod = lod_stats = true;
 		else if (!strcmp(argv[i], "--split-near"))
@@ -1155,8 +1160,13 @@ int main(int argc, char **argv)
 	VkBuffer staging = make_buffer(4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 		| (!strcmp(upload, "srcfill") ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging_memory);
-	VkBuffer vb = make_buffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &vb_memory);
+	// A nonempty creation chain keeps the capture hook from adding TRANSFER_SRC.
+	// Zero handle types require no external memory.
+	VkExternalMemoryBufferCreateInfo local_memory = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+	const unsigned extra_uploads = lod_budget ? 8 : 0;
+	VkBuffer vb = make_buffer(sizeof(vertices) + extra_uploads * sizeof(indices),
+		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | (lod_budget ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0),
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &vb_memory, lod_budget ? &local_memory : nullptr);
 	VkBuffer ib = make_buffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
 		| (lod ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ib_memory);
@@ -1192,6 +1202,10 @@ int main(int argc, char **argv)
 	CHECK(vk.BeginCommandBuffer(cmd, &begin));
 	vk.CmdCopyBuffer(cmd, staging, vb, 1, &vb_copy);
 	vk.CmdCopyBuffer(cmd, staging, ib, 1, &ib_copy);
+	for (unsigned i = 0; i < extra_uploads; ++i) {
+		VkBufferCopy region{1024, sizeof(vertices) + i * sizeof(indices), sizeof(indices)};
+		vk.CmdCopyBuffer(cmd, staging, vb, 1, &region);
+	}
 	CHECK(vk.EndCommandBuffer(cmd));
 	if (late) {
 		memcpy((char*)mapped + 256, vertices, sizeof(vertices));
@@ -1235,9 +1249,6 @@ int main(int argc, char **argv)
 	// mapped: no copy for Vulkan to see, and the index buffer followed by
 	// the vertices after some padding
 	VkDeviceMemory pool_memory;
-	// A nonempty creation chain keeps the capture hook from adding TRANSFER_SRC.
-	// Zero handle types require no external memory.
-	VkExternalMemoryBufferCreateInfo local_memory = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
@@ -1467,6 +1478,8 @@ int main(int argc, char **argv)
 	memset(pool_mapped, 0xcd, 65536);
 	memcpy((char*)pool_mapped + pool_ib, indices, sizeof(indices));
 	memcpy((char*)pool_mapped + pool_vb, vertices, sizeof(vertices));
+	if (lod_disjoint)
+		memcpy((char*)pool_mapped + pool_vb + sizeof(vertices), vertices, sizeof(vertices));
 	if (split_near || split_far) {
 		const uint16_t coarse[] = { 2, 3, 0, 2, 0, 1 };
 		memcpy((char*)pool_mapped + 512, coarse, sizeof(coarse));
@@ -2043,6 +2056,10 @@ int main(int argc, char **argv)
 				VkDeviceSize blend = 1024 + (frames / 16) % 2 * 32;
 				vk.CmdBindVertexBuffers(part_cmd, 1, 1, &pool_buffer, &blend);
 			}
+			for (unsigned i = 0; i < extra_uploads; ++i) {
+				vk.CmdBindIndexBuffer(part_cmd, vb, sizeof(vertices) + i * sizeof(indices), VK_INDEX_TYPE_UINT16);
+				vk.CmdDrawIndexed(part_cmd, 4, 1, 0, 0, 1);
+			}
 			if (bind2)
 				bind_index_buffer2(part_cmd, mesh_ib, mesh_ib_offset, sizeof(indices), VK_INDEX_TYPE_UINT16);
 			else
@@ -2060,8 +2077,9 @@ int main(int argc, char **argv)
 				for (unsigned start = 0; start < 6; start += count)
 					vk.CmdDrawIndexed(part_cmd, count, 1, start, 0, 0);
 			} else {
+				bool coarse = lod && (frames / 16) % 2;
 				for (int n = 0; n < draws; n++)
-					vk.CmdDrawIndexed(part_cmd, lod && (frames / 16) % 2 ? 3 : 6, 1, 0, 0, 0);
+					vk.CmdDrawIndexed(part_cmd, coarse ? 3 : 6, 1, 0, coarse && lod_disjoint ? 4 : 0, 0);
 			}
 			if (round_up_last)
 				_mm_setcsr(saved_control);

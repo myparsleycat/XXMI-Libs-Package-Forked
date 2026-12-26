@@ -34,6 +34,15 @@ int main()
 	assert(!levels.observe(4, returning, false));
 	assert(levels.observe(5, close, false));
 	assert(levels.path == std::vector<Parts>({{merged}, {trim}}));
+	const Part distant_part{3, 2, 3};
+	unsigned frame = 5;
+	for (auto part : {merged, trim, distant_part, trim, merged}) {
+		Observation sample{nullptr, {}, {part}};
+		assert(!levels.observe(++frame, sample, false));
+	}
+	Observation returned{nullptr, sources};
+	assert(levels.observe(++frame, returned, false));
+	assert(levels.path == std::vector<Parts>({{merged}, {trim}, {distant_part}}));
 
 	Parts split{merged, trim};
 	assert(!partition(sources, split, {{1, merged}}));
@@ -67,6 +76,12 @@ int main()
 	auto packed = std::span(reinterpret_cast<uint8_t *>(&mixed), sizeof(mixed));
 	assert(inferred && remap_blend<MixedBlend>(packed, std::array{0u}, *inferred, {{1, 0}}));
 	assert(mixed.groups[0] == 1 && mixed.groups[1] == 0);
+	from.vertices.push_back({2, {0, 1, 2}, {20000, 20000, 25535}});
+	to.vertices.push_back({2, {1, 0, 2}, {20000, 20000, 25535}});
+	assert(infer_rows(from, to));
+	to.vertices.back().bones = {1, 3, 2};
+	assert(!infer_rows(from, to));
+	to.vertices.back().bones = {1, 0, 2};
 	to.vertices[1].bones = {1, 0};
 	assert(!infer_rows(from, to));
 }

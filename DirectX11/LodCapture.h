@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace LodMapping { struct Batch; }
@@ -18,8 +19,9 @@ struct Stream {
 };
 
 struct IndexRange {
-	uint32_t hash;
-	unsigned low, high;
+	uint32_t hash = 0;
+	unsigned low = UINT32_MAX, high = 0;
+	void append(std::span<const uint8_t> bytes, unsigned width);
 	auto operator<=>(const IndexRange &) const = default;
 };
 
