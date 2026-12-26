@@ -2,6 +2,7 @@
 #include "VkBlockSpace.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
+#include "../LodCapture.h"
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
@@ -5483,6 +5484,7 @@ struct BoundSets {
 };
 
 struct CmdState : BoundSets {
+	LodCapture::Recording lod;
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
 	std::optional<std::array<float, 4>> blend_constants;
@@ -5647,6 +5649,8 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 		if (!secondary)
 			continue;
 		primary->shown += secondary->shown;
+		if (secondary->lod.session)
+			LodCapture::execute(primary->lod, secondary->lod);
 		primary->draws += secondary->draws;
 		primary->shim_fence = max(primary->shim_fence, secondary->shim_fence);
 		if (secondary->index_writes && !secondary->index_writes->empty()) {
@@ -5891,7 +5895,9 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 	for (i = 0; i < count; i++) {
 		CmdState *state = known_cmd_state(cmds[i]);
 
-		if (state && state->has_mods)
+		if (state && state->lod.session)
+			LodCapture::submit(state->lod, true, queue);
+		if (state && state->shown && state->has_mods)
 			states.push_back(state);
 	}
 	if (states.empty())
@@ -6928,21 +6934,28 @@ static void forget_uploads(VkBuffer buffer)
 	ReleaseSRWLockExclusive(&upload_lock);
 }
 
-static bool uploaded_hash(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, uint32_t *hash)
+static IndexUpload index_upload(VkBuffer buffer, VkDeviceSize offset)
 {
-	bool found = false;
+	IndexUpload result{};
 
 	AcquireSRWLockShared(&upload_lock);
 	auto in = index_uploads.find(buffer);
 	if (in != index_uploads.end()) {
 		auto at = in->second.find(offset);
-		if (at != in->second.end() && at->second.bytes == bytes) {
-			*hash = at->second.hash;
-			found = true;
-		}
+		if (at != in->second.end())
+			result = at->second;
 	}
 	ReleaseSRWLockShared(&upload_lock);
-	return found;
+	return result;
+}
+
+static bool uploaded_hash(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, uint32_t *hash)
+{
+	const auto upload = index_upload(buffer, offset);
+	if (!upload.bytes || upload.bytes != bytes)
+		return false;
+	*hash = upload.hash;
+	return true;
 }
 
 static volatile LONG fast_draws, quiet_draws;
@@ -10637,6 +10650,67 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 	return patched_variant(pipeline, &draw, shaders, stages, pipeline->pipeline_layout, UINT_MAX, &pending);
 }
 
+static void observe_indexed(CmdState *state, uint64_t session, UINT count, UINT instances, UINT first,
+		int32_t base, UINT first_instance)
+{
+	LodCapture::Draw draw{};
+	draw.count = count;
+	draw.first = first;
+	draw.instances = instances;
+	draw.first_instance = first_instance;
+	draw.base_vertex = base;
+	draw.offset = state->ib_offset;
+	draw.vs = state->pipeline->shaders[DX12_STAGE_VS];
+	draw.ps = state->pipeline->shaders[DX12_STAGE_PS];
+	const UINT slots = state->pipeline->vbs_known ? state->pipeline->vbs : state->vbs_bound;
+	draw.streams.reserve(std::popcount(slots));
+	VkDeviceSize offset;
+	UINT bytes;
+	bool region = count && draw_indices(state, count, first, &offset, &bytes) && offset >= draw.offset;
+	AcquireSRWLockShared(&memory_lock);
+	if (auto it = buffers.find(state->ib); it != buffers.end()) {
+		draw.ib = it->second.serial;
+		region = region && offset <= it->second.size && bytes <= it->second.size - offset;
+	} else {
+		region = false;
+	}
+	for (UINT mask = slots; mask; mask &= mask - 1) {
+		unsigned slot = std::countr_zero(mask);
+		if (slot >= MAX_VBS)
+			break;
+		auto it = buffers.find(state->vbs[slot]);
+		draw.streams.push_back({it == buffers.end() ? 0 : it->second.serial, state->vb_offsets[slot],
+			slot, state->pipeline->vb_strides[slot], 0});
+	}
+	if (region) {
+		draw.width = bytes / count;
+		if (written_before(state->index_writes, state->ib, offset, bytes, &draw.index_hash))
+			region = false;
+		else if (auto data = mapped_bytes(state->ib, offset, bytes)) {
+			if (LodCapture::reserve_mapped_bytes(bytes))
+				draw.index_hash = Dx12Crc32cWriteCombined(0, data, bytes);
+			region = false;
+		}
+	}
+	ReleaseSRWLockShared(&memory_lock);
+	if (region) {
+		auto upload = index_upload(state->ib, offset);
+		if (upload.bytes == bytes) {
+			draw.index_hash = upload.hash;
+		} else {
+			if (first)
+				upload = index_upload(state->ib, draw.offset);
+			uint32_t ignored;
+			if (upload.bytes >= offset - draw.offset + bytes &&
+					!written_before(state->index_writes, state->ib, draw.offset, upload.bytes, &ignored)) {
+				draw.index_upload_hash = upload.hash;
+				draw.index_upload_bytes = upload.bytes;
+			}
+		}
+	}
+	LodCapture::record(state->lod, session, std::move(draw));
+}
+
 bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed)
 {
@@ -10650,6 +10724,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	state = cmd_state(cmd);
 	state->draws++;
+	if (auto session = LodCapture::active.load(std::memory_order_relaxed); session && indexed && state->pipeline)
+		observe_indexed(state, session, count, instances, first, vertex_offset, first_instance);
 	if (!draw_path_active || !state->pipeline || !pipeline_wanted(state->pipeline))
 		return false;
 	if (draw_is_boring(state->pipeline, state, indexed, count, first, &reason)) {
@@ -10775,6 +10851,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	else if (!game_drawn && G->analyse_frame)
 		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
+	if (indexed && state->lod.session)
+		LodCapture::processed(state->lod, !game_drawn && !opened.mod_draws_failed, recorded_pre_draws || recorded_remaining_draws);
 
 	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {
 		Checkpoint *point = checkpoint(cmd, "past the draws of mods and the game's draw they were for");

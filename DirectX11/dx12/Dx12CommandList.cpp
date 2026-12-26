@@ -176,6 +176,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWritesUnknown = false;
 	mResets++;
 	mSkinObservations.clear();
+	mLod = {};
 	auto commands = std::move(mRays.meshes.commands);
 	auto triangles = std::move(mRays.meshes.triangles);
 	commands.clear();
@@ -233,8 +234,69 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawInstanced(UINT VertexCountPe
 	mOrig->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 }
 
+LodCapture::Stream Dx12GraphicsCommandList::ObserveStream(UINT64 address, UINT stride, UINT slot)
+{
+	LodCapture::Stream stream{0, 0, slot, stride, 0};
+	ID3D12Resource *resource;
+	Dx12BufferHash upload;
+	bool own;
+	if (address && Dx12FindBuffer(address, &resource, &stream.offset, &stream.serial)
+			&& Dx12FindListBufferHash(&mBufferWrites, resource, stream.offset, &upload, &own))
+		stream.upload_hash = upload.data_hash;
+	return stream;
+}
+
+static void observe_indexed(Dx12GraphicsCommandList *list, uint64_t session, UINT count, UINT instances,
+		UINT first, INT base, UINT start_instance)
+{
+	const auto &state = list->mState;
+	const auto &ib = state.index_buffer;
+	LodCapture::Draw draw{};
+	draw.count = count;
+	draw.first = first;
+	draw.instances = instances;
+	draw.first_instance = start_instance;
+	draw.base_vertex = base;
+	draw.width = ib.Format == DXGI_FORMAT_R16_UINT ? 2 : ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	ID3D12Resource *resource;
+	Dx12BufferHash upload;
+	bool own;
+	const UINT64 start = UINT64(first) * draw.width;
+	const UINT64 bytes = UINT64(count) * draw.width;
+	if (ib.BufferLocation && Dx12FindBuffer(ib.BufferLocation, &resource, &draw.offset, &draw.ib) &&
+			bytes && start + bytes <= ib.SizeInBytes) {
+		const auto *writes = &list->mBufferWrites;
+		if (start && Dx12FindListBufferHash(writes, resource, draw.offset + start, &upload, &own) &&
+				upload.bytes == bytes) {
+			draw.index_hash = upload.data_hash;
+		} else if (Dx12FindListBufferHash(writes, resource, draw.offset, &upload, &own) && upload.bytes >= start + bytes) {
+			if (upload.bytes == bytes)
+				draw.index_hash = upload.data_hash;
+			else {
+				draw.index_upload_hash = upload.data_hash;
+				draw.index_upload_bytes = upload.bytes;
+			}
+		}
+	}
+	if (auto *pipeline = Dx12ListPipeline(list)) {
+		if (auto *vs = pipeline->shaders[DX12_STAGE_VS])
+			draw.vs = vs->hash;
+		if (auto *ps = pipeline->shaders[DX12_STAGE_PS])
+			draw.ps = ps->hash;
+		draw.streams.reserve(std::popcount(pipeline->vb_slots));
+		for (auto mask = pipeline->vb_slots; mask; mask &= mask - 1) {
+			unsigned slot = std::countr_zero(mask);
+			const auto &vb = state.vertex_buffers[slot];
+			draw.streams.push_back(list->ObserveStream(vb.BufferLocation, vb.StrideInBytes, slot));
+		}
+	}
+	LodCapture::record(list->mLod, session, std::move(draw));
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation)
 {
+	if (auto session = LodCapture::active.load(std::memory_order_relaxed))
+		observe_indexed(this, session, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 	if (mRays.TracksCommands())
 		mRays.Draw(this, Dx12RayRecording::DrawKind::Original, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 	if (dx12_dump_draws)
@@ -427,6 +489,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		Dx12GraphicsCommandList *bundle = static_cast<Dx12GraphicsCommandList*>(pCommandList);
 
 		mBundleDraws += bundle->mRecordedDraws;
+		if (bundle->mLod.session)
+			LodCapture::execute(mLod, bundle->mLod);
 		mRays.has_dxr |= bundle->mRays.has_dxr;
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);

@@ -6,6 +6,7 @@
 #include "IniSections.h"
 #include "ShaderStats.h"
 #include "RenderTrace.h"
+#include "LodCapture.h"
 #include "ResourceLoading.h"
 #include "ShaderCache.h"
 
@@ -6793,6 +6794,7 @@ void LoadConfigFile(bool parallel_shaders)
 	read_threshold(L"unified_shader_min_score", candidate_policy.min_score);
 	read_threshold(L"unified_shader_min_margin", candidate_policy.min_margin);
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
+	LodCapture::configure();
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
 	bool ray_setting;
 	const int ray_mode = GetIniValue<int>(L"Rendering", L"dx12_ray_tracing", ray_profile ? 2 : 0, &ray_setting, true,

@@ -10,6 +10,7 @@
 #include "CmdState.h"
 #include "RayTrace.h"
 #include "SkinMeshTracker.h"
+#include "../LodCapture.h"
 #include "TextureHash.h"
 
 class Dx12Device;
@@ -63,6 +64,8 @@ public:
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;
 	std::vector<SkinObservation> mSkinObservations;
+	LodCapture::Recording mLod{};
+	LodCapture::Stream ObserveStream(UINT64 address, UINT stride, UINT slot = 0);
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.

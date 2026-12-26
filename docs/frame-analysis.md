@@ -1,5 +1,8 @@
 # Hunting and frame analysis on D3D12 and Vulkan
 
+For distance-dependent mod changes, use [LOD capture](lod-capture.md) to compare
+submitted indexed draws across several camera positions.
+
 Use the existing `[Hunting]` bindings. Enable hunting before starting the game so resources created at startup can participate in capture. On Vulkan this also lets the wrapper request transfer source usage on eligible buffers and images.
 
 ```ini

@@ -189,6 +189,7 @@
     <ClCompile Include="vk\VkHooks.cpp" />
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="FrameCapture.cpp" />
+    <ClCompile Include="LodCapture.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
     <ClCompile Include="HackerDXGI.cpp" />
@@ -305,6 +306,7 @@
     <ClInclude Include="vk\VkScope.h" />
     <ClInclude Include="FrameAnalysis.h" />
     <ClInclude Include="FrameCapture.h" />
+    <ClInclude Include="LodCapture.h" />
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />

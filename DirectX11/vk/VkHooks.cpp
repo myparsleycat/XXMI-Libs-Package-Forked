@@ -1,4 +1,5 @@
 #include "VkHooks.h"
+#include "../LodCapture.h"
 #include "shim/VkShimBridge.h"
 #include "VkObjectLifetime.h"
 
@@ -1480,7 +1481,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 			for (j = 0; j < submits[i].commandBufferCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBuffers[j]);
 				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j], render_draws, needed);
-				if (draws)
+				if (draws || LodCapture::active.load(std::memory_order_relaxed))
 					shown_cmds.push_back(submits[i].pCommandBuffers[j]);
 				shown += draws;
 			}
@@ -1550,7 +1551,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 			for (j = 0; j < submits[i].commandBufferInfoCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBufferInfos[j].commandBuffer);
 				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer, render_draws, needed);
-				if (draws)
+				if (draws || LodCapture::active.load(std::memory_order_relaxed))
 					shown_cmds.push_back(submits[i].pCommandBufferInfos[j].commandBuffer);
 				event.shown += draws;
 			}

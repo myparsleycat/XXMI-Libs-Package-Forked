@@ -93,6 +93,7 @@
       <Filter>INI Runtime</Filter>
     </ClCompile>
     <ClCompile Include="FrameCapture.cpp" />
+    <ClCompile Include="LodCapture.cpp" />
     <ClCompile Include="FrameAnalysis.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
@@ -282,6 +283,7 @@
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="FrameCapture.h" />
+    <ClInclude Include="LodCapture.h" />
     <ClInclude Include="FrameAnalysis.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>

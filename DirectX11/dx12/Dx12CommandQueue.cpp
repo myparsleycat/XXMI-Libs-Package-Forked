@@ -412,11 +412,13 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		for (auto &capture : captures)
 			Dx12CaptureSubmitted(mOrig, *capture);
 	}
-	if (trace || skin_observations) {
+	if (trace || skin_observations || LodCapture::active.load(std::memory_order_relaxed)) {
 		for (i = 0; i < NumCommandLists; i++) {
 			if (lists[i] == ppCommandLists[i])
 				continue;
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+			if (proxy->mLod.session)
+				LodCapture::submit(proxy->mLod, false, mOrig);
 			if (!proxy->mSkinObservations.empty())
 				dx12_skin_meshes.Submit(proxy->mSkinObservations, mOrig, order, G->frame_no);
 			if (proxy->mRays.id || !proxy->mRays.geometry_changes.empty())

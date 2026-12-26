@@ -9141,7 +9141,9 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	// The D3D12 command list still has the game's index buffer bound.
 	const bool index_unbound = indexed && dx12_shim->shim_context->mState->ib_unbound;
 	const bool skip_draw = c.call_info.skip || index_unbound;
+	bool original_drawn = false;
 	const auto draw_game = [&] {
+		original_drawn = true;
 		if (indexed) {
 			const bool raster = list->mRays.TracksCommands() && !skip_draw && !scope->rejected_indices && !scope->mod_draw_submitted &&
 				!scope->vbs_changed && !scope->index_replacement.BufferLocation && !scope->topology_changed &&
@@ -9216,6 +9218,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	}
 	if (scope->confirm_skin)
 		confirm_skin_candidate(indexed || !scope->deferred_skin_draws.empty(), &c.call_info);
+	if (indexed && list->mLod.session)
+		LodCapture::processed(list->mLod, !original_drawn, scope->mod_draw_submitted);
 
 	prime_filter(pipeline);
 	close_scope();
@@ -9256,6 +9260,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 			reason = skin_is_boring(list, pipeline, &skin);
 	}
 	if (skinning) {
+		if (auto session = LodCapture::active.load(std::memory_order_relaxed))
+			LodCapture::record(list->mLod, session, LodCapture::Skin{pipeline->shaders[DX12_STAGE_CS]->hash,
+				skin.count, list->ObserveStream(skin.source_va, skin.stride),
+				list->ObserveStream(skin.weights_va, skin.weight_stride), list->ObserveStream(skin.output_va, skin.stride)});
 		if (reason == SLOW_NOT) {
 			if (G->dx12_dump_hashes)
 				InterlockedIncrement(&fast_skins);

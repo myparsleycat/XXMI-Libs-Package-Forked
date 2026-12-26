@@ -19,6 +19,7 @@
 #include "../HackerDevice.h"
 #include "../Hunting.h"
 #include "../FrameCapture.h"
+#include "../LodCapture.h"
 #include "../IniHandler.h"
 #include "../input.h"
 #include "../Override.h"
@@ -672,6 +673,8 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 		if (!state_only && !CurrentTransition.deferred_commands.empty())
 			CurrentTransition.RunDeferredCommands(dx12_shim->hacker_device);
 		if (new_frame) {
+			if (LodCapture::active.load(std::memory_order_relaxed))
+				LodCapture::present();
 			if (!dx12_mods_disabled)
 				CustomShader::prepare_dxc_shaders();
 			presenting->prepare_pipelines();
