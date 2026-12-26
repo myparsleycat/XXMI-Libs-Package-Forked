@@ -473,11 +473,11 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// Record the namespace so we can use it later when looking up any
 	// referenced sections. Only for namespaced sections, not global
 	// sections:
-	if (namespaced_section) {
+	if (namespaced_section)
 		entry->ini_namespace = *ini_namespace;
-		if (*ini_path != *ini_namespace)
-			entry->ini_path = *ini_path;
-	}
+	// A key can opt into the global namespace and still belong to a mod folder.
+	if (*ini_path != *ini_namespace && (namespaced_section || !_wcsnicmp(section->c_str(), L"Key", 3)))
+		entry->ini_path = *ini_path;
 
 	// Sections that utilise a command list are allowed to have duplicate
 	// keys, while other sections are not. The command list parser will
