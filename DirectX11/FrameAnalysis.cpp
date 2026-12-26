@@ -2422,24 +2422,28 @@ void FrameAnalysisContext::DumpCBs(bool compute)
 	if (batch)
 		context->QueryInterface(IID_PPV_ARGS(&extended));
 	auto dump = [&](char stage, auto get, auto get_range) {
-		if (extended) {
-			UINT first[count]{}, lengths[count]{};
+		UINT first[count], lengths[count];
+		if (extended)
 			(extended->*get_range)(0, count, buffers, first, lengths);
+		else
+			(context->*get)(0, count, buffers);
+		if (batch) {
 			for (UINT i = 0; i < count; ++i) {
 				if (!buffers[i])
 					continue;
 				D3D11_BUFFER_DESC desc{};
 				buffers[i]->GetDesc(&desc);
-				uint64_t offset = uint64_t(first[i]) * 16;
-				uint64_t bytes = offset < desc.ByteWidth ? (std::min)(desc.ByteWidth - offset, uint64_t(lengths[i]) * 16) : 0;
+				uint64_t offset = 0, bytes = desc.ByteWidth;
+				if (extended) {
+					offset = uint64_t(first[i]) * 16;
+					bytes = offset < desc.ByteWidth ? (std::min)(desc.ByteWidth - offset, uint64_t(lengths[i]) * 16) : 0;
+				}
 				DesktopAnalysis::BufferBinding row{G->analyse_frame_no, draw_call,
 					std::string(1, stage) + "s-cb" + std::to_string(i), "cb", bytes, offset, offset, 16};
 				row.space = 0;
 				row.binding = i;
 				batch->Add(std::move(row));
 			}
-		} else {
-			(context->*get)(0, count, buffers);
 		}
 		_DumpCBs(stage, compute, buffers);
 	};
