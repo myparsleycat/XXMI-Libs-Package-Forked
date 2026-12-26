@@ -1,5 +1,6 @@
 #pragma once
 
+#include <unordered_map>
 #include <vector>
 
 #include "VkDrawPath.h"
@@ -9,65 +10,69 @@
 template <typename Handle>
 struct RetainedObject {
 	using Destroy = void (VKAPI_PTR *)(VkDevice, Handle, const VkAllocationCallbacks*);
-	VkDevice device;
 	Handle handle;
 	Destroy destroy;
 };
 
+struct RetainedObjects {
+	std::vector<RetainedObject<VkShaderModule>> shaders;
+	std::vector<RetainedObject<VkPipelineLayout>> pipeline_layouts;
+	std::vector<RetainedObject<VkRenderPass>> render_passes;
+	std::vector<RetainedObject<VkDescriptorSetLayout>> set_layouts;
+};
+
 static SRWLOCK retained_lock = SRWLOCK_INIT;
-static std::vector<RetainedObject<VkShaderModule>> retained_shaders;
-static std::vector<RetainedObject<VkPipelineLayout>> retained_pipeline_layouts;
-static std::vector<RetainedObject<VkRenderPass>> retained_render_passes;
-static std::vector<RetainedObject<VkDescriptorSetLayout>> retained_set_layouts;
+static std::unordered_map<VkDevice, RetainedObjects> retained_devices;
+
+static void enable_retention(VkDevice device)
+{
+	retained_devices.try_emplace(device);
+	vk_mods_active = true;
+}
 
 template <typename Handle>
-static bool retain_object(std::vector<RetainedObject<Handle>> *objects, VkDevice device, Handle handle,
+static bool retain_object(std::vector<RetainedObject<Handle>> RetainedObjects::*objects, VkDevice device, Handle handle,
 		const VkAllocationCallbacks *allocator, typename RetainedObject<Handle>::Destroy destroy)
 {
 	// The caller may release its allocator state as soon as vkDestroy* returns.
 	if (!handle || allocator)
 		return false;
 	AcquireSRWLockExclusive(&retained_lock);
-	bool keep = vk_mods_active && !Dx12IsD3D11Game();
+	// Downstream vkDestroyDevice hooks can still destroy their own objects after our drain.
+	auto it = retained_devices.find(device);
+	bool keep = it != retained_devices.end() && !Dx12IsD3D11Game();
 	if (keep)
-		objects->push_back({ device, handle, destroy });
+		(it->second.*objects).push_back({ handle, destroy });
 	ReleaseSRWLockExclusive(&retained_lock);
 	return keep;
 }
 
 // Callers hold the variant and shim locks before retained_lock while draining.
-template <typename Handle>
-static void release_objects(std::vector<RetainedObject<Handle>> *objects, VkDevice device)
+static void release_retained(VkDevice device, const RetainedObjects &objects)
 {
-	for (size_t i = 0; i < objects->size();) {
-		const auto &object = (*objects)[i];
-		if (device && object.device != device) {
-			i++;
-			continue;
-		}
-		object.destroy(object.device, object.handle, NULL);
-		(*objects)[i] = objects->back();
-		objects->pop_back();
-	}
-}
-
-static void release_retained(VkDevice device)
-{
-	for (const auto &shader : retained_shaders) {
-		if (device && shader.device != device)
-			continue;
+	for (const auto &shader : objects.shaders) {
 		VkModsForgetShaderModule(shader.handle);
 		if (vk_dump_active)
 			VkDumpForgetShaderModule(shader.handle);
 	}
-	for (const auto &layout : retained_set_layouts) {
-		if (!device || layout.device == device)
-			VkModsForgetSetLayout(layout.handle);
+	for (const auto &layout : objects.set_layouts)
+		VkModsForgetSetLayout(layout.handle);
+	auto release = [device](const auto &handles) {
+		for (const auto &object : handles)
+			object.destroy(device, object.handle, NULL);
+	};
+	release(objects.shaders);
+	release(objects.pipeline_layouts);
+	release(objects.render_passes);
+	release(objects.set_layouts);
+}
+
+static void release_retained(VkDevice device)
+{
+	if (auto it = retained_devices.find(device); it != retained_devices.end()) {
+		release_retained(device, it->second);
+		retained_devices.erase(it);
 	}
-	release_objects(&retained_shaders, device);
-	release_objects(&retained_pipeline_layouts, device);
-	release_objects(&retained_render_passes, device);
-	release_objects(&retained_set_layouts, device);
 }
 
 void VkDisableModsForD3D11()
@@ -78,7 +83,9 @@ void VkDisableModsForD3D11()
 	Dx12ShimLock();
 	AcquireSRWLockExclusive(&retained_lock);
 	vk_mods_active = false;
-	release_retained(VK_NULL_HANDLE);
+	for (const auto &[device, objects] : retained_devices)
+		release_retained(device, objects);
+	retained_devices.clear();
 	ReleaseSRWLockExclusive(&retained_lock);
 	Dx12ShimUnlock();
 	ReleaseSRWLockExclusive(&vk_variant_build_lock);

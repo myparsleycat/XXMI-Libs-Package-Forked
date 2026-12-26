@@ -1,5 +1,6 @@
 #include "SpirvTools.h"
 #include "../ShaderCache.h"
+#include "../ShaderRecovery.h"
 
 #include <windows.h>
 
@@ -29,8 +30,9 @@ static struct {
 #undef X
 } api;
 
-static SRWLOCK lock = SRWLOCK_INIT;
-static bool tried, loaded;
+static SRWLOCK tools_lock = SRWLOCK_INIT;
+static uint64_t last_probe = UINT64_MAX;
+static bool loaded;
 static HMODULE tools_module;
 // By spv_target_env, made when first needed and kept
 static spv_context contexts[SPV_ENV_MAX];
@@ -43,9 +45,9 @@ static bool load()
 	HMODULE dll;
 	int i;
 
-	if (tried)
+	if (loaded || last_probe == ShaderRecovery::explicit_reload.load())
 		return loaded;
-	tried = true;
+	last_probe = ShaderRecovery::explicit_reload.load();
 
 	if (!GetModuleFileName(migoto_handle, path, MAX_PATH) || !(slash = wcsrchr(path, L'\\')))
 		return false;
@@ -77,6 +79,12 @@ static bool load()
 	return true;
 
 missing:
+	for (auto &options : validator_options)
+		if (options) {
+			api.spvValidatorOptionsDestroy(options);
+			options = nullptr;
+		}
+	FreeLibrary(dll);
 	LogInfo("%S is not one this DLL can use: ShaderRegex sections with SpirvPattern do nothing\n", path);
 	VkDumpNote("*** %S is not one this DLL can use: ShaderRegex sections with SpirvPattern do nothing\n", path);
 	return false;
@@ -86,15 +94,17 @@ bool SpirvToolsAvailable()
 {
 	bool available;
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&tools_lock);
 	available = load();
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&tools_lock);
 	return available;
 }
 
 uint64_t SpirvToolsIdentity()
 {
-	static const uint64_t identity = SpirvToolsAvailable() ? ShaderCache::module_identity(tools_module) : 0;
+	if (!SpirvToolsAvailable())
+		return 0;
+	static const uint64_t identity = ShaderCache::module_identity(tools_module);
 	return identity;
 }
 
@@ -102,7 +112,7 @@ static spv_context context(spv_target_env env)
 {
 	spv_context made;
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&tools_lock);
 	if (!load()) {
 		made = NULL;
 	} else {
@@ -110,7 +120,7 @@ static spv_context context(spv_target_env env)
 			contexts[env] = api.spvContextCreate(env);
 		made = contexts[env];
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&tools_lock);
 	return made;
 }
 
@@ -158,7 +168,12 @@ static void take_diagnostic(spv_diagnostic diagnostic, const char *fallback, std
 		api.spvDiagnosticDestroy(diagnostic);
 }
 
-bool SpirvDisassemble(const uint32_t *code, size_t words, bool friendly, std::string *text, std::string *error)
+static SpirvError tool_failure(spv_result_t status)
+{
+	return status == SPV_ERROR_OUT_OF_MEMORY || status == SPV_ERROR_INTERNAL ? SpirvError::Transient : SpirvError::Invalid;
+}
+
+SpirvResult SpirvDisassemble(const uint32_t *code, size_t words, bool friendly, std::string *text, std::string *error)
 {
 	spv_context made;
 	spv_diagnostic diagnostic = NULL;
@@ -167,21 +182,22 @@ bool SpirvDisassemble(const uint32_t *code, size_t words, bool friendly, std::st
 	if (words < 5 || !(made = context(universal_env(code[1])))) {
 		if (error)
 			*error = words < 5 ? "not SPIR-V" : "SPIRV-Tools is not loaded";
-		return false;
+		return std::unexpected(words < 5 ? SpirvError::Invalid : SpirvError::Transient);
 	}
-	if (api.spvBinaryToText(made, code, words, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER
-			| (friendly ? SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES : 0), &result, &diagnostic) != SPV_SUCCESS || !result) {
+	const auto status = api.spvBinaryToText(made, code, words, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER
+			| (friendly ? SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES : 0), &result, &diagnostic);
+	if (status != SPV_SUCCESS || !result) {
 		take_diagnostic(diagnostic, "could not be disassembled", error);
 		api.spvTextDestroy(result);
-		return false;
+		return std::unexpected(tool_failure(status));
 	}
 	text->assign(result->str, result->length);
 	api.spvTextDestroy(result);
 	take_diagnostic(diagnostic, "", NULL);
-	return true;
+	return {};
 }
 
-bool SpirvAssemble(const std::string &text, uint32_t version, bool preserve_ids, std::vector<uint32_t> *code, std::string *error)
+SpirvResult SpirvAssemble(const std::string &text, uint32_t version, bool preserve_ids, std::vector<uint32_t> *code, std::string *error)
 {
 	spv_context made = context(universal_env(version));
 	spv_diagnostic diagnostic = NULL;
@@ -190,23 +206,24 @@ bool SpirvAssemble(const std::string &text, uint32_t version, bool preserve_ids,
 	if (!made) {
 		if (error)
 			*error = "SPIRV-Tools is not loaded";
-		return false;
+		return std::unexpected(SpirvError::Transient);
 	}
-	if (api.spvTextToBinaryWithOptions(made, text.c_str(), text.size(),
+	const auto status = api.spvTextToBinaryWithOptions(made, text.c_str(), text.size(),
 			preserve_ids ? SPV_TEXT_TO_BINARY_OPTION_PRESERVE_NUMERIC_IDS : SPV_TEXT_TO_BINARY_OPTION_NONE,
-			&result, &diagnostic) != SPV_SUCCESS || !result || result->wordCount < 5) {
+			&result, &diagnostic);
+	if (status != SPV_SUCCESS || !result || result->wordCount < 5) {
 		take_diagnostic(diagnostic, "could not be assembled", error);
 		api.spvBinaryDestroy(result);
-		return false;
+		return std::unexpected(tool_failure(status));
 	}
 	code->assign(result->code, result->code + result->wordCount);
 	(*code)[1] = version;
 	api.spvBinaryDestroy(result);
 	take_diagnostic(diagnostic, "", NULL);
-	return true;
+	return {};
 }
 
-bool SpirvValidate(const uint32_t *code, size_t words, SpirvLayoutRules rules, std::string *error)
+SpirvResult SpirvValidate(const uint32_t *code, size_t words, SpirvLayoutRules rules, std::string *error)
 {
 	spv_context made;
 	spv_diagnostic diagnostic = NULL;
@@ -215,12 +232,13 @@ bool SpirvValidate(const uint32_t *code, size_t words, SpirvLayoutRules rules, s
 	if (words < 5 || !(made = context(vulkan_env(code[1])))) {
 		if (error)
 			*error = words < 5 ? "not SPIR-V" : "SPIRV-Tools is not loaded";
-		return false;
+		return std::unexpected(words < 5 ? SpirvError::Invalid : SpirvError::Transient);
 	}
-	if (api.spvValidateWithOptions(made, validator_options[rules], &binary, &diagnostic) != SPV_SUCCESS) {
+	const auto status = api.spvValidateWithOptions(made, validator_options[rules], &binary, &diagnostic);
+	if (status != SPV_SUCCESS) {
 		take_diagnostic(diagnostic, "is not valid", error);
-		return false;
+		return std::unexpected(tool_failure(status));
 	}
 	take_diagnostic(diagnostic, "", NULL);
-	return true;
+	return {};
 }

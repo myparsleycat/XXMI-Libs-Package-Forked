@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,7 @@ enum class SpirvPatchOutcome {
 	// One did, and what came of it is no valid shader, or the shader was
 	// not one to begin with
 	FAILED,
+	TRANSIENT,
 };
 
 // stage: "ps", "vs" and so on, which a group has to name a shader model of.
@@ -97,6 +99,8 @@ enum class SpirvPatchOutcome {
 SpirvPatchOutcome SpirvPatchShader(const uint32_t *code, size_t words, const char *stage, const char *entry,
 		const SpirvPatchCandidates &candidates, const std::string *declarations, MaterialSlots materials, unsigned ini_params, bool keep_text,
 		SpirvPatched *patched, std::string *why);
+
+SpirvPatchOutcome SpirvValidatePatch(std::span<const uint32_t> code, const SpirvPatched &patched);
 
 // Zero disables disk caching, including for candidates with raw UAV writes.
 uint64_t SpirvPatchGroupsKey(const SpirvPatchCandidates &candidates, MaterialSlots materials);

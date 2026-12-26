@@ -311,6 +311,8 @@ int wmain(int argc, wchar_t **argv)
 	require_round_trip(key, expected);
 	prior.drop();
 	require(std::filesystem::is_regular_file(prior.file.filename()), "rejecting an older revision must preserve a concurrent replacement");
+	require(SpirvPatchCache(key).load(&prior_outcome, &old_patch) && old_patch.code == expected.code,
+		"rejecting an older revision must leave a concurrent replacement readable");
 	require(DeleteFileW(prior.file.filename().c_str()) != 0, "remove concurrent replacement");
 	key.shader++;
 	require_round_trip(key, expected);
@@ -368,8 +370,9 @@ int wmain(int argc, wchar_t **argv)
 	require(DeleteFileW(path) != 0, "remove rejected fixture before saving again");
 	save(key, SpirvPatchOutcome::PATCHED, expected);
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "Save must recreate the rejected cache file");
-	require_rejected(key, "a successful Save must not re-enable a path rejected by Drop");
-	std::puts("PASS: successful Save does not re-enable the rejected path in this process");
+	require(SpirvPatchCache(key).load(&outcome, &patched) && patched.code == expected.code,
+		"rejecting a blocked revision must not suppress a replacement at the same path");
+	std::puts("PASS: a replacement at the same path is usable");
 
 	SpirvPatchCacheKey other = key;
 	other.shader++;

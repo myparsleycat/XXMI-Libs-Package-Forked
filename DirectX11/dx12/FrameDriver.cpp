@@ -1,4 +1,5 @@
 #include "FrameDriver.h"
+#include "../ShaderRecovery.h"
 
 #include <time.h>
 
@@ -579,8 +580,12 @@ void FrameReloadConfig()
 	config_generation++;
 	invalidate_replay();
 	invalidate_snapshot();
+	const bool requested = G->gReloadConfigPending && !IniDx12HashesProvisional();
 	if (!ReloadConfig(dx12_shim->hacker_device))
 		return;
+	++ShaderRecovery::generation;
+	if (requested)
+		++ShaderRecovery::explicit_reload;
 	// Vulkan's pipeline filters also retain expressions from the previous command lists.
 	Dx12DrawPathConfigReloaded();
 	VkModsConfigReloaded();
@@ -624,9 +629,6 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 		G->gConfigInitialized = true;
 		FrameReloadConfig();
 	}
-	// Only once ReloadConfig has parsed the mods' ShaderRegex sections
-	if (G->gConfigInitialized)
-		dx12_config_loaded = true;
 
 	if (!external) {
 		if (!frames_by_submission)

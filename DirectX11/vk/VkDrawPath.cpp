@@ -1,6 +1,7 @@
 #include "../ShaderRecords.h"
 #include "VkBlockSpace.h"
 #include "../ShaderStats.h"
+#include "../ShaderRecovery.h"
 #include "../RenderTrace.h"
 #include "../LodCapture.h"
 #include "../LodMapping.h"
@@ -65,8 +66,8 @@ std::atomic<bool> vk_mods_active;
 // worked out for a pipeline no longer holds.
 static volatile bool draw_path_active;
 static volatile LONG wanted_generation = 1;
-// For good, see VkModsDeviceLost
-static volatile bool device_lost;
+static std::atomic<bool> device_lost;
+static std::shared_ptr<ShaderRecovery::Queue> shader_recovery;
 
 // Why a draw was stopped for, see draw_is_boring
 enum SlowReason {
@@ -262,6 +263,7 @@ struct BlendOverride {
 // The unpatched variant owns the canonical blend state for this vertex input.
 // Patch jobs and their variants share that identity across different blend constants.
 struct PipelineVariant {
+	std::shared_ptr<ShaderRecovery::Ticket> retry;
 	bool pink;
 	UINT64 layout;
 	UINT strides[MAX_VBS];
@@ -1057,6 +1059,7 @@ void VkModsRetirePipelineObject(VkObjectType type, uint64_t handle)
 // What the game's pipeline layouts are made of, and the one of ours made of
 // each for the configuration of patch_generation. With registry_lock held.
 struct GameLayout {
+	std::shared_ptr<ShaderRecovery::Ticket> retry;
 	std::vector<VkDescriptorSetLayout> sets;
 	std::vector<VkPushConstantRange> push;
 	VkPipelineLayoutCreateFlags flags;
@@ -4478,6 +4481,8 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 		mods_physical_device = physical_device;
 		mods_device_key = *(void**)device;
 		mods_device = device;
+		device_lost = false;
+		shader_recovery = std::make_shared<ShaderRecovery::Queue>();
 		handle_properties = handle_properties_function;
 		sharing_retry_frames = 0;
 		import_semaphore = import_semaphore_function;
@@ -4495,6 +4500,7 @@ void VkModsForgetDevice(VkDevice device)
 	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
 	if (device == mods_device) {
+		shader_recovery->lost = true;
 		vk_mod_pipeline_cache.detach(device_lost);
 		forget_patching();
 		for (const auto &[pass, load] : render_passes)
@@ -5510,6 +5516,7 @@ struct BoundSets {
 struct CmdState : BoundSets {
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
+	VkFramebuffer last_framebuffer;
 	std::optional<std::array<float, 4>> blend_constants;
 	bool blend_constants_unknown;
 	bool restart_disabled;
@@ -5585,6 +5592,7 @@ static CmdRecording* cmd_state(VkCommandBuffer cmd)
 void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents)
 {
 	auto *state = cmd_state(cmd);
+	state->last_framebuffer = info.framebuffer;
 	state->restart_disabled = false;
 	auto &pass = state->pass;
 	pass = {};
@@ -6461,8 +6469,11 @@ static std::vector<InputElement> input_elements(const ShimInputLayout *layout)
 // is
 static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<InputElement> *elements, const UINT *strides,
 		const BlendOverride *blend,
-		VkShaderModule vertex = VK_NULL_HANDLE, VkShaderModule fragment = VK_NULL_HANDLE, VkPipelineLayout layout = VK_NULL_HANDLE, bool pink = false)
+		VkShaderModule vertex = VK_NULL_HANDLE, VkShaderModule fragment = VK_NULL_HANDLE, VkPipelineLayout layout = VK_NULL_HANDLE, bool pink = false,
+		VkResult *result = nullptr, bool clean = false)
 {
+	if (result)
+		*result = VK_ERROR_FEATURE_NOT_PRESENT;
 	VkGraphicsPipelineCreateInfo info = recipe->info;
 	VkPipelineVertexInputStateCreateInfo input;
 	std::vector<VkVertexInputBindingDescription> bindings;
@@ -6558,9 +6569,11 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_PIPELINE, L"vkCreateGraphicsPipelines");
 	ShaderStats::Timer timer(ShaderStats::driver);
 	RenderTrace::Span driver("Vulkan.DriverPSO", UINT64(recipe));
-	if (vk_mod_pipeline_cache.create(api.CreateGraphicsPipelines, mods_device, info, &variant) != VK_SUCCESS)
-		return VK_NULL_HANDLE;
-	return variant;
+	auto status = clean ? api.CreateGraphicsPipelines(mods_device, VK_NULL_HANDLE, 1, &info, nullptr, &variant)
+		: vk_mod_pipeline_cache.create(api.CreateGraphicsPipelines, mods_device, info, &variant);
+	if (result)
+		*result = status;
+	return status == VK_SUCCESS ? variant : VK_NULL_HANDLE;
 }
 
 static PipelineVariant pipeline_variant(Pipeline *pipeline, const ShimInputLayout *layout, const UINT *strides, const BlendOverride *blend, bool pink = false)
@@ -7212,6 +7225,9 @@ struct ModDrawBatch {
 	uint32_t patch_slot, patch_offset;
 	bool patch_dynamic;
 	VkPipelineLayout patch_layout;
+	UINT64 effective[DX12_STAGE_PS + 1]{};
+	TextureSlots required[DX12_STAGE_PS + 1], supplied[DX12_STAGE_PS + 1];
+	const char *fallback = "";
 };
 
 // When the original draw is skipped, pre and post commands can each supply
@@ -8475,6 +8491,16 @@ static bool record_mod_draws()
 				point->vb0_offset = batch.vbs_set & 1 ? batch.vb_offsets[0] : game->vb_offsets[0];
 				set_checkpoint(scope->cmd, point);
 			}
+			if (RenderTrace::enabled()) {
+				for (auto stage : {DX12_STAGE_VS, DX12_STAGE_PS}) {
+					UINT64 source = game->pipeline->shaders[stage];
+					const auto &required = batch.required[stage].words;
+					const auto &bound = batch.supplied[stage].words;
+					RenderTrace::draw(shader_recovery->frame.load(), {source, batch.effective[stage] ? batch.effective[stage] : source,
+						UINT64(scope->bound_pipeline), UINT64(batch.patch_layout ? batch.patch_layout : game->pipeline->pipeline_layout),
+						{required[0], required[1]}, {batch.effective[stage] ? bound[0] : 0, batch.effective[stage] ? bound[1] : 0}, batch.fallback, unsigned(stage)});
+				}
+			}
 			if (batch.indexed)
 				api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
 			else
@@ -8864,23 +8890,46 @@ static bool replace_buffers(const ShimState *mod, ModDrawBatch *draw)
 // draws of mods are made with it, the game's never are: those that have such
 // a texture set, or any if a section for the stage declares no texture.
 
+static ShaderRecovery::Failure creation_failure(VkResult result)
+{
+	using enum ShaderRecovery::Failure;
+	switch (result) {
+	case VK_ERROR_OUT_OF_HOST_MEMORY:
+	case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+	case VK_ERROR_OUT_OF_POOL_MEMORY:
+	case VK_ERROR_FRAGMENTED_POOL:
+	case VK_PIPELINE_COMPILE_REQUIRED:
+		return Transient;
+	case VK_ERROR_DEVICE_LOST:
+		return DeviceLost;
+	case VK_ERROR_FEATURE_NOT_PRESENT:
+	case VK_ERROR_FORMAT_NOT_SUPPORTED:
+	case VK_ERROR_VALIDATION_FAILED_EXT:
+	case VK_ERROR_INVALID_SHADER_NV:
+		return Unsupported;
+	default:
+		return Unknown;
+	}
+}
+
 enum PatchState {
 	PATCH_PENDING,
+	PATCH_WAITING,
 	PATCH_READY,
 	PATCH_NO_MATCH,
 	PATCH_FAILED,
 };
 
 struct PatchedShader {
+	std::unique_ptr<ShaderRecovery::Ticket> retry;
+	bool linking = false;
+	UINT64 identity = 0;
 	MaterialSlots materials;
 	std::atomic<bool> retired{};
 	std::atomic<LONG> state;
 	// Written before the state is
 	bool whole = false;
 	SpirvPatched patched;
-	// If it came from the cache, which is patched again when no pipeline can
-	// be made of it
-	std::unique_ptr<SpirvPatchCache> cached;
 };
 
 // Reload replaces the regex groups before the shim retires their variants.
@@ -8927,7 +8976,7 @@ static struct {
 	// Made when first needed
 	VkDescriptorSetLayout set_layout;
 	std::vector<VkDescriptorPoolSize> pool_sizes;
-	bool failed;
+	std::shared_ptr<ShaderRecovery::Ticket> retry;
 	bool read;
 } patching;
 static VkSampler patch_sampler;
@@ -8967,6 +9016,9 @@ struct PatchedShaderKeyHash {
 static std::unordered_map<PatchedShaderKey, std::shared_ptr<PatchedShader>, PatchedShaderKeyHash> patched_shaders;
 
 struct PatchJob {
+	std::shared_ptr<ShaderRecovery::Queue> recovery;
+	const ShaderLayout *source;
+	bool clean;
 	std::shared_ptr<const BlendOverride> blend;
 	std::shared_ptr<SpirvShaderPlan> plan;
 	LONGLONG queued;
@@ -9030,6 +9082,33 @@ static void write_patched_text(UINT64 hash, int stage, const SpirvPatched &patch
 	}
 }
 
+static void enqueue_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout,
+	const std::shared_ptr<PatchedShader> &shader);
+
+static void retry_shader(PatchJob &job)
+{
+	auto &shader = *job.shader;
+	shader.state = PATCH_WAITING;
+	if (!shader.retry)
+		shader.retry = std::make_unique<ShaderRecovery::Ticket>(job.recovery);
+	ShaderStats::failures.add();
+	shader.retry->fail(ShaderRecovery::Failure::Transient,
+		[hash = job.hash, stage = job.stage, entry = job.entry, source = job.source, weak = std::weak_ptr(job.shader)] {
+			auto program = weak.lock();
+			if (!program || program->retired || !patching.any)
+				return;
+			if (!source->patch_plans[stage]) {
+				auto &plan = source->patch_plans[stage];
+				plan = std::make_shared<SpirvShaderPlan>();
+				plan->rules = patching.rules[stage];
+			}
+			AcquireSRWLockExclusive(&patch_lock);
+			ShaderStats::retries.add();
+			enqueue_shader(hash, stage, entry, source, program);
+			ReleaseSRWLockExclusive(&patch_lock);
+		});
+}
+
 static void patch_shader_job(PatchJob &job)
 {
 	const char *kind = job.stage == DX12_STAGE_VS ? "vertex" : "pixel";
@@ -9040,11 +9119,10 @@ static void patch_shader_job(PatchJob &job)
 	bool cached = false, dump;
 	UINT64 start = ticks();
 
+	ShaderRegexConfigRead config;
 	{
-		ShaderRegexConfigRead config;
-
 		// The sections it was for are gone, and so is whoever waited
-		if (job.generation != patch_generation || job.config != custom_shaders_generation.load())
+		if (job.generation != patch_generation || job.config != custom_shaders_generation.load() || job.recovery->lost)
 			return;
 		auto &plan = *job.plan;
 		if (!plan.classified.load(std::memory_order_relaxed)) {
@@ -9090,7 +9168,22 @@ static void patch_shader_job(PatchJob &job)
 				if (!dump) {
 					RenderTrace::Span cache_read("Vulkan.ShaderCache", job.hash, job.stage);
 					cached = cache->load(&outcome, &patched);
-					cache_read.result = cached ? "hit" : "miss";
+					if (cached && std::ranges::any_of(patched.groups, [&](const auto &name) {
+						return std::ranges::none_of(candidates, [&](const auto &candidate) {
+							auto group = candidate.group;
+							return group->ini_section == name || (group->projection &&
+								std::ranges::contains(group->projection->providers, name, &ShaderRegexGroup::ini_section));
+						});
+					}))
+						outcome = SpirvPatchOutcome::FAILED;
+					if (cached && outcome == SpirvPatchOutcome::PATCHED)
+						outcome = SpirvValidatePatch(*job.code, patched);
+					if (cached && outcome == SpirvPatchOutcome::FAILED) {
+						cache->drop();
+						cached = false;
+						patched = {};
+					}
+					cache_read.result = cached && outcome == SpirvPatchOutcome::TRANSIENT ? "deferred" : cached ? "hit" : "miss";
 				}
 			}
 		}
@@ -9115,6 +9208,41 @@ static void patch_shader_job(PatchJob &job)
 			outcome = SpirvPatchOutcome::PATCHED;
 		}
 	}
+	AcquireSRWLockExclusive(&patch_lock);
+	if (job.generation != patch_generation || job.config != custom_shaders_generation.load() || job.recovery->lost || job.shader->retired) {
+		ReleaseSRWLockExclusive(&patch_lock);
+		return;
+	}
+	const unsigned attempt = job.shader->retry ? job.shader->retry->attempts + 1 : 1;
+	if (outcome == SpirvPatchOutcome::TRANSIENT)
+		retry_shader(job);
+	else if (job.shader->retry) {
+		job.shader->retry.reset();
+		if (outcome != SpirvPatchOutcome::FAILED)
+			ShaderStats::recovered.add();
+	}
+	job.shader->identity = outcome == SpirvPatchOutcome::PATCHED
+		? SpirvPatchCacheHash(patched.code.data(), patched.code.size() * sizeof(uint32_t)) : 0;
+	auto due = job.shader->retry ? job.shader->retry->due : 0;
+	ReleaseSRWLockExclusive(&patch_lock);
+	if (RenderTrace::enabled() || ShaderStats::enabled) {
+		const auto &slots = job.shader->materials;
+		auto material = fnv_64_buf(slots.aliases().data(), slots.aliases().size_bytes(),
+			fnv_64_buf(slots.words.data(), sizeof(slots.words)));
+		RenderTrace::ShaderEvent event{"Vulkan.Shader", job.recovery->frame.load(), job.hash, job.shader->identity, 0,
+			LONG(outcome), attempt, due, job.recovery->pending(), material};
+		event.entry = job.entry.c_str();
+		RenderTrace::shader(event);
+		if (outcome == SpirvPatchOutcome::MATCH_ONLY || outcome == SpirvPatchOutcome::PATCHED) {
+			event.operation = "Vulkan.Match";
+			for (const auto &name : patched.groups) {
+				event.rule = name.c_str();
+				RenderTrace::shader(event);
+			}
+		}
+	}
+	if (outcome == SpirvPatchOutcome::TRANSIENT)
+		return;
 	if (dump)
 		write_patched_text(job.hash, job.stage, patched);
 	patched.before = std::string();
@@ -9122,7 +9250,7 @@ static void patch_shader_job(PatchJob &job)
 	if (cached) {
 		ShaderStats::disk_hits.add();
 		InterlockedIncrement(&shaders_cached);
-		job.shader->cached = std::move(cache);
+		cache.reset();
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
 
@@ -9160,14 +9288,14 @@ static void patch_pipeline_job(PatchJob &job)
 	VkShaderModule modules[ARRAYSIZE(shaders)] = {};
 	VkPipeline made = VK_NULL_HANDLE;
 	bool alive, placed = false, ready = true, retry = false;
-	const PatchedShader *failed_module = nullptr;
-	bool retry_cached = false;
+	VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+	const char *operation = "Vulkan.ShaderModule";
 	UINT64 start = ticks();
 	size_t i;
 
 	AcquireSRWLockShared(&vk_variant_build_lock);
 	AcquireSRWLockShared(&registry_lock);
-	alive = vk_mods_active && job.pipeline->recipe == job.recipe && job.generation == patch_generation;
+	alive = vk_mods_active && !job.recovery->lost && job.pipeline->recipe == job.recipe && job.generation == patch_generation;
 	ReleaseSRWLockShared(&registry_lock);
 	// The shader jobs precede their variant on the same FIFO. A non-match
 	// leaves the actual stage combination for the next draw to select.
@@ -9186,26 +9314,15 @@ static void patch_pipeline_job(PatchJob &job)
 		code = SpirvPatchedCode((*shaders[i])->patched, job.set);
 		info.codeSize = code.size() * sizeof(uint32_t);
 		info.pCode = code.data();
-		ready = api.CreateShaderModule(mods_device, &info, NULL, &modules[i]) == VK_SUCCESS;
-		if (!ready) {
-			failed_module = shaders[i]->get();
+		result = api.CreateShaderModule(mods_device, &info, NULL, &modules[i]);
+		ready = result == VK_SUCCESS;
+		if (!ready)
 			modules[i] = VK_NULL_HANDLE;
-		}
 	}
 	if (alive && !retry && ready) {
-		auto create = [&](const BlendOverride *blend) {
-			return make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
-				blend, modules[0], modules[1], job.layout);
-		};
-		made = create(job.blend.get());
-		if (!made && ((job.vertex && job.vertex->cached) || (job.fragment && job.fragment->cached))) {
-			// Only reject shared shader cache entries if the same patch fails without the blend override.
-			VkPipeline probe = job.blend ? create(nullptr) : VK_NULL_HANDLE;
-			if (probe)
-				api.DestroyPipeline(mods_device, probe, nullptr);
-			else
-				retry_cached = true;
-		}
+		operation = "Vulkan.PSO";
+		made = make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
+			job.blend.get(), modules[0], modules[1], job.layout, false, &result, job.clean);
 	}
 	for (VkShaderModule module : modules) {
 		if (module)
@@ -9222,30 +9339,10 @@ static void patch_pipeline_job(PatchJob &job)
 		VkDumpNote("*** ShaderRegex: no pipeline could be made with the patched %s shader %016llx\n",
 			job.vertex ? "vertex" : "pixel", job.hash);
 
-	if (failed_module || retry_cached) {
-		for (const std::shared_ptr<PatchedShader> *shader : shaders) {
-			if (failed_module && shader->get() != failed_module)
-				continue;
-			const SpirvPatchCache *cached = *shader ? (*shader)->cached.get() : NULL;
-
-			if (!cached)
-				continue;
-			VkDumpNote("*** ShaderRegex: the %s shader %016llx is patched again for what is kept in the cache\n",
-				cached->key.stage == DX12_STAGE_VS ? "vertex" : "pixel", cached->key.shader);
-			cached->drop();
-			AcquireSRWLockExclusive(&patch_lock);
-			auto found = patched_shaders.find({ cached->key.shader, cached->key.stage, cached->key.entry, (*shader)->materials });
-			if (found != patched_shaders.end() && found->second == *shader) {
-				(*shader)->retired.store(true);
-				patched_shaders.erase(found);
-			}
-			ReleaseSRWLockExclusive(&patch_lock);
-			retry = true;
-		}
-	}
-
+	unsigned attempt = 1;
+	uint64_t due = 0;
 	AcquireSRWLockExclusive(&registry_lock);
-	if (job.pipeline->recipe == job.recipe) {
+	if (job.pipeline->recipe == job.recipe && job.generation == patch_generation && !job.recovery->lost) {
 		auto &variants = job.pipeline->variants;
 
 		for (auto variant = variants.begin(); variant != variants.end(); variant++) {
@@ -9255,6 +9352,18 @@ static void patch_pipeline_job(PatchJob &job)
 				if (retry) {
 					variants.erase(variant);
 				} else {
+					auto &ticket = variant->retry;
+					attempt = ticket ? ticket->attempts + 1 : 1;
+					if (!made) {
+						ShaderStats::failures.add();
+						if (!ticket)
+							ticket = std::make_shared<ShaderRecovery::Ticket>(job.recovery);
+						ticket->fail(creation_failure(result));
+						due = ticket->due;
+					} else if (ticket) {
+						ticket.reset();
+						ShaderStats::recovered.add();
+					}
 					variant->pipeline = made;
 					variant->pending = false;
 					placed = true;
@@ -9266,6 +9375,9 @@ static void patch_pipeline_job(PatchJob &job)
 	if (!placed && made)
 		retire_object(VK_OBJECT_TYPE_PIPELINE, (uint64_t)made);
 	ReleaseSRWLockExclusive(&registry_lock);
+	if (placed && (RenderTrace::enabled() || ShaderStats::enabled))
+		RenderTrace::shader({operation, job.recovery->frame.load(), job.hash, (job.vertex ? job.vertex : job.fragment)->identity,
+			UINT64(job.layout), result, attempt, due, job.recovery->pending()});
 	// Until here, for the device not to go before what was made of it is
 	// where forgetting the device finds it
 	ReleaseSRWLockShared(&vk_variant_build_lock);
@@ -9298,7 +9410,7 @@ static void CALLBACK patch_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 // With patch_lock held
 static bool queue_patch_job(PatchJob &&job)
 {
-	if (job.generation != patch_generation)
+	if (job.generation != patch_generation || job.recovery->lost)
 		return false;
 	if (!patch_worker_running) {
 		if (!ShaderCache::submit_worker(patch_worker)) {
@@ -9313,12 +9425,34 @@ static bool queue_patch_job(PatchJob &&job)
 	return true;
 }
 
+static void enqueue_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout,
+	const std::shared_ptr<PatchedShader> &shader)
+{
+	PatchJob job{};
+	job.generation = patch_generation;
+	job.config = patch_config;
+	job.recovery = shader_recovery;
+	job.plan = layout->patch_plans[stage];
+	job.source = layout;
+	job.hash = hash;
+	job.stage = stage;
+	job.shader = shader;
+	job.code = layout->code;
+	job.entry = entry;
+	job.single_entry = !layout->single_entry.empty() && entry == layout->single_entry;
+	job.declarations = layout->declarations;
+	job.ini_params = patching.ini_param_count;
+	shader->state = PATCH_PENDING;
+	if (!queue_patch_job(std::move(job)))
+		retry_shader(job);
+}
+
 // The game's shader as patched, and its state. Asked for the first time it is
 // started on.
 static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout, MaterialSlots materials)
 {
 	const auto &rules = patching.rules[stage];
-	if (!rules || (rules->empty() && !ShaderRecords::fixes)) {
+	if (!shader_recovery || shader_recovery->lost || !rules || (rules->empty() && !ShaderRecords::fixes)) {
 		ShaderStats::rejections.add();
 		return {};
 	}
@@ -9363,26 +9497,8 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 	auto [item, inserted] = patched_shaders.emplace(key, shader);
 	if (!inserted)
 		shader = item->second;
-	else if (layout->code) {
-		PatchJob job = {};
-
-		job.generation = patch_generation;
-		job.config = patch_config;
-		job.plan = plan;
-		job.hash = hash;
-		job.stage = stage;
-		job.shader = shader;
-		job.code = layout->code;
-		job.entry = entry;
-		job.single_entry = single;
-		job.declarations = layout->declarations;
-		job.ini_params = patching.ini_param_count;
-		if (!queue_patch_job(std::move(job))) {
-			shader->state = PATCH_FAILED;
-			InterlockedIncrement(&shaders_unpatched);
-			patched_shaders.erase(item);
-		}
-	}
+	else if (layout->code)
+		enqueue_shader(hash, stage, entry, layout, shader);
 	ReleaseSRWLockExclusive(&patch_lock);
 	if (single && shader->state != PATCH_FAILED)
 		recent = shader;
@@ -9396,9 +9512,13 @@ static bool patch_set_layout()
 	std::vector<VkDescriptorSetLayoutBinding> bindings;
 	UINT counts[5] = {};
 
-	if (patching.set_layout || patching.failed)
+	if (patching.set_layout || shader_recovery->lost || (patching.retry && !patching.retry->claim()))
 		return !!patching.set_layout;
-	patching.failed = true;
+	auto failed = [](VkResult result) {
+		if (!patching.retry)
+			patching.retry = std::make_shared<ShaderRecovery::Ticket>(shader_recovery);
+		patching.retry->fail(creation_failure(result));
+	};
 
 	for (size_t i = 0; i < patching.declarations.size(); i++) {
 		const SpirvDeclaration &declaration = patching.declarations[i];
@@ -9442,7 +9562,8 @@ static bool patch_set_layout()
 					sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
 					sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 					sampler_info.maxLod = VK_LOD_CLAMP_NONE;
-					if (api.CreateSampler(mods_device, &sampler_info, NULL, &patch_sampler) != VK_SUCCESS) {
+					if (auto result = api.CreateSampler(mods_device, &sampler_info, NULL, &patch_sampler); result != VK_SUCCESS) {
+						failed(result);
 						patch_sampler = VK_NULL_HANDLE;
 						VkDumpNote("*** ShaderRegex: no sampler could be made for the patched shaders\n");
 						return false;
@@ -9457,7 +9578,8 @@ static bool patch_set_layout()
 	}
 	info.bindingCount = (uint32_t)bindings.size();
 	info.pBindings = bindings.data();
-	if (api.CreateDescriptorSetLayout(mods_device, &info, NULL, &patching.set_layout) != VK_SUCCESS) {
+	if (auto result = api.CreateDescriptorSetLayout(mods_device, &info, NULL, &patching.set_layout); result != VK_SUCCESS) {
+		failed(result);
 		patching.set_layout = VK_NULL_HANDLE;
 		VkDumpNote("*** ShaderRegex: no descriptor set layout could be made for the patched shaders\n");
 		return false;
@@ -9474,7 +9596,7 @@ static bool patch_set_layout()
 		patching.pool_sizes.push_back({ VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, counts[3] * SETS_PER_POOL });
 	if (counts[4])
 		patching.pool_sizes.push_back({ VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, counts[4] * SETS_PER_POOL });
-	patching.failed = false;
+	patching.retry.reset();
 	return true;
 }
 
@@ -9497,7 +9619,7 @@ static bool extended_layout(VkPipelineLayout game, VkPipelineLayout *layout, uin
 	if (!found)
 		return false;
 	*set = (uint32_t)known.sets.size();
-	if (known.generation == patch_generation) {
+	if (known.generation == patch_generation && (!known.retry || !known.retry->claim())) {
 		*layout = known.extended;
 		return !!known.extended;
 	}
@@ -9509,12 +9631,15 @@ static bool extended_layout(VkPipelineLayout game, VkPipelineLayout *layout, uin
 	info.pSetLayouts = sets.data();
 	info.pushConstantRangeCount = (uint32_t)known.push.size();
 	info.pPushConstantRanges = known.push.data();
+	VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
 	if (sets.size() <= device_limits.maxBoundDescriptorSets) {
 		// The game's layouts may only be destroyed past this
 		AcquireSRWLockShared(&descriptor_lock);
 		for (VkDescriptorSetLayout handle : known.sets)
 			alive &= !handle || !!set_layouts.count(handle);
-		if (!alive || api.CreatePipelineLayout(mods_device, &info, NULL, &made) != VK_SUCCESS)
+		if (alive)
+			result = api.CreatePipelineLayout(mods_device, &info, NULL, &made);
+		if (result != VK_SUCCESS)
 			made = VK_NULL_HANDLE;
 		ReleaseSRWLockShared(&descriptor_lock);
 	}
@@ -9530,7 +9655,15 @@ static bool extended_layout(VkPipelineLayout game, VkPipelineLayout *layout, uin
 
 	AcquireSRWLockExclusive(&registry_lock);
 	entry = game_layouts.find(game);
-	if (entry != game_layouts.end() && entry->second.generation != patch_generation) {
+	if (entry != game_layouts.end() && (entry->second.generation != patch_generation || entry->second.retry)) {
+		auto &retry = entry->second.retry;
+		if (made)
+			retry.reset();
+		else {
+			if (!retry)
+				retry = std::make_shared<ShaderRecovery::Ticket>(shader_recovery);
+			retry->fail(creation_failure(result));
+		}
 		retire_object(VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)entry->second.extended);
 		entry->second.extended = made;
 		entry->second.generation = patch_generation;
@@ -9574,21 +9707,24 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 		}
 	}
 	ReleaseSRWLockShared(&registry_lock);
-	if (found) {
+	if (found && (placeholder.pending || !placeholder.retry)) {
 		*pending = placeholder.pending;
 		return placeholder.pipeline;
 	}
 
 	AcquireSRWLockExclusive(&registry_lock);
-	for (const PipelineVariant &variant : pipeline->variants) {
-		if (matches(variant)) {
-			placeholder = variant;
-			found = true;
-			break;
-		}
-	}
 	recipe = pipeline->recipe;
-	if (!found && recipe) {
+	auto existing = std::ranges::find_if(pipeline->variants, matches);
+	found = existing != pipeline->variants.end();
+	if (found) {
+		placeholder = *existing;
+		if (recipe && !existing->pending && existing->retry && existing->retry->claim()) {
+			ShaderStats::retries.add();
+			existing->pending = true;
+			job.clean = existing->retry->failure == ShaderRecovery::Failure::Unknown;
+			found = false;
+		}
+	} else if (recipe) {
 		placeholder.layout = layout_id;
 		placeholder.blend = draw->blend;
 		memcpy(placeholder.strides, draw->strides, sizeof(placeholder.strides));
@@ -9606,6 +9742,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	}
 
 	job.generation = generation;
+	job.recovery = shader_recovery;
 	job.hash = pipeline->shaders[patched & 1u << DX12_STAGE_VS ? DX12_STAGE_VS : DX12_STAGE_PS];
 	if (patched & 1u << DX12_STAGE_VS)
 		job.vertex = shaders[DX12_STAGE_VS];
@@ -9628,8 +9765,15 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	ReleaseSRWLockExclusive(&patch_lock);
 	if (!*pending) {
 		AcquireSRWLockExclusive(&registry_lock);
-		if (pipeline->recipe == recipe)
-			std::erase_if(pipeline->variants, matches);
+		if (pipeline->recipe == recipe) {
+			auto failed = std::ranges::find_if(pipeline->variants, matches);
+			if (failed != pipeline->variants.end()) {
+				failed->pending = false;
+				if (!failed->retry)
+					failed->retry = std::make_shared<ShaderRecovery::Ticket>(shader_recovery);
+				failed->retry->fail(ShaderRecovery::Failure::Transient);
+			}
+		}
 		ReleaseSRWLockExclusive(&registry_lock);
 		InterlockedIncrement(&patch_pipelines_failed);
 	}
@@ -9781,26 +9925,49 @@ static void release_patch_sets(VkBuffer gone)
 
 // What was made for the ShaderRegex sections there were, which the command
 // buffers of the frame may have been recorded with
-static void retire_patching()
+static void retire_patching(bool reuse = false)
 {
+	AcquireSRWLockExclusive(&patch_lock);
+	++patch_generation;
+	patch_jobs.clear();
+	std::erase_if(patched_shaders, [&](auto &item) {
+		auto &program = *item.second;
+		program.linking = false;
+		if (reuse && program.state != PATCH_PENDING)
+			return false;
+		program.retired = true;
+		return true;
+	});
+	ReleaseSRWLockExclusive(&patch_lock);
 	AcquireSRWLockExclusive(&registry_lock);
 	for (auto &[hash, layout] : shader_layouts)
 		for (auto &plan : layout->patch_plans)
 			plan.reset();
 	for (auto &entry : pipelines) {
-		std::vector<PipelineVariant> &variants = entry.second->variants;
-
-		for (const PipelineVariant &variant : variants) {
-			if (variant.patched)
-				retire_object(VK_OBJECT_TYPE_PIPELINE, (uint64_t)variant.pipeline);
-		}
-		variants.erase(std::remove_if(variants.begin(), variants.end(),
-			[](const PipelineVariant &variant) { return variant.patched; }), variants.end());
+		std::erase_if(entry.second->variants, [&](PipelineVariant &variant) {
+			if (!variant.patched)
+				return false;
+			if (reuse && !variant.pending) {
+				variant.generation = patch_generation;
+				return false;
+			}
+			retire_object(VK_OBJECT_TYPE_PIPELINE, (uint64_t)variant.pipeline);
+			return true;
+		});
 	}
-	for (auto &entry : game_layouts) {
-		retire_object(VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)entry.second.extended);
-		entry.second.extended = VK_NULL_HANDLE;
-		entry.second.generation = 0;
+	for (auto &[handle, layout] : game_layouts) {
+		if (reuse && layout.generation) {
+			layout.generation = patch_generation;
+			continue;
+		}
+		retire_object(VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)layout.extended);
+		layout.extended = VK_NULL_HANDLE;
+		layout.retry.reset();
+		layout.generation = 0;
+	}
+	if (reuse) {
+		ReleaseSRWLockExclusive(&registry_lock);
+		return;
 	}
 	for (VkDescriptorPool pool : patch_pools)
 		retire_object(VK_OBJECT_TYPE_DESCRIPTOR_POOL, (uint64_t)pool);
@@ -9817,14 +9984,7 @@ static void retire_patching()
 	spare_patch_sets.clear();
 	patching.set_layout = VK_NULL_HANDLE;
 	patching.pool_sizes.clear();
-	patching.failed = false;
-
-	AcquireSRWLockExclusive(&patch_lock);
-	patched_shaders.clear();
-	patch_jobs.clear();
-	UINT next = patch_generation + 1;
-	patch_generation = next ? next : 1;
-	ReleaseSRWLockExclusive(&patch_lock);
+	patching.retry.reset();
 }
 
 static void destroy_retired_objects(bool all)
@@ -9871,6 +10031,8 @@ static void destroy_retired_objects(bool all)
 static void forget_patching()
 {
 	retire_patching();
+	patching.pending_links.clear();
+	patching.read = false;
 	destroy_retired_objects(true);
 	if (patch_sampler)
 		api.DestroySampler(mods_device, patch_sampler, NULL);
@@ -9891,7 +10053,21 @@ void VkModsNullDescriptor(VkDevice device)
 // The sections there are now, with the lock of dx12/Bridge.h held
 static void patching_reloaded()
 {
-	retire_patching();
+	static uint32_t rules_hash;
+	static int ini_register;
+	static bool fingerprint_rules;
+	static std::vector<std::pair<std::wstring, uint32_t>> previous;
+	std::vector<std::pair<std::wstring, uint32_t>> current;
+	for (const auto &[name, group] : shader_regex_groups)
+		current.emplace_back(name, group.text_hash);
+	const bool fingerprints = ShaderRecords::enabled.load();
+	const bool reuse = patching.read && !fingerprint_rules && !fingerprints && rules_hash == shader_regex_hash &&
+		previous == current && ini_register == G->IniParamsReg && patching.ini_param_count == (std::max)(size_t(1), G->iniParams.size());
+	retire_patching(reuse);
+	previous = std::move(current);
+	fingerprint_rules = fingerprints;
+	rules_hash = shader_regex_hash;
+	ini_register = G->IniParamsReg;
 
 	patching.read = true;
 	patching.any = false;
@@ -10076,7 +10252,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 	bool counted = false, shader_pending = false, pending;
 	UINT stages = 0, word;
 
-	if (!patching.any)
+	if (!patching.any || !shader_recovery || shader_recovery->lost)
 		return;
 	for (int stage : patch_stages) {
 		const ShimStageState *state = &mod->stages[stage];
@@ -10097,6 +10273,11 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 
 		patched[stage] = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage], materials);
 		ready = patched[stage] ? patched[stage]->state.load() : PATCH_NO_MATCH;
+		if (ready == PATCH_WAITING || (patched[stage] && patched[stage]->linking && ready == PATCH_READY)) {
+			draw->fallback = "shader retry or link pending";
+			ShaderStats::pending_draws.add(draw->draw_count);
+			return;
+		}
 		if (ready == PATCH_READY)
 			ShaderStats::selections.add();
 		shader_pending |= ready == PATCH_PENDING;
@@ -10110,6 +10291,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		return;
 	stats.patch_wanted += draw->draw_count;
 	if (shader_pending) {
+		draw->fallback = "shader pending";
 		if (G->shader_precompile_limit && patch_set_layout() && extended_layout(pipeline->pipeline_layout, &layout, &set))
 			patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
 		ShaderStats::pending_draws.add(draw->draw_count);
@@ -10121,6 +10303,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		return;
 	}
 
+	draw->fallback = "patch bindings unavailable";
 	// Textures share a binding across stages, with the pixel shader taking precedence.
 	// Buffer views belong to the stage that supplied them.
 	auto &[ini_buffer, images, texels] = patch_bindings;
@@ -10152,6 +10335,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 			}
 			if (!declaration.srv())
 				continue;
+			draw->required[stage].include(slot);
 			if (slot < pipeline->layouts[stage]->views.size()) {
 				stats.patch_impossible += draw->draw_count;
 				return;
@@ -10161,6 +10345,8 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 			if (declaration.kind == SpirvDeclarationKind::FLOAT_BUFFER) {
 				PatchBuffer &bound = texels.emplace_back();
 				bound.binding = SpirvPatchBinding(declaration, stage == DX12_STAGE_VS);
+				if (view)
+					draw->supplied[stage].include(slot);
 				if (view ? !bind_patch_buffer(*view, bound) : !null_descriptor) {
 					stats.patch_impossible += draw->draw_count;
 					return;
@@ -10168,8 +10354,11 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 				continue;
 			}
 			const uint8_t kind = uint8_t(declaration.kind) + 1;
-			if (supplied[slot] == kind)
+			if (supplied[slot] == kind) {
+				if (draw->supplied[DX12_STAGE_PS].contains(slot))
+					draw->supplied[stage].include(slot);
 				continue;
+			}
 			if (supplied[slot]) {
 				stats.patch_impossible += draw->draw_count;
 				return;
@@ -10195,16 +10384,20 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 			if (view && patching.load_alpha.contains(slot) &&
 			    !DirectX::HasAlpha(view->format == DXGI_FORMAT_UNKNOWN ? view->resource->desc.Format : view->format))
 				missing_alpha.include(slot);
+			if (image)
+				draw->supplied[stage].include(slot);
 			images.emplace_back(SpirvPatchBinding(declaration), image);
 		}
 	}
 
 	if (!patch_set_layout() || !extended_layout(pipeline->pipeline_layout, &layout, &set)) {
+		draw->fallback = "patch layout unavailable";
 		stats.patch_impossible += draw->draw_count;
 		return;
 	}
 	made = patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
 	if (!made) {
+		draw->fallback = pending ? "pipeline pending" : "pipeline unavailable";
 		if (pending)
 			ShaderStats::pending_draws.add(draw->draw_count);
 		(pending ? stats.patch_pipeline_pending : stats.patch_impossible) += draw->draw_count;
@@ -10246,6 +10439,10 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		stats.patch_impossible += draw->draw_count;
 		return;
 	}
+	draw->fallback = "";
+	for (int stage : patch_stages)
+		if (stages & (1u << stage))
+			draw->effective[stage] = patched[stage]->identity;
 	draw->pipeline = made;
 	draw->patch_slot = set;
 	draw->patch_offset = (uint32_t)patch_params.offset;
@@ -10272,7 +10469,7 @@ static void begin_material_callbacks(MaterialDrawCallbacks &callbacks, DrawCallI
 	if (!variant || variant->state != PATCH_READY)
 		return;
 	auto base = patched_shader(hash, DX12_STAGE_PS, layout->single_entry, layout, {});
-	if (base && base->state != PATCH_READY && base->state != PATCH_NO_MATCH)
+	if (base && (base->linking || (base->state != PATCH_READY && base->state != PATCH_NO_MATCH)))
 		return;
 	auto &plan = layout->patch_plans[DX12_STAGE_PS]->callbacks;
 	callbacks.begin(info, plan, base, variant, base ? std::span(base->patched.groups) : std::span<std::wstring>{},
@@ -10684,7 +10881,7 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 			continue;
 		auto &program = shaders[stage];
 		program = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage], {});
-		if (program && program->state == PATCH_PENDING)
+		if (program && (program->state == PATCH_PENDING || program->state == PATCH_WAITING))
 			return VK_NULL_HANDLE;
 		if (program && program->state == PATCH_READY && program->whole)
 			stages |= 1u << stage;
@@ -11014,14 +11211,17 @@ static void link_shader_regex()
 	};
 	// The worker publishes names with the validated module. Only the shim
 	// thread may attach command lists, in the original configuration order.
-	while (!patching.pending_links.empty()) {
-		const auto &[shader, layout, program] = patching.pending_links.front();
+	std::erase_if(patching.pending_links, [&](const auto &pending) {
+		const auto &[shader, layout, program] = pending;
 		auto state = program->state.load();
-		if (state == PATCH_PENDING)
-			break;
+		if (state == PATCH_PENDING || state == PATCH_WAITING)
+			return false;
+		if (unlink_shader_regex_command_lists_and_filter_index(shader.hash))
+			++G->shader_override_generation;
 		link(shader, layout, state == PATCH_FAILED ? std::span<const std::wstring>{} : std::span<const std::wstring>(program->patched.groups));
-		patching.pending_links.pop_front();
-	}
+		program->linking = false;
+		return true;
+	});
 	ShaderRegexScratch scratch;
 	for (const SeenShader &shader : found) {
 		ShaderLayout *layout = NULL;
@@ -11035,9 +11235,10 @@ static void link_shader_regex()
 			    return SpirvGroupMatches(*group, dx12_stage_names[shader.stage], &layout->declarations, scratch);
 		    })) {
 			auto program = patched_shader(shader.hash, shader.stage, layout->single_entry, layout, {});
-			if (program)
+			if (program) {
+				program->linking = true;
 				patching.pending_links.push_back({ shader, layout, std::move(program) });
-			else
+			} else
 				link(shader, layout, {});
 		} else
 			link(shader, layout, {});
@@ -11233,6 +11434,31 @@ static void frame_over()
 	}
 }
 
+VkFramebuffer VkModsLastFramebuffer(VkCommandBuffer cmd)
+{
+	auto *state = known_cmd_state(cmd);
+	return state ? state->last_framebuffer : VK_NULL_HANDLE;
+}
+
+// A present hook can draw after the game's render-finished signal without
+// signalling a semaphore of its own. Only join work on the image being presented.
+VkResult VkModsSignalOverlay(VkQueue queue, VkFramebuffer framebuffer, const VkPresentInfoKHR &present, VkSemaphore *signal)
+{
+	Dx12ShimLock();
+	auto fb = framebuffers.find(framebuffer);
+	VkResult result = VK_SUCCESS;
+	if (queue_families.contains(queue) && fb != framebuffers.end() && fb->second.size() == 1) {
+		AcquireSRWLockShared(&image_lock);
+		auto view = game_views.find(fb->second[0]);
+		VkImage image = view != game_views.end() ? view->second.image : VK_NULL_HANDLE;
+		ReleaseSRWLockShared(&image_lock);
+		if (image)
+			result = VkShimSignalOverlay(api, mods_device, queue, present, image, signal);
+	}
+	Dx12ShimUnlock();
+	return result;
+}
+
 void VkModsPresent(VkQueue queue)
 {
 	static bool no_engine_reported, engine_reported, device_removed_reported;
@@ -11286,6 +11512,10 @@ void VkModsPresent(VkQueue queue)
 	// No reload follows it with config_initialization_delay = -1
 	if (!patching.read)
 		patching_reloaded();
+	if (shader_recovery) {
+		++shader_recovery->frame;
+		shader_recovery->run();
+	}
 	refresh_wanted();
 	if (!buffer_filter)
 		collect_buffer_overrides();
@@ -11574,17 +11804,17 @@ static void note_dred()
 
 void VkModsDeviceLost(VkQueue queue)
 {
-	static volatile LONG noted;
 	std::vector<VkCheckpointDataNV> data;
 	std::vector<VkQueue> queues;
 	uint32_t count;
 
-	if (InterlockedExchange(&noted, 1))
+	if (device_lost.exchange(true))
 		return;
-	device_lost = true;
 	draw_path_active = false;
 
 	Dx12ShimLock();
+	if (shader_recovery)
+		shader_recovery->lost = true;
 	VkDumpNote("*** Frame %u (FRAME_NUMBER %u): the game's Vulkan device has been lost, which a call on queue %p returned. "
 		"Nothing is drawn for mods from here on.\n", vk_frame, G->frame_no.load(std::memory_order_relaxed), queue);
 	if (dx12_shim && !ShimNative()) {

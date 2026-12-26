@@ -94,7 +94,7 @@ HRESULT STDMETHODCALLTYPE Dx12PipelineLibrary::LoadGraphicsPipeline(LPCWSTR pNam
 	HRESULT hr = mOrig->LoadGraphicsPipeline(pName, pDesc, riid, ppPipelineState);
 
 	if (SUCCEEDED(hr))
-		Dx12RegisterPipeline(ppPipelineState, pDesc);
+		Dx12RegisterPipeline(ppPipelineState, pDesc, mDevice->mShaderRecovery);
 	return hr;
 }
 
@@ -103,7 +103,7 @@ HRESULT STDMETHODCALLTYPE Dx12PipelineLibrary::LoadComputePipeline(LPCWSTR pName
 	HRESULT hr = mOrig->LoadComputePipeline(pName, pDesc, riid, ppPipelineState);
 
 	if (SUCCEEDED(hr))
-		Dx12RegisterPipeline(ppPipelineState, pDesc);
+		Dx12RegisterPipeline(ppPipelineState, pDesc, mDevice->mShaderRecovery);
 	return hr;
 }
 
@@ -112,7 +112,7 @@ HRESULT STDMETHODCALLTYPE Dx12PipelineLibrary::LoadPipeline(LPCWSTR pName, const
 	HRESULT hr = mOrig->LoadPipeline(pName, pDesc, riid, ppPipelineState);
 
 	if (SUCCEEDED(hr))
-		Dx12RegisterPipeline(ppPipelineState, pDesc);
+		Dx12RegisterPipeline(ppPipelineState, pDesc, mDevice->mShaderRecovery);
 	return hr;
 }
 

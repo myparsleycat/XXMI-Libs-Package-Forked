@@ -11,6 +11,8 @@ enum class DxilPatchOutcome {
 	NO_MATCH,
 	MATCH,
 	PATCHED,
+	UNSUPPORTED,
+	DEPENDENCY,
 	FAILED,
 };
 
@@ -42,7 +44,4 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse 
 		MaterialSlots materials = {});
 std::span<const std::wstring> DxilMatchedGroups(const Dx12ShaderInfo *shader);
 void DxilBeginMaterialCallbacks(const Dx12ShaderInfo *shader, MaterialSlots materials, MaterialDrawCallbacks &callbacks, DrawCallInfo &info);
-bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo *patched);
-// Frees the patches of earlier configurations. With the shim lock held and
-// no draw scope open, which is all that holds them.
-void DxilForgetOldPatches();
+bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo *patched, bool preparing);

@@ -1453,7 +1453,7 @@ struct CandidateScore {
 CandidateScore sample_score(const ShaderRegexGroup &provider, std::span<const SampleContext> samples, SampleKey key)
 {
 	constexpr CandidateScore pattern{Evidence::Pattern};
-	const auto observed = provider.sample_observation.snapshot;
+	const auto observed = provider.sample_source;
 	if (!observed || observed == UINT64_MAX || samples.size() != 2 ||
 	    !samples[1].blend_with_previous || !samples[1].blend_target)
 		return pattern;

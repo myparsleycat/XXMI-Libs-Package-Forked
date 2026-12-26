@@ -6,6 +6,7 @@
 
 #include "Dx12Common.h"
 #include "PresentTimeline.h"
+#include "../ShaderRecovery.h"
 #include "RayMesh.h"
 
 namespace Dx12Ray {
@@ -43,6 +44,7 @@ public:
 	static void *sVtbl;
 
 	ID3D12Device14 *mOrig;
+	std::shared_ptr<ShaderRecovery::Queue> mShaderRecovery = std::make_shared<ShaderRecovery::Queue>();
 	// Highest N of the ID3D12DeviceN the original implements
 	int mVersion;
 	volatile LONG mRef;
@@ -59,6 +61,7 @@ public:
 	Dx12Ray::SceneDevice RayScene();
 
 	Dx12Device(ID3D12Device *orig);
+	~Dx12Device() { mShaderRecovery->lost = true; }
 	// See Dx12KeepGone
 	static void operator delete(void *storage);
 

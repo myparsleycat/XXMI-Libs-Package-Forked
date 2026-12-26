@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 
+#include <expected>
 #include <string>
 #include <vector>
 
@@ -11,15 +12,18 @@
 
 bool SpirvToolsAvailable();
 
+enum class SpirvError { Invalid, Transient };
+using SpirvResult = std::expected<void, SpirvError>;
+
 // Zero if the loaded tool could not be identified.
 uint64_t SpirvToolsIdentity();
 
 // friendly: types and constants by names like %float rather than numbers
-bool SpirvDisassemble(const uint32_t *code, size_t words, bool friendly, std::string *text, std::string *error);
+SpirvResult SpirvDisassemble(const uint32_t *code, size_t words, bool friendly, std::string *text, std::string *error);
 
 // version is that of a module header (0x00010300 for SPIR-V 1.3), which the
 // result gets. preserve_ids keeps the number of an id written as one.
-bool SpirvAssemble(const std::string &text, uint32_t version, bool preserve_ids, std::vector<uint32_t> *code, std::string *error);
+SpirvResult SpirvAssemble(const std::string &text, uint32_t version, bool preserve_ids, std::vector<uint32_t> *code, std::string *error);
 
 enum SpirvLayoutRules {
 	SPIRV_LAYOUT_STRICT,
@@ -31,4 +35,4 @@ enum SpirvLayoutRules {
 
 // For Vulkan, with the version the module header says. A game's shaders may
 // only pass with laxer rules for block layouts than the default ones.
-bool SpirvValidate(const uint32_t *code, size_t words, SpirvLayoutRules rules, std::string *error);
+SpirvResult SpirvValidate(const uint32_t *code, size_t words, SpirvLayoutRules rules, std::string *error);

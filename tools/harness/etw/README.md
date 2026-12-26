@@ -121,6 +121,28 @@ event timestamp minus `DurationUs`. Queue delay is attributed to the
 worker that dequeued the job. Operations still running at trace stop may
 be missing. Object addresses and variant keys are local to the process.
 
+`ShaderTransition` records a step in shader selection, linking or creation.
+Filter by process and generation, then compare `Source`, `Evidence`, `Rule`,
+`Entry`, `Material` and `Patched`. A `Match` names a selected rule, including
+rules without callbacks. A `Link` records the filter index when commands are
+attached. For native creation, `Result` is an HRESULT or VkResult. For
+analysis and patching it is the operation's outcome enum. `Attempt`, `Due`
+and `Pending` describe retry scheduling. A due frame of UINT64_MAX means
+there is no timed retry.
+
+`ShaderDraw` groups identical stage observations within the configuration
+generation active when the draw was recorded. A reload before the next frame
+report preserves that generation. `FirstFrame`, `LastFrame` and `Count` describe the recordings in each
+group. Compare `Effective` to the original `Source` and the selected
+`Patched` identity. `Pipeline` and `Layout` are process-local handles.
+`RequiredSRV` and `BoundSRV` are two 64-bit words covering registers 0–127.
+The requirement mask covers additional patch inputs. D3D12 tracks its
+global IniParams SRV separately from required material textures, so it
+can appear only in the bound mask. Null descriptors do not count as
+supplied resources. `Fallback` captures an observed reason for using
+the original shader. These events describe recorded commands. Confirm
+the resulting image separately.
+
 | Operation | Object | Value |
 | --- | --- | --- |
 | Shader.MemoryHits | Frame number | ShaderRegex memory hits since the previous report |

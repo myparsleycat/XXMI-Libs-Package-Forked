@@ -2,7 +2,7 @@
 
 #include <d3d11.h>
 
-#include <set>
+#include <map>
 #include <span>
 #include <utility>
 #include <vector>
@@ -14,9 +14,9 @@ namespace {
 
 const uint32_t SPIRV_MAGIC = 0x07230203;
 
-// Accessed by the patch worker only. A rejected file may still exist if
-// deletion failed or another process recreated it.
-std::set<std::wstring> rejected_paths;
+// Only the patch worker reads or rejects entries. A file held without
+// FILE_SHARE_DELETE can remain readable after discard.
+std::map<std::wstring, uint64_t> rejected_revisions;
 
 struct Header {
 	uint64_t code, declarations;
@@ -74,8 +74,13 @@ bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched)
 	std::vector<BYTE> data;
 	std::vector<uint32_t> indices;
 	Header header;
-	if (rejected_paths.contains(file.filename()) || !file.load(data, indices, 0) || data.size() < sizeof(header))
+	if (!file.load(data, indices, 0) || data.size() < sizeof(header))
 		return false;
+	if (auto rejected = rejected_revisions.find(file.filename()); rejected != rejected_revisions.end()) {
+		if (file.file_id() == rejected->second)
+			return false;
+		rejected_revisions.erase(rejected);
+	}
 	memcpy(&header, data.data(), sizeof(header));
 	std::span<const BYTE> payload = std::span(data).subspan(sizeof(header));
 	if (header.code != key.code || header.declarations != key.declarations || header.ini_params != key.ini_params || header.entry_bytes != key.entry.size()
@@ -167,6 +172,7 @@ std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const Spirv
 
 void SpirvPatchCache::drop() const
 {
-	rejected_paths.insert(file.filename());
+	if (auto revision = file.file_id())
+		rejected_revisions.insert_or_assign(file.filename(), revision);
 	file.discard();
 }

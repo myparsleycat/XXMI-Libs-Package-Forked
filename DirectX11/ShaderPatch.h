@@ -275,7 +275,7 @@ class ShaderPatchInference {
 		std::span<const SampleContext> samples, ShaderRegexScratch &scratch) const;
 	void project(const std::string &original, std::span<const SampleContext> samples, std::span<const MaterialAlias> aliases);
 public:
-	static constexpr uint32_t observation_version = 30;
+	static constexpr uint32_t observation_version = 31;
 	static constexpr uint32_t cache_version = 32;
 	static std::optional<VertexSource> observe_vertex(const std::string &assembly, const ShaderRegexGroup &group,
 		const void *data, size_t size);

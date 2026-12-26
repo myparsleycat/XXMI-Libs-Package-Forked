@@ -301,9 +301,8 @@ static void VKAPI_CALL Hooked_vkDestroyShaderModule(VkDevice device, VkShaderMod
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
 
-	// Kept, like the two below: a pipeline of the game may be made again
-	// for the vertices of a mod, of what it was created from
-	if (retain_object(&retained_shaders, device, module, allocator, next_DestroyShaderModule(device)))
+	// Building a variant for mod vertices can require the module after the game releases it.
+	if (retain_object(&RetainedObjects::shaders, device, module, allocator, next_DestroyShaderModule(device)))
 		return;
 	if (allocator)
 		VkModsRetirePipelineObject(VK_OBJECT_TYPE_SHADER_MODULE, (uint64_t)module);
@@ -378,7 +377,7 @@ static VkResult VKAPI_CALL Hooked_vkCreatePipelineLayout(VkDevice device, const 
 
 static void VKAPI_CALL Hooked_vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks *allocator)
 {
-	if (!retain_object(&retained_pipeline_layouts, device, layout, allocator, next_DestroyPipelineLayout(device))) {
+	if (!retain_object(&RetainedObjects::pipeline_layouts, device, layout, allocator, next_DestroyPipelineLayout(device))) {
 		if (allocator)
 			VkModsRetirePipelineObject(VK_OBJECT_TYPE_PIPELINE_LAYOUT, (uint64_t)layout);
 		if (layout)
@@ -467,7 +466,7 @@ static void VKAPI_CALL Hooked_vkDestroyRenderPass(VkDevice device, VkRenderPass 
 {
 	if (draw_path(device))
 		VkModsForgetRenderPass(device, pass);
-	if (!retain_object(&retained_render_passes, device, pass, allocator, next_DestroyRenderPass(device))) {
+	if (!retain_object(&RetainedObjects::render_passes, device, pass, allocator, next_DestroyRenderPass(device))) {
 		if (allocator)
 			VkModsRetirePipelineObject(VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)pass);
 		next_DestroyRenderPass(device)(device, pass, allocator);
@@ -1142,7 +1141,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDescriptorSetLayout(VkDevice device, c
 // while the layout lives. Its handle is not given out again either.
 static void VKAPI_CALL Hooked_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout, const VkAllocationCallbacks *allocator)
 {
-	if (!retain_object(&retained_set_layouts, device, layout, allocator, next_DestroyDescriptorSetLayout(device))) {
+	if (!retain_object(&RetainedObjects::set_layouts, device, layout, allocator, next_DestroyDescriptorSetLayout(device))) {
 		VkModsForgetSetLayout(layout);
 		next_DestroyDescriptorSetLayout(device)(device, layout, allocator);
 		return;
@@ -1451,9 +1450,14 @@ static inline VkResult check_lost(VkQueue queue, VkResult result)
 	return result;
 }
 
+static thread_local VkQueue overlay_queue;
+static thread_local VkFramebuffer overlay_framebuffer;
+
 // What the submission had of draws the engine was shown, once the queue took it
-static VkResult submitted(VkQueue queue, VkResult result, const std::vector<VkCommandBuffer> &shown_cmds)
+static VkResult submitted(VkQueue queue, VkResult result, const std::vector<VkCommandBuffer> &shown_cmds, VkCommandBuffer overlay)
 {
+	overlay_queue = queue;
+	overlay_framebuffer = result == VK_SUCCESS && overlay ? VkModsLastFramebuffer(overlay) : VK_NULL_HANDLE;
 	if (draw_path(queue)) {
 		VkDHashSubmitted(queue, result);
 		VkModsIndexWritesSubmitted(result == VK_SUCCESS);
@@ -1535,7 +1539,10 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	}
 	if (vk_dump_active)
 		dump_submit(queue, count, submits, fence, shown, counted);
-	return submitted(queue, result, shown_cmds);
+	auto overlay = render_draws && !signals_present && count == 1 &&
+		!submits->waitSemaphoreCount && submits->commandBufferCount == 1 ?
+		*submits->pCommandBuffers : VK_NULL_HANDLE;
+	return submitted(queue, result, shown_cmds, overlay);
 }
 
 static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence)
@@ -1594,7 +1601,10 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 		event.frame_no = G->frame_no;
 		VkDumpFrameEvent(&event);
 	}
-	return submitted(queue, result, shown_cmds);
+	auto overlay = render_draws && !signals_present && count == 1 &&
+		!submits->waitSemaphoreInfoCount && submits->commandBufferInfoCount == 1 ?
+		submits->pCommandBufferInfos->commandBuffer : VK_NULL_HANDLE;
+	return submitted(queue, result, shown_cmds, overlay);
 }
 
 static VkResult VKAPI_CALL Hooked_vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32SurfaceCreateInfoKHR *info,
@@ -1631,8 +1641,7 @@ static VkResult VKAPI_CALL Hooked_vkGetSwapchainImagesKHR(VkDevice device, VkSwa
 
 static void VKAPI_CALL Hooked_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR chain, const VkAllocationCallbacks *allocator)
 {
-	if (draw_path(device))
-		VkShimDestroySwapchain(device, chain);
+	VkShimDestroySwapchain(device, chain);
 	next_DestroySwapchainKHR(device)(device, chain, allocator);
 }
 
@@ -1664,6 +1673,24 @@ static VkResult VKAPI_CALL Hooked_vkQueuePresentKHR(VkQueue queue, const VkPrese
 		VkGpuTimingPresent(queue, G->frame_no);
 	}
 	auto next = next_QueuePresentKHR(queue);
+	VkPresentInfoKHR present;
+	auto framebuffer = std::exchange(overlay_framebuffer, VK_NULL_HANDLE);
+	if (framebuffer && overlay_queue == queue && info->swapchainCount == 1 && info->waitSemaphoreCount && draw_path(queue)) {
+		VkSemaphore signal{};
+		auto result = VkModsSignalOverlay(queue, framebuffer, *info, &signal);
+		if (result != VK_SUCCESS)
+			return check_lost(queue, result);
+		if (signal) {
+			static thread_local std::vector<VkSemaphore> waits;
+			waits.resize(info->waitSemaphoreCount + 1);
+			std::copy_n(info->pWaitSemaphores, info->waitSemaphoreCount, waits.begin());
+			waits.back() = signal;
+			present = *info;
+			present.waitSemaphoreCount = (uint32_t)waits.size();
+			present.pWaitSemaphores = waits.data();
+			info = &present;
+		}
+	}
 	return check_lost(queue, native ? VkShimPresent(queue, info, next) : next(queue, info));
 }
 
@@ -2699,7 +2726,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 	vk_dump_active = G->vk_dump_hashes;
 	AcquireSRWLockExclusive(&retained_lock);
 	if (mods && mods_enabled())
-		vk_mods_active = true;
+		enable_retention(*device);
 	ReleaseSRWLockExclusive(&retained_lock);
 	hook_device_exports();
 	for (i = 0; info && i < info->enabledExtensionCount; i++) {

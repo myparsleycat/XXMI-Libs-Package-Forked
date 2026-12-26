@@ -474,11 +474,11 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// Record the namespace so we can use it later when looking up any
 	// referenced sections. Only for namespaced sections, not global
 	// sections:
-	if (namespaced_section) {
+	if (namespaced_section)
 		entry->ini_namespace = *ini_namespace;
-		if (*ini_path != *ini_namespace)
-			entry->ini_path = *ini_path;
-	}
+	// A key can opt into the global namespace and still belong to a mod folder.
+	if (*ini_path != *ini_namespace && (namespaced_section || !_wcsnicmp(section->c_str(), L"Key", 3)))
+		entry->ini_path = *ini_path;
 
 	// Sections that utilise a command list are allowed to have duplicate
 	// keys, while other sections are not. The command list parser will
@@ -2997,9 +2997,9 @@ static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> pa
 		for (const auto &[handle, shader] : G->mReloadedShaders)
 			if (auto *blob = shader.byteCode)
 				ShaderRecords::Observe(shader.hash, blob->GetBufferPointer(), blob->GetBufferSize());
-		std::vector<const Dx12ShaderInfo *> shaders;
+		std::vector<std::shared_ptr<const Dx12ShaderInfo>> shaders;
 		Dx12GetShaders(0, &shaders);
-		for (const auto *shader : shaders)
+		for (const auto &shader : shaders)
 			if (shader->bytecode)
 				ShaderRecords::Observe(shader->hash, shader->bytecode, shader->size);
 		VkObserveExistingShaders();
@@ -3647,8 +3647,6 @@ static bool parse_projection_provider(ShaderRegexGroup &group, bool unified_shad
 	if (unified_shader) {
 		group.prepare_inference();
 	} else {
-		// F10 can enable translation after the game has discarded the pipeline's shader inputs.
-		dx12_keep_shader_bytecode = true;
 		G->pending_dxil_access_stages |= 1u << (vertex ? DX12_STAGE_VS : DX12_STAGE_PS);
 	}
 	return true;
@@ -3831,10 +3829,8 @@ static uint32_t ParseShaderRegexSections(bool unified_shader, ShaderRegexGroup::
 					group.text_hash = crc32c_hw(group.text_hash, &policy, sizeof(policy));
 				}
 				group.dxil_declarations.assign_range(group.spirv_declarations | std::views::transform(PatchDxilDeclaration));
-				if (group.inference) {
+				if (group.inference)
 					shader_regex_dxil_groups = true;
-					dx12_keep_shader_bytecode = true;
-				}
 			}
 		}
 
@@ -3863,10 +3859,8 @@ static uint32_t ParseShaderRegexSections(bool unified_shader, ShaderRegexGroup::
 			delete_regex_group(&id);
 			continue;
 		}
-		if (group.dxil()) {
+		if (group.dxil())
 			shader_regex_dxil_groups = true;
-			dx12_keep_shader_bytecode = true;
-		}
 	}
 
 	shader_regex_hash = hash;
@@ -5848,13 +5842,6 @@ static void ParseCustomShaderSections(bool parallel)
 		IniSectionScope scope(id);
 		const auto *shader_id = id.c_str();
 		auto *custom_shader = &shader;
-		// On D3D12 drawing with these takes making a pipeline of the game
-		// again. The built in ones only draw at present.
-		if (wcsncmp(shader_id, L"builtincustomshader", 19)
-		    && (custom_shader->vs_override || custom_shader->hs_override || custom_shader->ds_override
-			|| custom_shader->gs_override || custom_shader->ps_override))
-			dx12_keep_shader_bytecode = true;
-
 		ParseBlendState(custom_shader, shader_id);
 		ParseDepthStencilState(custom_shader, shader_id);
 		ParseRSState(custom_shader, shader_id);
@@ -7148,10 +7135,8 @@ void LoadConfigFile(bool parallel_shaders)
 
 	// Materials allocate their private IniParams after the last command list.
 	RegisterMaterialEffects(&shader_regex_hash);
-	if (ShaderRecords::fixes) {
+	if (ShaderRecords::fixes)
 		shader_regex_dxil_groups = true;
-		dx12_keep_shader_bytecode = true;
-	}
 	index_shader_regex_groups(shader_regex_settings);
 	DxilCompilePatchRules();
 	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);

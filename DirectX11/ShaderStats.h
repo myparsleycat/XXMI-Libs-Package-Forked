@@ -31,6 +31,8 @@ struct Metric {
 	}
 };
 
+inline std::atomic<UINT64> source_bytes{}, peak_source_bytes{}, pinned_source_bytes{}, evidence_revision{};
+inline Metric failures, retries, recovered, layout_full, missing_sources, access_analysis;
 inline Metric memory_hits, disk_hits, reads, writes, preprocess, patch;
 inline Metric unavailable, invalid_files, assembly_mismatch;
 inline Metric fxc, dxil, spirv, spirv_probe, signature_fit, includes, dxc_source_read, assembly, first_use;

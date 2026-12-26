@@ -5,15 +5,19 @@
 #include <windows.h>
 #include <sddl.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
+#include "../../LongPath.h"
 #include "DesktopOverlay.h"
 
 #include "../CommandList.h"
@@ -124,8 +128,27 @@ struct DirectoryLess {
 	}
 };
 
+struct DirectoryId {
+	ULONGLONG volume;
+	std::array<BYTE, 16> file;
+	bool operator==(const DirectoryId &) const = default;
+};
+
+struct DirectoryIdHash {
+	size_t operator()(const DirectoryId &id) const
+	{
+		return std::hash<std::string_view>{}({ reinterpret_cast<const char *>(id.file.data()), id.file.size() })
+			^ std::hash<ULONGLONG>{}(id.volume);
+	}
+};
+
+struct LockedDirectory {
+	std::string utf8;
+	std::optional<DirectoryId> id;
+};
+
 struct LockedDirectories {
-	std::map<std::wstring, std::string, DirectoryLess> paths;
+	std::map<std::wstring, LockedDirectory, DirectoryLess> paths;
 	size_t reply_size = HEADER_SIZE + 2;
 };
 
@@ -645,13 +668,136 @@ void get_diagnostics(const Inbound &in)
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::DiagnosticsReply, in.request_id, reply, in.connection);
 }
 
+std::optional<DirectoryId> directory_id(const std::wstring &relative)
+{
+	if (migoto_directory().empty())
+		return {};
+	auto path = long_path_for_open(migoto_directory() + relative);
+	HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+		FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE)
+		return {};
+	FILE_ID_INFO info;
+	bool ok = GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info));
+	CloseHandle(handle);
+	if (!ok)
+		return {};
+	return DirectoryId{ info.VolumeSerialNumber, std::to_array(info.FileId.Identifier) };
+}
+
+std::wstring disabled_directory(const std::wstring &path, const DirectoryId &id)
+{
+	// Desktop can disable either the mod itself or a containing group.
+	for (size_t end = path.size(); end != std::wstring::npos; ) {
+		end = path.rfind(L'\\', end - 1);
+		for (const auto *prefix : { L"DISABLED ", L"DISABLED_" }) {
+			auto candidate = path;
+			candidate.insert(end == std::wstring::npos ? 0 : end + 1, prefix);
+			if (directory_id(candidate) == id)
+				return candidate;
+		}
+	}
+	return {};
+}
+
+void reconcile_toggle_locks()
+{
+	auto current = locked_directories.load();
+	if (!current)
+		return;
+
+	std::map<std::wstring, DirectoryId, DirectoryLess> disabled;
+	std::unordered_map<DirectoryId, const std::wstring *, DirectoryIdHash> moved;
+	std::vector<std::optional<DirectoryId>> observed;
+	observed.reserve(current->paths.size());
+	bool update_identity = false;
+	for (const auto &[path, lock] : current->paths) {
+		auto id = directory_id(path);
+		observed.push_back(id);
+		if (id == lock.id)
+			continue;
+		if (id)
+			update_identity = true;
+		if (!lock.id)
+			continue;
+		if (!id) {
+			auto candidate = disabled_directory(path, *lock.id);
+			if (!candidate.empty()) {
+				disabled.emplace(std::move(candidate), *lock.id);
+				continue;
+			}
+		}
+		moved.emplace(*lock.id, nullptr);
+	}
+
+	// Custom include rules may still load bindings under a DISABLED folder.
+	if (!disabled.empty()) {
+		for (const auto &entry : key_binding_entries) {
+			if (!entry.lock_dirs)
+				continue;
+			for (const auto &path : *entry.lock_dirs) {
+				auto it = disabled.find(path);
+				if (it != disabled.end())
+					moved.emplace(it->second, nullptr);
+			}
+		}
+	}
+	if (moved.empty() && !update_identity)
+		return;
+
+	if (!moved.empty()) {
+		std::unordered_set<std::wstring_view> seen;
+		for (const auto &entry : key_binding_entries) {
+			if (!entry.lock_dirs)
+				continue;
+			for (const auto &path : *entry.lock_dirs) {
+				if (!seen.insert(path).second)
+					continue;
+				auto id = directory_id(path);
+				if (!id)
+					continue;
+				auto match = moved.find(*id);
+				if (match == moved.end())
+					continue;
+				auto previous = match->second;
+				if (!previous)
+					match->second = &path;
+				else if (DirectoryLess{}(*previous, path) || DirectoryLess{}(path, *previous))
+					moved.erase(match);
+			}
+		}
+	}
+
+	auto next = std::make_shared<LockedDirectories>();
+	size_t index = 0;
+	for (const auto &[path, lock] : current->paths) {
+		const auto &id = observed[index++];
+		auto match = lock.id ? moved.find(*lock.id) : moved.end();
+		const auto *destination = match == moved.end() ? nullptr : match->second;
+		// An absent mod can be disabled for several reloads. Keep its identity.
+		auto [it, inserted] = next->paths.try_emplace(destination ? *destination : path,
+			destination ? LockedDirectory{ DesktopUtf8(destination->c_str()), lock.id }
+			            : LockedDirectory{ lock.utf8, id ? id : lock.id });
+		if (!inserted)
+			continue;
+		size_t length = it->second.utf8.size();
+		next->reply_size += 2 + length;
+		if (!length || length > UINT16_MAX || next->reply_size > MAX_FRAME_SIZE) {
+			LogInfo("Desktop channel: relocated toggle locks exceed protocol limits\n");
+			return;
+		}
+	}
+	locked_directories.store(std::move(next));
+}
+
 void get_toggle_locks(const Inbound &in)
 {
 	ToggleLocks reply;
 	if (auto current = locked_directories.load()) {
 		reply.directories.reserve(current->paths.size());
 		for (const auto &path : current->paths)
-			reply.directories.push_back(path.second);
+			reply.directories.push_back(path.second.utf8);
 	}
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::ToggleLocks, in.request_id, reply, in.connection);
 }
@@ -694,10 +840,11 @@ void set_toggle_lock(const Inbound &in)
 				DesktopChannelQueueError(in.request_id, "RESPONSE_TOO_LARGE", "toggle locks", in.connection);
 				return;
 			}
-			next->paths.emplace(std::move(directory), path);
+			auto id = directory_id(directory);
+			next->paths.emplace(std::move(directory), LockedDirectory{ path, id });
 		} else {
 			auto found = next->paths.find(directory);
-			next->reply_size -= 2 + found->second.size();
+			next->reply_size -= 2 + found->second.utf8.size();
 			next->paths.erase(found);
 		}
 		std::shared_ptr<const LockedDirectories> snapshot;
@@ -1455,6 +1602,7 @@ void DesktopChannelBeginConfigLoad()
 
 void DesktopChannelEndConfigLoad(uint32_t loaded_inis)
 {
+	reconcile_toggle_locks();
 	DesktopProfile::AfterReload();
 	capturing_diagnostics = false;
 	ULONGLONG elapsed = GetTickCount64() - config_load_start_ms;

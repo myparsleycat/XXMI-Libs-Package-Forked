@@ -14,7 +14,7 @@ from time import monotonic
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-F1, F2, F3, F4, F5 = range(0x70, 0x75)
+F1, F2, F3, F4, F5, F6, F7 = range(0x70, 0x77)
 LEFT_CLICK = 0x01
 RELOAD = 0x79
 EVENT_TOGGLE_LOCK_BLOCKED = 3
@@ -71,12 +71,18 @@ channel = 1
 [Include]
 include_recursive = Mods
 exclude_recursive = {user_config.name}
+exclude_recursive = DISABLED*
 user_config = {user_config.relative_to(directory)}
 """)
     marker = mod / "nhd.toggle-lock"
     nested = mod / "nested"
     nested.mkdir(parents=True)
     marker.touch()
+    (mod / "global.ini").write_text(r"""namespace =
+[KeyGlobal]
+key = F6
+$\appearance\outfit = 9
+""")
     user_config.write_text(r"""[KeyUserConfig]
 key = F5
 $\appearance\user_key = 1
@@ -194,6 +200,12 @@ $outfit = 1
             tap(F1)
             expect("shared forward key only reaches the unlocked mod", outfit=0, peer=1)
             assert take_blocked_events() == 1
+            tap(F6)
+            expect("global key retains its source folder under lock", outfit=0)
+            bindings = request("keys", "KeyBindingsReply")["bindings"]
+            source = str((mod / "global.ini").relative_to(directory))
+            assert any(b["iniPath"] == source and b["toggleLocked"] for b in bindings), bindings
+            assert take_blocked_events() == 1
             tap(F2)
             tap(LEFT_CLICK)
             tap(F5)
@@ -209,6 +221,8 @@ $outfit = 1
             request(r"set $\appearance\visible 1", "VarsApplied")
 
             set_lock(False)
+            tap(F6)
+            expect("global key can still address the named variable", outfit=9)
             tap(F1)
             expect("forward cycle starts at its first entry after unlock", outfit=1)
             tap(F2)
@@ -269,6 +283,41 @@ $outfit = 1
             tap(F1)
             expect("lock survives configuration reload and remains in effect", outfit=0)
             assert request("get-locks", "ToggleLocks") == {"directories": [locked_directory]}
+
+            def check_path(folder):
+                tap(RELOAD)
+                tap(F1)
+                tap(F6)
+                expect(f"keys in {folder.name} remain blocked", outfit=0)
+                assert request("get-locks", "ToggleLocks") == {"directories": [str(folder.relative_to(directory))]}
+
+            renamed = mod.rename(mod.with_name("Renamed"))
+            check_path(renamed)
+            disabled = renamed.rename(mod.with_name("DISABLED Renamed"))
+            tap(RELOAD)
+            assert request("get-locks", "ToggleLocks") == {"directories": [str(renamed.relative_to(directory))]}
+            moved = disabled.rename(directory / "Mods/Moved")
+            renamed.mkdir()
+            (renamed / "replacement.ini").write_text(r"""[KeyReplacement]
+key = F7
+$\appearance\outfit = 8
+""")
+            check_path(moved)
+            tap(F7)
+            expect("another mod at the former path is not locked", outfit=8)
+            group = moved.parent / "New Group"
+            group.mkdir()
+            moved = moved.rename(group / moved.name)
+            check_path(moved)
+            group = group.rename(group.with_name("Renamed Group"))
+            moved = group / moved.name
+            check_path(moved)
+            replacement = group / "Update"
+            shutil.copytree(moved, replacement)
+            moved.rename(directory / "Backup")
+            replacement.rename(moved)
+            check_path(moved)
+            check_path(moved.rename(group / "Updated"))
 
 
 if __name__ == "__main__":

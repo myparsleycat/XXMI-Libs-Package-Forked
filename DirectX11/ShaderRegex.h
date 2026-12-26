@@ -22,7 +22,7 @@ struct OriginalShaderInfo;
 std::string disassemble_shader_regex(const void *data, size_t size);
 bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
 		std::span<const BYTE> bytecode, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = nullptr,
-		std::vector<uint64_t> *sample_sources = nullptr);
+		std::vector<struct ShaderObservation> *observations = nullptr);
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash);
 struct Dx12ShaderInfo;
 struct ShaderRegexLinks {
@@ -169,7 +169,13 @@ struct MaterialSlots : TextureSlots {
 	static constexpr unsigned role_limit = 29;
 	std::array<MaterialAlias, role_limit> projections{};
 	uint8_t count = 0;
-	auto operator<=>(const MaterialSlots &) const = default;
+	auto operator<=>(const MaterialSlots &other) const
+	{
+		if (auto order = words <=> other.words; order != 0)
+			return order;
+		return std::lexicographical_compare_three_way(aliases().begin(), aliases().end(), other.aliases().begin(), other.aliases().end());
+	}
+	bool operator==(const MaterialSlots &other) const { return (*this <=> other) == 0; }
 	bool any() const { return count || TextureSlots::any(); }
 	std::span<const MaterialAlias> aliases() const { return std::span(projections).first(count); }
 };
@@ -306,17 +312,8 @@ public:
 	std::optional<unsigned> inferred_ini_row;
 	std::vector<VertexSource> vertex_sources;
 	uint64_t guard_source = 0;
-	struct SampleObservation {
-		uint64_t context = 0;
-		uint64_t snapshot = 0;
-		uint64_t accumulated = 0;
-
-		void merge(uint64_t signature) {
-			if (signature)
-				accumulated = accumulated && accumulated != signature ? UINT64_MAX : signature;
-		}
-	};
-	SampleObservation sample_observation;
+	uint64_t observation_context = 0;
+	uint64_t sample_source = 0;
 	bool observes_sample() const {
 		return inference == UpdateSample || (inference == SelectTexture && spirv_declarations.size() == 1);
 	}

@@ -35,7 +35,10 @@ public:
 	void submit(bool post) override;
 	void refresh_markers() override { Dx12HookLatencyMarkers(0); }
 	void prepare_pipelines() override { Dx12ShimMakeComputePipelinesAhead(); }
-	void frame_ended() override { Dx12DrawPathFrameEnded(); }
+	void frame_ended() override {
+		chain->mQueue->mDevice->mShaderRecovery->run();
+		Dx12DrawPathFrameEnded();
+	}
 	void frame_presented() override { Dx12ShimFramePresented(); }
 };
 static Dx12Presenter presenter;
