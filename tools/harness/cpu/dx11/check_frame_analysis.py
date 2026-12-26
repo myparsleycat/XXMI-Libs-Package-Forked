@@ -127,11 +127,23 @@ def main():
     parser.add_argument("--bench-pairs", type=int, default=0)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fa-") as temp:
-        check(Path(temp), args)
+        root = Path(temp)
+        try:
+            check(root, args)
+        except Exception:
+            try:
+                diagnostics = Path(tempfile.mkdtemp(prefix="fa-failure-"))
+                print(f"Frame analysis diagnostics: {diagnostics}", file=sys.stderr, flush=True)
+                for log in root.rglob("*.txt"):
+                    target = diagnostics / log.relative_to(root)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    log.replace(target)
+            except OSError as error:
+                print(f"Could not preserve all diagnostics: {error}", file=sys.stderr)
+            raise
 
 
 def check(root, args):
-    print(root, flush=True)
     dlls = (args.reference.resolve(), args.candidate.resolve())
     # A wait during DLL teardown can outlive the spike profiler's caller table.
     shutdown = root / "spike-shutdown"
