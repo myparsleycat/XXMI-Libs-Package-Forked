@@ -6,6 +6,7 @@
 
 #include "CommandList.h"
 #include "CommandSimd.h"
+#include "LodMapping.h"
 #include "desktop/Channel.h"
 
 #include "ResourceLoading.h"
@@ -2223,6 +2224,8 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 			state->mHackerContext->NoteCheckTextureOverrideResult(TextureCheckSlot(target), state->call_info, matches);
 	}
 
+	if (LodMapping::current && checked->type == ResourceCopyTargetType::INDEX_BUFFER)
+		LodMapping::supplement(matches, state);
 	if (!matches.empty())
 		RunMatches(state, matches, checked);
 }
@@ -2276,6 +2279,8 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 	bool saved_post;
 
 	auto *checked_target = checked ? checked : &target;
+	if (LodMapping::current && !state->post && checked_target->type == ResourceCopyTargetType::INDEX_BUFFER)
+		LodMapping::matched(matches);
 	const UINT skin_slot = checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER && !checked_target->slot_expression && dx12_shim
 		&& state->mOrigContext1 == dx12_shim->shim_context ? checked_target->slot : UINT_MAX;
 
@@ -17700,7 +17705,8 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 		SetOrDeferResource(state, dst, ResourceCopyInfo(), deferred);
 		return;
 	}
-	if (fixed_source && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG && TryBindReference(state, deferred))
+	auto *lod_buffer = LodMapping::current ? LodMapping::replacement(state, src.StaticCustomResource()) : nullptr;
+	if (!lod_buffer && fixed_source && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG && TryBindReference(state, deferred))
 		return;
 
 	std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)> residency(nullptr, ReleaseSRWLockExclusive);
@@ -17709,7 +17715,7 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 		residency.reset(&source->file_buffer_mutex);
 	}
 	ResourceCopyInfo src_info;
-	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr);
+	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr, lod_buffer);
 	CopyResolvedSource(state, src_info, deferred);
 }
 
@@ -19384,7 +19390,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	// Material remapping and native skin weights can change which binding a check reads.
 	size_t first_check = 0;
 	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
-			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch()))
+			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch()) && (!LodMapping::current || !LodMapping::mapped()))
 		first_check = context->CountCachedTextureMisses(checks, state->call_info);
 	if (first_check == checks.size())
 		return;
@@ -19420,7 +19426,8 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		const Fetch &fetch = fetches[check.fetch];
 		const unsigned base = fetch.type == ResourceCopyTargetType::SHADER_RESOURCE
 			? state->resolve_srv_range(fetch.shader_type, fetch.first_slot, fetch.count) : fetch.first_slot;
-		if (base == UINT_MAX || (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
+		if (base == UINT_MAX || (LodMapping::current && fetch.type == ResourceCopyTargetType::INDEX_BUFFER && LodMapping::mapped())
+				|| (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
 			bindings.Release(bindings.fetched);
 			command->run(state);
 			matched = true;

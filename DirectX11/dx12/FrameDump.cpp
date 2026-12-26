@@ -131,7 +131,10 @@ struct Dx12Readback final : CaptureReadback {
 		}
 	}
 
-	std::span<BYTE> Map() override
+	std::span<BYTE> Map() override { return map(true); }
+	std::span<BYTE> TryMap() override { return map(false); }
+
+	std::span<BYTE> map(bool wait)
 	{
 		if (!mapped) {
 			auto value = completion->submitted.load();
@@ -139,6 +142,8 @@ struct Dx12Readback final : CaptureReadback {
 			if (!value || completion->timed_out)
 				return {};
 			if (fence->GetCompletedValue() < value) {
+				if (!wait)
+					return {};
 				HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 				if (!event)
 					return {};
@@ -200,7 +205,7 @@ bool Dx12ReadPresentImage(ShimResource *image, BYTE *pixels, size_t pitch, size_
 	return true;
 }
 
-static std::shared_ptr<Dx12Readback> readback(Dx12GraphicsCommandList *list, UINT64 bytes)
+static std::shared_ptr<Dx12Readback> readback(Dx12GraphicsCommandList *list, UINT64 bytes, bool lod = false)
 {
 	if (!bytes || list->mBundle || list->mInRenderPass)
 		return {};
@@ -219,9 +224,9 @@ static std::shared_ptr<Dx12Readback> readback(Dx12GraphicsCommandList *list, UIN
 	data->completion = list->mCaptureFence;
 	data->bytes = bytes;
 	if (padded > pool.capacity - pool.used) {
-		UINT64 capacity = (std::max)(padded, UINT64(1 << 20));
+		UINT64 capacity = lod ? padded : (std::max)(padded, UINT64(1 << 20));
 		ComPtr<ID3D12Resource> page;
-		if (!FrameCapture::Current()->Reserve(capacity) || !allocate_readback(capacity, &page))
+		if ((!lod && !FrameCapture::Current()->Reserve(capacity)) || !allocate_readback(capacity, &page))
 			return {};
 		Dx12ShimPin(list, page.Get());
 		if (padded == capacity) {
@@ -239,7 +244,7 @@ static std::shared_ptr<Dx12Readback> readback(Dx12GraphicsCommandList *list, UIN
 }
 
 static std::shared_ptr<CaptureReadback> copy_buffer(Dx12GraphicsCommandList *list, UINT64 address, UINT64 bytes,
-		D3D12_RESOURCE_STATES usage)
+		D3D12_RESOURCE_STATES usage, bool lod = false)
 {
 	ID3D12Resource *source;
 	UINT64 offset;
@@ -251,7 +256,9 @@ static std::shared_ptr<CaptureReadback> copy_buffer(Dx12GraphicsCommandList *lis
 	LONG state = transitions.recorded ? transitions.states[0] : D3D12_RESOURCE_STATE_COMMON;
 	if (state < 0)
 		return {};
-	auto data = readback(list, bytes);
+	if (lod && info.heap_type != D3D12_HEAP_TYPE_UPLOAD && (!transitions.recorded || !(state & usage)))
+		return {};
+	auto data = readback(list, bytes, lod);
 	if (!data)
 		return {};
 	// A buffer promoted to a read-only state can also promote to COPY_SOURCE.
@@ -268,6 +275,15 @@ static std::shared_ptr<CaptureReadback> copy_buffer(Dx12GraphicsCommandList *lis
 		list->mOrig->ResourceBarrier(1, &barrier);
 	}
 	return data;
+}
+
+std::shared_ptr<CaptureReadback> Dx12ReadLodIndices(Dx12GraphicsCommandList *list, UINT64 address, UINT bytes)
+{
+	Dx12ShimLock();
+	auto result = dx12_shim && !Dx12InDrawScope() ?
+		copy_buffer(list, address, bytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, true) : nullptr;
+	Dx12ShimUnlock();
+	return result;
 }
 
 static DXGI_FORMAT plane_format(DXGI_FORMAT format);

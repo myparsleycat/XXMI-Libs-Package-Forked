@@ -1,5 +1,7 @@
 # LOD capture on D3D12 and Vulkan
 
+For automatic discovery and replacement, see [LOD mapping](lod-mapping.md).
+
 Use this diagnostic to investigate a mod that stops replacing a mesh as the
 camera moves away. It records the game's direct indexed draws before mod
 filtering and the outcome of mod processing. It leaves matching rules and

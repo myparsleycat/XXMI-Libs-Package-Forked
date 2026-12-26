@@ -5,6 +5,8 @@
 class Dx12GraphicsCommandList;
 
 class FrameCapture;
+class CaptureReadback;
+std::shared_ptr<CaptureReadback> Dx12ReadLodIndices(Dx12GraphicsCommandList *list, UINT64 address, UINT bytes);
 struct DrawCallInfo;
 struct Dx12CaptureFence;
 

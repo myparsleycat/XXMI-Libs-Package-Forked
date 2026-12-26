@@ -94,6 +94,8 @@
     </ClCompile>
     <ClCompile Include="FrameCapture.cpp" />
     <ClCompile Include="LodCapture.cpp" />
+    <ClCompile Include="LodMapping.cpp" />
+    <ClCompile Include="LodDatabase.cpp" />
     <ClCompile Include="FrameAnalysis.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
@@ -284,6 +286,9 @@
     </ClInclude>
     <ClInclude Include="FrameCapture.h" />
     <ClInclude Include="LodCapture.h" />
+    <ClInclude Include="LodMapping.h" />
+    <ClInclude Include="LodDiscovery.h" />
+    <ClInclude Include="LodDatabase.h" />
     <ClInclude Include="FrameAnalysis.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>

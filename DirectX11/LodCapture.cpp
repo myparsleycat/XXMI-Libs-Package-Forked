@@ -1,4 +1,5 @@
 #include "LodCapture.h"
+#include "LodMapping.h"
 
 #include "Globals.h"
 #include "IniHandler.h"
@@ -112,7 +113,8 @@ void start(unsigned frames)
 Batch &batch_for(Recording &list)
 {
 	if (list.session != sequence) {
-		list = {sequence, unsigned(collecting->batches.size())};
+		list.session = sequence;
+		list.batch = unsigned(collecting->batches.size());
 		collecting->batches.emplace_back();
 	}
 	return collecting->batches[list.batch];
@@ -131,13 +133,14 @@ bool reserve_event()
 
 void configure()
 {
+	LodMapping::configure();
 	const int frames = GetIniInt(L"Hunting", L"lod_capture_frames", 0, nullptr);
 	RegisterIniKeyBinding(L"Hunting", L"lod_capture", [](HackerDevice *, void *) {
 		std::lock_guard guard(lock);
 		start(8);
 	}, nullptr, 0, nullptr);
 	std::lock_guard guard(lock);
-	active.store(0);
+	active.store(LodMapping::idle_session());
 	collecting.reset();
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
@@ -148,6 +151,7 @@ void configure()
 
 void present()
 {
+	LodMapping::present();
 	std::lock_guard guard(lock);
 	mapped_bytes.store(0, std::memory_order_relaxed);
 	if (!collecting)
@@ -156,7 +160,7 @@ void present()
 	auto &frames = collecting->submitted ? collecting->remaining : collecting->wait_frames;
 	if (!collecting->dropped && --frames)
 		return;
-	active.store(0);
+	active.store(LodMapping::idle_session());
 	saving = std::move(collecting);
 	if (!ShaderCache::submit_worker(write_capture)) {
 		saving.reset();
@@ -178,6 +182,18 @@ bool reserve_mapped_bytes(unsigned bytes)
 
 void record(Recording &list, uint64_t session, Draw draw)
 {
+	if (LodMapping::enabled()) {
+		if (session == UINT64_MAX) {
+			LodMapping::record(list, std::move(draw));
+			return;
+		}
+		auto blend = std::move(draw.blend);
+		auto probe = std::move(draw.probe);
+		auto sample = draw;
+		sample.blend = std::move(blend);
+		sample.probe = std::move(probe);
+		LodMapping::record(list, std::move(sample));
+	}
 	std::lock_guard guard(lock);
 	if (collecting && session == sequence && reserve_event())
 		batch_for(list).events.emplace_back(std::move(draw));
@@ -185,13 +201,19 @@ void record(Recording &list, uint64_t session, Draw draw)
 
 void record(Recording &list, uint64_t session, const Skin &skin)
 {
+	if (LodMapping::enabled())
+		LodMapping::record(list, skin);
+	if (session == UINT64_MAX)
+		return;
 	std::lock_guard guard(lock);
 	if (collecting && session == sequence && reserve_event())
 		batch_for(list).events.emplace_back(skin);
 }
 
-void processed(Recording list, bool skipped, bool mod_draw)
+void processed(const Recording &list, bool skipped, bool mod_draw)
 {
+	if (list.automatic)
+		LodMapping::processed(skipped, mod_draw);
 	if (list.session != active.load(std::memory_order_relaxed))
 		return;
 	std::lock_guard guard(lock);
@@ -203,15 +225,23 @@ void processed(Recording list, bool skipped, bool mod_draw)
 	event.mod_draw = mod_draw;
 }
 
-void execute(Recording &parent, Recording child)
+void execute(Recording &parent, const Recording &child)
 {
+	if (child.automatic)
+		LodMapping::execute(parent, child);
+	if (!child.session)
+		return;
 	std::lock_guard guard(lock);
 	if (collecting && child.session == sequence && reserve_event())
 		batch_for(parent).children.push_back(child.batch);
 }
 
-void submit(Recording list, bool vulkan, const void *queue)
+void submit(const Recording &list, bool vulkan, const void *queue)
 {
+	if (list.automatic)
+		LodMapping::submit(list, vulkan, queue);
+	if (!list.session)
+		return;
 	std::lock_guard guard(lock);
 	if (!collecting || list.session != sequence)
 		return;

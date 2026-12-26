@@ -1,4 +1,5 @@
 #include "../ShaderRecords.h"
+#include "../LodMapping.h"
 #include "DrawPath.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -9061,7 +9062,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		return false;
 	{
 		Profiling::Spike::Scope spike_filter(Profiling::Spike::DX12_FILTER);
-		reason = draw_is_boring(list, pipeline);
+		reason = LodMapping::current && LodMapping::mapped() ? SLOW_IB : draw_is_boring(list, pipeline);
 	}
 	if (reason == SLOW_NOT) {
 		list->mFastDraws++;
@@ -9123,6 +9124,14 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, start, 0, start_instance, NULL, 0);
 
 	open_scope(&scope_storage, list, pipeline, false);
+	if (LodMapping::current && LodMapping::mapped()) {
+		for (auto slots = pipeline->vb_slots; slots; slots &= slots - 1) {
+			unsigned slot = std::countr_zero(slots);
+			const auto &view = list->mState.vertex_buffers[slot];
+			auto bytes = skin_output_bytes(view.BufferLocation);
+			LodMapping::capacity(slot, bytes ? bytes : view.SizeInBytes);
+		}
+	}
 
 	std::optional<SkinObservation> observation;
 	if (count && instances && !skin_texcoord_outputs.empty())
@@ -9218,7 +9227,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	}
 	if (scope->confirm_skin)
 		confirm_skin_candidate(indexed || !scope->deferred_skin_draws.empty(), &c.call_info);
-	if (indexed && list->mLod.session)
+	if (indexed && (list->mLod.session || list->mLod.automatic))
 		LodCapture::processed(list->mLod, !original_drawn, scope->mod_draw_submitted);
 
 	prime_filter(pipeline);

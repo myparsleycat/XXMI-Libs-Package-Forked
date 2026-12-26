@@ -39,6 +39,7 @@ class CaptureReadback {
 public:
 	virtual ~CaptureReadback() = default;
 	virtual std::span<BYTE> Map() = 0;
+	virtual std::span<BYTE> TryMap() { return {}; }
 };
 
 class FingerprintReadback {

@@ -1,14 +1,39 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
+
+namespace LodMapping { struct Batch; }
+class CaptureReadback;
 
 namespace LodCapture {
 struct Stream {
 	uint64_t serial, offset;
 	unsigned slot, stride;
 	uint32_t upload_hash;
+	auto operator<=>(const Stream &) const = default;
+};
+
+struct IndexRange {
+	uint32_t hash;
+	unsigned low, high;
+	auto operator<=>(const IndexRange &) const = default;
+};
+
+struct VertexWeights {
+	unsigned vertex;
+	std::array<uint8_t, 4> bones;
+	std::array<uint16_t, 4> weights;
+	auto operator<=>(const VertexWeights &) const = default;
+};
+
+struct BlendSample {
+	unsigned slot = UINT32_MAX;
+	std::vector<VertexWeights> vertices;
+	auto operator<=>(const BlendSample &) const = default;
 };
 
 struct Draw {
@@ -20,6 +45,19 @@ struct Draw {
 	uint64_t index_upload_bytes;
 	std::vector<Stream> streams;
 	bool processed, skipped, mod_draw;
+	std::shared_ptr<struct IndexProbe> probe;
+	IndexRange range{};
+	uint64_t pipeline;
+	unsigned per_instance;
+	BlendSample blend;
+};
+
+struct IndexProbe {
+	uint64_t serial, offset;
+	unsigned width, bytes;
+	uint32_t hash, upload_hash;
+	std::shared_ptr<CaptureReadback> readback;
+	unsigned submitted;
 };
 
 struct Skin {
@@ -32,6 +70,7 @@ struct Skin {
 struct Recording {
 	uint64_t session;
 	unsigned batch;
+	std::shared_ptr<LodMapping::Batch> automatic;
 };
 
 inline std::atomic<uint64_t> active{};
@@ -40,7 +79,7 @@ void present();
 bool reserve_mapped_bytes(unsigned bytes);
 void record(Recording &list, uint64_t session, Draw draw);
 void record(Recording &list, uint64_t session, const Skin &skin);
-void processed(Recording list, bool skipped, bool mod_draw);
-void execute(Recording &parent, Recording child);
-void submit(Recording list, bool vulkan, const void *queue);
+void processed(const Recording &list, bool skipped, bool mod_draw);
+void execute(Recording &parent, const Recording &child);
+void submit(const Recording &list, bool vulkan, const void *queue);
 }

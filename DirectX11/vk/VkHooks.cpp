@@ -421,16 +421,16 @@ static void VKAPI_CALL Hooked_vkCmdBeginRenderPass(VkCommandBuffer cmd, const Vk
 
 static void VKAPI_CALL Hooked_vkCmdEndRenderPass(VkCommandBuffer cmd)
 {
+	next_CmdEndRenderPass(cmd)(cmd);
 	if (draw_path(cmd))
 		VkModsEndPass(cmd);
-	next_CmdEndRenderPass(cmd)(cmd);
 }
 
 static void VKAPI_CALL Hooked_vkCmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo *info)
 {
+	next_CmdEndRenderPass2(cmd)(cmd, info);
 	if (draw_path(cmd))
 		VkModsEndPass(cmd);
-	next_CmdEndRenderPass2(cmd)(cmd, info);
 }
 
 static void VKAPI_CALL Hooked_vkCmdBeginQuery(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags)

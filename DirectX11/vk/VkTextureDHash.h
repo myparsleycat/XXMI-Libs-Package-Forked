@@ -12,7 +12,7 @@ struct VkDHashView;
 class CaptureReadback;
 class FingerprintReadback;
 std::shared_ptr<CaptureReadback> VkCaptureStorage(VkCommandBuffer cmd, VkDeviceSize size,
-	VkBuffer &buffer, VkDeviceSize &offset);
+	VkBuffer &buffer, VkDeviceSize &offset, bool lod = false);
 void VkDHashDevice(VkDevice device, VkPhysicalDevice physical, const VkModsApi &api,
 	PFN_vkGetPhysicalDeviceQueueFamilyProperties families, PFN_vkGetPhysicalDeviceFormatProperties formats,
 	PFN_vkCreateComputePipelines compute,

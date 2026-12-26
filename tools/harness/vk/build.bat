@@ -8,6 +8,7 @@ if not defined VULKAN_SDK (
 )
 set "glslang=%VULKAN_SDK%\Bin\glslangValidator.exe"
 "%glslang%" -V -S vert -o bin\vs.spv shader.vert >nul || exit /b 1
+"%glslang%" -V -S vert -DLOD_BLEND -o bin\vs_lod.spv shader.vert >nul || exit /b 1
 "%glslang%" -V -S frag -o bin\ps.spv shader.frag >nul || exit /b 1
 "%VULKAN_SDK%\Bin\spirv-link.exe" --target-env vulkan1.0 bin\ps.spv bin\vs.spv -o bin\ps_multi.spv || exit /b 1
 "%glslang%" -V -S frag -DMATERIAL_MRT -o bin\ps_mrt.spv shader.frag >nul || exit /b 1

@@ -4,6 +4,9 @@ layout(set = 0, binding = 2, std430) readonly buffer Bones { vec4 bones[]; };
 layout(location = 0) in vec3 in_POSITION0;
 layout(location = 1) in vec4 in_COLOR0;
 layout(location = 2) in uvec4 in_BLENDINDICES0;
+#ifdef LOD_BLEND
+layout(location = 3) in vec4 in_BLENDWEIGHT0;
+#endif
 layout(location = 0) out vec4 vs_COLOR0;
 #ifdef MATERIAL_VIEW
 layout(location = 1) out vec4 extraA;
@@ -52,6 +55,9 @@ void main() {
 #endif
 #endif
     vs_COLOR0 = in_COLOR0 * tint[2] + bones[1 + (in_BLENDINDICES0.x >> 8)];
+#ifdef LOD_BLEND
+    gl_Position.x += float(in_BLENDINDICES0.x & 1u) * in_BLENDWEIGHT0.x * 0.25;
+#endif
 #ifdef MATERIAL_VIEW
     extraA = in_POSITION0.xyzz;
     extraB = in_COLOR0;

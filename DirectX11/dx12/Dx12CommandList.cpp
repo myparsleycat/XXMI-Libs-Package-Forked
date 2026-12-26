@@ -1,5 +1,6 @@
 #include "../Globals.h"
 #include "../FrameCapture.h"
+#include "../LodMapping.h"
 #include "Dx12CommandList.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include "Bridge.h"
 #include "BufferHash.h"
 #include "DrawPath.h"
+#include "FrameDump.h"
 #include "Dx12Device.h"
 #include "HashDump.h"
 #include "ResourceTracker.h"
@@ -279,6 +281,10 @@ static void observe_indexed(Dx12GraphicsCommandList *list, uint64_t session, UIN
 		}
 	}
 	if (auto *pipeline = Dx12ListPipeline(list)) {
+		draw.pipeline = pipeline->serial;
+		for (const auto &element : pipeline->input_layout)
+			if (element.per_instance && element.slot < 32)
+				draw.per_instance |= 1u << element.slot;
 		if (auto *vs = pipeline->shaders[DX12_STAGE_VS])
 			draw.vs = vs->hash;
 		if (auto *ps = pipeline->shaders[DX12_STAGE_PS])
@@ -290,11 +296,14 @@ static void observe_indexed(Dx12GraphicsCommandList *list, uint64_t session, UIN
 			draw.streams.push_back(list->ObserveStream(vb.BufferLocation, vb.StrideInBytes, slot));
 		}
 	}
+	if (ib.BufferLocation && start + bytes <= ib.SizeInBytes && LodMapping::request(draw))
+		draw.probe->readback = Dx12ReadLodIndices(list, ib.BufferLocation + start, UINT(bytes));
 	LodCapture::record(list->mLod, session, std::move(draw));
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation)
 {
+	LodMapping::DrawScope lod_scope;
 	if (auto session = LodCapture::active.load(std::memory_order_relaxed))
 		observe_indexed(this, session, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 	if (mRays.TracksCommands())
@@ -489,7 +498,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		Dx12GraphicsCommandList *bundle = static_cast<Dx12GraphicsCommandList*>(pCommandList);
 
 		mBundleDraws += bundle->mRecordedDraws;
-		if (bundle->mLod.session)
+		if (bundle->mLod.session || bundle->mLod.automatic)
 			LodCapture::execute(mLod, bundle->mLod);
 		mRays.has_dxr |= bundle->mRays.has_dxr;
 		if (!bundle->mPins.empty())

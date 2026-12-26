@@ -70,6 +70,7 @@
 
 #define DEVICE_FUNCS(X) \
 	X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
+	X(CmdWriteTimestamp) X(GetQueryPoolResults) \
 	X(DestroyDevice) X(GetDeviceQueue) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) \
 	X(AcquireNextImageKHR) X(QueuePresentKHR) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) \
 	X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
@@ -257,6 +258,9 @@ int main(int argc, char **argv)
 	// The red and green channels on separate pages identify the frame each SRV read.
 	bool bonetick = false;
 	bool pool_transfer = false, pool_no_transfer = false;
+	bool lod = false, lod_blend = false;
+	bool lod_stats = false;
+	bool split_near = false, split_far = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -299,6 +303,16 @@ int main(int argc, char **argv)
 			switch_ini = true;
 		else if (!strcmp(argv[i], "--late-entry"))
 			late_entry = true;
+		else if (!strcmp(argv[i], "--lod"))
+			lod = true;
+		else if (!strcmp(argv[i], "--lod-blend"))
+			lod = lod_blend = true;
+		else if (!strcmp(argv[i], "--lod-stats"))
+			lod = lod_stats = true;
+		else if (!strcmp(argv[i], "--split-near"))
+			split_near = true;
+		else if (!strcmp(argv[i], "--split-far"))
+			split_far = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -845,6 +859,15 @@ int main(int argc, char **argv)
 	VkSubpassDescription subpass = {};
 	VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
 	VkQueryPool queries = VK_NULL_HANDLE;
+	VkQueryPool timestamps = VK_NULL_HANDLE;
+	if (lod_stats) {
+		if (!frame_limit || !families[family].timestampValidBits)
+			return 1;
+		VkQueryPoolCreateInfo desc{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		desc.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		desc.queryCount = frame_limit * 2;
+		CHECK(vk.CreateQueryPool(device, &desc, nullptr, &timestamps));
+	}
 	if (occlusion) {
 		VkQueryPoolCreateInfo query = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
 		query.queryType = VK_QUERY_TYPE_OCCLUSION;
@@ -940,7 +963,7 @@ int main(int argc, char **argv)
 	create_framebuffers();
 	printf("swapchain: %u x %u, %u images\n", capabilities.currentExtent.width, capabilities.currentExtent.height, image_count);
 
-	std::vector<uint32_t> vs_code = load("vs.spv");
+	std::vector<uint32_t> vs_code = load(lod_blend ? "vs_lod.spv" : "vs.spv");
 	std::vector<uint32_t> ps_code = load("ps.spv");
 	VkShaderModuleCreateInfo module_info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 	VkShaderModule vs, ps;
@@ -1021,11 +1044,14 @@ int main(int argc, char **argv)
 	stages[1].module = ps;
 	stages[1].pName = "main";
 
-	VkVertexInputBindingDescription binding = { 0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX };
-	VkVertexInputAttributeDescription attributes[3] = {
+	VkVertexInputBindingDescription bindings[] = {
+		{ 0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX }, { 1, 8, VK_VERTEX_INPUT_RATE_VERTEX }
+	};
+	VkVertexInputAttributeDescription attributes[4] = {
 		{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
 		{ 1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 12 },
 		{ 2, 0, VK_FORMAT_R8G8B8A8_UINT, 28 },
+		{ 3, 1, VK_FORMAT_R8G8B8A8_UNORM, 4 },
 	};
 	VkPipelineVertexInputStateCreateInfo input = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
 	VkPipelineInputAssemblyStateCreateInfo assembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -1038,9 +1064,11 @@ int main(int argc, char **argv)
 	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
 	VkGraphicsPipelineCreateInfo pipeline_info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	VkPipeline pipeline;
-	input.vertexBindingDescriptionCount = 1;
-	input.pVertexBindingDescriptions = &binding;
-	input.vertexAttributeDescriptionCount = 3;
+	if (lod_blend)
+		attributes[2] = { 2, 1, VK_FORMAT_R8G8B8A8_UINT, 0 };
+	input.vertexBindingDescriptionCount = lod_blend ? 2 : 1;
+	input.pVertexBindingDescriptions = bindings;
+	input.vertexAttributeDescriptionCount = lod_blend ? 4 : 3;
 	input.pVertexAttributeDescriptions = attributes;
 	assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	viewport_state.viewportCount = 1;
@@ -1114,7 +1142,8 @@ int main(int argc, char **argv)
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging_memory);
 	VkBuffer vb = make_buffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &vb_memory);
-	VkBuffer ib = make_buffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	VkBuffer ib = make_buffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+		| (lod ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ib_memory);
 	void *mapped;
 	bool late = !strcmp(upload, "late"), staging_mapped = true;
@@ -1423,6 +1452,16 @@ int main(int argc, char **argv)
 	memset(pool_mapped, 0xcd, 65536);
 	memcpy((char*)pool_mapped + pool_ib, indices, sizeof(indices));
 	memcpy((char*)pool_mapped + pool_vb, vertices, sizeof(vertices));
+	if (split_near || split_far) {
+		const uint16_t coarse[] = { 2, 3, 0, 2, 0, 1 };
+		memcpy((char*)pool_mapped + 512, coarse, sizeof(coarse));
+	}
+	if (lod_blend) {
+		for (unsigned i = 0; i < 8; ++i) {
+			const uint8_t weights[] = { uint8_t(i >= 4), 0, 0, 0, 255, 0, 0, 0 };
+			memcpy((char*)pool_mapped + 1024 + i * 8, weights, sizeof(weights));
+		}
+	}
 
 	// The constants are at 2048 + 4096: where the descriptor says and the
 	// offset it is bound with. Floats 12 to 14 and 16 to 18 are the same
@@ -1935,6 +1974,10 @@ int main(int argc, char **argv)
 				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &filled, 0, NULL);
 			}
 			pass_begin.renderPass = first_part ? pass : load_pass;
+			if (timestamps && first_part) {
+				vk.CmdResetQueryPool(part_cmd, timestamps, 2 * frames, 2);
+				vk.CmdWriteTimestamp(part_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps, 2 * frames);
+			}
 			if (queries)
 				vk.CmdResetQueryPool(part_cmd, queries, 0, 1);
 			vk.CmdBeginRenderPass(part_cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
@@ -1974,6 +2017,10 @@ int main(int argc, char **argv)
 				bind_vertex_buffers2(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset, &vb_size, NULL);
 			else
 				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset);
+			if (lod_blend) {
+				VkDeviceSize blend = 1024 + (frames / 16) % 2 * 32;
+				vk.CmdBindVertexBuffers(part_cmd, 1, 1, &pool_buffer, &blend);
+			}
 			if (bind2)
 				bind_index_buffer2(part_cmd, mesh_ib, mesh_ib_offset, sizeof(indices), VK_INDEX_TYPE_UINT16);
 			else
@@ -1983,8 +2030,17 @@ int main(int argc, char **argv)
 				saved_control = _mm_getcsr();
 				_mm_setcsr((saved_control & ~_MM_ROUND_MASK) | (last ? _MM_ROUND_UP : _MM_ROUND_NEAREST));
 			}
-			for (int n = 0; n < draws; n++)
-				vk.CmdDrawIndexed(part_cmd, 6, 1, 0, 0, 0);
+			if (split_near || split_far) {
+				bool coarse = (frames / 16) % 2;
+				if (coarse)
+					vk.CmdBindIndexBuffer(part_cmd, pool_buffer, 512, VK_INDEX_TYPE_UINT16);
+				unsigned count = (coarse ? split_far : split_near) ? 3 : 6;
+				for (unsigned start = 0; start < 6; start += count)
+					vk.CmdDrawIndexed(part_cmd, count, 1, start, 0, 0);
+			} else {
+				for (int n = 0; n < draws; n++)
+					vk.CmdDrawIndexed(part_cmd, lod && (frames / 16) % 2 ? 3 : 6, 1, 0, 0, 0);
+			}
 			if (round_up_last)
 				_mm_setcsr(saved_control);
 			if (tail)
@@ -1992,6 +2048,8 @@ int main(int argc, char **argv)
 			if (queries)
 				vk.CmdEndQuery(part_cmd, queries, 0);
 			vk.CmdEndRenderPass(part_cmd);
+			if (timestamps && last_part)
+				vk.CmdWriteTimestamp(part_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 2 * frames + 1);
 			if (last_part && last) {
 				VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 				VkBufferImageCopy region = {};
@@ -2245,6 +2303,16 @@ int main(int argc, char **argv)
 	}
 	if (bonetick)
 		printf("last bone: %u\n", (frames - 1) % 200 + 20);
+	if (timestamps) {
+		std::vector<uint64_t> ticks(frames * 2);
+		CHECK(vk.GetQueryPoolResults(device, timestamps, 0, frames * 2, ticks.size() * sizeof(uint64_t),
+			ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+		const uint64_t mask = UINT64_MAX >> (64 - families[family].timestampValidBits);
+		for (unsigned i = warmup; i < frames; ++i)
+			printf("LOD %u %.6f %.6f\n", i, recording_ms[i - warmup],
+				((ticks[2 * i + 1] - ticks[2 * i]) & mask) * properties.limits.timestampPeriod / 1e6);
+		vk.DestroyQueryPool(device, timestamps, nullptr);
+	}
 	if (!recording_ms.empty()) {
 		std::sort(recording_ms.begin(), recording_ms.end());
 		std::sort(queue_submit_ms.begin(), queue_submit_ms.end());

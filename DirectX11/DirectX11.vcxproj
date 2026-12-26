@@ -190,6 +190,8 @@
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="FrameCapture.cpp" />
     <ClCompile Include="LodCapture.cpp" />
+    <ClCompile Include="LodMapping.cpp" />
+    <ClCompile Include="LodDatabase.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
     <ClCompile Include="HackerDXGI.cpp" />
@@ -307,6 +309,9 @@
     <ClInclude Include="FrameAnalysis.h" />
     <ClInclude Include="FrameCapture.h" />
     <ClInclude Include="LodCapture.h" />
+    <ClInclude Include="LodMapping.h" />
+    <ClInclude Include="LodDiscovery.h" />
+    <ClInclude Include="LodDatabase.h" />
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />

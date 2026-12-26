@@ -158,6 +158,7 @@ struct CaptureSlice final : CaptureReadback {
 	size_t offset, size;
 	std::vector<BYTE> bytes;
 	std::span<BYTE> Map() override;
+	std::span<BYTE> TryMap() override;
 };
 
 struct HostBuffer {
@@ -454,6 +455,12 @@ std::string FingerprintSlice::LogField()
 	return field;
 }
 
+std::span<BYTE> CaptureSlice::TryMap()
+{
+	std::unique_lock guard(dhash_mutex, std::try_to_lock);
+	return guard.owns_lock() ? std::span<BYTE>(bytes) : std::span<BYTE>();
+}
+
 std::span<BYTE> CaptureSlice::Map()
 {
 	std::unique_lock guard(dhash_mutex);
@@ -636,7 +643,7 @@ void merge(VkCommandBuffer cmd, Commands &batch)
 }
 
 std::shared_ptr<CaptureReadback> VkCaptureStorage(VkCommandBuffer cmd, VkDeviceSize size,
-	VkBuffer &buffer, VkDeviceSize &offset)
+	VkBuffer &buffer, VkDeviceSize &offset, bool lod)
 {
 	std::lock_guard guard(dhash_mutex);
 	if (!device || !size || size > UINT_MAX)
@@ -644,8 +651,9 @@ std::shared_ptr<CaptureReadback> VkCaptureStorage(VkCommandBuffer cmd, VkDeviceS
 	auto &pages = recordings[cmd].captures;
 	if (pages.empty() || size > pages.back()->capacity - pages.back()->used) {
 		auto page = std::make_shared<CapturePage>();
-		page->capacity = (std::max)((size + 15) & ~VkDeviceSize(15), VkDeviceSize(1 << 20));
-		if (!FrameCapture::Current()->Reserve(page->capacity) || !page->allocate(page->capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+		auto padded = (size + 15) & ~VkDeviceSize(15);
+		page->capacity = lod ? padded : (std::max)(padded, VkDeviceSize(1 << 20));
+		if ((!lod && !FrameCapture::Current()->Reserve(page->capacity)) || !page->allocate(page->capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT))
 			return {};
 		pages.push_back(std::move(page));
 	}

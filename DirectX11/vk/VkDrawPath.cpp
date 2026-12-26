@@ -3,6 +3,7 @@
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
 #include "../LodCapture.h"
+#include "../LodMapping.h"
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
@@ -275,6 +276,9 @@ struct PipelineVariant {
 };
 
 struct Pipeline {
+	inline static std::atomic<UINT64> next_serial;
+	UINT64 serial;
+	unsigned blend_slot;
 	VkPipeline handle;
 	VkPipelineLayout pipeline_layout;
 	VkRenderPass render_pass;
@@ -901,6 +905,8 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		spare_pipelines.pop_back();
 	}
 	entry->handle = pipeline;
+	entry->serial = ++Pipeline::next_serial;
+	entry->blend_slot = UINT_MAX;
 	entry->pipeline_layout = info->layout;
 	entry->render_pass = info->renderPass;
 	entry->modules.clear();
@@ -935,7 +941,25 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		entry->vb_strides[binding->binding] = binding->stride;
 	}
 	entry->vbs_known = !!input;
+	if (input) {
+		UINT groups = 0, weights = 0;
+		for (i = 0; i < input->vertexAttributeDescriptionCount; ++i) {
+			const auto &attribute = input->pVertexAttributeDescriptions[i];
+			if (attribute.binding >= MAX_VBS || !(entry->vbs & (1u << attribute.binding)))
+				continue;
+			auto stride = entry->vb_strides[attribute.binding];
+			if (attribute.format == VK_FORMAT_R8G8B8A8_UINT && attribute.offset == 0)
+				groups |= 1u << attribute.binding;
+			if (attribute.offset == 4 && ((stride == 8 && attribute.format == VK_FORMAT_R8G8B8A8_UNORM) ||
+					(stride == 12 && attribute.format == VK_FORMAT_R16G16B16A16_UNORM)))
+				weights |= 1u << attribute.binding;
+		}
+		UINT candidates = groups & weights & ~entry->vbs_per_instance;
+		if (std::has_single_bit(candidates))
+			entry->blend_slot = std::countr_zero(candidates);
+	}
 	if (vertex_part) {
+		entry->blend_slot = vertex_part->blend_slot;
 		entry->vbs = vertex_part->vbs;
 		entry->vbs_per_instance = vertex_part->vbs_per_instance;
 		memcpy(entry->vb_strides, vertex_part->vb_strides, sizeof(entry->vb_strides));
@@ -5485,6 +5509,7 @@ struct BoundSets {
 
 struct CmdState : BoundSets {
 	LodCapture::Recording lod;
+	std::vector<std::pair<VkBuffer, std::shared_ptr<LodCapture::IndexProbe>>> lod_probes;
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
 	std::optional<std::array<float, 4>> blend_constants;
@@ -5566,9 +5591,23 @@ void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkS
 	}
 }
 
+static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, bool lod = false);
+
 void VkModsEndPass(VkCommandBuffer cmd)
 {
-	cmd_state(cmd)->pass = {};
+	auto *state = cmd_state(cmd);
+	state->pass = {};
+	for (auto &[buffer, probe] : state->lod_probes) {
+		if (state->restart_disabled)
+			break;
+		VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 1, &barrier, 0, nullptr, 0, nullptr);
+		probe->readback = capture_buffer(cmd, {buffer, probe->offset, probe->bytes}, true);
+	}
+	state->lod_probes.clear();
 }
 
 void VkModsDisablePassRestart(VkCommandBuffer cmd)
@@ -5649,7 +5688,7 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 		if (!secondary)
 			continue;
 		primary->shown += secondary->shown;
-		if (secondary->lod.session)
+		if (secondary->lod.session || secondary->lod.automatic)
 			LodCapture::execute(primary->lod, secondary->lod);
 		primary->draws += secondary->draws;
 		primary->shim_fence = max(primary->shim_fence, secondary->shim_fence);
@@ -5895,7 +5934,7 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 	for (i = 0; i < count; i++) {
 		CmdState *state = known_cmd_state(cmds[i]);
 
-		if (state && state->lod.session)
+		if (state && (state->lod.session || state->lod.automatic))
 			LodCapture::submit(state->lod, true, queue);
 		if (state && state->shown && state->has_mods)
 			states.push_back(state);
@@ -10350,7 +10389,7 @@ static void submit_early()
 	since = now;
 }
 
-static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source)
+static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, bool lod)
 {
 	AcquireSRWLockShared(&memory_lock);
 	auto it = buffers.find(source.buffer);
@@ -10362,7 +10401,7 @@ static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetB
 	size = (std::min)(size - source.offset, source.range);
 	VkBuffer dst;
 	VkBufferCopy region{source.offset, 0, size};
-	auto data = VkCaptureStorage(cmd, size, dst, region.dstOffset);
+	auto data = VkCaptureStorage(cmd, size, dst, region.dstOffset, lod);
 	if (data)
 		api.CmdCopyBuffer(cmd, source.buffer, dst, 1, &region);
 	return data;
@@ -10650,6 +10689,45 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 	return patched_variant(pipeline, &draw, shaders, stages, pipeline->pipeline_layout, UINT_MAX, &pending);
 }
 
+static void observe_blend(CmdState *state, LodCapture::Draw &draw, const BYTE *indices)
+{
+	const auto slot = state->pipeline->blend_slot;
+	if (!LodMapping::enabled() || slot == UINT_MAX || draw.streams.size() < 2 || draw.width > 4)
+		return;
+	auto &sample = draw.blend;
+	const auto limit = (std::min)(draw.count, 256u);
+	auto stride = state->pipeline->vb_strides[slot];
+	if (!LodCapture::reserve_mapped_bytes(limit * stride))
+		return;
+	sample.slot = slot;
+	sample.vertices.reserve(limit);
+	for (unsigned i = 0; i < limit; ++i) {
+		unsigned index = 0;
+		memcpy(&index, indices + i * draw.width, draw.width);
+		int64_t vertex = int64_t(index) + draw.base_vertex;
+		if (vertex < 0 || vertex >= UINT_MAX)
+			break;
+		auto *data = mapped_bytes(state->vbs[slot], state->vb_offsets[slot] + vertex * stride, stride);
+		if (!data)
+			break;
+		auto &row = sample.vertices.emplace_back(unsigned(vertex));
+		memcpy(row.bones.data(), data, 4);
+		if (stride == 12)
+			memcpy(row.weights.data(), data + 4, 8);
+		else
+			std::copy_n(data + 4, 4, row.weights.begin());
+		if (unsigned(row.weights[0]) + row.weights[1] + row.weights[2] + row.weights[3] != (stride == 12 ? 65535 : 255))
+			break;
+		if (i + 1 == limit) {
+			std::ranges::sort(sample.vertices);
+			auto duplicates = std::ranges::unique(sample.vertices);
+			sample.vertices.erase(duplicates.begin(), duplicates.end());
+			return;
+		}
+	}
+	sample = {};
+}
+
 static void observe_indexed(CmdState *state, uint64_t session, UINT count, UINT instances, UINT first,
 		int32_t base, UINT first_instance)
 {
@@ -10660,6 +10738,8 @@ static void observe_indexed(CmdState *state, uint64_t session, UINT count, UINT 
 	draw.first_instance = first_instance;
 	draw.base_vertex = base;
 	draw.offset = state->ib_offset;
+	draw.pipeline = state->pipeline->serial;
+	draw.per_instance = state->pipeline->vbs_per_instance;
 	draw.vs = state->pipeline->shaders[DX12_STAGE_VS];
 	draw.ps = state->pipeline->shaders[DX12_STAGE_PS];
 	const UINT slots = state->pipeline->vbs_known ? state->pipeline->vbs : state->vbs_bound;
@@ -10687,8 +10767,10 @@ static void observe_indexed(CmdState *state, uint64_t session, UINT count, UINT 
 		if (written_before(state->index_writes, state->ib, offset, bytes, &draw.index_hash))
 			region = false;
 		else if (auto data = mapped_bytes(state->ib, offset, bytes)) {
-			if (LodCapture::reserve_mapped_bytes(bytes))
+			if (LodCapture::reserve_mapped_bytes(bytes)) {
 				draw.index_hash = Dx12Crc32cWriteCombined(0, data, bytes);
+				observe_blend(state, draw, data);
+			}
 			region = false;
 		}
 	}
@@ -10708,6 +10790,8 @@ static void observe_indexed(CmdState *state, uint64_t session, UINT count, UINT 
 			}
 		}
 	}
+	if (state->pass.renderPass && !state->restart_disabled && region && LodMapping::request(draw))
+		state->lod_probes.emplace_back(state->ib, draw.probe);
 	LodCapture::record(state->lod, session, std::move(draw));
 }
 
@@ -10724,11 +10808,14 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	state = cmd_state(cmd);
 	state->draws++;
+	LodMapping::DrawScope lod_scope;
 	if (auto session = LodCapture::active.load(std::memory_order_relaxed); session && indexed && state->pipeline)
 		observe_indexed(state, session, count, instances, first, vertex_offset, first_instance);
 	if (!draw_path_active || !state->pipeline || !pipeline_wanted(state->pipeline))
 		return false;
-	if (draw_is_boring(state->pipeline, state, indexed, count, first, &reason)) {
+	if (LodMapping::current && LodMapping::mapped())
+		reason = SLOW_LISTS;
+	else if (draw_is_boring(state->pipeline, state, indexed, count, first, &reason)) {
 		if (timed && ++uncounted == 256) {
 			InterlockedAdd(&fast_draws, uncounted);
 			uncounted = 0;
@@ -10774,6 +10861,18 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	opened.cmd = cmd;
 	opened.state = *state;
+	if (LodMapping::current && LodMapping::mapped()) {
+		AcquireSRWLockShared(&memory_lock);
+		for (auto mask = state->vbs_bound; mask; mask &= mask - 1) {
+			unsigned slot = std::countr_zero(mask);
+			if (slot >= MAX_VBS)
+				break;
+			auto it = buffers.find(state->vbs[slot]);
+			if (it != buffers.end() && state->vb_offsets[slot] < it->second.size)
+				LodMapping::capacity(slot, it->second.size - state->vb_offsets[slot]);
+		}
+		ReleaseSRWLockShared(&memory_lock);
+	}
 	opened.recorded = state;
 	opened.indexed = indexed;
 	opened.ib = NULL;
@@ -10851,7 +10950,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	else if (!game_drawn && G->analyse_frame)
 		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
-	if (indexed && state->lod.session)
+	if (indexed && (state->lod.session || state->lod.automatic))
 		LodCapture::processed(state->lod, !game_drawn && !opened.mod_draws_failed, recorded_pre_draws || recorded_remaining_draws);
 
 	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {

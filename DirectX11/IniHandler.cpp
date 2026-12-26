@@ -3965,6 +3965,7 @@ const wchar_t *const TextureOverrideIniKeys[] = {
 	L"deny_cpu_read",
 	L"match_priority",
 	L"dx12_skin_group",
+	L"lod_mapping",
 	L"dx12_skin_role",
 	TEXTURE_OVERRIDE_FUZZY_MATCHES,
 	TEXTURE_OVERRIDE_DRAW_CALL_MATCHES,
@@ -6794,7 +6795,6 @@ void LoadConfigFile(bool parallel_shaders)
 	read_threshold(L"unified_shader_min_score", candidate_policy.min_score);
 	read_threshold(L"unified_shader_min_margin", candidate_policy.min_margin);
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
-	LodCapture::configure();
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
 	bool ray_setting;
 	const int ray_mode = GetIniValue<int>(L"Rendering", L"dx12_ray_tracing", ray_profile ? 2 : 0, &ray_setting, true,
@@ -7159,6 +7159,7 @@ void LoadConfigFile(bool parallel_shaders)
 	// Every command list is parsed now, so bind flags can be resolved
 	// through chains of custom resource references:
 	PropagateDeferredBindFlags();
+	LodCapture::configure();
 	BuildTextureOverrideDrawMaps();
 
 	LogInfo("\n");

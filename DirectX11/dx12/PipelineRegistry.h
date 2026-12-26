@@ -303,6 +303,8 @@ inline UINT Dx12ColorWriteMask(const auto &blend)
 }
 
 struct Dx12PipelineInfo {
+	inline static std::atomic<UINT64> next_serial;
+	UINT64 serial = ++next_serial;
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];
 	Dx12DepthStencilAccess depth_stencil;
 	UINT color_writes = 0xff;

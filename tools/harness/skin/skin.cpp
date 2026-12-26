@@ -344,6 +344,8 @@ static HRESULT WINAPI create_on12_as_rtss(IUnknown *device, UINT flags, const D3
 int main(int argc, char **argv)
 {
 	UINT frame_count = 120, i, f;
+	bool lod = false, lod_readback = false;
+	bool lod_stats = false;
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	UINT second_shader_at = 0;
@@ -366,6 +368,9 @@ int main(int argc, char **argv)
 
 	for (int a = 1; a < argc; a++) {
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
+		else if (!strcmp(argv[a], "lod")) lod = true;
+		else if (!strcmp(argv[a], "lodread")) lod = lod_readback = true;
+		else if (!strcmp(argv[a], "lodstats")) lod = lod_stats = true;
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strcmp(argv[a], "nodll")) load_dll = false;
 		else if (!strcmp(argv[a], "rays")) rays = true;
@@ -812,6 +817,11 @@ int main(int argc, char **argv)
 		moved_bone = upload(list, &staging, bones, (merged ? 3 : 2) * sizeof(bones[0]), read);
 	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	Microsoft::WRL::ComPtr<ID3D12Resource> lower;
+	if (lod) {
+		const UINT coarse[] = { 0, GX - 1, GX * (GY - 1), GX - 1, GX * GY - 1, GX * (GY - 1) };
+		lower.Attach(upload(list, &staging, coarse, sizeof(coarse), D3D12_RESOURCE_STATE_INDEX_BUFFER));
+	}
 	Microsoft::WRL::ComPtr<ID3D12Resource> cache_indices;
 	if (private_rays && !palette_rays) {
 		const UINT16 triangles[] = {0xffff, 0xffff, 0, 1, 2, 3, 4, 5};
@@ -1006,6 +1016,16 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frequency, before, after;
 	double recording = 0;
 	UINT timed_frames = 0;
+	Microsoft::WRL::ComPtr<ID3D12QueryHeap> timestamps;
+	Microsoft::WRL::ComPtr<ID3D12Resource> results;
+	std::vector<double> cpu_ms;
+	UINT64 gpu_frequency;
+	if (lod_stats) {
+		D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, frame_count * 2};
+		CHECK(device->CreateQueryHeap(&desc, IID_PPV_ARGS(&timestamps)));
+		results.Attach(create_buffer(frame_count * 2ull * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+		CHECK(queue->GetTimestampFrequency(&gpu_frequency));
+	}
 	ID3D12RootSignature *second_draw_signature = nullptr;
 	ID3D12PipelineState *second_draw_pso = nullptr;
 	QueryPerformanceFrequency(&frequency);
@@ -1057,6 +1077,8 @@ int main(int argc, char **argv)
 		QueryPerformanceCounter(&before);
 		CHECK(allocators[back]->Reset());
 		CHECK(list->Reset(allocators[back], NULL));
+		if (lod_stats)
+			list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * f);
 		const UINT probe_frame = frame_count - 1 - UINT(registration) - UINT(delayed_presents != 0);
 		const bool paused = pause_rays && f >= 304 && f < 454;
 		const bool ray_frame = raster_pose ? f >= 300 && !paused : f == probe_frame;
@@ -1137,6 +1159,11 @@ int main(int argc, char **argv)
 				list->IASetVertexBuffers(3, 1, &last);
 			}
 			list->IASetIndexBuffer(f < reuse_at ? &ib_view_reuse : &ib_view);
+			if (lod_readback) {
+				auto *active = (f / 16) % 2 ? lower.Get() : index_buffer;
+				transition(list, active, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				transition(list, active, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			}
 			if (partial_uv && f + 1 < frame_count) {
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
 				list->DrawIndexedInstanced(3, 1, 0, 0, 0);
@@ -1153,7 +1180,11 @@ int main(int argc, char **argv)
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
 			if (nonindexed)
 				list->DrawInstanced(6, 1, 0, 0);
-			else
+			else if (lod && (f / 16) % 2) {
+				D3D12_INDEX_BUFFER_VIEW view{lower->GetGPUVirtualAddress(), 6 * sizeof(UINT), DXGI_FORMAT_R32_UINT};
+				list->IASetIndexBuffer(&view);
+				list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+			} else
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			if (auxiliary)
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
@@ -1305,6 +1336,10 @@ int main(int argc, char **argv)
 				probe.Build(list, skinned, index_buffer, partial_blas, 0, multiple_rows ? previous.bottom.Get() : nullptr);
 			probe.Record(last, visibility_table, indirect_visibility, split);
 		}
+		if (lod_stats) {
+			last->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * f + 1);
+			last->ResolveQueryData(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * f, 2, results.Get(), 2ull * f * sizeof(UINT64));
+		}
 		CHECK(last->Close());
 		if (alias_texture && palette_rays && ray_frame) {
 			wait_for(signal());
@@ -1366,6 +1401,8 @@ int main(int argc, char **argv)
 		}
 		QueryPerformanceCounter(&after);
 		if (f >= 60) {
+			if (lod_stats)
+				cpu_ms.push_back((after.QuadPart - before.QuadPart) * 1000.0 / frequency.QuadPart);
 			recording += (double)(after.QuadPart - before.QuadPart) / frequency.QuadPart;
 			timed_frames++;
 		}
@@ -1396,6 +1433,15 @@ int main(int argc, char **argv)
 	if (second_draw_pso) {
 		second_draw_pso->Release();
 		second_draw_signature->Release();
+	}
+	if (lod_stats) {
+		UINT64 *values;
+		CHECK(results->Map(0, nullptr, reinterpret_cast<void **>(&values)));
+		for (UINT i = 60; i < frame_count; ++i)
+			printf("LOD %u %.6f %.6f\n", i, cpu_ms[i - 60], (values[i * 2 + 1] - values[i * 2]) * 1000.0 / gpu_frequency);
+		results->Unmap(0, nullptr);
+		results.Reset();
+		timestamps.Reset();
 	}
 	if (timed_frames)
 		printf("recording and executing %.4f ms a frame (%u skinned meshes)\n", recording * 1000 / timed_frames, 1 + (UINT)skinned2.size());

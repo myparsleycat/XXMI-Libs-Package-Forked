@@ -417,7 +417,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			if (lists[i] == ppCommandLists[i])
 				continue;
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
-			if (proxy->mLod.session)
+			if (proxy->mLod.session || proxy->mLod.automatic)
 				LodCapture::submit(proxy->mLod, false, mOrig);
 			if (!proxy->mSkinObservations.empty())
 				dx12_skin_meshes.Submit(proxy->mSkinObservations, mOrig, order, G->frame_no);
