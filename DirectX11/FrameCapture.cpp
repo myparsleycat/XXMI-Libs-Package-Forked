@@ -1,5 +1,6 @@
 #include "ShaderRecords.h"
 #include "FrameCapture.h"
+#include "desktop/Commands.h"
 #include "desktop/Analysis.h"
 #include "util.h"
 #include "globals.h"
@@ -153,6 +154,8 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 	++session.number;
 	if (!DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT))
 		session.options = Options::INVALID;
+	else if (DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Link(session.frame, session.number, mod);
 	session.suffix.clear();
 	constexpr Dx12ShaderStage order[] = { DX12_STAGE_VS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_GS, DX12_STAGE_PS, DX12_STAGE_CS };
 	for (auto stage : order) {

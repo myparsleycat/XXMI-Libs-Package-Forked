@@ -8,6 +8,7 @@
 #include "FrameAnalysis.h"
 #include "FrameCapture.h"
 #include "desktop/Analysis.h"
+#include "desktop/Commands.h"
 #include "Globals.h"
 #include "input.h"
 
@@ -2895,6 +2896,8 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 			++draw_call;
 			return;
 		}
+		if (DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Link(G->analyse_frame_no, draw_call, false);
 	}
 	update_per_draw_analyse_options();
 
@@ -3469,6 +3472,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::Dispatch(THIS_
 		FrameAnalysisLog("Dispatch(ThreadGroupCountX:%u, ThreadGroupCountY:%u, ThreadGroupCountZ:%u)\n",
 				ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
 	if (G->analyse_frame)
@@ -3489,6 +3493,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DispatchIndirect(THIS_
 		FrameAnalysisLogResourceHash(pBufferForArgs);
 	}
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
 	if (G->analyse_frame)
@@ -4731,6 +4736,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexed(THIS_
 		FrameAnalysisLog("DrawIndexed(IndexCount:%u, StartIndexLocation:%u, BaseVertexLocation:%u)\n",
 				IndexCount, StartIndexLocation, BaseVertexLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
 
 	if (G->analyse_frame) {
@@ -4751,6 +4757,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::Draw(THIS_
 		FrameAnalysisLog("Draw(VertexCount:%u, StartVertexLocation:%u)\n",
 				VertexCount, StartVertexLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::Draw(VertexCount, StartVertexLocation);
 
 	if (G->analyse_frame) {
@@ -4794,6 +4801,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexedInstanced(THIS_
 		FrameAnalysisLog("DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, BaseVertexLocation:%i, StartInstanceLocation:%u)\n",
 				IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
 			BaseVertexLocation, StartInstanceLocation);
 
@@ -4819,6 +4827,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawInstanced(THIS_
 		FrameAnalysisLog("DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, StartInstanceLocation:%u)\n",
 				VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 
 	if (G->analyse_frame) {
@@ -4924,6 +4933,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawAuto(THIS)
 	if (ShouldLogFrameAnalysis())
 		FrameAnalysisLog("DrawAuto()\n");
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawAuto();
 
 	if (G->analyse_frame) {
@@ -4946,6 +4956,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexedInstancedIndirect(THIS_
 		FrameAnalysisLogResourceHash(pBufferForArgs);
 	}
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawIndexedInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
 	if (G->analyse_frame) {
@@ -4968,6 +4979,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawInstancedIndirect(THIS_
 		FrameAnalysisLogResourceHash(pBufferForArgs);
 	}
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
 	if (G->analyse_frame) {

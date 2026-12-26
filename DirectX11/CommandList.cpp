@@ -7,6 +7,7 @@
 #include "CommandList.h"
 #include "CommandSimd.h"
 #include "desktop/Channel.h"
+#include "desktop/Commands.h"
 
 #include "ResourceLoading.h"
 #include <algorithm>
@@ -629,6 +630,7 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 	// pure overhead on each command of the list:
 	const bool profile_commands = Profiling::mode == Profiling::Mode::TOP_COMMANDS;
 	const bool spike_commands = Profiling::Spike::threshold && dx12_shim;
+	auto *trace = G->analyse_frame ? DesktopAnalysis::commands : nullptr;
 
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
 		bool presentation_owned = false;
@@ -642,12 +644,16 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(
 			spike_commands, spike_commands ? (*i)->ini_line.c_str() : nullptr);
+		if (trace)
+			trace->Enter(command_list->ini_section, (*i)->ini_line, state->post);
 		if ((*i)->leaves_bindings_alone)
 			(*i)->run(state);
 		else if ((*i)->binds_known_slots)
 			run_binding(i->get(), state);
 		else
 			run_with_binding_changes(i->get(), state);
+		if (trace)
+			trace->Leave();
 		if (profile_commands)
 			profile_command_list_cmd_end(i->get(), state, &profiling_state);
 		if (presentation_owned)
@@ -2225,6 +2231,8 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 
 	if (!matches.empty())
 		RunMatches(state, matches, checked);
+	else if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result("no_match");
 }
 
 void CheckTextureOverrideCommand::RunRange(CommandListState *state)
@@ -2272,6 +2280,8 @@ void CheckTextureOverrideCommand::RunRange(CommandListState *state)
 
 void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOverrideMatches &matches, ResourceCopyTarget *checked)
 {
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result("matched");
 	ResourceCopyTarget *saved_this = NULL;
 	bool saved_post;
 
@@ -2734,8 +2744,13 @@ void DrawCommand::run(CommandListState *state)
 	DrawCallInfo *info = state->call_info;
 	INT eargs[5];
 
-	if (!prepare_draw(*this, state))
+	if (!prepare_draw(*this, state)) {
+		if (G->analyse_frame && DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Result("rejected");
 		return;
+	}
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result("requested");
 
 	const bool dx12_override = state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context;
 	const auto *saved_override = dx12_override ? Dx12SetSkinDrawOverride(state->texture_override) : nullptr;
@@ -3093,6 +3108,8 @@ void StoreCommand::SetOutputValue(CommandListState* state, float value)
 
 void SkipCommand::run(CommandListState *state)
 {
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result(state->call_info ? "skip" : "no_draw");
 	COMMAND_LIST_LOG(state, "[%S] handling = skip\n", ini_section.c_str());
 
 	if (state->call_info)
@@ -3103,6 +3120,8 @@ void SkipCommand::run(CommandListState *state)
 
 void AbortCommand::run(CommandListState *state)
 {
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result("abort");
 	COMMAND_LIST_LOG(state, "[%S] handling = abort\n", ini_section.c_str());
 
 	state->aborted = true;
@@ -8270,6 +8289,8 @@ void VariableAssignment::run(CommandListState *state)
 
 	LogVariableWrite(&var->fval);
 	var->fval = expression.evaluate(state);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Assign(var->fval);
 
 	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
 		COMMAND_LIST_LOG(state, "  = %s\n", log_float(var->fval).c_str());
@@ -12486,6 +12507,8 @@ void PoolVariableOperation::SetVariableValue(CommandListState* state, CommandLis
 
 	LogVariableWrite(&dst->fval);
 	dst->fval = value;
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Assign(value);
 
 	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
 		COMMAND_LIST_LOG(state, "  = %s\n", log_float(dst->fval).c_str());
@@ -13033,7 +13056,10 @@ static float evaluate_condition(CommandListExpression *expression, CommandListSt
 
 void IfCommand::run(CommandListState *state)
 {
-	if (evaluate_condition(&expression, state)) {
+	bool result = evaluate_condition(&expression, state);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result(result ? "true" : "false");
+	if (result) {
 		COMMAND_LIST_LOG(state, "%S: true {\n", ini_line.c_str());
 		state->extra_indent++;
 		if (state->post)
@@ -13774,8 +13800,33 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 
 	// Shadows the member for the dynamic slot case (ps-t[$i]):
 	unsigned slot = ResolveSlot(state);
-	if (slot == UINT_MAX)
+	if (slot == UINT_MAX) {
+		if (G->analyse_frame && DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Result("unresolved_slot");
 		return;
+	}
+
+	if (G->analyse_frame && DesktopAnalysis::commands) {
+		const char *result = state->slot_cache || state->mHackerContext->IsDx12ShimContext() ? "staged" : "issued";
+		switch (type) {
+		case ResourceCopyTargetType::CONSTANT_BUFFER:
+		case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
+		case ResourceCopyTargetType::SHADER_RESOURCE:
+			DesktopAnalysis::commands->Bind(slot_log_name(*this, slot), result);
+			break;
+		case ResourceCopyTargetType::VERTEX_BUFFER:
+			DesktopAnalysis::commands->Bind("vb" + std::to_string(slot), result);
+			break;
+		case ResourceCopyTargetType::INDEX_BUFFER:
+			DesktopAnalysis::commands->Bind("ib", result);
+			break;
+		case ResourceCopyTargetType::RENDER_TARGET:
+			DesktopAnalysis::commands->Bind("o" + std::to_string(slot), result);
+			break;
+		default:
+			break;
+		}
+	}
 
 	if (cached_slot)
 		invalidate_resolved_slots(state, type, shader_type, slot);
@@ -17708,6 +17759,8 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 	}
 	ResourceCopyInfo src_info;
 	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr);
+	if (!src_info.resource && G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Result("source_unavailable");
 	CopyResolvedSource(state, src_info, deferred);
 }
 

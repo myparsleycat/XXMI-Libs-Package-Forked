@@ -7,6 +7,7 @@
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
 #include "../desktop/Analysis.h"
+#include "../desktop/Commands.h"
 #include <format>
 
 #include <immintrin.h>
@@ -10759,7 +10760,11 @@ void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirec
 	auto *shader = layout == shader_layouts.end() ? nullptr : layout->second;
 	ReleaseSRWLockShared(&registry_lock);
 	DrawCallInfo call(indirect ? DrawCall::DispatchIndirect : DrawCall::Dispatch, 0, 0, 0, 0, 0, 0, nullptr, 0, x, y, z);
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	auto &session = FrameCapture::Begin("Vulkan", cmd, call, shaders, false, entries);
+	if (DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome("issued");
+	trace.Finish();
 	if (shader && state.compute_sets) {
 		capture_transfers(cmd, [&] { capture_stage(session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
 	}
@@ -10956,6 +10961,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, first, 0, first_instance, NULL, 0);
 
 	mod_draws_before = stats.mod_draws;
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders, hunting_only);
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
@@ -10996,6 +11002,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	else if (!game_drawn && G->analyse_frame)
 		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(opened.mod_draws_failed ? "fallback" : game_drawn ? "issued" : "skipped");
 
 	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {
 		Checkpoint *point = checkpoint(cmd, "past the draws of mods and the game's draw they were for");
@@ -11008,6 +11016,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	scope = NULL;
 	opened.constant_copy = {};
+	trace.Finish();
 	Dx12CloseForeignScope();
 
 	if (timed) {

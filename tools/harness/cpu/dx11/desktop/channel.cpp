@@ -30,6 +30,7 @@
 #include <d3d11_1.h>
 #include <fstream>
 #include "../../../../../ThirdPartyLibs/nlohmann/json.hpp"
+#include "../../../../../ShaderFingerprint/Fnv.h"
 #include <d3dcompiler.h>
 #include <math.h>
 #include <stdio.h>
@@ -312,7 +313,7 @@ static void check_analysis(HANDLE h)
 	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
 		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
 	cmd.id++;
-	cmd.options = (1u << 25) | 0x208;
+	cmd.options = (1u << 26) | (1u << 25) | 0x208;
 	cmd.max_resources = 1;
 	bool saved = capture(ANALYSIS_BEGIN);
 	for (int i = 0; saved && i < 200; ++i) {
@@ -331,6 +332,16 @@ static void check_analysis(HANDLE h)
 			window = row["draw"] == 1 && row["dump_offset"] == 256 && row["bytes"] == 256;
 	}
 	expect("the CBV preserves the visible DX11.1 range", window);
+	std::ifstream commands(run_folder + "\\" + result.directory + "\\commands.jsonl");
+	bool branch = false, assignment = false, outcome = false;
+	while (std::getline(commands, line)) {
+		auto row = nlohmann::json::parse(line);
+		branch |= row.value("result", "") == "true";
+		assignment |= row.value("value", "") == "7" && row.value("parent", 0) > 0;
+		outcome |= row.value("outcome", "") == "issued" && row.value("draw", 0) == 1;
+	}
+	expect("the command trace records the evaluated branch and assignment on the submitted draw",
+		branch && assignment && outcome);
 	cmd.max_resources = 10;
 	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
 	cmd.id++;
@@ -1389,6 +1400,14 @@ static HWND create_secondary(IDXGISwapChain *swap, CreateFn create, IDXGISwapCha
 	return other;
 }
 
+static ID3DBlob *analysis_vertex_shader()
+{
+	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
+	ID3DBlob *blob;
+	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
+	return blob;
+}
+
 static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	IDXGISwapChain *secondary;
@@ -1400,10 +1419,8 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
 	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
 	volume->Release();
-	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
-	ID3DBlob *blob;
+	ID3DBlob *blob = analysis_vertex_shader();
 	ID3D11VertexShader *vs, *other_vs;
-	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
 	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
 	CHECK(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &other_vs));
 	blob->Release();
@@ -1636,6 +1653,11 @@ static void write_mod_ini(const std::string &folder)
 	fprintf(f, "[Constants]\nglobal $test = 2\nglobal persist $preview = 3\nglobal persist $other = 1\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
+	ID3DBlob *blob = analysis_vertex_shader();
+	fprintf(f, "global $trace = 0\n[ShaderOverrideAnalysis]\nhash = %016llx\n"
+		"if $trace >= 0\nrun = CommandListObserved\nendif\n[CommandListObserved]\n$trace = 7\n",
+		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
+	blob->Release();
 	fclose(f);
 }
 

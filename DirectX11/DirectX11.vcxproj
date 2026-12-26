@@ -68,6 +68,7 @@
     <ClCompile Include="desktop\Channel.cpp" />
     <ClCompile Include="desktop\Analysis.cpp" />
     <ClCompile Include="desktop\Bindings.cpp" />
+    <ClCompile Include="desktop\Commands.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
     <ClCompile Include="dx12\Dx12Hooks.cpp" />
@@ -257,6 +258,7 @@
     <ClInclude Include="desktop\Channel.h" />
     <ClInclude Include="desktop\Analysis.h" />
     <ClInclude Include="desktop\Bindings.h" />
+    <ClInclude Include="desktop\Commands.h" />
     <ClInclude Include="desktop\Profile.h" />
     <ClInclude Include="desktop\DesktopOverlay.h" />
     <ClInclude Include="desktop\Protocol.h" />
