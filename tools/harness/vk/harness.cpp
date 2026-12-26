@@ -58,6 +58,10 @@
 
 #pragma comment(lib, "dbghelp.lib")
 
+// RTSS can insert an overlay pass after the render semaphore is signalled,
+// leaving the present without a wait for the overlay's final layout transition.
+extern "C" __declspec(dllexport) DWORD RTSSHooksCompatibility = 0;
+
 // The sampling profiler of the D3D12 harness: --profile, for what is between
 // beginning the command buffer of a frame and having handed it to the queue
 #include "../common/profile.inc"
