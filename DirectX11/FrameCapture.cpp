@@ -152,7 +152,8 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 		session.options |= Options::FMT_BUF_TXT;
 	session.frame = G->def_analyse_options & Options::HOLD ? G->analyse_frame_no : 0;
 	++session.number;
-	if (!DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT))
+	const bool matched = DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT);
+	if (!matched)
 		session.options = Options::INVALID;
 	else if (DesktopAnalysis::commands)
 		DesktopAnalysis::commands->Link(session.frame, session.number, mod);
@@ -163,7 +164,7 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 			wchar_t name[32];
 			swprintf_s(name, L"-%S=%016llx", dx12_stage_names[stage], hashes[stage]);
 			session.suffix += name;
-			if (session.options != Options::INVALID && ShaderRecords::capture.load(std::memory_order_relaxed))
+			if (matched && ShaderRecords::capture.load(std::memory_order_relaxed))
 				ShaderRecords::Save(api, session.frame, session.number, hashes[stage],
 					dx12_stage_names[stage], entries ? std::string_view(entries[stage]) : std::string_view{});
 		}

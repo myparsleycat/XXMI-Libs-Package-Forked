@@ -3,6 +3,7 @@
 #include "Analysis.h"
 #include "Channel.h"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 
@@ -53,11 +54,19 @@ void CommandBatch::Link(uint32_t frame, uint32_t draw, bool mod)
 	}
 }
 
-void CommandBatch::Enter(const std::wstring &section, const std::wstring &line, bool post)
+void CommandBatch::Enter(const std::wstring &line, bool post, const std::wstring *section)
 {
 	if (!reserve(160))
 		return;
-	auto key = std::make_pair(section.substr(0, 256), line.substr(0, 1024));
+	std::wstring name;
+	if (section)
+		name = section->substr(0, 256);
+	else if (line.starts_with(L"[")) {
+		auto end = line.find(L"] ");
+		if (end != std::wstring::npos)
+			name = line.substr(1, (std::min)(end - 1, size_t(256)));
+	}
+	auto key = std::make_pair(std::move(name), line.substr(0, 1024));
 	auto [it, inserted] = definitions.try_emplace(std::move(key), uint32_t(definitions.size() + 1));
 	if (inserted && !reserve(80 + 3 * (it->first.first.size() + it->first.second.size()))) {
 		definitions.erase(it);
@@ -67,14 +76,6 @@ void CommandBatch::Enter(const std::wstring &section, const std::wstring &line, 
 		pending.push_back(it);
 	events.push_back({it->second, cursor, depth++, post});
 	cursor = uint32_t(events.size()) - executions.back().start;
-}
-
-void CommandBatch::Leave()
-{
-	if (remaining && cursor) {
-		cursor = events[executions.back().start + cursor - 1].parent;
-		--depth;
-	}
 }
 
 void CommandBatch::Result(const char *result)

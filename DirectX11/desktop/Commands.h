@@ -39,9 +39,29 @@ class CommandBatch {
 	void end();
 	friend class CommandScope;
 public:
+	// A folded operation can enter several nested conditions before its selected command.
+	class Item {
+		CommandBatch *batch;
+		uint32_t cursor, depth;
+	public:
+		Item(CommandBatch *batch, const std::wstring &line, bool post, const std::wstring *section = nullptr) : batch(batch) {
+			if (batch) {
+				cursor = batch->cursor;
+				depth = batch->depth;
+				batch->Enter(line, post, section);
+			}
+		}
+		~Item() {
+			if (batch) {
+				batch->cursor = cursor;
+				batch->depth = depth;
+			}
+		}
+		Item(const Item &) = delete;
+		Item &operator=(const Item &) = delete;
+	};
 	void Link(uint32_t frame, uint32_t draw, bool mod);
-	void Enter(const std::wstring &section, const std::wstring &line, bool post);
-	void Leave();
+	void Enter(const std::wstring &line, bool post, const std::wstring *section = nullptr);
 	void Result(const char *result);
 	void Assign(float value);
 	void Bind(std::string slot, const char *result);

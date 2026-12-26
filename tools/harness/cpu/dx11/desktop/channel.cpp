@@ -29,6 +29,7 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <fstream>
+#include <map>
 #include "../../../../../ThirdPartyLibs/nlohmann/json.hpp"
 #include "../../../../../ShaderFingerprint/Fnv.h"
 #include <d3dcompiler.h>
@@ -333,15 +334,32 @@ static void check_analysis(HANDLE h)
 	}
 	expect("the CBV preserves the visible DX11.1 range", window);
 	std::ifstream commands(run_folder + "\\" + result.directory + "\\commands.jsonl");
-	bool branch = false, assignment = false, outcome = false;
+	bool branch = false, assignment = false, second = false, outcome = false;
+	std::map<int, std::string> definitions;
+	unsigned slots = 0;
+	int condition = 0, seq = 0;
 	while (std::getline(commands, line)) {
 		auto row = nlohmann::json::parse(line);
-		branch |= row.value("result", "") == "true";
-		assignment |= row.value("value", "") == "7" && row.value("parent", 0) > 0;
+		if (row.contains("id"))
+			definitions.emplace(row["id"].get<int>(), row["text"].get<std::string>());
 		outcome |= row.value("outcome", "") == "issued" && row.value("draw", 0) == 1;
+		if (!row.contains("definition"))
+			continue;
+		++seq;
+		auto &text = definitions.at(row["definition"].get<int>());
+		branch |= text.ends_with("if $trace >= 0") && row.value("result", "") == "true";
+		assignment |= text.ends_with("$trace = 7") && row.value("value", "") == "7" && row.value("parent", 0) > 0;
+		second |= text.ends_with("$trace_second = 13") && row.value("value", "") == "13";
+		if (text.ends_with("if $trace == 7") && row.value("result", "") == "true")
+			condition = seq;
+		for (int i = 0; i < 4; ++i)
+			if (row.value("slot", "") == "ps-t" + std::to_string(i) &&
+					(i != 1 || (condition && row.value("parent", 0) == condition)))
+				slots |= 1u << i;
 	}
 	expect("the command trace records the evaluated branch and assignment on the submitted draw",
-		branch && assignment && outcome);
+		branch && assignment && second && outcome);
+	expect("batched and ranged bindings retain their slots and condition", slots == 15);
 	cmd.max_resources = 10;
 	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
 	cmd.id++;
@@ -1654,8 +1672,9 @@ static void write_mod_ini(const std::string &folder)
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
 	ID3DBlob *blob = analysis_vertex_shader();
-	fprintf(f, "global $trace = 0\n[ShaderOverrideAnalysis]\nhash = %016llx\n"
-		"if $trace >= 0\nrun = CommandListObserved\nendif\n[CommandListObserved]\n$trace = 7\n",
+	fprintf(f, "global $trace = 0\nglobal $trace_second = 0\n[ShaderOverrideAnalysis]\nhash = %016llx\n"
+		"if $trace >= 0\nrun = CommandListObserved\nendif\n[CommandListObserved]\n"
+		"$trace = 7\n$trace_second = 13\nps-t0 = null\nif $trace == 7\nps-t1 = null\nendif\nps-t[2:3] = null\n",
 		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
 	blob->Release();
 	fclose(f);

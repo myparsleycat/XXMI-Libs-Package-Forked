@@ -644,16 +644,15 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(
 			spike_commands, spike_commands ? (*i)->ini_line.c_str() : nullptr);
-		if (trace)
-			trace->Enter(command_list->ini_section, (*i)->ini_line, state->post);
+		const bool record = trace && !dynamic_cast<ShaderResourceBatch*>(i->get()) &&
+			!dynamic_cast<ConstantAssignmentBatch*>(i->get()) && !dynamic_cast<CheckTextureOverrideBatch*>(i->get());
+		DesktopAnalysis::CommandBatch::Item item(record ? trace : nullptr, (*i)->ini_line, state->post, &command_list->ini_section);
 		if ((*i)->leaves_bindings_alone)
 			(*i)->run(state);
 		else if ((*i)->binds_known_slots)
 			run_binding(i->get(), state);
 		else
 			run_with_binding_changes(i->get(), state);
-		if (trace)
-			trace->Leave();
 		if (profile_commands)
 			profile_command_list_cmd_end(i->get(), state, &profiling_state);
 		if (presentation_owned)
@@ -17841,12 +17840,15 @@ bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state, unsigne
 
 void ShaderResourceBindBatch::run(CommandListState *state)
 {
+	auto *trace = G->analyse_frame ? DesktopAnalysis::commands : nullptr;
 	const unsigned first = state->resolve_srv_range(shader_type, first_slot, count);
 	// Writing a skipped unless_null slot back would turn an inherited game
 	// binding into an explicit override on the shim.
 	if (first == UINT_MAX || (prefetch_current_bindings && state->pixel_slots && shader_type == L'p')) {
-		for (auto &op : operations)
+		for (auto &op : operations) {
+			DesktopAnalysis::CommandBatch::Item item(trace, op->ini_line, state->post);
 			op->run(state);
+		}
 		return;
 	}
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_BINDINGS);
@@ -17874,6 +17876,7 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 	for (auto &op : operations) {
 		DeferredBinding binding;
 
+		DesktopAnalysis::CommandBatch::Item item(trace, op->ini_line, state->post);
 		op->RunWithBinding(state, &binding);
 
 		if (!binding.assigned)
@@ -17887,7 +17890,10 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 		// a folded if/elif/else chain leaves its own dst unset,
 		// and the slot it drives is its branches'.
 		// Reading dst here would index from slot 0:
-		unsigned i = op->BatchTarget(BatchDirection::Bind).slot - first_slot;
+		const auto &target = op->BatchTarget(BatchDirection::Bind);
+		unsigned i = target.slot - first_slot;
+		if (trace)
+			trace->Bind(slot_log_name(target, first + i), "staged");
 		assigned[i] = true;
 		if (views[i])
 			views[i]->Release();
@@ -18029,10 +18035,13 @@ bool HackerContext::GuardShaderResources(bool compute)
 
 void ShaderResourceFetchBatch::run(CommandListState *state)
 {
+	auto *trace = G->analyse_frame ? DesktopAnalysis::commands : nullptr;
 	const unsigned first = state->resolve_srv_range(shader_type, first_slot, count);
 	if (first == UINT_MAX) {
-		for (auto &op : operations)
+		for (auto &op : operations) {
+			DesktopAnalysis::CommandBatch::Item item(trace, op->ini_line, state->post);
 			op->run(state);
+		}
 		return;
 	}
 	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
@@ -18053,6 +18062,7 @@ void ShaderResourceFetchBatch::run(CommandListState *state)
 		if (view)
 			view->GetResource(&resource);
 
+		DesktopAnalysis::CommandBatch::Item item(trace, op->ini_line, state->post);
 		op->RunWithSource(state, resource, view);
 
 		if (resource)
@@ -18126,9 +18136,20 @@ const ResourceCopyTarget& ConditionalSlotCopyOperation::BatchTarget(BatchDirecti
 
 ConditionalSlotBranch* ConditionalSlotCopyOperation::MatchingBranch(CommandListState *state)
 {
+	auto *trace = G->analyse_frame ? DesktopAnalysis::commands : nullptr;
 	for (auto &branch : branches) {
-		if (!branch.condition || branch.condition->evaluate(state))
-			return branch.op ? &branch : NULL; // NULL op: no branch taken
+		if (branch.condition) {
+			if (trace && &branch != &branches.front())
+				trace->Enter(branch.condition->ini_line, state->post);
+			bool matched = branch.condition->expression.evaluate(state);
+			if (trace)
+				trace->Result(matched ? "true" : "false");
+			if (!matched)
+				continue;
+		}
+		if (trace && branch.op)
+			trace->Enter(branch.op->ini_line, state->post);
+		return branch.op ? &branch : nullptr;
 	}
 	return NULL;
 }
@@ -19117,7 +19138,7 @@ static bool collect_conditional_chain(IfCommand *if_cmd, BatchDirection directio
 	if (!out.empty() && !same_batch_target(op.get(), out[0].op.get(), direction))
 		return false;
 
-	out.push_back({ &if_cmd->expression, op });
+	out.push_back({ if_cmd, op });
 
 	const CommandList::Commands &else_commands = branch_commands(if_cmd->false_commands_pre,
 			if_cmd->false_commands_post, phase);
@@ -19465,9 +19486,13 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		matched = true;
 	};
 
+	auto *trace = G->analyse_frame ? DesktopAnalysis::commands : nullptr;
 	for (size_t i = first_check; i < checks.size() && !state->aborted; i++) {
 		const Check &check = checks[i];
 		CheckTextureOverrideCommand *command = check.command.get();
+		DesktopAnalysis::CommandBatch::Item item(trace, command->ini_line, state->post);
+		if (trace)
+			trace->Result("no_match");
 		const Fetch &fetch = fetches[check.fetch];
 		const unsigned base = fetch.type == ResourceCopyTargetType::SHADER_RESOURCE
 			? state->resolve_srv_range(fetch.shader_type, fetch.first_slot, fetch.count) : fetch.first_slot;
@@ -19775,8 +19800,10 @@ void ConstantAssignmentBatch::run(CommandListState *state)
 	bool params_changed = false;
 
 	if (G->analyse_frame || gLogDebug) {
-		for (auto &command : commands)
+		for (auto &command : commands) {
+			DesktopAnalysis::CommandBatch::Item item(DesktopAnalysis::commands, command->ini_line, state->post);
 			command->run(state);
+		}
 		return;
 	}
 
@@ -19992,7 +20019,7 @@ static void GetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 	}
 }
 
-static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, unsigned first, unsigned count, const SlotRangeBindings &bindings)
+static bool SetSlotRange(CommandListState *state, ResourceCopyTarget &target, unsigned first, unsigned count, const SlotRangeBindings &bindings)
 {
 	ID3D11DeviceContext1 *context = state->mOrigContext1;
 
@@ -20017,7 +20044,7 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 
 		// The runtime drops the whole call if any buffer or window in it is invalid:
 		if (state->slot_cache && !SlotCache::CanBindConstantBuffers(count, bindings.buffers, cb_first, cb_counts))
-			return;
+			return false;
 	}
 
 	switch (target.type) {
@@ -20045,7 +20072,10 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 			SetConstantBuffersBatch(context, target.shader_type, first, count, bindings.buffers);
 		}
 		break;
+	default:
+		return false;
 	}
+	return true;
 }
 
 static CommandListCommand* parse_slot_range_operation(
@@ -20327,7 +20357,16 @@ void SlotRangeCopyOperation::RunBind(CommandListState *state, unsigned first, un
 			BindSlotRef(state, bindings, i, first + i, source);
 	}
 
-	SetSlotRange(state, dst, first, count, bindings);
+	const bool bound = SetSlotRange(state, dst, first, count, bindings);
+	if (bound && G->analyse_frame && DesktopAnalysis::commands) {
+		const char *result = state->slot_cache || state->mHackerContext->IsDx12ShimContext() ? "staged" : "issued";
+		for (unsigned i = 0; i < count; ++i) {
+			if (!bindings.assigned[i])
+				continue;
+			DesktopAnalysis::CommandBatch::Item item(DesktopAnalysis::commands, ini_line, state->post);
+			DesktopAnalysis::commands->Bind(slot_log_name(dst, first + i), result);
+		}
+	}
 
 	if (options & ResourceCopyOptions::NO_VIEW_CACHE) {
 		for (ID3D11View *&view : cached_views) {
