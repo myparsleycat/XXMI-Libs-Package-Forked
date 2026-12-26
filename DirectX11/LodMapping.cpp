@@ -7,27 +7,31 @@
 #include "Overlay.h"
 #include "ResourceLoading.h"
 #include "FrameCapture.h"
+#include "dx12/Dx12Common.h"
 #include "dx12/RayScene.h"
 #include "../ThirdPartyLibs/nlohmann/json.hpp"
 #include <charconv>
 #include <ranges>
 #include <mutex>
 
+template<class Index>
+static void include_indices(LodCapture::IndexRange &range, std::span<const uint8_t> bytes)
+{
+	for (size_t i = 0; i < bytes.size(); i += sizeof(Index)) {
+		Index value;
+		memcpy(&value, bytes.data() + i, sizeof(value));
+		range.low = (std::min)(range.low, unsigned(value));
+		range.high = (std::max)(range.high, unsigned(value));
+	}
+}
+
 void LodCapture::IndexRange::append(std::span<const uint8_t> bytes, unsigned width)
 {
 	hash = crc32c_hw(hash, bytes.data(), bytes.size());
-	auto scan = [&]<typename Index>() {
-		for (size_t i = 0; i < bytes.size(); i += sizeof(Index)) {
-			Index value;
-			memcpy(&value, bytes.data() + i, sizeof(value));
-			low = (std::min)(low, unsigned(value));
-			high = (std::max)(high, unsigned(value));
-		}
-	};
 	if (width == 2)
-		scan.operator()<uint16_t>();
+		include_indices<uint16_t>(*this, bytes);
 	else
-		scan.operator()<uint32_t>();
+		include_indices<uint32_t>(*this, bytes);
 }
 
 namespace LodMapping {
@@ -236,24 +240,24 @@ bool passive(const CommandList &list, unsigned &budget, unsigned depth = 0)
 	return true;
 }
 
-bool scan(const CommandList &list, Rule &rule, unsigned &budget, unsigned depth = 0)
+bool scan(const CommandList &list, Rule &rule, unsigned &budget, unsigned depth = 0, bool allow_guard = true)
 {
 	if (depth > MAX_COMMAND_LIST_RECURSION || list.material_scope())
 		return false;
+	allow_guard = allow_guard && list.commands.size() == 1;
 	for (const auto &entry : list.commands) {
 		if (!budget--)
 			return false;
 		auto *command = entry.get();
 		if (auto *branch = dynamic_cast<IfCommand *>(command)) {
-			if (list.commands.size() != 1 || rule.skip || rule.index || !rule.vertices.empty() ||
-					!branch->false_commands_pre->commands.empty())
+			if (!allow_guard || !branch->false_commands_pre->commands.empty())
 				return false;
 			rule.guarded = true;
 			return scan(*branch->true_commands_pre, rule, budget, depth + 1);
 		}
 		if (auto *run = dynamic_cast<RunExplicitCommandList *>(command)) {
 			if (!run->command_list_section || run->run_pre_and_post_together ||
-					!scan(run->command_list_section->command_list, rule, budget, depth + 1))
+					!scan(run->command_list_section->command_list, rule, budget, depth + 1, allow_guard))
 				return false;
 		} else if (dynamic_cast<SkipCommand *>(command)) {
 			rule.skip = true;
@@ -367,7 +371,11 @@ static void reset()
 	samples.clear();
 	scheduled.clear();
 	pending.clear();
-	completed.clear();
+	// Static uploads can precede the first config reload. Only exact ranges
+	// can be reidentified by the same buffer serial, offset, width and content hash.
+	std::erase_if(completed, [](const auto &entry) {
+		return !entry.first.hash || entry.first.hash != entry.second.hash;
+	});
 	copied = probe_bytes = probe_peak = 0;
 }
 
@@ -381,8 +389,10 @@ void configure()
 	database.close();
 	reset();
 	frame = 0;
-	if (setting < 1 || setting > 3)
+	if (setting < 1 || setting > 3) {
+		completed.clear();
 		return;
+	}
 	auto config = std::make_shared<Config>();
 	std::string selection;
 	if (GetIniString(L"Hunting", L"lod_select", nullptr, &selection)) {
@@ -447,12 +457,36 @@ void configure()
 	}, nullptr, 0, nullptr);
 }
 
+static void cache_range(const ProbeKey &key, const IndexRange &range)
+{
+	auto [entry, inserted] = completed.insert_or_assign(key, range);
+	if (inserted && completed.size() > 1024)
+		completed.erase(entry == completed.begin() ? std::next(entry) : completed.begin());
+}
+
+void index_upload(uint64_t serial, uint64_t offset, std::span<const uint8_t> bytes)
+{
+	// The index format is chosen at binding time, after the upload heap can be released.
+	IndexRange narrow, wide;
+	const bool aligned = bytes.size() % sizeof(uint32_t) == 0;
+	Dx12ReadWriteCombined(bytes.data(), bytes.size(), [&](const BYTE *chunk, size_t size) {
+		narrow.append({chunk, size}, 2);
+		if (aligned)
+			include_indices<uint32_t>(wide, {chunk, size});
+	});
+	wide.hash = narrow.hash;
+	std::unique_lock guard(mutex, std::try_to_lock);
+	if (!guard.owns_lock())
+		return;
+	cache_range({serial, offset, 2, unsigned(bytes.size()), narrow.hash, 0}, narrow);
+	if (aligned)
+		cache_range({serial, offset, 4, unsigned(bytes.size()), wide.hash, 0}, wide);
+}
+
 bool request(Draw &draw)
 {
-	const bool manual = precision.load(std::memory_order_relaxed);
 	if (!enabled() || !draw.ib || !draw.width || !draw.count || (!draw.index_hash && !draw.index_upload_hash) ||
-			(!manual && (draw.index_hash || !draw.index_upload_hash)) ||
-			draw.count > (manual ? 262144u : 65536u) / draw.width)
+			draw.count > UINT_MAX / draw.width)
 		return false;
 	const unsigned bytes = draw.width * draw.count;
 	uint64_t offset = draw.offset + uint64_t(draw.first) * draw.width;
@@ -464,7 +498,9 @@ bool request(Draw &draw)
 		draw.range = found->second;
 		return false;
 	}
-	if (scheduled.size() >= (manual ? 32 : 8) || probe_bytes + bytes > (manual ? 1048576u : 131072u) ||
+	const bool manual = precision.load(std::memory_order_relaxed);
+	if (bytes > (manual ? 262144u : 65536u) || scheduled.size() >= (manual ? 32 : 8) ||
+			probe_bytes + bytes > (manual ? 1048576u : 131072u) ||
 			scheduled.contains(key))
 		return false;
 	draw.probe = std::make_shared<IndexProbe>(key);
@@ -486,9 +522,7 @@ static void poll()
 			return false;
 		IndexRange bounds;
 		bounds.append(bytes, key.width);
-		if (completed.size() >= 1024)
-			completed.erase(completed.begin());
-		completed[key] = bounds;
+		cache_range(key, bounds);
 		copied += bytes.size();
 		LogInfo("LOD index readback: %08x range %u-%u, %llu bytes total, peak %u pending\n",
 			bounds.hash, bounds.low, bounds.high, copied, probe_peak);
@@ -557,8 +591,7 @@ void record(Recording &list, Draw &&draw)
 	if (!seen.insert(part).second || seen.size() > max_parts)
 		return;
 	auto it = plans->second.find(part);
-	if (it == plans->second.end() || it->second.blend != event.blend || (part.upload_bytes && !event.range.hash) ||
-			(event.range.hash && event.range != it->second.range) ||
+	if (it == plans->second.end() || it->second.blend != event.blend || event.range != it->second.range ||
 			std::ranges::any_of(seen, [&](const Part &p) { return !plans->second.contains(p); }))
 		return;
 	event.plan = &it->second;
@@ -708,7 +741,7 @@ void submit(const Recording &list, bool vulkan, const void *queue)
 				sample.conflict = true;
 			sample.queue = queue;
 			sample.vulkan = vulkan;
-			if (!event.blend.vertices.empty())
+			if (event.blend.slot != UINT_MAX)
 				sample.blends.emplace(event.part, std::move(event.blend));
 			if (event.range.hash)
 				sample.ranges[event.part] = event.range;
@@ -775,8 +808,7 @@ static std::optional<Replacements> compile(Track &track, const Parts &targets, c
 			if (!rule.compatible)
 				return {};
 			for (const auto &target : targets) {
-				auto range = track.ranges.find(target);
-				Hint to{range == track.ranges.end() ? target.hash : range->second.hash, target.first, target.count};
+				Hint to{track.ranges.at(target).hash, target.first, target.count};
 				if (rule.caller && (target.count != part.count || target.first != part.first || part.base || target.base))
 					return {};
 				if (config.selection && (config.selection->first != rule.hash || config.selection->second != to))
@@ -814,22 +846,26 @@ static std::optional<Replacements> compile(Track &track, const Parts &targets, c
 	for (auto &[target, ids] : *plan) {
 		auto &entry = result[target];
 		entry.ids = std::move(ids);
-		if (auto it = track.ranges.find(target); it != track.ranges.end())
-			entry.range = it->second;
+		entry.range = track.ranges.at(target);
 		auto sample = track.blends.find(target);
 		if (sample == track.blends.end())
 			continue;
 		entry.blend = sample->second;
 		for (auto id : entry.ids) {
 			const auto &rule = config.rules[id];
-			if (rule.remapped)
+			auto vertex = rule.vertices.find(entry.blend.slot);
+			if (vertex == rule.vertices.end())
+				return {};
+			if (rule.remapped) {
+				if (vertex->second != rule.blend)
+					return {};
 				continue;
+			}
 			const auto &from = *std::ranges::find_if(track.source, [&](const auto &source) {
 				return std::ranges::find(source.second, id) != source.second.end();
 			});
 			auto near_sample = track.blends.find(from.first);
-			auto vertex = rule.vertices.find(entry.blend.slot);
-			if (near_sample == track.blends.end() || vertex == rule.vertices.end())
+			if (entry.blend.vertices.empty() || near_sample == track.blends.end() || near_sample->second.vertices.empty())
 				return {};
 			auto packed = rule.packed.find(vertex->second);
 			if (packed == rule.packed.end())
@@ -884,6 +920,8 @@ static void advance()
 		if (track.observe(frame, sample, reuse)) {
 			Replacements combined;
 			for (auto &targets : track.path) {
+				if (!track.has_ranges(targets))
+					continue;
 				auto plan = compile(track, targets, *index->config);
 				if (track.phase == Track::Phase::Conflict)
 					break;

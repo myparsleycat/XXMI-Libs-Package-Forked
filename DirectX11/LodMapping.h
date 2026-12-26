@@ -25,6 +25,7 @@ struct DrawScope {
 
 void configure();
 void present();
+void index_upload(uint64_t serial, uint64_t offset, std::span<const uint8_t> bytes);
 bool request(Draw &draw);
 void record(Recording &list, Draw &&draw);
 void record(Recording &list, const Skin &skin);

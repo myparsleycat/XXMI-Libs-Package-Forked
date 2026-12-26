@@ -33,14 +33,16 @@ lod_clear = CTRL ALT K
 
 The observer records original draws before fast rejection. It consumes submitted recordings once, including linked secondary command buffers or bundles. A reset or configuration change invalidates outstanding observations. A candidate starts with a direct replacement that skips the original draw and draws a mod mesh. It must return to the same source after one or more native levels. A compatible cached signature can shorten the next observation. Overlapping levels, conflicting ranges, duplicate parts, different queues and gaps in visibility can prevent confirmation.
 
-The runtime groups draws by shaders, pipeline, instance parameters, vertex streams and available skin producer evidence. It requires a stable non-blend stream. The same texture or a similar index count alone cannot establish a relationship. The adaptive path probes incomplete index uploads when the backend can legally copy the range. Precision mode can also probe known ranges. The observer polls for completion without waiting for the GPU.
+The runtime groups draws by shaders, pipeline, instance parameters, vertex streams and available skin producer evidence. It requires a stable non-blend stream. Each source and target pair must have known, overlapping vertex ranges after applying the base vertices. If either range is unavailable, the original draw stays in place.
+
+D3D12 can recover bounds from submitted index uploads. Vulkan also tracks index uploads whose counts have no active override. When the upload hash alone cannot establish the bounds, both modes can request a GPU copy where the backend permits one. The observer polls for completion without waiting for the GPU.
 
 | Budget | Per request | Per frame | Pending requests |
 | --- | ---: | ---: | ---: |
 | Adaptive | 64 KiB | 128 KiB | 8 |
 | Precision | 256 KiB | 1 MiB | 32 |
 
-At configuration load, the analyzer follows static command lists and simple guarded replacements. It checks fixed file-backed index and vertex ranges, base vertices and instance arguments. Each eligible section needs `handling = skip`, an index buffer and one supported indexed draw. A caller-relative draw needs identical exact ranges and zero base vertices. Dynamic destinations, unproven resource writes, arbitrary dispatches and executable post actions prevent reuse.
+At configuration load, the analyzer follows static command lists and simple guarded replacements. It checks fixed file-backed index and vertex ranges, base vertices and instance arguments. Each eligible section needs `handling = skip`, an index buffer and one supported indexed draw. A guard must cover the entire replacement, including the skip and bindings across nested command lists. A caller-relative draw needs identical exact ranges and zero base vertices. Dynamic destinations, unproven resource writes, arbitrary dispatches and executable post actions prevent reuse.
 
 At `CheckTextureOverride = ib`, existing executable commands take precedence. Filter-only matches can coexist. The runtime checks live resources and capacities before appending the current mod's sections to the normal command list. It preserves source order and evaluates guards in the current draw. It never creates a global hash alias.
 
@@ -60,7 +62,7 @@ A mod author can constrain a source `[TextureOverride...]` section to one target
 lod_mapping = {"hash":"ad2ae6dc","first":0,"count":3}
 ```
 
-When the original Vulkan vertex attributes expose four byte indices and normalized byte or 16-bit weights, the observer can compare shared vertices across levels. Each required bone needs at least two consistent vertex observations with an unambiguous nonzero weight. The replacement needs an identifiable packed blend stream. Contradictory observations, equal-weight ambiguity without other evidence or missing required rows prevent reconstruction.
+When the original Vulkan vertex attributes expose four byte indices and normalized byte or 16-bit weights, the observer can compare shared vertices across levels. Each required bone needs at least two consistent vertex observations with an unambiguous nonzero weight. The replacement needs an identifiable packed blend stream. Contradictory observations, equal-weight ambiguity without other evidence or missing required rows prevent reconstruction. If the observer identifies a blend slot but cannot sample one or both meshes, replacement requires an explicit palette mapping for that slot.
 
 For known palettes the same key accepts a `blend` object. Each array maps its local bone indices to identities in a common original palette. The remapper resolves source indices to target indices for weighted vertices referenced by this draw. Multiple source indices may resolve to the same target. Optional `source_poses` and `target_poses` are paired arrays of per-row integer fingerprints sampled at the same times. They can disambiguate candidates sharing an identity.
 

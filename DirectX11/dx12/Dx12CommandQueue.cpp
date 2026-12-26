@@ -1,4 +1,5 @@
 #include "../Globals.h"
+#include "../LodMapping.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
 #include "Dx12CommandQueue.h"
@@ -198,6 +199,29 @@ static void hash_on_cpu(std::vector<Upload> *uploads, bool before_lists, volatil
 	uploads->resize(kept);
 }
 
+static void observe_index_uploads(const Dx12ListBufferWrites &writes, ID3D12Resource *resource)
+{
+	auto found = writes.recorded.find(resource);
+	if (found == writes.recorded.end())
+		return;
+	const auto serial = Dx12ResourceSerial(resource);
+	if (!serial)
+		return;
+	for (const auto &[offset, region] : found->second) {
+		const auto &write = writes.writes[region.write];
+		if (!region.whole || !write.upload || write.bytes % 2 || write.bytes > UINT_MAX ||
+				gpu_writable(write.upload) || !LodCapture::reserve_mapped_bytes(UINT(write.bytes)))
+			continue;
+		D3D12_RANGE read{SIZE_T(write.src_offset), SIZE_T(write.src_offset + write.bytes)}, no_write{};
+		BYTE *data = nullptr;
+		if (FAILED(write.upload->Map(0, &read, reinterpret_cast<void **>(&data))))
+			continue;
+		if (data)
+			LodMapping::index_upload(serial, offset, {data + read.Begin, SIZE_T(write.bytes)});
+		write.upload->Unmap(0, &no_write);
+	}
+}
+
 void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
 {
 	// Uploads, poses, scene, optional masks and a timestamp on each side.
@@ -327,7 +351,10 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 				for (auto &fetch : proxy->mRays.vertex_fetches)
 					if (fetch.raster && fetch.inherited_indices)
 						fetch.indices_readable &= readable->at(fetch.inherited_indices);
+			const bool observe_uploads = !proxy->mBufferWrites.empty() && LodMapping::enabled();
 			for (const Dx12Transition &transition : proxy->mTransitions) {
+				if (observe_uploads && transition.state >= 0 && (transition.state & D3D12_RESOURCE_STATE_INDEX_BUFFER))
+					observe_index_uploads(proxy->mBufferWrites, transition.resource);
 				if (readable)
 					if (auto it = readable->find(transition.resource); it != readable->end())
 						it->second = Dx12RayRecording::VertexFetch::CanReadIndices(transition.state);

@@ -344,7 +344,7 @@ static HRESULT WINAPI create_on12_as_rtss(IUnknown *device, UINT flags, const D3
 int main(int argc, char **argv)
 {
 	UINT frame_count = 120, i, f;
-	bool lod = false, lod_readback = false;
+	bool lod = false, lod_readback = false, lod_unknown = false;
 	bool lod_stats = false;
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
@@ -370,6 +370,7 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
 		else if (!strcmp(argv[a], "lod")) lod = true;
 		else if (!strcmp(argv[a], "lodread")) lod = lod_readback = true;
+		else if (!strcmp(argv[a], "lodunknown")) lod = lod_unknown = true;
 		else if (!strcmp(argv[a], "lodstats")) lod = lod_stats = true;
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strcmp(argv[a], "nodll")) load_dll = false;
@@ -816,11 +817,12 @@ int main(int argc, char **argv)
 			bones[1][7] = 0.85f;
 		moved_bone = upload(list, &staging, bones, (merged ? 3 : 2) * sizeof(bones[0]), read);
 	}
-	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	const auto index_state = lod_readback || lod_unknown ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_INDEX_BUFFER;
+	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), index_state);
 	Microsoft::WRL::ComPtr<ID3D12Resource> lower;
 	if (lod) {
 		const UINT coarse[] = { 0, GX - 1, GX * (GY - 1), GX - 1, GX * GY - 1, GX * (GY - 1) };
-		lower.Attach(upload(list, &staging, coarse, sizeof(coarse), D3D12_RESOURCE_STATE_INDEX_BUFFER));
+		lower.Attach(upload(list, &staging, coarse, sizeof(coarse), index_state));
 	}
 	Microsoft::WRL::ComPtr<ID3D12Resource> cache_indices;
 	if (private_rays && !palette_rays) {
@@ -1161,8 +1163,7 @@ int main(int argc, char **argv)
 			list->IASetIndexBuffer(f < reuse_at ? &ib_view_reuse : &ib_view);
 			if (lod_readback) {
 				auto *active = (f / 16) % 2 ? lower.Get() : index_buffer;
-				transition(list, active, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE);
-				transition(list, active, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+				transition(list, active, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 			}
 			if (partial_uv && f + 1 < frame_count) {
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);

@@ -135,13 +135,17 @@ struct Track {
 		return recheck;
 	}
 
+	bool has_ranges(const Parts &targets) const
+	{
+		auto known = [&](const Part &part) { return ranges.contains(part); };
+		return std::ranges::all_of(source, known, &Sources::value_type::first) && std::ranges::all_of(targets, known);
+	}
+
 	bool intersects(const Part &a, const Part &b) const
 	{
-		auto first = ranges.find(a), second = ranges.find(b);
-		if (first == ranges.end() || second == ranges.end())
-			return true;
-		return int64_t(first->second.low) + a.base <= int64_t(second->second.high) + b.base &&
-			int64_t(second->second.low) + b.base <= int64_t(first->second.high) + a.base;
+		const auto &first = ranges.at(a), &second = ranges.at(b);
+		return int64_t(first.low) + a.base <= int64_t(second.high) + b.base &&
+			int64_t(second.low) + b.base <= int64_t(first.high) + a.base;
 	}
 };
 

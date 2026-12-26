@@ -133,7 +133,7 @@ def compare(paths):
                         observation = "skin_input_unobserved"
                     else:
                         observation = "replacement_unobserved"
-                elif originals and baseline.isdisjoint(middle.shaders):
+                elif shape not in uncertain and originals and baseline.isdisjoint(middle.shaders):
                     new_shaders = originals - start.shaders - end.shaders
                     observation = "different_shaders" if new_shaders else "replacement_pass_absent"
                 else:

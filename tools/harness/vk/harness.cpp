@@ -264,7 +264,7 @@ int main(int argc, char **argv)
 	bool immediate = false;
 	bool pool_transfer = false, pool_no_transfer = false;
 	bool lod = false, lod_blend = false;
-	bool lod_disjoint = false, lod_budget = false;
+	bool lod_disjoint = false, lod_budget = false, lod_late = false;
 	bool lod_stats = false;
 	bool split_near = false, split_far = false;
 	// --cbring N: the constants move to another of N places every frame, as
@@ -314,7 +314,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--lod-blend"))
 			lod = lod_blend = true;
 		else if (!strcmp(argv[i], "--lod-disjoint"))
-			lod = pool_path = lod_disjoint = true;
+			lod = lod_disjoint = true;
+		else if (!strcmp(argv[i], "--lod-late"))
+			lod = lod_late = pool_path = true;
 		else if (!strcmp(argv[i], "--lod-budget"))
 			lod = lod_budget = true;
 		else if (!strcmp(argv[i], "--lod-stats"))
@@ -1998,6 +2000,15 @@ int main(int argc, char **argv)
 			}
 			if (inline_refresh && first_part && frames >= 20)
 				refresh_texture(part_cmd);
+			if (lod_late && first_part && frames == 10) {
+				VkBufferCopy coarse{1024, 0, 3 * sizeof(uint16_t)};
+				vk.CmdCopyBuffer(part_cmd, staging, ib, 1, &coarse);
+				VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+				ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				ready.dstAccessMask = VK_ACCESS_INDEX_READ_BIT;
+				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+					0, 1, &ready, 0, nullptr, 0, nullptr);
+			}
 			if (first_part && last && !strcmp(upload, "lastfill")) {
 				VkBufferMemoryBarrier filled = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
 				filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2045,15 +2056,21 @@ int main(int argc, char **argv)
 			vk.CmdSetViewport(part_cmd, 0, 1, &viewport);
 			vk.CmdSetScissor(part_cmd, 0, 1, &scissor);
 			vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
-			const VkBuffer mesh_vb = pool_path ? pool_buffer : vb, mesh_ib = pool_path ? pool_buffer : ib;
-			const VkDeviceSize mesh_vb_offset = pool_path ? pool_vb : zero, mesh_ib_offset = pool_path ? pool_ib : zero;
-			const VkDeviceSize vb_size = lod && (frames / 16) % 2 ? 3 * sizeof(Vertex) : sizeof(vertices);
+			const bool coarse = (lod || split_near || split_far) && (frames / 16) % 2;
+			const bool pooled_vb = pool_path || lod_disjoint, pooled_ib = pool_path && !(lod_late && coarse);
+			const VkBuffer mesh_vb = pooled_vb ? pool_buffer : vb, mesh_ib = pooled_ib ? pool_buffer : ib;
+			const VkDeviceSize mesh_vb_offset = pooled_vb ? pool_vb : zero, mesh_ib_offset = pooled_ib ? pool_ib : zero;
+			const VkDeviceSize vb_size = coarse ? 3 * sizeof(Vertex) : sizeof(vertices);
 			if (vb2)
 				bind_vertex_buffers2(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset, &vb_size, NULL);
 			else
 				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset);
 			if (lod_blend) {
-				VkDeviceSize blend = 1024 + (frames / 16) % 2 * 32;
+				VkDeviceSize blend = coarse ? 1056 : 1024;
+				if (!pool_path) {
+					memcpy((char*)pool_mapped + 1280, (char*)pool_mapped + blend, 32);
+					blend = 1280;
+				}
 				vk.CmdBindVertexBuffers(part_cmd, 1, 1, &pool_buffer, &blend);
 			}
 			for (unsigned i = 0; i < extra_uploads; ++i) {
@@ -2070,14 +2087,12 @@ int main(int argc, char **argv)
 				_mm_setcsr((saved_control & ~_MM_ROUND_MASK) | (last ? _MM_ROUND_UP : _MM_ROUND_NEAREST));
 			}
 			if (split_near || split_far) {
-				bool coarse = (frames / 16) % 2;
 				if (coarse)
 					vk.CmdBindIndexBuffer(part_cmd, pool_buffer, 512, VK_INDEX_TYPE_UINT16);
 				unsigned count = (coarse ? split_far : split_near) ? 3 : 6;
 				for (unsigned start = 0; start < 6; start += count)
 					vk.CmdDrawIndexed(part_cmd, count, 1, start, 0, 0);
 			} else {
-				bool coarse = lod && (frames / 16) % 2;
 				for (int n = 0; n < draws; n++)
 					vk.CmdDrawIndexed(part_cmd, coarse ? 3 : 6, 1, 0, coarse && lod_disjoint ? 4 : 0, 0);
 			}

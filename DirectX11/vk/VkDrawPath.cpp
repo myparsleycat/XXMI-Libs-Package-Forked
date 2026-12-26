@@ -6777,34 +6777,29 @@ static std::vector<IndexWrite>& pending_index_writes()
 	return writes;
 }
 
-// Whether a section can be for this many bytes of indices. Hashing every copy
-// would read all the game uploads, hundreds of MB, from write-combined memory.
-// A section added by a reload is not found for meshes uploaded before it.
-static bool upload_wanted(VkDeviceSize bytes)
+// Hashing every copy would read hundreds of MB from write-combined memory.
+static bool upload_wanted(const IndexWrite &write, VkBufferUsageFlags usage)
 {
+	const auto bytes = write.bytes;
 	const auto *overrides = current_buffer_filter();
-	UINT bit;
 
-	if (!bytes || bytes > UINT_MAX)
+	if (write.kind == INDEX_FILL || !bytes || bytes > UINT_MAX)
 		return false;
 	if (G->hunting == HUNTING_MODE_ENABLED)
 		return true;
-	if (!G->track_region_hashes)
-		return false;
-	// The sections are not known before the first frame
-	if (!overrides || overrides->fuzzy_buffers)
-		return true;
-	if (bytes % 2 == 0) {
-		bit = index_count_bit((UINT)(bytes / 2));
-		if (overrides->counts[bit / 64] & 1ull << (bit % 64))
+	if (G->track_region_hashes) {
+		if (!overrides || overrides->fuzzy_buffers)
 			return true;
+		for (UINT width : {2u, 4u}) {
+			if (bytes % width)
+				continue;
+			const UINT bit = index_count_bit(UINT(bytes / width));
+			if (overrides->counts[bit / 64] & 1ull << (bit % 64))
+				return true;
+		}
 	}
-	if (bytes % 4 == 0) {
-		bit = index_count_bit((UINT)(bytes / 4));
-		if (overrides->counts[bit / 64] & 1ull << (bit % 64))
-			return true;
-	}
-	return false;
+	return (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) && LodMapping::enabled() &&
+		(write.kind == INDEX_UPDATE || LodCapture::reserve_mapped_bytes(UINT(bytes)));
 }
 
 // With upload_lock held. What the write overlaps is no longer what was hashed.
@@ -6831,7 +6826,7 @@ static void note_upload(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes
 		map.emplace_hint(i, offset, IndexUpload{ bytes, hash });
 }
 
-static bool mesh_buffer(VkBuffer buffer, VkDeviceSize *size)
+static VkBufferUsageFlags mesh_buffer(VkBuffer buffer, VkDeviceSize *size)
 {
 	auto found = buffers.find(buffer);
 
@@ -6839,9 +6834,9 @@ static bool mesh_buffer(VkBuffer buffer, VkDeviceSize *size)
 	if (G->hunting == HUNTING_MODE_ENABLED || G->track_region_hashes)
 		usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 	if (found == buffers.end() || !(found->second.usage & usage))
-		return false;
+		return 0;
 	*size = found->second.size;
-	return true;
+	return found->second.usage;
 }
 
 // On the thread recording to it
@@ -6932,7 +6927,6 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 	CmdState *state = known_cmd_state(cmd);
 	UINT64 start;
 	VkDeviceSize size;
-	bool fits;
 
 	if (!state || !state->index_writes || state->index_writes->empty())
 		return;
@@ -6941,15 +6935,16 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 	auto &submitting = pending_index_writes();
 	for (IndexWrite write : *state->index_writes) {
 		AcquireSRWLockShared(&memory_lock);
-		fits = mesh_buffer(write.dst, &size) && write.offset + write.bytes <= size;
+		const auto usage = mesh_buffer(write.dst, &size);
 		ReleaseSRWLockShared(&memory_lock);
 
 		// Written all the same where the hash is 0, which only forgets
-		if (!fits || !upload_wanted(write.bytes))
+		const bool fits = usage && write.offset <= size && write.bytes <= size - write.offset;
+		if (!fits || !upload_wanted(write, usage))
 			write.hash = 0;
 		else if (write.kind == INDEX_COPY)
 			write.hash = copy_source_hash(write);
-		if (write.hash && write.kind != INDEX_FILL) {
+		if (write.hash) {
 			InterlockedIncrement(&uploads_hashed);
 			InterlockedAdd64(&uploads_hashed_bytes, write.bytes);
 		}
@@ -10896,7 +10891,7 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 
 static void observe_blend(CmdRecording *state, LodCapture::Draw &draw, const BYTE *indices)
 {
-	const auto slot = state->pipeline->blend_slot;
+	const auto slot = draw.blend.slot;
 	if (slot == UINT_MAX || draw.streams.size() < 2)
 		return;
 	auto &sample = draw.blend;
@@ -10904,7 +10899,6 @@ static void observe_blend(CmdRecording *state, LodCapture::Draw &draw, const BYT
 	auto stride = state->pipeline->vb_strides[slot];
 	if (!LodCapture::reserve_mapped_bytes(limit * stride))
 		return;
-	sample.slot = slot;
 	sample.vertices.reserve(limit);
 	for (unsigned i = 0; i < limit; ++i) {
 		unsigned index = 0;
@@ -10930,7 +10924,7 @@ static void observe_blend(CmdRecording *state, LodCapture::Draw &draw, const BYT
 			return;
 		}
 	}
-	sample = {};
+	sample = {slot};
 }
 
 static void observe_indexed(CmdRecording *state, uint64_t session, UINT count, UINT instances, UINT first,
@@ -10944,6 +10938,7 @@ static void observe_indexed(CmdRecording *state, uint64_t session, UINT count, U
 	draw.base_vertex = base;
 	draw.offset = state->ib_offset;
 	draw.pipeline = state->pipeline->serial;
+	draw.blend.slot = state->pipeline->blend_slot;
 	draw.per_instance = state->pipeline->vbs_per_instance;
 	draw.vs = state->pipeline->shaders[DX12_STAGE_VS];
 	draw.ps = state->pipeline->shaders[DX12_STAGE_PS];

@@ -33,6 +33,8 @@ class DistanceComparison(unittest.TestCase):
                 self.capture(2, partial, self.far)
                 changes = compare(self.paths)["changes"]
                 self.assertEqual([item["observation"] for item in changes], ["far_only_original"])
+                self.capture(2, partial, dict(self.original, vs=9))
+                self.assertEqual(compare(self.paths)["changes"], [])
 
     def test_shader_change_preserves_index_range(self):
         self.capture(2, dict(self.original, vs=9))

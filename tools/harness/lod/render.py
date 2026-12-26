@@ -34,7 +34,7 @@ def render(folder, backend, mode, frames, explicit=False, readback=False, blend=
             with ini.open("a") as file:
                 file.write("\n[TextureOverrideCoarse]\nhash = 429ffed6\nhandling = skip\n"
                            "ib = ResourceSkinIB\ndrawindexed = 5046, 0, 0\n")
-        args = ["lodread" if readback else "lod", f"frames={frames}", "dump=out.bmp"]
+        args = [scenario or ("lodread" if readback else "lod"), f"frames={frames}", "dump=out.bmp"]
     else:
         for source in (case / "case/Mods").glob("tri*.buf"):
             shutil.copy(source, mods)
@@ -53,12 +53,16 @@ filename = part.ib
 hash = f9cebfae
 match_index_count = 6
 """)
-                if scenario == "run":
+                if scenario == "partial_guard":
+                    file.write("run = CommandListPart\nhandling = skip\n[CommandListPart]\nif INDEX_COUNT == 6\n")
+                elif scenario == "run":
                     file.write("run = CommandListPart\n[CommandListPart]\n")
                 if scenario == "toggle":
                     file.write("if FRAME_NUMBER < 36 || FRAME_NUMBER >= 42\n")
-                file.write("handling = skip\nib = ref ResourcePart\ndrawindexed = 3, 0, 0\n")
-                if scenario == "toggle":
+                if scenario != "partial_guard":
+                    file.write("handling = skip\n")
+                file.write("ib = ref ResourcePart\ndrawindexed = 3, 0, 0\n")
+                if scenario in ("toggle", "partial_guard"):
                     file.write("endif\n")
         elif not blend:
             shutil.copy(case / "case/tests/test_plain.ini", ini)
@@ -107,7 +111,7 @@ filename = tri_ib.buf
         args = ["--lod-blend" if blend else "--lod", "--frames", str(frames)]
         if scenario == "bounded":
             args.append("--vb2")
-        if scenario in ("disjoint", "budget"):
+        if scenario in ("disjoint", "budget", "late"):
             args.append(f"--lod-{scenario}")
         if not readback:
             args.append("--pool")
@@ -134,12 +138,14 @@ filename = tri_ib.buf
         return
     capture = max(folder.glob("lod-*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
     rows = [json.loads(line) for line in capture.read_text().splitlines()]
+    draws = [row for row in rows if row.get("kind") == "draw"]
+    near_count, far_count = (1596, 6) if skin else (6, 3)
     if scenario:
-        near = [row["mod_draw"] for row in rows if row.get("count") == 6]
+        near = [row["mod_draw"] for row in draws if row["count"] == near_count]
         assert near and near[-1], scenario
         if scenario == "toggle":
             assert False in near[near.index(True):]
-    far = [row for row in rows if row.get("kind") == "draw" and row["count"] == (6 if skin else 3)]
+    far = [row for row in draws if row["count"] == far_count]
     print(backend, mode, explicit, picture, [(row["frame"], row["mod_draw"]) for row in far[::16]], flush=True)
     return picture, far
 
@@ -168,6 +174,8 @@ def compare(backend):
         repaired, far = run("observe", 1)
         assert repaired == reference and not any(row["mod_draw"] for row in far[:12])
         if backend == "dx12":
+            unknown, far = run("unknown", 1, scenario="lodunknown")
+            assert unknown == original and far and not any(row["mod_draw"] or row["skipped"] for row in far)
             target = Path(tmp) / "observe/Mods/target.ini"
             target.write_text("[TextureOverrideTarget]\nhash = 429ffed6\nfilter_index = 99\n")
             filtered, far = run("observe", 1)
@@ -176,13 +184,15 @@ def compare(backend):
             occupied, far = run("observe", 1)
             assert occupied == original and not any(row["mod_draw"] for row in far)
         else:
-            for scenario in ("run", "toggle", "bounded", "disjoint", "budget"):
-                _, far = run(scenario, 1, readback=scenario == "budget", scenario=scenario)
+            for scenario in ("run", "toggle", "bounded", "disjoint", "budget", "partial_guard", "late"):
+                _, far = run(scenario, 3 if scenario == "late" else 1, readback=scenario == "budget", scenario=scenario)
                 assert far and not far[0]["mod_draw"], scenario
-                if scenario in ("bounded", "disjoint"):
-                    assert not any(row["mod_draw"] or row["skipped"] for row in far)
+                if scenario in ("bounded", "disjoint", "partial_guard"):
+                    assert not any(row["mod_draw"] or row["skipped"] for row in far), scenario
                 else:
                     assert far[-1]["mod_draw"] and far[-1]["skipped"], scenario
+            _, disjoint = run("gpu_disjoint", 1, readback=True, scenario="disjoint")
+            assert disjoint and not any(row["mod_draw"] or row["skipped"] for row in disjoint)
             shifted, _ = run("reference", 0, True, blend="reference")
             plain, _ = run("unshifted", 0, True, blend="plain")
             rebuilt, _ = run("rebuilt", 1, blend="rebuilt")
@@ -190,6 +200,11 @@ def compare(backend):
             _, missing = run("missing", 1, blend="missing")
             assert shifted != plain and rebuilt == shifted and automatic == shifted
             assert not any(row["mod_draw"] for row in missing)
+            for mode in (1, 3):
+                _, unknown = run(f"gpu_automatic_{mode}", mode, readback=True, blend="automatic")
+                assert unknown and not any(row["mod_draw"] or row["skipped"] for row in unknown)
+            mapped, _ = run("gpu_rebuilt", 1, readback=True, blend="rebuilt")
+            assert mapped == shifted
 
 
 if __name__ == "__main__":
