@@ -17,6 +17,7 @@ namespace LodMapping {
 using LodCapture::BlendSample;
 using LodCapture::IndexProbe;
 using LodCapture::IndexRange;
+using LodCapture::ProbeKey;
 using LodCapture::Stream;
 namespace {
 using nlohmann::json;
@@ -197,14 +198,22 @@ bool check_indices(Rule &rule, DrawCommand &draw)
 	return true;
 }
 
-bool passive(const CommandList &list, unsigned depth = 0)
+bool passive(const CommandList &list, unsigned &budget, unsigned depth = 0)
 {
 	if (depth > MAX_COMMAND_LIST_RECURSION)
 		return false;
 	for (auto &entry : list.commands) {
+		if (!budget--)
+			return false;
+		if (auto *run = dynamic_cast<RunExplicitCommandList *>(entry.get())) {
+			if (!run->command_list_section || run->run_pre_and_post_together ||
+					!passive(run->command_list_section->post_command_list, budget, depth + 1))
+				return false;
+			continue;
+		}
 		auto *branch = dynamic_cast<IfCommand *>(entry.get());
-		if (!branch || !passive(*(list.post ? branch->true_commands_post : branch->true_commands_pre), depth + 1) ||
-				!passive(*(list.post ? branch->false_commands_post : branch->false_commands_pre), depth + 1))
+		if (!branch || !passive(*branch->true_commands_post, budget, depth + 1) ||
+				!passive(*branch->false_commands_post, budget, depth + 1))
 			return false;
 	}
 	return true;
@@ -227,7 +236,6 @@ bool scan(const CommandList &list, Rule &rule, unsigned &budget, unsigned depth 
 		}
 		if (auto *run = dynamic_cast<RunExplicitCommandList *>(command)) {
 			if (!run->command_list_section || run->run_pre_and_post_together ||
-					!passive(run->command_list_section->post_command_list) ||
 					!scan(run->command_list_section->command_list, rule, budget, depth + 1))
 				return false;
 		} else if (dynamic_cast<SkipCommand *>(command)) {
@@ -266,6 +274,7 @@ struct Config {
 
 struct Replacement {
 	Rules ids;
+	IndexRange range{};
 	BlendSample blend;
 	std::map<unsigned, std::shared_ptr<CustomResource>> buffers;
 };
@@ -285,7 +294,6 @@ std::map<Context, Observation> samples;
 std::atomic<uint64_t> generation;
 std::atomic<bool> precision;
 Database database;
-using ProbeKey = std::tuple<uint64_t, uint64_t, unsigned, uint32_t, uint32_t>;
 std::map<ProbeKey, std::weak_ptr<IndexProbe>> scheduled;
 std::vector<std::shared_ptr<IndexProbe>> pending;
 std::map<ProbeKey, IndexRange> completed;
@@ -305,7 +313,7 @@ struct Event {
 	BlendSample blend;
 	const Replacement *plan = nullptr;
 	Rules direct;
-	bool conflict = false, replaced = false, executed = false;
+	bool conflict = false, replaced = false, executed = false, inactive = false;
 	std::vector<std::pair<unsigned, uint64_t>> capacities;
 };
 
@@ -381,7 +389,7 @@ void configure()
 				continue;
 			Rule rule{&section, hash};
 			unsigned budget = 256;
-			rule.compatible = passive(section.post_command_list) && scan(section.command_list, rule, budget) && rule.skip && rule.required;
+			rule.compatible = passive(section.post_command_list, budget) && scan(section.command_list, rule, budget) && rule.skip && rule.required;
 			size_t bytes = rule.selected.size() * sizeof(unsigned) +
 				(rule.remapped ? rule.remapped->initial_data_size : 0);
 			for (auto &[input, data] : rule.packed)
@@ -431,7 +439,7 @@ bool request(Draw &draw)
 		return false;
 	const unsigned bytes = draw.width * draw.count;
 	uint64_t offset = draw.offset + uint64_t(draw.first) * draw.width;
-	ProbeKey key{draw.ib, offset, bytes, draw.index_hash, draw.index_upload_hash};
+	ProbeKey key{draw.ib, offset, draw.width, bytes, draw.index_hash, draw.index_upload_hash};
 	std::unique_lock guard(mutex, std::try_to_lock);
 	if (!guard.owns_lock())
 		return false;
@@ -442,7 +450,7 @@ bool request(Draw &draw)
 	if (scheduled.size() >= (manual ? 32 : 8) || probe_bytes + bytes > (manual ? 1048576u : 131072u) ||
 			scheduled.contains(key))
 		return false;
-	draw.probe = std::make_shared<IndexProbe>(draw.ib, offset, draw.width, bytes, draw.index_hash, draw.index_upload_hash);
+	draw.probe = std::make_shared<IndexProbe>(key);
 	scheduled.emplace(key, draw.probe);
 	probe_bytes += bytes;
 	probe_peak = (std::max)(probe_peak, unsigned(scheduled.size()));
@@ -456,18 +464,19 @@ static void poll()
 		if (!probe->readback || frame - probe->submitted > 60)
 			return true;
 		auto bytes = probe->readback->TryMap();
-		if (bytes.size() != probe->bytes)
+		const auto &key = probe->key;
+		if (bytes.size() != key.bytes)
 			return false;
 		IndexRange bounds{crc32c_hw(0, bytes.data(), bytes.size()), UINT_MAX, 0};
-		for (size_t i = 0; i < bytes.size(); i += probe->width) {
+		for (size_t i = 0; i < bytes.size(); i += key.width) {
 			unsigned value = 0;
-			memcpy(&value, bytes.data() + i, probe->width);
+			memcpy(&value, bytes.data() + i, key.width);
 			bounds.low = (std::min)(bounds.low, value);
 			bounds.high = (std::max)(bounds.high, value);
 		}
 		if (completed.size() >= 1024)
 			completed.erase(completed.begin());
-		completed[{probe->serial, probe->offset, probe->bytes, probe->hash, probe->upload_hash}] = bounds;
+		completed[key] = bounds;
 		copied += bytes.size();
 		LogInfo("LOD index readback: %08x range %u-%u, %llu bytes total, peak %u pending\n",
 			bounds.hash, bounds.low, bounds.high, copied, probe_peak);
@@ -537,6 +546,7 @@ void record(Recording &list, Draw &&draw)
 		return;
 	auto it = plans->second.find(part);
 	if (it == plans->second.end() || it->second.blend != event.blend || (part.upload_bytes && !event.range.hash) ||
+			(event.range.hash && event.range != it->second.range) ||
 			std::ranges::any_of(seen, [&](const Part &p) { return !plans->second.contains(p); }))
 		return;
 	event.plan = &it->second;
@@ -641,6 +651,11 @@ void processed(bool skipped, bool mod_draw)
 	if (!current)
 		return;
 	current->replaced = skipped && mod_draw;
+	if (!skipped && !mod_draw && !current->direct.empty() &&
+			std::ranges::all_of(current->direct, [](unsigned id) { return current->config->rules[id].guarded; })) {
+		current->inactive = true;
+		return;
+	}
 	if (skipped != mod_draw || (!current->executed && current->replaced != !current->direct.empty()))
 		current->conflict = true;
 }
@@ -673,6 +688,10 @@ void submit(const Recording &list, bool vulkan, const void *queue)
 			if (samples.size() >= max_contexts && !samples.contains(event.context))
 				continue;
 			auto &sample = samples[event.context];
+			if (event.inactive) {
+				sample.inactive = true;
+				continue;
+			}
 			if (sample.queue && (sample.queue != queue || sample.vulkan != vulkan))
 				sample.conflict = true;
 			sample.queue = queue;
@@ -735,7 +754,7 @@ void present()
 	database.update();
 }
 
-static std::optional<Replacements> compile(const Track &track, const Parts &targets, const Config &config)
+static std::optional<Replacements> compile(Track &track, const Parts &targets, const Config &config)
 {
 	std::map<unsigned, Part> assignments;
 	for (const auto &[part, rules] : track.source) {
@@ -763,8 +782,10 @@ static std::optional<Replacements> compile(const Track &track, const Parts &targ
 		return {};
 	for (auto &[part, rules] : track.source)
 		for (auto id : rules)
-			if (!track.intersects(part, assignments.contains(id) ? assignments.at(id) : targets.front()))
+			if (!track.intersects(part, assignments.contains(id) ? assignments.at(id) : targets.front())) {
+				track.phase = Track::Phase::Conflict;
 				return {};
+			}
 	for (auto &[target, ids] : *plan) {
 		if (ids.size() < 2)
 			continue;
@@ -781,6 +802,8 @@ static std::optional<Replacements> compile(const Track &track, const Parts &targ
 	for (auto &[target, ids] : *plan) {
 		auto &entry = result[target];
 		entry.ids = std::move(ids);
+		if (auto it = track.ranges.find(target); it != track.ranges.end())
+			entry.range = it->second;
 		auto sample = track.blends.find(target);
 		if (sample == track.blends.end())
 			continue;
@@ -826,6 +849,8 @@ static void advance()
 	++frame;
 	std::shared_ptr<Snapshot> next;
 	for (auto &[context, sample] : samples) {
+		if (sample.inactive && !sample.conflict)
+			continue;
 		if (sample.replaced.empty() && !tracks.contains(context))
 			continue;
 		if (tracks.size() >= max_contexts && !tracks.contains(context))
@@ -847,8 +872,10 @@ static void advance()
 		if (track.observe(frame, sample, reuse)) {
 			Replacements combined;
 			for (auto &targets : track.path) {
-				database.observe(signature(context, track, targets), true);
 				auto plan = compile(track, targets, *index->config);
+				if (track.phase == Track::Phase::Conflict)
+					break;
+				database.observe(signature(context, track, targets), true);
 				if (!plan) {
 					LogInfo("LOD held: unresolved dependencies or incomplete partition (%zu -> %zu)\n", track.source.size(), targets.size());
 					continue;
@@ -860,10 +887,13 @@ static void advance()
 				}
 				LogInfo("LOD verified %zu -> %zu on frame %u\n", track.source.size(), targets.size(), frame);
 			}
-			if (!combined.empty() && track.phase != Track::Phase::Conflict) {
+			if (track.phase == Track::Phase::Returned && (!combined.empty() || index->plans.contains(context))) {
 				if (!next)
 					next = std::make_shared<Snapshot>(*index);
-				next->plans[context] = std::move(combined);
+				if (combined.empty())
+					next->plans.erase(context);
+				else
+					next->plans[context] = std::move(combined);
 			}
 		}
 	}

@@ -44,6 +44,7 @@ struct Observation {
 	Parts native;
 	bool conflict = false;
 	bool vulkan = false;
+	bool inactive = false;
 	std::map<Part, LodCapture::IndexRange> ranges;
 	std::map<Part, LodCapture::BlendSample> blends;
 };
@@ -79,6 +80,7 @@ struct Track {
 				return false;
 			}
 		}
+		const auto previous = ranges.size();
 		for (auto &[part, range] : sample.ranges) {
 			auto [entry, inserted] = ranges.emplace(part, range);
 			if (!inserted && entry->second != range) {
@@ -86,6 +88,7 @@ struct Track {
 				return false;
 			}
 		}
+		const bool recheck = phase == Phase::Returned && ranges.size() != previous;
 		if (!near_parts.empty()) {
 			if (!source.empty() && source != near_parts) {
 				phase = Phase::Conflict;
@@ -110,9 +113,9 @@ struct Track {
 				return false;
 			}
 			if (level && path[level - 1] == far_parts)
-				return false;
+				return recheck;
 			if (phase == Phase::Returned && std::ranges::find(path, far_parts) != path.end())
-				return false;
+				return recheck;
 			if (level > 1 && path[level - 2] == far_parts) {
 				returning = true;
 				--level;
@@ -127,7 +130,7 @@ struct Track {
 			phase = known ? Phase::Returned : Phase::Far;
 			return known;
 		}
-		return false;
+		return recheck;
 	}
 
 	bool intersects(const Part &a, const Part &b) const

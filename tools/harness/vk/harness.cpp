@@ -2012,7 +2012,7 @@ int main(int argc, char **argv)
 			vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
 			const VkBuffer mesh_vb = pool_path ? pool_buffer : vb, mesh_ib = pool_path ? pool_buffer : ib;
 			const VkDeviceSize mesh_vb_offset = pool_path ? pool_vb : zero, mesh_ib_offset = pool_path ? pool_ib : zero;
-			const VkDeviceSize vb_size = sizeof(vertices);
+			const VkDeviceSize vb_size = lod && (frames / 16) % 2 ? 3 * sizeof(Vertex) : sizeof(vertices);
 			if (vb2)
 				bind_vertex_buffers2(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset, &vb_size, NULL);
 			else

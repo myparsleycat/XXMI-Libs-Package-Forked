@@ -5508,8 +5508,6 @@ struct BoundSets {
 };
 
 struct CmdState : BoundSets {
-	LodCapture::Recording lod;
-	std::vector<std::pair<VkBuffer, std::shared_ptr<LodCapture::IndexProbe>>> lod_probes;
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
 	std::optional<std::array<float, 4>> blend_constants;
@@ -5544,16 +5542,22 @@ struct CmdState : BoundSets {
 	std::vector<IndexWrite> *index_writes;
 };
 
+struct CmdRecording : CmdState {
+	LodCapture::Recording lod;
+	std::vector<std::pair<VkBuffer, std::shared_ptr<LodCapture::IndexProbe>>> lod_probes;
+	VkDeviceSize vb_sizes[MAX_VBS];
+};
+
 // One for every handle there has been, which is what lets a thread remember
 // where the one it is recording to is
 static SRWLOCK cmd_lock = SRWLOCK_INIT;
-static std::unordered_map<VkCommandBuffer, CmdState*> cmd_states;
+static std::unordered_map<VkCommandBuffer, CmdRecording*> cmd_states;
 
-static CmdState* cmd_state(VkCommandBuffer cmd)
+static CmdRecording* cmd_state(VkCommandBuffer cmd)
 {
 	static thread_local VkCommandBuffer last_cmd;
-	static thread_local CmdState *last_state;
-	CmdState *state = NULL;
+	static thread_local CmdRecording *last_state;
+	CmdRecording *state = NULL;
 
 	if (last_cmd == cmd && last_state)
 		return last_state;
@@ -5566,10 +5570,10 @@ static CmdState* cmd_state(VkCommandBuffer cmd)
 
 	if (!state) {
 		AcquireSRWLockExclusive(&cmd_lock);
-		CmdState **slot = &cmd_states[cmd];
-		if (!*slot)
-			*slot = new CmdState();
-		state = *slot;
+		auto &slot = cmd_states[cmd];
+		if (!slot)
+			slot = new CmdRecording();
+		state = slot;
 		ReleaseSRWLockExclusive(&cmd_lock);
 	}
 
@@ -5591,25 +5595,6 @@ void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkS
 	}
 }
 
-static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, bool lod = false);
-
-void VkModsEndPass(VkCommandBuffer cmd)
-{
-	auto *state = cmd_state(cmd);
-	state->pass = {};
-	for (auto &[buffer, probe] : state->lod_probes) {
-		if (state->restart_disabled)
-			break;
-		VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-		barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			0, 1, &barrier, 0, nullptr, 0, nullptr);
-		probe->readback = capture_buffer(cmd, {buffer, probe->offset, probe->bytes}, true);
-	}
-	state->lod_probes.clear();
-}
-
 void VkModsDisablePassRestart(VkCommandBuffer cmd)
 {
 	cmd_state(cmd)->restart_disabled = true;
@@ -5619,7 +5604,7 @@ static void forget_pending(CmdState *state);
 
 void VkModsBeginCommands(VkCommandBuffer cmd)
 {
-	CmdState *state = cmd_state(cmd);
+	auto *state = cmd_state(cmd);
 	std::vector<IndexWrite> *index_writes = state->index_writes;
 
 	// Which the game may only do once the GPU is done with it. pending is
@@ -5636,9 +5621,9 @@ void VkModsBeginCommands(VkCommandBuffer cmd)
 	state->index_writes = index_writes;
 }
 
-static CmdState* known_cmd_state(VkCommandBuffer cmd)
+static CmdRecording* known_cmd_state(VkCommandBuffer cmd)
 {
-	CmdState *state = NULL;
+	CmdRecording *state = NULL;
 
 	AcquireSRWLockShared(&cmd_lock);
 	auto found = cmd_states.find(cmd);
@@ -5646,6 +5631,14 @@ static CmdState* known_cmd_state(VkCommandBuffer cmd)
 		state = found->second;
 	ReleaseSRWLockShared(&cmd_lock);
 	return state;
+}
+
+void VkModsDiscardLod(VkCommandBuffer cmd)
+{
+	if (auto *state = known_cmd_state(cmd)) {
+		state->lod = {};
+		state->lod_probes.clear();
+	}
 }
 
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
@@ -5678,7 +5671,7 @@ static void make_pending(CmdState *state, UINT first_frame);
 
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds)
 {
-	CmdState *primary = cmd_state(cmd), *secondary;
+	CmdRecording *primary = cmd_state(cmd), *secondary;
 	primary->blend_constants.reset();
 	primary->blend_constants_unknown = false;
 	uint32_t i;
@@ -5932,7 +5925,7 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 
 	states.clear();
 	for (i = 0; i < count; i++) {
-		CmdState *state = known_cmd_state(cmds[i]);
+		auto *state = known_cmd_state(cmds[i]);
 
 		if (state && (state->lod.session || state->lod.automatic))
 			LodCapture::submit(state->lod, true, queue);
@@ -6062,14 +6055,16 @@ bool VkSkipDispatch(VkCommandBuffer cmd)
 	return hash == G->mSelectedComputeShader && G->marking_mode == MarkingMode::SKIP;
 }
 
-void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets)
+void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers,
+		const VkDeviceSize *offsets, const VkDeviceSize *sizes)
 {
-	CmdState *state = cmd_state(cmd);
+	auto *state = cmd_state(cmd);
 	uint32_t i;
 
 	for (i = 0; i < count && first + i < MAX_VBS; i++) {
 		state->vbs[first + i] = buffers[i];
 		state->vb_offsets[first + i] = offsets[i];
+		state->vb_sizes[first + i] = sizes ? sizes[i] : VK_WHOLE_SIZE;
 		state->vbs_bound |= 1u << (first + i);
 	}
 }
@@ -10389,7 +10384,7 @@ static void submit_early()
 	since = now;
 }
 
-static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, bool lod)
+static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, bool lod = false)
 {
 	AcquireSRWLockShared(&memory_lock);
 	auto it = buffers.find(source.buffer);
@@ -10468,6 +10463,19 @@ static void capture_transfers(VkCommandBuffer cmd, auto record)
 	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
 	api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
 		0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+void VkModsEndPass(VkCommandBuffer cmd)
+{
+	auto *state = cmd_state(cmd);
+	state->pass = {};
+	if (!state->restart_disabled && !state->lod_probes.empty()) {
+		capture_transfers(cmd, [&] {
+			for (auto &[buffer, probe] : state->lod_probes)
+				probe->readback = capture_buffer(cmd, {buffer, probe->key.offset, probe->key.bytes}, true);
+		});
+	}
+	state->lod_probes.clear();
 }
 
 static void capture_pass(FrameCapture &session, auto record)
@@ -10689,7 +10697,7 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 	return patched_variant(pipeline, &draw, shaders, stages, pipeline->pipeline_layout, UINT_MAX, &pending);
 }
 
-static void observe_blend(CmdState *state, LodCapture::Draw &draw, const BYTE *indices)
+static void observe_blend(CmdRecording *state, LodCapture::Draw &draw, const BYTE *indices)
 {
 	const auto slot = state->pipeline->blend_slot;
 	if (!LodMapping::enabled() || slot == UINT_MAX || draw.streams.size() < 2 || draw.width > 4)
@@ -10705,7 +10713,7 @@ static void observe_blend(CmdState *state, LodCapture::Draw &draw, const BYTE *i
 		unsigned index = 0;
 		memcpy(&index, indices + i * draw.width, draw.width);
 		int64_t vertex = int64_t(index) + draw.base_vertex;
-		if (vertex < 0 || vertex >= UINT_MAX)
+		if (vertex < 0 || vertex >= UINT_MAX || uint64_t(vertex + 1) * stride > state->vb_sizes[slot])
 			break;
 		auto *data = mapped_bytes(state->vbs[slot], state->vb_offsets[slot] + vertex * stride, stride);
 		if (!data)
@@ -10728,7 +10736,7 @@ static void observe_blend(CmdState *state, LodCapture::Draw &draw, const BYTE *i
 	sample = {};
 }
 
-static void observe_indexed(CmdState *state, uint64_t session, UINT count, UINT instances, UINT first,
+static void observe_indexed(CmdRecording *state, uint64_t session, UINT count, UINT instances, UINT first,
 		int32_t base, UINT first_instance)
 {
 	LodCapture::Draw draw{};
@@ -10803,7 +10811,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	static thread_local LONG uncounted;
 	UINT64 times[3] = {};
 	unsigned mod_draws_before;
-	CmdState *state;
+	CmdRecording *state;
 	SlowReason reason;
 
 	state = cmd_state(cmd);
@@ -10869,7 +10877,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 				break;
 			auto it = buffers.find(state->vbs[slot]);
 			if (it != buffers.end() && state->vb_offsets[slot] < it->second.size)
-				LodMapping::capacity(slot, it->second.size - state->vb_offsets[slot]);
+				LodMapping::capacity(slot, (std::min)(state->vb_sizes[slot], it->second.size - state->vb_offsets[slot]));
 		}
 		ReleaseSRWLockShared(&memory_lock);
 	}

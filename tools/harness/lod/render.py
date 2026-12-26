@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ HARNESS = Path(__file__).resolve().parents[1]
 ROOT = HARNESS.parents[1]
 
 
-def render(folder, backend, mode, frames, explicit=False, readback=False, blend=None, profile=False):
+def render(folder, backend, mode, frames, explicit=False, readback=False, blend=None, profile=False, scenario=None):
     skin = backend == "dx12"
     case = HARNESS / ("skin" if skin else "vk")
     exe = "skin.exe" if skin else "harness.exe"
@@ -38,7 +39,28 @@ def render(folder, backend, mode, frames, explicit=False, readback=False, blend=
         for source in (case / "case/Mods").glob("tri*.buf"):
             shutil.copy(source, mods)
         ini = mods / "test.ini"
-        if not blend:
+        if scenario:
+            (mods / "part.ib").write_bytes(struct.pack("<3H", 0, 1, 3))
+            with ini.open("w") as file:
+                file.write("""[ShaderRegexEnableTextureOverrides]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+CheckTextureOverride = ib
+[ResourcePart]
+type = Buffer
+format = DXGI_FORMAT_R16_UINT
+filename = part.ib
+[TextureOverrideSource]
+hash = f9cebfae
+match_index_count = 6
+""")
+                if scenario == "run":
+                    file.write("run = CommandListPart\n[CommandListPart]\n")
+                if scenario == "toggle":
+                    file.write("if FRAME_NUMBER < 36 || FRAME_NUMBER >= 42\n")
+                file.write("handling = skip\nib = ref ResourcePart\ndrawindexed = 3, 0, 0\n")
+                if scenario == "toggle":
+                    file.write("endif\n")
+        elif not blend:
             shutil.copy(case / "case/tests/test_plain.ini", ini)
         if explicit and not blend:
             with ini.open("a") as file:
@@ -83,6 +105,8 @@ filename = tri_ib.buf
                     file.write("handling = skip\nvb0 = ref ResourcePosition\nvb1 = ref ResourceBlend\nvb2 = ref ResourcePreviousPosition\n"
                                "ib = ref ResourceIndices\ndrawindexed = 3, 0, 0\n")
         args = ["--lod-blend" if blend else "--lod", "--frames", str(frames)]
+        if scenario == "bounded":
+            args.append("--vb2")
         if not readback:
             args.append("--pool")
         options.append("Rendering.vk_backend=" + backend)
@@ -108,6 +132,11 @@ filename = tri_ib.buf
         return
     capture = max(folder.glob("lod-*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
     rows = [json.loads(line) for line in capture.read_text().splitlines()]
+    if scenario:
+        near = [row["mod_draw"] for row in rows if row.get("count") == 6]
+        assert near and near[-1], scenario
+        if scenario == "toggle":
+            assert False in near[near.index(True):]
     far = [row for row in rows if row.get("kind") == "draw" and row["count"] == (6 if skin else 3)]
     print(backend, mode, explicit, picture, [(row["frame"], row["mod_draw"]) for row in far[::16]], flush=True)
     return picture, far
@@ -115,10 +144,10 @@ filename = tri_ib.buf
 
 def compare(backend):
     with tempfile.TemporaryDirectory() as tmp:
-        def run(name, mode, explicit=False, readback=False, blend=None):
+        def run(name, mode, explicit=False, readback=False, blend=None, scenario=None):
             folder = Path(tmp) / name
             folder.mkdir(exist_ok=True)
-            return render(folder, backend, mode, 124, explicit, readback, blend)
+            return render(folder, backend, mode, 124, explicit, readback, blend, scenario=scenario)
 
         original, _ = run("native", 0)
         reference, _ = run("explicit", 0, True)
@@ -145,6 +174,13 @@ def compare(backend):
             occupied, far = run("observe", 1)
             assert occupied == original and not any(row["mod_draw"] for row in far)
         else:
+            for scenario in ("run", "toggle", "bounded"):
+                _, far = run(scenario, 1, scenario=scenario)
+                assert far and not far[0]["mod_draw"], scenario
+                if scenario == "bounded":
+                    assert not any(row["mod_draw"] or row["skipped"] for row in far)
+                else:
+                    assert far[-1]["mod_draw"] and far[-1]["skipped"], scenario
             shifted, _ = run("reference", 0, True, blend="reference")
             plain, _ = run("unshifted", 0, True, blend="plain")
             rebuilt, _ = run("rebuilt", 1, blend="rebuilt")

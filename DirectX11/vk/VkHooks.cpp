@@ -784,16 +784,21 @@ static VkResult VKAPI_CALL Hooked_vkAllocateCommandBuffers(VkDevice device, cons
 
 static void VKAPI_CALL Hooked_vkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds)
 {
-	if (draw_path(device) && count)
+	if (draw_path(device) && count) {
+		for (uint32_t i = 0; i < count; ++i)
+			VkModsDiscardLod(cmds[i]);
 		VkDHashFree(pool, count, cmds);
+	}
 	next_FreeCommandBuffers(device)(device, pool, count, cmds);
 }
 
 static VkResult VKAPI_CALL Hooked_vkResetCommandBuffer(VkCommandBuffer cmd, VkCommandBufferResetFlags flags)
 {
 	VkResult result = next_ResetCommandBuffer(cmd)(cmd, flags);
-	if (draw_path(cmd) && result == VK_SUCCESS)
+	if (draw_path(cmd) && result == VK_SUCCESS) {
+		VkModsDiscardLod(cmd);
 		VkDHashBegin(cmd);
+	}
 	return result;
 }
 
@@ -1101,7 +1106,7 @@ static void VKAPI_CALL Hooked_vkCmdBindVertexBuffers2(VkCommandBuffer cmd, uint3
 		// which leaves the strides as they are and binds the rest of each
 		// buffer from the offset on
 		if (draw_path(cmd))
-			VkModsBindVertexBuffers(cmd, first, count, buffers, offsets);
+			VkModsBindVertexBuffers(cmd, first, count, buffers, offsets, sizes);
 	}
 	next_CmdBindVertexBuffers2(cmd)(cmd, first, count, buffers, offsets, sizes, strides);
 }

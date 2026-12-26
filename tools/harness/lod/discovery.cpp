@@ -15,8 +15,15 @@ int main()
 	assert(!track.observe(2, far_group, false));
 	assert(track.observe(3, again, false));
 	assert(partition(track.source, track.path.front(), {})->at(merged) == Rules({1, 2}));
+	Observation delayed{nullptr, sources};
+	delayed.ranges[body] = {1, 0, 3};
+	assert(track.observe(4, delayed, false));
+	Observation distant{nullptr, {}, {merged}};
+	distant.ranges[merged] = {2, 4, 7};
+	assert(track.observe(5, distant, false) && !track.intersects(body, merged));
+	assert(!track.observe(6, distant, false));
 	Observation overlap{nullptr, sources, {merged}};
-	assert(!track.observe(4, overlap, false));
+	assert(!track.observe(7, overlap, false));
 	assert(track.phase == Track::Phase::Conflict);
 	Track levels;
 	Observation a{nullptr, sources}, b{nullptr, {}, {merged}}, c{nullptr, {}, {trim}};

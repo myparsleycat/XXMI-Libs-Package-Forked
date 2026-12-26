@@ -52,10 +52,15 @@ struct Draw {
 	BlendSample blend;
 };
 
-struct IndexProbe {
+struct ProbeKey {
 	uint64_t serial, offset;
 	unsigned width, bytes;
 	uint32_t hash, upload_hash;
+	auto operator<=>(const ProbeKey &) const = default;
+};
+
+struct IndexProbe {
+	ProbeKey key;
 	std::shared_ptr<CaptureReadback> readback;
 	unsigned submitted;
 };

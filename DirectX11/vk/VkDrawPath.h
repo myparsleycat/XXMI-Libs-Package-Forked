@@ -207,6 +207,7 @@ void VkModsMemoryFreed(VkDeviceMemory memory);
 SRWLOCK* VkModsMapLock(VkDeviceMemory memory);
 
 void VkModsBeginCommands(VkCommandBuffer cmd);
+void VkModsDiscardLod(VkCommandBuffer cmd);
 void VkModsFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkFramebufferCreateInfo *info);
 void VkModsRenderPass(VkDevice device, VkRenderPass pass, const VkRenderPassCreateInfo &info);
 void VkModsForgetRenderPass(VkDevice device, VkRenderPass pass);
@@ -218,7 +219,8 @@ void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4]);
 bool VkSkipDispatch(VkCommandBuffer cmd);
 void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect);
-void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
+void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers,
+		const VkDeviceSize *offsets, const VkDeviceSize *sizes = nullptr);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
 void VkModsSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo *info);
 // The game destroyed a layout, which is kept: see Hooked_vkDestroyDescriptorSetLayout

@@ -908,14 +908,18 @@ void VkDHashFree(VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds
 
 void VkDHashResetPool(VkCommandPool pool, bool destroy)
 {
-	std::lock_guard guard(dhash_mutex);
+	std::unique_lock guard(dhash_mutex);
 	auto found = pooled_commands.find(pool);
 	if (found == pooled_commands.end())
 		return;
-	for (auto cmd : found->second)
+	std::vector<VkCommandBuffer> commands(found->second.begin(), found->second.end());
+	for (auto cmd : commands)
 		recordings.erase(cmd);
 	if (destroy)
 		pooled_commands.erase(found);
+	guard.unlock();
+	for (auto cmd : commands)
+		VkModsDiscardLod(cmd);
 }
 
 void VkDHashBegin(VkCommandBuffer cmd)
