@@ -1,4 +1,5 @@
 #include "DeviceRemoved.h"
+#include "../desktop/GpuFault.h"
 
 #include <atomic>
 #include <vector>
@@ -152,6 +153,7 @@ static void note_removed(ID3D12Device *device, HRESULT reason)
 	if (vk_mods_active)
 		return;
 
+	DesktopGpuFault fault(L"dx12");
 	Dx12ReportNote("*** Frame %u (FRAME_NUMBER %u): the D3D12 device has been removed, reason 0x%x\n",
 		dx12_frame, G->frame_no.load(std::memory_order_relaxed), reason);
 	if (Dx12ShimProcessMemory(&memory)) {

@@ -1,4 +1,5 @@
 #include "Channel.h"
+#include "GpuFault.h"
 #include "Analysis.h"
 #include "Profile.h"
 
@@ -681,21 +682,26 @@ void handle_reload_config(const Inbound &in)
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::ReloadQueued, in.request_id, reply, in.connection);
 }
 
-void get_diagnostics(const Inbound &in)
+void copy_diagnostics(DiagnosticsReply &reply, size_t limit)
 {
-	DiagnosticsReply reply;
-	AcquireSRWLockShared(&state_lock);
 	reply.reload_frame = diagnostics_reload_frame;
 	reply.load_duration_ms = diagnostics_load_duration_ms;
 	reply.loaded_inis = diagnostics_loaded_inis;
 	size_t approx_bytes = HEADER_SIZE + 18;
 	for (const Diagnostic &d : diagnostics_list) {
 		size_t item_bytes = 11 + d.ini_path.size() + d.section.size() + d.message.size();
-		if (approx_bytes + item_bytes > MAX_FRAME_SIZE - 4096)
+		if (approx_bytes + item_bytes > limit)
 			break;
 		approx_bytes += item_bytes;
 		reply.diagnostics.push_back(d);
 	}
+}
+
+void get_diagnostics(const Inbound &in)
+{
+	DiagnosticsReply reply;
+	AcquireSRWLockShared(&state_lock);
+	copy_diagnostics(reply, MAX_FRAME_SIZE - 4096);
 	ReleaseSRWLockShared(&state_lock);
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::DiagnosticsReply, in.request_id, reply, in.connection);
 }
@@ -1416,6 +1422,20 @@ static void release_driving_swap_chain()
 		DesktopAnalysis::CancelAnalysis();
 	driving_swap_chain = nullptr;
 	DesktopOverlaySwapChainReleased(connection_id.load());
+}
+
+std::wstring DesktopFaultDirectory(std::vector<unsigned char> &frame)
+{
+	if (!desktop_channel_enabled)
+		return {};
+	if (!TryAcquireSRWLockShared(&state_lock))
+		return migoto_directory();
+	DiagnosticsReply reply;
+	copy_diagnostics(reply, 32 * 1024);
+	ReleaseSRWLockShared(&state_lock);
+	if (reply.loaded_inis || !reply.diagnostics.empty())
+		EncodeFrame(MessageType::DiagnosticsReply, 0, reply, &frame);
+	return migoto_directory();
 }
 
 bool DesktopChannelInput(HackerDevice *device)
