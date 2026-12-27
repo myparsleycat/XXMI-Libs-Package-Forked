@@ -570,8 +570,28 @@ void Override::Toggle(HackerDevice *device, const KeyOverrideBase *key)
 	return Activate(device, true, key);
 }
 
+void KeyOverride::SetDesktopHold(HackerDevice *device, bool down)
+{
+	if (down)
+		DownEvent(device);
+	else if (desktop_hold) {
+		UpEvent(device);
+		for (const auto &[var, value] : mSavedVars) {
+			auto it = CurrentTransition.vars.find(var);
+			if (it != CurrentTransition.vars.end() && it->second.key == desktop_source)
+				it->second.desktop_release = true;
+		}
+	}
+	desktop_hold = down;
+}
+
 void KeyOverride::DownEvent(HackerDevice *device)
 {
+	// A physical press takes ownership until its own key-up.
+	if (desktop_hold) {
+		desktop_hold = false;
+		return;
+	}
 	if (type == KeyOverrideType::TOGGLE)
 		return Toggle(device, this);
 
@@ -580,6 +600,7 @@ void KeyOverride::DownEvent(HackerDevice *device)
 
 void KeyOverride::UpEvent(HackerDevice *device)
 {
+	desktop_hold = false;
 	if (type == KeyOverrideType::HOLD)
 		Deactivate(device, this);
 }
@@ -748,6 +769,7 @@ void OverrideTransition::ScheduleTransition(HackerDevice *wrapper,
 		_ScheduleTransition(&var, j->first->name.c_str(), j->first->fval,
 				j->second, now, time, transition_type);
 		var.key = key ? key->desktop_source : nullptr;
+		var.desktop_release = false;
 	}
 	LogInfo("\n");
 }

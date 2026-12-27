@@ -62,6 +62,7 @@ struct Inbound {
 	SetToggleLock set_toggle_lock;
 	GetActiveMods get_active_mods;
 	GetKeyBindings get_key_bindings;
+	TriggerBinding trigger{};
 	WatchVars watch_vars;
 	DesktopProtocol::ReloadConfig reload_config;
 	OverlaySetTexture set_texture;
@@ -229,6 +230,29 @@ bool additional_watch;
 std::vector<std::string> additional_names;
 std::vector<WatchedVarEntry> watched_vars;
 uint64_t config_generation = 0;
+
+struct PendingTrigger {
+	uint32_t connection, request_id;
+	ULONGLONG deadline;
+	TriggerBinding request;
+};
+std::optional<PendingTrigger> pending_trigger;
+std::deque<uint64_t> triggered_operations;
+struct HeldBinding {
+	uint32_t connection;
+	uint64_t id;
+	ULONGLONG deadline;
+	std::shared_ptr<KeyOverride> listener;
+};
+HeldBinding held{};
+
+bool transitioning(const KeyOverrideBase &listener)
+{
+	for (auto &[var, transition] : CurrentTransition.vars)
+		if (transition.time > 0 && transition.key == listener.desktop_source)
+			return true;
+	return false;
+}
 uint64_t watch_built_generation = 0;
 
 // Moves what the render thread queued to the pipe thread, unless that thread
@@ -351,7 +375,7 @@ void finish_trial(uint8_t status, uint32_t connection)
 void begin_trial(const Inbound &in)
 {
 	auto &request = in.begin_trial;
-	if (trial.status == TRIAL_ACTIVE || G->gReloadConfigPending)
+	if (trial.status == TRIAL_ACTIVE || G->gReloadConfigPending || held.id || pending_trigger)
 		return DesktopChannelQueueError(in.request_id, "BUSY", "variable trial or reload", in.connection);
 	if (GetTickCount64() >= in.trial_deadline)
 		return DesktopChannelQueueError(in.request_id, "EXPIRED", "trial deadline", in.connection);
@@ -557,7 +581,8 @@ void get_active_mods(const Inbound &in)
 
 void get_key_bindings(HackerDevice *device, const Inbound &in)
 {
-	KeyBindingsReply reply;
+	TriggerBindingsReply reply;
+	bool extended = in.type == MessageType::GetTriggerBindings;
 	reply.frame = G->frame_no;
 	bool active_only = in.get_key_bindings.active_only;
 	uint32_t window = clamp_window(in.get_key_bindings.window_frames);
@@ -587,6 +612,10 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 			continue;
 
 		KeyBinding out;
+		if (extended) {
+			out.id = (config_generation << 32) | (&entry - snapshot.data() + 1);
+			out.transitioning = transitioning(*entry.listener);
+		}
 		out.section = entry.section;
 		out.ini_path = entry.ini_path;
 		out.kind = entry.kind;
@@ -619,7 +648,10 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 		approx_bytes += item_bytes;
 		reply.bindings.push_back(std::move(out));
 	}
-	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::KeyBindingsReply, in.request_id, reply, in.connection);
+	if (extended)
+		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::TriggerBindingsReply, in.request_id, reply, in.connection);
+	else
+		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::KeyBindingsReply, in.request_id, static_cast<KeyBindingsReply&>(reply), in.connection);
 }
 
 void handle_watch_vars(const Inbound &in)
@@ -1038,6 +1070,13 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 			return false;
 		}
 		break;
+	case MessageType::TriggerBinding:
+		if (!decode(h, payload, &in.trigger) || !in.trigger.operation || !in.trigger.id
+				|| (in.trigger.action == BINDING_HOLD ? !in.trigger.hold_ms || in.trigger.hold_ms > 5000 : in.trigger.hold_ms != 0))
+			return write_error(h.request_id, "MALFORMED", "TriggerBinding");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
+	case MessageType::GetTriggerBindings:
 	case MessageType::GetKeyBindings:
 		if (!decode(h, payload, &in.get_key_bindings)) {
 			write_error(h.request_id, "MALFORMED", "GetKeyBindings");
@@ -1316,6 +1355,7 @@ void start(uint8_t render_api)
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
+		| CAPABILITY_TRIGGER_BINDING
 		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
@@ -1378,6 +1418,102 @@ static void release_driving_swap_chain()
 	DesktopOverlaySwapChainReleased(connection_id.load());
 }
 
+bool DesktopChannelInput(HackerDevice *device)
+{
+	if (held.id && !held.listener->DesktopHeld())
+		held = {};
+	if (!pending_trigger && !held.id)
+		return false;
+
+	uint32_t connection = connection_id.load();
+	ULONGLONG now = GetTickCount64();
+	bool changed = false;
+	if (held.id && (held.connection != connection || now >= held.deadline || G->gReloadConfigPending)) {
+		held.listener->SetDesktopHold(device, false);
+		held = {};
+		changed = true;
+	}
+	if (!pending_trigger)
+		return changed;
+	auto in = *pending_trigger;
+	pending_trigger.reset();
+	if (!connection || connection != in.connection)
+		return changed;
+
+	const auto &request = in.request;
+	auto reject = [&](const char *code) {
+		std::lock_guard<std::mutex> lock(frame_lock);
+		DesktopChannelQueueError(in.request_id, code, "TriggerBinding", connection);
+		return changed;
+	};
+	if (now >= in.deadline)
+		return reject("EXPIRED");
+	if (trial.status == TRIAL_ACTIVE || G->gReloadConfigPending || !device)
+		return reject("BUSY");
+	if (std::find(triggered_operations.begin(), triggered_operations.end(), request.operation) != triggered_operations.end())
+		return reject("DUPLICATE_OPERATION");
+
+	uint32_t index = static_cast<uint32_t>(request.id) - 1;
+	KeyBindingEntry entry;
+	AcquireSRWLockShared(&state_lock);
+	if (request.id >> 32 == config_generation && index < key_binding_entries.size())
+		entry = key_binding_entries[index];
+	ReleaseSRWLockShared(&state_lock);
+	if (!entry.listener)
+		return reject("STALE_BINDING");
+
+	bool release = request.action == BINDING_RELEASE;
+	if (release && held.id != request.id)
+		return reject("NOT_HELD");
+	if (!release && held.id)
+		return reject("BUSY");
+	if (!release && entry.lock_dirs && DesktopToggleLocked(*entry.lock_dirs))
+		return reject("LOCKED");
+
+	BindingTriggered reply{};
+	reply.frame = G->frame_no;
+	auto &listener = *entry.listener;
+	std::vector<DesktopKeyVarInfo> vars;
+	bool active, condition;
+	listener.DescribeForDesktop(device, &active, &condition, &reply.before, &vars);
+	if (!release && request.expected_index != -2 && request.expected_index != reply.before)
+		return reject("BINDING_CHANGED");
+	if (!release && transitioning(listener))
+		return reject("TRANSITION_PENDING");
+
+	if (release) {
+		held.listener->SetDesktopHold(device, false);
+		held = {};
+	} else if (entry.kind == KEY_CYCLE && request.action == BINDING_PREVIOUS) {
+		auto &cycle = static_cast<KeyOverrideCycle&>(listener);
+		if (!cycle.CanHandleBackEvent(device))
+			return reject("CONDITION_OR_BOUNDARY");
+		cycle.BackEvent(device);
+	} else {
+		if ((entry.kind == KEY_CYCLE && request.action != BINDING_NEXT)
+				|| (entry.kind == KEY_HOLD && request.action != BINDING_HOLD)
+				|| ((entry.kind == KEY_ACTIVATE || entry.kind == KEY_TOGGLE) && request.action != BINDING_PRESS))
+			return reject("INVALID_ACTION");
+		if (!listener.CanHandleDownEvent(device))
+			return reject("CONDITION_OR_BOUNDARY");
+		if (entry.kind == KEY_HOLD) {
+			if (active)
+				return reject("BUSY");
+			held = { connection, request.id, now + request.hold_ms, std::static_pointer_cast<KeyOverride>(entry.listener) };
+			held.listener->SetDesktopHold(device, true);
+		} else
+			listener.DownEvent(device);
+	}
+	triggered_operations.push_back(request.operation);
+	if (triggered_operations.size() > 128)
+		triggered_operations.pop_front();
+	listener.DescribeForDesktop(device, &active, &condition, &reply.after, &vars);
+	reply.transitioning = transitioning(listener);
+	std::lock_guard<std::mutex> lock(frame_lock);
+	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::BindingTriggered, in.request_id, reply, connection);
+	return true;
+}
+
 void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, uint8_t render_api,
 	HackerSwapChain *swap_chain)
 {
@@ -1413,6 +1549,7 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 	uint32_t connection = connection_id.load();
 	static uint32_t last_frame_connection = 0;
 	if (connection != last_frame_connection) {
+		triggered_operations.clear();
 		finish_trial(TRIAL_ENDED, 0);
 		trial = {};
 		additional_watch = false;
@@ -1494,6 +1631,13 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 		case MessageType::GetActiveMods:
 			get_active_mods(in);
 			break;
+		case MessageType::TriggerBinding:
+			if (pending_trigger)
+				DesktopChannelQueueError(in.request_id, "BUSY", "pending binding", connection);
+			else
+				pending_trigger = PendingTrigger{ connection, in.request_id, in.control_deadline, in.trigger };
+			break;
+		case MessageType::GetTriggerBindings:
 		case MessageType::GetKeyBindings:
 			get_key_bindings(device, in);
 			break;
@@ -1568,6 +1712,13 @@ void DesktopChannelReloaded()
 
 float DesktopPersistentValue(CommandListVariable *var)
 {
+	if (held.id && held.listener->DesktopHeld()) {
+		auto &saved = held.listener->mSavedVars;
+		if (auto it = saved.find(var); it != saved.end())
+			return it->second;
+	}
+	if (auto it = CurrentTransition.vars.find(var); it != CurrentTransition.vars.end() && it->second.desktop_release)
+		return it->second.target;
 	if (trial.status == TRIAL_ACTIVE) {
 		auto it = trial_values.find(var);
 		if (it != trial_values.end() && !it->second.superseded && var->fval == it->second.assigned)
@@ -1582,6 +1733,7 @@ void DesktopChannelBeginConfigLoad()
 	DesktopAnalysis::CancelAnalysis();
 	DesktopAnalysis::EndHunting();
 	finish_trial(TRIAL_RELOADED, 0);
+	held = {};
 	AcquireSRWLockExclusive(&state_lock);
 	config_load_start_ms = GetTickCount64();
 	diagnostics_list.clear();

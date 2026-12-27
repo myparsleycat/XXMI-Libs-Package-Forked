@@ -157,8 +157,11 @@ class KeyOverride : public KeyOverrideBase, public Override
 {
 private:
 	KeyOverrideType type;
+	bool desktop_hold = false;
 
 public:
+	void SetDesktopHold(HackerDevice *device, bool down);
+	bool DesktopHeld() const { return desktop_hold; }
 	KeyOverride(KeyOverrideType type) :
 		Override(),
 		type(type)
@@ -274,6 +277,7 @@ struct OverrideTransitionParam
 struct OverrideVariableTransition : OverrideTransitionParam
 {
 	std::shared_ptr<const DesktopKeySource> key;
+	bool desktop_release = false;
 };
 
 class OverrideTransition
