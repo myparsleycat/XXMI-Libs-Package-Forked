@@ -238,7 +238,12 @@ struct PendingTrigger {
 	TriggerBinding request;
 };
 std::optional<PendingTrigger> pending_trigger;
-std::deque<uint64_t> triggered_operations;
+struct CompletedTrigger {
+	uint64_t operation;
+	uint64_t id;
+	BindingTriggered reply;
+};
+std::deque<CompletedTrigger> triggered_operations;
 struct HeldBinding {
 	uint32_t connection;
 	uint64_t id;
@@ -1365,7 +1370,7 @@ void start(uint8_t render_api)
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
-		| CAPABILITY_TRIGGER_BINDING | CAPABILITY_SWEEP_BINDINGS
+		| CAPABILITY_TRIGGER_BINDING | CAPABILITY_SWEEP_BINDINGS | CAPABILITY_BINDING_RESULT
 		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
@@ -1472,9 +1477,18 @@ bool DesktopChannelInput(HackerDevice *device)
 	};
 	if (now >= in.deadline)
 		return reject("EXPIRED");
+	auto completed = std::find_if(triggered_operations.begin(), triggered_operations.end(),
+		[&](const CompletedTrigger &item) { return item.operation == request.operation; });
+	if (request.action == BINDING_CHECK) {
+		if (completed == triggered_operations.end() || completed->id != request.id)
+			return reject("UNKNOWN_OPERATION");
+		std::lock_guard<std::mutex> lock(frame_lock);
+		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::BindingTriggered, in.request_id, completed->reply, connection);
+		return changed;
+	}
 	if (trial.status == TRIAL_ACTIVE || G->gReloadConfigPending || !device)
 		return reject("BUSY");
-	if (std::find(triggered_operations.begin(), triggered_operations.end(), request.operation) != triggered_operations.end())
+	if (completed != triggered_operations.end())
 		return reject("DUPLICATE_OPERATION");
 
 	uint32_t index = static_cast<uint32_t>(request.id) - 1;
@@ -1527,11 +1541,11 @@ bool DesktopChannelInput(HackerDevice *device)
 		} else
 			listener.DownEvent(device);
 	}
-	triggered_operations.push_back(request.operation);
-	if (triggered_operations.size() > 128)
-		triggered_operations.pop_front();
 	reply.after = listener.DescribeForDesktop(device).current_index;
 	reply.transitioning = transitioning(listener);
+	triggered_operations.push_back({ request.operation, request.id, reply });
+	if (triggered_operations.size() > 128)
+		triggered_operations.pop_front();
 	std::lock_guard<std::mutex> lock(frame_lock);
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::BindingTriggered, in.request_id, reply, connection);
 	return true;
@@ -1743,6 +1757,11 @@ float DesktopPersistentValue(CommandListVariable *var)
 	}
 	if (auto it = CurrentTransition.vars.find(var); it != CurrentTransition.vars.end() && it->second.desktop_release)
 		return it->second.target;
+	return DesktopValueBeforeTrial(var);
+}
+
+float DesktopValueBeforeTrial(CommandListVariable *var)
+{
 	if (trial.status == TRIAL_ACTIVE) {
 		auto it = trial_values.find(var);
 		if (it != trial_values.end() && !it->second.superseded && var->fval == it->second.assigned)

@@ -92,6 +92,7 @@ const uint64_t CAPABILITY_ANALYSIS     = 1ull << 10;
 const uint64_t CAPABILITY_PROFILE      = 1ull << 11;
 const uint64_t CAPABILITY_TRIGGER_BINDING = 1ull << 12;
 const uint64_t CAPABILITY_SWEEP_BINDINGS = 1ull << 13;
+const uint64_t CAPABILITY_BINDING_RESULT = 1ull << 14;
 
 enum BindingAction : uint8_t {
 	BINDING_PRESS = 1,
@@ -99,6 +100,7 @@ enum BindingAction : uint8_t {
 	BINDING_PREVIOUS,
 	BINDING_HOLD,
 	BINDING_RELEASE,
+	BINDING_CHECK,
 };
 
 enum KeyBindingKind : uint8_t {

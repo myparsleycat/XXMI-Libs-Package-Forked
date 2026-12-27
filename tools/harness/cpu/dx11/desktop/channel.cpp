@@ -414,6 +414,10 @@ static void check_trials(HANDLE h)
 	TriggerBinding next{ cycle, 1, BINDING_NEXT, 0, -1 };
 	expect("logical cycle and retry", trigger(next) && result.before == -1 && result.after == 0
 		&& trigger(next, "DUPLICATE_OPERATION"));
+	expect("check a lost reply without repeating the step", trigger({ cycle, 1, BINDING_CHECK, 0, -2 })
+		&& result.before == -1 && result.after == 0
+		&& trigger({ hold, 1, BINDING_CHECK, 0, -2 }, "UNKNOWN_OPERATION")
+		&& trigger({ cycle, 2, BINDING_CHECK, 0, -2 }, "UNKNOWN_OPERATION"));
 	expect("stale index cannot advance a cycle", trigger({ cycle, 2, BINDING_NEXT, 0, -1 }, "BINDING_CHANGED"));
 	expect("cycle boundaries and back", trigger({ cycle, 3, BINDING_PREVIOUS, 0, 0 }, "CONDITION_OR_BOUNDARY")
 		&& trigger({ cycle, 4, BINDING_NEXT, 0, 0 }) && trigger({ cycle, 5, BINDING_PREVIOUS, 0, 1 })
@@ -479,8 +483,18 @@ static void check_trials(HANDLE h)
 	for (const auto &key : keys.bindings)
 		if (key.kind == KEY_HOLD)
 			hold = key.id;
-	expect("reload during hold does not persist the temporary value", listed
-		&& trigger({ hold, 11, BINDING_HOLD, 5000, -1 }) && read_values(7, 6) && reload() && read_values(3, 6));
+	auto overlay = [&](float other, float preview) {
+		set.vars = { { OTHER_VARIABLE, other } };
+		if (!send(h, MessageType::SetVars, 116, set) || !receive_as(h, MessageType::VarsApplied, 116, &applied))
+			return false;
+		for (int i = 0; i < 10; ++i)
+			if (read_values(preview, other))
+				return true;
+		return false;
+	};
+	expect("releasing an overlapping preset restores the active hold", listed
+		&& trigger({ hold, 11, BINDING_HOLD, 5000, -1 }) && read_values(7, 6) && overlay(9, 9) && overlay(6, 7));
+	expect("reload during hold does not persist the temporary value", reload() && read_values(3, 6));
 	begin.id++;
 	begin.duration_ms = 150;
 	expect("a bounded preview starts", start());
@@ -1740,6 +1754,7 @@ static void write_mod_ini(const std::string &folder)
 		"$trace = 7\n$trace_second = 13\nps-t0 = null\nif $trace == 7\nps-t1 = null\nendif\nps-t[2:3] = null\n",
 		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
 	fprintf(f, "[KeyLogicalCycle]\nkey = F3\ntype = cycle\nsmart = false\nwrap = false\n$test = 5, 6\n"
+		"[Present]\nif $other == 9\npreset = PresetOverlap\nendif\n[PresetOverlap]\n$preview = 9\n"
 		"[KeyLogicalHold]\nkey = F4\ntype = hold\nrelease_transition = 200\n$preview = 7\n"
 		"[KeySparse]\nkey = F6\ntype = cycle\ncondition = 1, 0, 1\n$test = 0, 1, 2\n$preview = 0,,2\n"
 		"[KeyFade]\nkey = F5\ntype = toggle\nx100 = 1\ntransition = 1500\n");

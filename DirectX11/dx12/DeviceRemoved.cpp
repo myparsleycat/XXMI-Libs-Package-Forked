@@ -172,6 +172,15 @@ static void note_removed(ID3D12Device *device, HRESULT reason)
 		write_minidump(NULL);
 }
 
+void Dx12CheckDeviceRemoval(ID3D12Device *device)
+{
+	if (!desktop_channel_enabled || vk_mods_active)
+		return;
+	HRESULT reason = device->GetDeviceRemovedReason();
+	if (FAILED(reason))
+		note_removed(device, reason);
+}
+
 static DWORD WINAPI watch_thread(void *param)
 {
 	ID3D12Device *device = (ID3D12Device*)param;
