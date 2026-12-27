@@ -1,4 +1,5 @@
 #include "DeviceRemoved.h"
+#include "../desktop/Channel.h"
 #include "../desktop/GpuFault.h"
 
 #include <atomic>
@@ -225,7 +226,8 @@ void Dx12WatchDevice(ID3D12Device *device)
 {
 	HANDLE thread;
 
-	if (!G->dx12_dred && !G->dx12_stall_dump_seconds)
+	const bool desktop_removal = desktop_channel_enabled && !vk_mods_active;
+	if (!desktop_removal && !G->dx12_dred && !G->dx12_stall_dump_seconds)
 		return;
 	if (watching.exchange(true))
 		return;
