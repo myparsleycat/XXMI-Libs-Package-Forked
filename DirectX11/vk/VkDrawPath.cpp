@@ -5624,7 +5624,7 @@ void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 		Dx12ShimLock();
 		DrawCallInfo call;
 		call.type = indexed ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
-		auto &session = FrameCapture::Begin("Vulkan", cmd, call, state->pipeline->shaders, false, state->pipeline->entries);
+		auto &session = FrameCapture::RecordIssued("Vulkan", cmd, call, state->pipeline->shaders, state->pipeline->entries);
 		if (session.log)
 			fprintf(session.log, "       maximum draws=%u\n", draws);
 		Dx12ShimUnlock();
@@ -10760,11 +10760,7 @@ void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirec
 	auto *shader = layout == shader_layouts.end() ? nullptr : layout->second;
 	ReleaseSRWLockShared(&registry_lock);
 	DrawCallInfo call(indirect ? DrawCall::DispatchIndirect : DrawCall::Dispatch, 0, 0, 0, 0, 0, 0, nullptr, 0, x, y, z);
-	DesktopAnalysis::CommandScope trace(G->analyse_frame);
-	auto &session = FrameCapture::Begin("Vulkan", cmd, call, shaders, false, entries);
-	if (DesktopAnalysis::commands)
-		DesktopAnalysis::commands->Outcome("issued");
-	trace.Finish();
+	auto &session = FrameCapture::RecordIssued("Vulkan", cmd, call, shaders, entries);
 	if (shader && state.compute_sets) {
 		capture_transfers(cmd, [&] { capture_stage(session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
 	}
