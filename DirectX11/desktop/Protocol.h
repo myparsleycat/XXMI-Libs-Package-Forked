@@ -47,6 +47,8 @@ enum class MessageType : uint16_t {
 	BindingTriggered  = 0x0056,
 	GetTriggerBindings = 0x0057,
 	TriggerBindingsReply = 0x0058,
+	GetSweepBindings = 0x0059,
+	SweepBindingsReply = 0x005A,
 	ReloadConfig      = 0x0060,
 	ReloadQueued      = 0x0061,
 	GetDiagnostics    = 0x0062,
@@ -89,6 +91,7 @@ const uint64_t CAPABILITY_HUNTING      = 1ull << 9;
 const uint64_t CAPABILITY_ANALYSIS     = 1ull << 10;
 const uint64_t CAPABILITY_PROFILE      = 1ull << 11;
 const uint64_t CAPABILITY_TRIGGER_BINDING = 1ull << 12;
+const uint64_t CAPABILITY_SWEEP_BINDINGS = 1ull << 13;
 
 enum BindingAction : uint8_t {
 	BINDING_PRESS = 1,
@@ -306,6 +309,7 @@ struct KeyBindingVar {
 struct KeyBinding {
 	uint64_t id = 0;
 	bool transitioning = false;
+	bool conditional = false;
 	std::string section;
 	std::string ini_path;
 	uint8_t kind = 0;
@@ -324,6 +328,7 @@ struct KeyBindingsReply {
 };
 
 struct TriggerBindingsReply : KeyBindingsReply {};
+struct SweepBindingsReply : TriggerBindingsReply {};
 
 struct TriggerBinding {
 	uint64_t id;
@@ -873,15 +878,17 @@ template <class S> void Serialize(S &s, GetKeyBindings &m)
 	s.u32("windowFrames", m.window_frames);
 }
 
-template <class S> void SerializeBindings(S &s, KeyBindingsReply &m, bool extended)
+template <class S> void SerializeBindings(S &s, KeyBindingsReply &m, MessageType type)
 {
 	s.u64("frame", m.frame);
 	s.list("bindings", 2, 15, m.bindings, [&](KeyBinding &b) {
 		s.object(NULL, [&] {
-			if (extended) {
+			if (type != MessageType::KeyBindingsReply) {
 				s.u64("id", b.id);
 				s.boolean("transitioning", b.transitioning);
 			}
+			if (type == MessageType::SweepBindingsReply)
+				s.boolean("conditional", b.conditional);
 			s.str("section", b.section);
 			s.str("iniPath", b.ini_path);
 			s.u8("kind", b.kind);
@@ -902,8 +909,9 @@ template <class S> void SerializeBindings(S &s, KeyBindingsReply &m, bool extend
 	});
 }
 
-template <class S> void Serialize(S &s, KeyBindingsReply &m) { SerializeBindings(s, m, false); }
-template <class S> void Serialize(S &s, TriggerBindingsReply &m) { SerializeBindings(s, m, true); }
+template <class S> void Serialize(S &s, KeyBindingsReply &m) { SerializeBindings(s, m, MessageType::KeyBindingsReply); }
+template <class S> void Serialize(S &s, TriggerBindingsReply &m) { SerializeBindings(s, m, MessageType::TriggerBindingsReply); }
+template <class S> void Serialize(S &s, SweepBindingsReply &m) { SerializeBindings(s, m, MessageType::SweepBindingsReply); }
 
 template <class S> void Serialize(S &s, TriggerBinding &m)
 {

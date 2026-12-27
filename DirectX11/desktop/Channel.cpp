@@ -249,7 +249,10 @@ HeldBinding held{};
 
 bool transitioning(const KeyOverrideBase &listener)
 {
-	for (auto &[var, transition] : CurrentTransition.vars)
+	for (const auto &[param, transition] : CurrentTransition.params)
+		if (transition.time > 0 && transition.key == listener.desktop_source)
+			return true;
+	for (const auto &[var, transition] : CurrentTransition.vars)
 		if (transition.time > 0 && transition.key == listener.desktop_source)
 			return true;
 	return false;
@@ -582,8 +585,8 @@ void get_active_mods(const Inbound &in)
 
 void get_key_bindings(HackerDevice *device, const Inbound &in)
 {
-	TriggerBindingsReply reply;
-	bool extended = in.type == MessageType::GetTriggerBindings;
+	SweepBindingsReply reply;
+	bool extended = in.type != MessageType::GetKeyBindings;
 	reply.frame = G->frame_no;
 	bool active_only = in.get_key_bindings.active_only;
 	uint32_t window = clamp_window(in.get_key_bindings.window_frames);
@@ -604,12 +607,8 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 			uint64_t last = table->last_frame[entry.ini_id - 1].load(std::memory_order_relaxed);
 			ini_active = last != 0 && last >= min_frame;
 		}
-		bool is_active = false;
-		bool cond_met = false;
-		int32_t cur_idx = -1;
-		std::vector<DesktopKeyVarInfo> var_infos;
-		entry.listener->DescribeForDesktop(device, &is_active, &cond_met, &cur_idx, &var_infos);
-		if (active_only && !ini_active && !cond_met)
+		auto info = entry.listener->DescribeForDesktop(device);
+		if (active_only && !ini_active && !info.condition_met)
 			continue;
 
 		KeyBinding out;
@@ -620,8 +619,9 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 		out.section = entry.section;
 		out.ini_path = entry.ini_path;
 		out.kind = entry.kind;
-		out.active = is_active;
-		out.condition_met = cond_met;
+		out.active = info.active;
+		out.condition_met = info.condition_met;
+		out.conditional = info.conditional;
 		out.toggle_locked = entry.lock_dirs && DesktopToggleLocked(*entry.lock_dirs);
 		out.keys = entry.keys;
 		out.back_keys = entry.back_keys;
@@ -629,7 +629,8 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 			out.keys.resize(255);
 		if (out.back_keys.size() > 255)
 			out.back_keys.resize(255);
-		out.current_index = cur_idx;
+		out.current_index = info.current_index;
+		auto &var_infos = info.vars;
 		for (size_t i = 0; i < var_infos.size() && i < 255; i++) {
 			KeyBindingVar kv;
 			kv.name = DesktopUtf8(var_infos[i].name.c_str(), var_infos[i].name.size());
@@ -649,8 +650,10 @@ void get_key_bindings(HackerDevice *device, const Inbound &in)
 		approx_bytes += item_bytes;
 		reply.bindings.push_back(std::move(out));
 	}
-	if (extended)
-		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::TriggerBindingsReply, in.request_id, reply, in.connection);
+	if (in.type == MessageType::GetSweepBindings)
+		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::SweepBindingsReply, in.request_id, reply, in.connection);
+	else if (extended)
+		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::TriggerBindingsReply, in.request_id, static_cast<TriggerBindingsReply&>(reply), in.connection);
 	else
 		DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::KeyBindingsReply, in.request_id, static_cast<KeyBindingsReply&>(reply), in.connection);
 }
@@ -1082,6 +1085,7 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 			return write_error(h.request_id, "MALFORMED", "TriggerBinding");
 		in.control_deadline = GetTickCount64() + 7000;
 		break;
+	case MessageType::GetSweepBindings:
 	case MessageType::GetTriggerBindings:
 	case MessageType::GetKeyBindings:
 		if (!decode(h, payload, &in.get_key_bindings)) {
@@ -1361,7 +1365,7 @@ void start(uint8_t render_api)
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
-		| CAPABILITY_TRIGGER_BINDING
+		| CAPABILITY_TRIGGER_BINDING | CAPABILITY_SWEEP_BINDINGS
 		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
@@ -1493,9 +1497,8 @@ bool DesktopChannelInput(HackerDevice *device)
 	BindingTriggered reply{};
 	reply.frame = G->frame_no;
 	auto &listener = *entry.listener;
-	std::vector<DesktopKeyVarInfo> vars;
-	bool active, condition;
-	listener.DescribeForDesktop(device, &active, &condition, &reply.before, &vars);
+	auto before = listener.DescribeForDesktop(device);
+	reply.before = before.current_index;
 	if (!release && request.expected_index != -2 && request.expected_index != reply.before)
 		return reject("BINDING_CHANGED");
 	if (!release && transitioning(listener))
@@ -1517,7 +1520,7 @@ bool DesktopChannelInput(HackerDevice *device)
 		if (!listener.CanHandleDownEvent(device))
 			return reject("CONDITION_OR_BOUNDARY");
 		if (entry.kind == KEY_HOLD) {
-			if (active)
+			if (before.active)
 				return reject("BUSY");
 			held = { connection, request.id, now + request.hold_ms, std::static_pointer_cast<KeyOverride>(entry.listener) };
 			held.listener->SetDesktopHold(device, true);
@@ -1527,7 +1530,7 @@ bool DesktopChannelInput(HackerDevice *device)
 	triggered_operations.push_back(request.operation);
 	if (triggered_operations.size() > 128)
 		triggered_operations.pop_front();
-	listener.DescribeForDesktop(device, &active, &condition, &reply.after, &vars);
+	reply.after = listener.DescribeForDesktop(device).current_index;
 	reply.transitioning = transitioning(listener);
 	std::lock_guard<std::mutex> lock(frame_lock);
 	DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::BindingTriggered, in.request_id, reply, connection);
@@ -1657,6 +1660,7 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 			else
 				pending_trigger = PendingTrigger{ connection, in.request_id, in.control_deadline, in.trigger };
 			break;
+		case MessageType::GetSweepBindings:
 		case MessageType::GetTriggerBindings:
 		case MessageType::GetKeyBindings:
 			get_key_bindings(device, in);

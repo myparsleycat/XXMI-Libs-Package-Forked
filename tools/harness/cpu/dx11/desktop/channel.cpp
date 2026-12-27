@@ -376,10 +376,12 @@ static void check_trials(HANDLE h)
 	TriggerBindingsReply keys;
 	bool listed = send(h, MessageType::GetTriggerBindings, 130, GetKeyBindings{})
 		&& receive_as(h, MessageType::TriggerBindingsReply, 130, &keys);
-	uint64_t cycle = 0, hold = 0;
+	uint64_t cycle = 0, hold = 0, fade = 0;
 	for (const auto &key : keys.bindings) {
-		if (key.kind == KEY_CYCLE)
+		if (key.section.ends_with("LogicalCycle"))
 			cycle = key.id;
+		if (key.section.ends_with("Fade"))
+			fade = key.id;
 		if (key.kind == KEY_HOLD)
 			hold = key.id;
 	}
@@ -389,6 +391,26 @@ static void check_trials(HANDLE h)
 		return send(h, MessageType::TriggerBinding, 131, request) &&
 			(error ? error_reply(h, 131, error) : receive_as(h, MessageType::BindingTriggered, 131, &result));
 	};
+	expect("IniParams transition blocks a second press", fade && trigger({ fade, 21, BINDING_PRESS, 0, -1 })
+		&& result.transitioning && trigger({ fade, 22, BINDING_PRESS, 0, 0 }, "TRANSITION_PENDING"));
+	SweepBindingsReply sweep;
+	bool conditional = false, sparse = false, pending = false, complete = false;
+	listed = send(h, MessageType::GetSweepBindings, 132, GetKeyBindings{})
+		&& receive_as(h, MessageType::SweepBindingsReply, 132, &sweep);
+	for (const auto &key : sweep.bindings) {
+		if (key.id == fade)
+			pending = key.transitioning;
+		if (key.id == cycle)
+			complete = !key.conditional && key.vars.size() == 1 && key.vars[0].cycle_values.size() == 2;
+		if (key.section.ends_with("Sparse")) {
+			conditional = key.conditional;
+			for (const auto &var : key.vars)
+				if (var.name.ends_with("preview"))
+					sparse = var.cycle_values.empty();
+		}
+	}
+	expect("sweep metadata identifies conditional and partial cycles", listed && complete && conditional && sparse);
+	expect("IniParams transition is visible in binding queries", pending);
 	TriggerBinding next{ cycle, 1, BINDING_NEXT, 0, -1 };
 	expect("logical cycle and retry", trigger(next) && result.before == -1 && result.after == 0
 		&& trigger(next, "DUPLICATE_OPERATION"));
@@ -1718,7 +1740,9 @@ static void write_mod_ini(const std::string &folder)
 		"$trace = 7\n$trace_second = 13\nps-t0 = null\nif $trace == 7\nps-t1 = null\nendif\nps-t[2:3] = null\n",
 		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
 	fprintf(f, "[KeyLogicalCycle]\nkey = F3\ntype = cycle\nsmart = false\nwrap = false\n$test = 5, 6\n"
-		"[KeyLogicalHold]\nkey = F4\ntype = hold\nrelease_transition = 200\n$preview = 7\n");
+		"[KeyLogicalHold]\nkey = F4\ntype = hold\nrelease_transition = 200\n$preview = 7\n"
+		"[KeySparse]\nkey = F6\ntype = cycle\ncondition = 1, 0, 1\n$test = 0, 1, 2\n$preview = 0,,2\n"
+		"[KeyFade]\nkey = F5\ntype = toggle\nx100 = 1\ntransition = 1500\n");
 	blob->Release();
 	fclose(f);
 }

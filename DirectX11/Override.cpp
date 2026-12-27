@@ -610,13 +610,9 @@ bool KeyOverride::CanHandleDownEvent(HackerDevice *device)
 	return ConditionMet(device);
 }
 
-void KeyOverride::DescribeForDesktop(HackerDevice *device, bool *out_active, bool *condition_met,
-		int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars)
+DesktopKeyInfo KeyOverride::DescribeForDesktop(HackerDevice *device)
 {
-	*out_active = active;
-	*condition_met = device ? ConditionMet(device) : false;
-	*current_index = active ? 0 : -1;
-	vars->clear();
+	DesktopKeyInfo result{active, device && ConditionMet(device), HasCondition(), active ? 0 : -1};
 	for (const auto &entry : mOverrideVars) {
 		if (!entry.first)
 			continue;
@@ -624,8 +620,9 @@ void KeyOverride::DescribeForDesktop(HackerDevice *device, bool *out_active, boo
 		info.name = entry.first->name;
 		info.current_value = entry.first->fval;
 		info.cycle_values.push_back(entry.second);
-		vars->push_back(std::move(info));
+		result.vars.push_back(std::move(info));
 	}
+	return result;
 }
 
 void KeyOverride::CollectVars(std::vector<CommandListVariable*> &out)
@@ -636,33 +633,31 @@ void KeyOverride::CollectVars(std::vector<CommandListVariable*> &out)
 	}
 }
 
-void KeyOverrideCycle::DescribeForDesktop(HackerDevice *device, bool *out_active, bool *condition_met,
-		int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars)
+DesktopKeyInfo KeyOverrideCycle::DescribeForDesktop(HackerDevice *device)
 {
 	int idx = device ? FindCurrent(device) : current;
-	*current_index = idx;
-	*out_active = idx >= 0;
-	*condition_met = device ? (CanHandleDownEvent(device) || CanHandleBackEvent(device)) : false;
-	vars->clear();
+	DesktopKeyInfo result{idx >= 0, device && (CanHandleDownEvent(device) || CanHandleBackEvent(device)), false, idx};
 	std::map<CommandListVariable*, size_t> index_by_var;
-	for (size_t step = 0; step < presets.size(); step++) {
-		for (const auto &entry : presets[step].mOverrideVars) {
-			if (!entry.first)
+	for (const auto &preset : presets) {
+		result.conditional |= preset.HasCondition();
+		for (const auto &[var, value] : preset.mOverrideVars) {
+			if (!var)
 				continue;
-			auto it = index_by_var.find(entry.first);
-			if (it == index_by_var.end()) {
-				size_t pos = vars->size();
-				index_by_var.emplace(entry.first, pos);
-				DesktopKeyVarInfo info;
-				info.name = entry.first->name;
-				info.current_value = entry.first->fval;
-				info.cycle_values.resize(presets.size(), entry.first->fval);
-				vars->push_back(std::move(info));
-				it = index_by_var.find(entry.first);
+			auto [it, inserted] = index_by_var.try_emplace(var, result.vars.size());
+			if (inserted) {
+				auto &info = result.vars.emplace_back();
+				info.name = var->name;
+				info.current_value = var->fval;
+				info.cycle_values.reserve(presets.size());
 			}
-			(*vars)[it->second].cycle_values[step] = entry.second;
+			result.vars[it->second].cycle_values.push_back(value);
 		}
 	}
+	// A blank step preserves the previous value, so no fixed array describes this variable.
+	for (auto &info : result.vars)
+		if (info.cycle_values.size() != presets.size())
+			info.cycle_values.clear();
+	return result;
 }
 
 void KeyOverrideCycle::CollectVars(std::vector<CommandListVariable*> &out)
@@ -761,7 +756,9 @@ void OverrideTransition::ScheduleTransition(HackerDevice *wrapper,
 
 	for (i = targets->begin(); i != targets->end(); i++) {
 		StringCchPrintfA(buf, 8, "%c%.0i", i->first.chr(), i->first.idx);
-		_ScheduleTransition(&params[i->first], buf, G->iniParams[i->first.idx].*i->first.component,
+		auto &param = params[i->first];
+		param.key = key ? key->desktop_source : nullptr;
+		_ScheduleTransition(&param, buf, G->iniParams[i->first.idx].*i->first.component,
 				i->second, now, time, transition_type);
 	}
 	for (j = var_targets->begin(); j != var_targets->end(); j++) {
