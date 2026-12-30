@@ -248,6 +248,7 @@ python check_analysis.py || ok=0
 	run_case 100 'uv reuse_at=6 splitskin' 'bar low' '' 7
 	run_case 100 'discarduv reuse_at=2' 'bar low' '' 3
 	run_case 100 'uv reuse_at=6 splitskin overwrite_part' 'square' '' 7
+	run_case 100 'uv splitskin overwrite_part' 'square' '' 30
 	run_case 100 'uv reuse_at=6 skinqueue' 'bar low' '' 7
 	run_case 100 'unuseduv reuse_at=6' 'square' '' 7
 	run_case 100 'uv second' 'bar low second' '' 30

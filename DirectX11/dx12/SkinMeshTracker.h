@@ -79,6 +79,7 @@ class SkinMeshTracker {
 		SkinTexcoord uv;
 		UINT frame;
 		State state = State::Available;
+		bool index_conflict = false;
 	};
 	struct Hash {
 		size_t operator()(const SkinMesh &mesh) const

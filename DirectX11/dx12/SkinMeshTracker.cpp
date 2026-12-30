@@ -76,15 +76,24 @@ void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D
 			known->second.frame = frame;
 		} else {
 			auto &previous = known->second;
-			const bool conflict = previous.uv.index.hash != uv.index.hash ||
-				previous.uv.index.width != uv.index.width;
-			const auto primary = previous.uv.primary_count;
-			previous = {uv, frame};
-			if (conflict || (!uv.index.first && primary && primary != uv.index.count)) {
-				previous.uv.index = {};
-				previous.uv.primary_count = 0;
-			} else if (!uv.primary_count)
-				previous.uv.primary_count = primary;
+			auto &known_uv = previous.uv;
+			previous.frame = frame;
+			previous.state = State::Available;
+			known_uv.va = uv.va;
+			known_uv.serial = uv.serial;
+			if (!uv.index.hash || previous.index_conflict)
+				continue;
+			const auto primary = known_uv.primary_count;
+			if (known_uv.index.hash && (known_uv.index.hash != uv.index.hash ||
+			    known_uv.index.width != uv.index.width || (!uv.index.first && primary && primary != uv.index.count))) {
+				previous.index_conflict = true;
+				known_uv.index = {};
+				known_uv.primary_count = 0;
+				continue;
+			}
+			known_uv = uv;
+			if (!uv.primary_count)
+				known_uv.primary_count = primary;
 		}
 	}
 }

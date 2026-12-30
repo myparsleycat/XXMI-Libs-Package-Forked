@@ -5378,11 +5378,12 @@ static void parse_lod_declaration(LodProgram &program, const TextureOverride &se
 	const auto *source_parts = GetIniWstring(id, L"lod_source_parts");
 	const auto *target_parts = GetIniWstring(id, L"lod_target_parts");
 	const bool advanced = reference || bone_map || source_parts || target_parts || source_poses || target_poses;
-	if (!group && !role && !level && !enabled && !advanced && !slot)
+	const bool disabled = enabled && !GetIniBool(id, L"auto_lod", false, nullptr);
+	if (!group && !role && !level && !disabled && !advanced && !slot)
 		return;
 
 	auto &declaration = program.declarations[&section];
-	if (enabled && !GetIniBool(id, L"auto_lod", false, nullptr)) {
+	if (disabled) {
 		declaration.enabled = false;
 		return;
 	}
@@ -5422,9 +5423,11 @@ static void parse_lod_declaration(LodProgram &program, const TextureOverride &se
 		const auto resource = [&](wstring name) -> const CustomResource * {
 			wstring key;
 			std::ranges::transform(name, name.begin(), towlower);
-			if (!get_namespaced_section_name_lower(&name, &ns, &key))
-				key = name;
-			auto found = customResources.find(key);
+			auto found = customResources.end();
+			if (get_namespaced_section_name_lower(&name, &ns, &key))
+				found = customResources.find(key);
+			if (found == customResources.end())
+				found = customResources.find(name);
 			return found == customResources.end() ? nullptr : &found->second;
 		};
 		const auto resources = [&](const wstring *list, std::vector<const CustomResource *> &out) {

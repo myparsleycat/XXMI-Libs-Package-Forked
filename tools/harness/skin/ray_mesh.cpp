@@ -61,12 +61,16 @@ int main()
 		tracker.Submit({&indexed, 1}, producer, 8, 2);
 		assert(!tracker.Lookup(mesh, 2));
 		auto next_write = write;
-		next_write.generation = indexed.generation = 3;
+		auto unindexed = fetch;
+		next_write.generation = indexed.generation = unindexed.generation = 3;
 		uv.primary_count = uv.index.count;
-		tracker.Submit({&next_write, 1}, producer, 9, 3);
-		tracker.Submit({&indexed, 1}, producer, 10, 3);
+		const SkinObservation mixed[] = {next_write, unindexed, indexed, unindexed};
+		tracker.Submit(mixed, producer, 9, 3);
+		const auto learned = tracker.Lookup(mesh, 3);
+		assert(learned && learned->index == uv.index && learned->primary_count == uv.primary_count);
 		uv.primary_count = uv.index.count = 6;
 		tracker.Submit({&indexed, 1}, producer, 11, 3);
+		tracker.Submit({&indexed, 1}, producer, 12, 3);
 		const auto different_range = tracker.Lookup(mesh, 3);
 		assert(different_range && different_range->SameView(uv) && !different_range->index.hash);
 	}

@@ -2531,7 +2531,7 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 {
 	const auto &mesh = *mLodDraw->lod_mesh;
 	const bool index = target.type == ResourceCopyTargetType::INDEX_BUFFER;
-	if (target.slot_expression)
+	if (target.slot_expression || (!state->post && mLodDraw->lod_parts_run))
 		return false;
 	const UINT slot = index ? UINT_MAX : target.slot;
 	if (!index && slot == 2 && mesh.layout == LodMesh::Layout::SeparateUV &&
@@ -2556,9 +2556,14 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 		const auto &parts = mesh.parts[state->call_info->FirstIndex != 0];
 		if (parts.empty())
 			return false;
-		if (!state->post && mLodDraw->pending_skin) {
-			if (!IsDx12ShimContext() && !BindLodSkin(mesh))
+		if (!state->post) {
+			if (mLodDraw->pending_skin && !IsDx12ShimContext() && !BindLodSkin(mesh))
 				return false;
+			if (mesh.position && !PrepareLodMesh(mesh))
+				return false;
+			mLodDraw->lod_parts_run = true;
+		}
+		if (!state->post && mLodDraw->pending_skin) {
 			if (mesh.skin)
 				for (auto *assignment : mesh.skin->assignments)
 					assignment->run(state);
@@ -2570,12 +2575,14 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 				TextureOverrideMatches binding;
 				binding.push_back(const_cast<TextureOverride *>(mesh.uv));
 				run(*lod_checks[1], uv, binding);
+				if (state->aborted) {
+					RestoreLodBindings();
+					return true;
+				}
 			}
 		}
 		// Separate stream overrides must take effect together, before the index list can skip the game draw.
 		if (!state->post && mesh.position) {
-			if (!PrepareLodMesh(mesh))
-				return false;
 			ResourceCopyTarget vertex;
 			vertex.type = ResourceCopyTargetType::VERTEX_BUFFER;
 			for (unsigned i = 0; i < std::size(streams); ++i) {

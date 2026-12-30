@@ -62,6 +62,7 @@ struct DrawContext
 	std::shared_ptr<const struct LodDirect> lod_plan;
 	const struct LodMesh *lod_mesh = nullptr;
 	bool pending_skin = false;
+	bool lod_parts_run = false;
 	Microsoft::WRL::ComPtr<ID3D11Buffer> original_blend;
 
 	DrawContext(DrawCall type,
@@ -351,6 +352,7 @@ private:
 	void SkinLod(UINT count);
 	const LodMesh *FindLodSkin(const DrawCallInfo &call);
 	bool BindLodSkin(const LodMesh &mesh);
+	void RestoreLodBindings();
 	std::array<CheckTextureOverrideCommand *, 3> lod_checks;
 	std::vector<std::pair<CheckTextureOverrideCommand *, UINT>> lod_posts;
 	bool PrepareLodMesh(const LodMesh &mesh);

@@ -22,7 +22,7 @@ python "$common/make_lod.py" "$run" dx11 sparse
 python "$common/make_lod.py" "$run" dx11 skin
 "$run/context_state.exe" "$(cygpath -aw "$run")" skin
 python "$common/make_lod.py" "$run" dx11 skin guarded
-"$run/context_state.exe" "$(cygpath -aw "$run")" skin
+"$run/context_state.exe" "$(cygpath -aw "$run")" guarded
 python "$common/make_lod.py" "$run" dx11 skin separate-uv
 "$run/context_state.exe" "$(cygpath -aw "$run")" separate-uv
 python "$common/make_lod.py" "$run" dx11 packed

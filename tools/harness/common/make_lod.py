@@ -153,7 +153,7 @@ if mode in ('automatic', 'sparse', 'skin'):
             elif mode == 'skin' and i == 2:
                 ini.write('handling = skip\nvb2 = ResourceWeights\nif DRAW_TYPE == 1\n    vb0 = ResourcePosition\n    draw = 40, 0\nendif\n')
             elif guarded and i == 1:
-                ini.write('vb1 = ResourceUV\n$ready = 1\n')
+                ini.write('vb1 = ResourceUV\nif $ready\n    handling = abort\nendif\n$ready = 1\n')
             elif stride:
                 ini.write(f'vb{i} = Resource{name}\n')
             else:

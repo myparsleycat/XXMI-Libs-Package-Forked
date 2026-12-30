@@ -942,8 +942,8 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		entry->entries[stage] = entries[stage] ? entries[stage] : "";
 	entry->vbs = 0;
 	entry->vbs_per_instance = 0;
-	entry->triangle_list = recipe && recipe->info.pInputAssemblyState &&
-		recipe->info.pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	const auto *assembly = recipe ? recipe->info.pInputAssemblyState : library && input ? info->pInputAssemblyState : nullptr;
+	entry->triangle_list = assembly && assembly->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	// Set while the pipeline is bound instead, the pointer is not looked at
 	for (i = 0; input && info->pDynamicState && i < info->pDynamicState->dynamicStateCount; i++) {
 		if (info->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
@@ -1247,6 +1247,7 @@ struct Region {
 	uint64_t lod_generation;
 	uint32_t hash;
 	bool hashed;
+	bool lod_attempted;
 	UINT hashed_frame, checked_frame;
 	BYTE samples[REGION_SAMPLES * REGION_SAMPLE_BYTES];
 	UINT component_vertices;
@@ -1505,7 +1506,8 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 		return hash;
 
 	region = &entry->regions[std::make_pair(offset, bytes)];
-	if (region->hashed && region->checked_frame == frame && (!lod_generation || lod_generation == region->lod_generation)) {
+	if (region->hashed && region->checked_frame == frame &&
+	    (!lod_generation || lod_generation == region->lod_generation || region->lod_attempted)) {
 		remember_region(buffer, offset, bytes, region);
 		return region->hash;
 	}
@@ -1540,10 +1542,9 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 	} else {
 		stats.regions_checked++;
 	}
-	if (lod_generation && region->lod_generation != lod_generation) {
-		LodSnapshots::capture(region->hash, data, bytes);
+	region->lod_attempted = lod_generation && region->lod_generation != lod_generation;
+	if (region->lod_attempted && LodSnapshots::capture(region->hash, data, bytes))
 		region->lod_generation = lod_generation;
-	}
 
 	ReleaseSRWLockShared(&memory_lock);
 

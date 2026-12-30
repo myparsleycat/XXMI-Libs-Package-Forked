@@ -1,4 +1,4 @@
-#include <d3d11_1.h>
+#include <d3d11_2.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cstdio>
@@ -118,13 +118,13 @@ static void check_constant_buffer_ranges(ID3D11Device *device, ID3D11DeviceConte
 			"the context wrapper forwards D3D11.1 constant buffer ranges");
 }
 
-enum class LodCase { Direct, Split, Skin, SeparateUV, Contested };
+enum class LodCase { Direct, Split, Skin, Guarded, SeparateUV, Contested };
 
 template<unsigned Count = 4>
 static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, LodCase mode = LodCase::Direct)
 {
 	const bool separate_uv = mode == LodCase::SeparateUV;
-	const bool skin = mode == LodCase::Skin || separate_uv;
+	const bool skin = mode == LodCase::Skin || mode == LodCase::Guarded || separate_uv;
 	const bool split = mode == LodCase::Split;
 	const uint16_t unrelated_indices[]{0, 1, 2, 0, 2, 3};
 	const auto buffer = [&](const auto &values, UINT bind) {
@@ -260,6 +260,18 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 		check_draw(6, .75f, .75f, "unused skin vertices do not identify a draw");
 		context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
 		check_draw(6, .25f, .25f, separate_uv ? "indexed draw reads replacement skin and separate UVs" : "first draw reads replacement skin and weights");
+		if (mode == LodCase::Guarded)
+			check_draw(6, .75f, .75f, "aborting the UV list restores the original streams");
+		if (mode == LodCase::Skin) {
+			ComPtr<ID3D11DeviceContext2> proxy;
+			require(context->QueryInterface(IID_PPV_ARGS(&proxy)), "query context2");
+			context->IASetVertexBuffers(0, 1, streams, strides, offsets);
+			proxy->SOSetTargets(1, skinned.GetAddressOf(), offsets);
+			proxy->SOSetTargets(0, nullptr, nullptr);
+			context->IASetVertexBuffers(0, 1, skinned.GetAddressOf(), strides, offsets);
+			check_draw(6, .75f, .75f, "a context2 stream-output binding invalidates the saved pose");
+			skin_mesh();
+		}
 		if (separate_uv) {
 			context->VSSetShader(extended_shader.Get(), nullptr, 0);
 			context->IASetInputLayout(extended_layout.Get());
@@ -498,6 +510,8 @@ int wmain(int argc, wchar_t **argv)
 	check_swap(device.Get(), context1.Get());
 	if (argc == 3 && !wcscmp(argv[2], L"skin"))
 		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::Skin);
+	else if (argc == 3 && !wcscmp(argv[2], L"guarded"))
+		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::Guarded);
 	else if (argc == 3 && !wcscmp(argv[2], L"separate-uv"))
 		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::SeparateUV);
 	else if (argc == 3 && !wcscmp(argv[2], L"split"))

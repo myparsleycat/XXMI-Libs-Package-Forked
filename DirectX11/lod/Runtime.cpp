@@ -1149,8 +1149,12 @@ LodSlots LodProgram::slots_for(uint32_t index, uint64_t shader, const DrawCallIn
 	auto it = direct.find(index);
 	if (it != direct.end())
 		return it->second && matches_draw_info(it->second->index, &call) ? it->second->slots : LodSlots{};
-	const auto *anchor = anchors[shader % anchors.size()].load(std::memory_order_acquire);
-	return anchor ? anchor->slots : has_indexed_meshes || has_components() ? LodSlots{0, 1, 2} : LodSlots{};
+	if (!direct.empty()) {
+		std::lock_guard lock(mutex);
+		if (auto anchor = anchors.find(shader); anchor != anchors.end())
+			return anchor->second;
+	}
+	return has_indexed_meshes || has_components() ? LodSlots{0, 1, 2} : LodSlots{};
 }
 
 bool LodProgram::check_level(LodLevel &level, const LodObservation &source, const LodObservation &target,
@@ -1339,9 +1343,11 @@ void LodProgram::submit(std::span<const LodObservation> entries, uintptr_t devic
 				continue;
 			previous = {entry, device, queue};
 			if (!plan.required) {
-				const auto bucket = entry.shader % anchors.size();
-				anchors[bucket].store(&plan, std::memory_order_release);
-				observed[bucket].store(plan.slots.mask(), std::memory_order_relaxed);
+				anchors[entry.shader] = plan.slots;
+				// Colliding layouts must both pass the fast filter for the exact shader lookup.
+				auto &bucket = observed[entry.shader % observed.size()];
+				const auto mask = bucket.load(std::memory_order_relaxed);
+				bucket.store(mask && mask != plan.slots.mask() ? UINT32_MAX : plan.slots.mask(), std::memory_order_relaxed);
 				previous.transition.observe(index, frame);
 				if (plan.store) {
 					plan.store->restore(entry, previous.transition);

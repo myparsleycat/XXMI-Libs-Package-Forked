@@ -1392,6 +1392,15 @@ bool HackerContext::BindLodSkin(const LodMesh &mesh)
 	return true;
 }
 
+void HackerContext::RestoreLodBindings()
+{
+	auto &saved = mLodBindings;
+	if (saved.split_blend)
+		mOrigContext1->IASetInputLayout(mCurrentInputLayout ? mCurrentInputLayout->GetOrigInputLayout() : nullptr);
+	mOrigContext1->IASetVertexBuffers(0, 3, saved.streams, saved.strides, saved.offsets);
+	mOrigContext1->IASetIndexBuffer(saved.index, saved.format, saved.index_offset);
+}
+
 void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::DRAW_PRE);
@@ -1768,10 +1777,7 @@ void HackerContext::AfterDraw(DrawContext &data)
 	// The bindings are the game's to change again from here:
 	if (data.lod_mesh && !IsDx12ShimContext()) {
 		auto &saved = mLodBindings;
-		if (saved.split_blend)
-			mOrigContext1->IASetInputLayout(mCurrentInputLayout ? mCurrentInputLayout->GetOrigInputLayout() : nullptr);
-		mOrigContext1->IASetVertexBuffers(0, 3, saved.streams, saved.strides, saved.offsets);
-		mOrigContext1->IASetIndexBuffer(saved.index, saved.format, saved.index_offset);
+		RestoreLodBindings();
 		for (auto *stream : saved.streams)
 			if (stream)
 				stream->Release();
@@ -3330,6 +3336,10 @@ void HackerContext::InvalidateBufferWrite(ID3D11Resource *resource)
 
 void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 {
+	if (mImmediateContext) {
+		lod_outputs.clear();
+		lod_output_bytes = 0;
+	}
 	const bool track = G->cache_resource_data != DataCacheBindFlags::INVALID || G->track_texture_subresources;
 	if (!list || (!track && !G->lod_program))
 		return;
@@ -3367,8 +3377,6 @@ STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
 		return;
 
 	mOrigContext1->ExecuteCommandList(pCommandList, RestoreContextState);
-	lod_outputs.clear();
-	lod_output_bytes = 0;
 	ApplyCommandListWrites(pCommandList);
 	ForgetDrawOutputViews();
 	ForgetGameBindings();

@@ -25,11 +25,12 @@ public:
 		return limit.load(std::memory_order_relaxed) ? epoch.load(std::memory_order_relaxed) : 0;
 	}
 	static void invalidate_buffers() { ++epoch; }
-	static void capture(uint32_t hash, const void *data, uint64_t size)
+	static bool capture(uint32_t hash, const void *data, uint64_t size)
 	{
 		if (size <= limit.load(std::memory_order_relaxed) && hash && data && size >= 6)
 			if (auto snapshots = current.load())
-				snapshots->keep(hash, data, uint32_t(size));
+				return snapshots->keep(hash, data, uint32_t(size));
+		return false;
 	}
 	LodGeometry find(const LodObservation &entry);
 	std::shared_ptr<const LodBytes> indices(uint32_t hash, uint32_t size);
@@ -47,7 +48,7 @@ private:
 	std::list<uint64_t> ages;
 	std::unordered_map<uint64_t, Block> contents;
 	uint32_t retained = 0, frame = 0, copied = 0;
-	void keep(uint32_t hash, const void *data, uint32_t size);
+	bool keep(uint32_t hash, const void *data, uint32_t size);
 };
 
 struct LodMeshCheck {

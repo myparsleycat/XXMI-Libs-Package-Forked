@@ -125,7 +125,7 @@ struct LodProgram {
 		if ((bindings & 7) == 7 && indexed_layouts.load(std::memory_order_relaxed))
 			return true;
 		const auto wanted = observed[shader % observed.size()].load(std::memory_order_relaxed);
-		return wanted && (bindings & wanted) == wanted;
+		return wanted == UINT32_MAX || (wanted && (bindings & wanted) == wanted);
 	}
 	LodSlots slots_for(uint32_t index, uint64_t shader, const DrawCallInfo &call) const;
 
@@ -301,7 +301,7 @@ private:
 	void observe_variant(const LodObservation &entry, uintptr_t device, uintptr_t queue, uint32_t frame);
 	std::shared_ptr<const LodDirect> variant(const LodObservation &entry, const DrawCallInfo &call, uintptr_t device, uint32_t frame);
 	static inline std::array<std::atomic_uint32_t, 256> observed;
-	std::array<std::atomic<const LodDirect *>, 256> anchors{};
+	std::unordered_map<uint64_t, LodSlots> anchors;
 	std::atomic_bool retired{};
 	LodPlan compile(const LodObservation &entry, uint32_t bones) const;
 	struct CachedPlan {

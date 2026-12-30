@@ -24,10 +24,11 @@ def inspect_buffer(folder, entries):
     if not path.is_relative_to(folder) or not path.is_file():
         return {'error': 'unavailable_file'}
     size = path.stat().st_size
+    result = {}
     stride = entries.get('stride', '')
     if stride.isdecimal() and len(stride) <= 10 and int(stride):
         rows, remainder = divmod(size, int(stride))
-        return {'bytes': size, 'stride': int(stride), 'vertices': rows, 'trailing_bytes': remainder}
+        result.update(bytes=size, stride=int(stride), vertices=rows, trailing_bytes=remainder)
     fmt = entries.get('format', '').upper().removeprefix('DXGI_FORMAT_')
     code = {'R16_UINT': '<H', 'R32_UINT': '<I'}.get(fmt)
     if code and size and size <= 32 << 20 and size % struct.calcsize(code) == 0:
@@ -38,8 +39,8 @@ def inspect_buffer(folder, entries):
         for index, in struct.iter_unpack(code, data):
             minimum = min(minimum, index)
             maximum = max(maximum, index)
-        return {'indices': size // struct.calcsize(code), 'min_index': minimum, 'max_index': maximum}
-    return {'bytes': size}
+        result.update(indices=size // struct.calcsize(code), min_index=minimum, max_index=maximum)
+    return result or {'bytes': size}
 
 
 def inspect_mod(path):

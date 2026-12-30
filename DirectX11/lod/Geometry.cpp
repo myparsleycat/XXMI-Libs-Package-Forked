@@ -14,24 +14,24 @@ void LodSnapshots::activate(std::shared_ptr<LodSnapshots> snapshots, uint32_t la
 		invalidate_buffers();
 }
 
-void LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
+bool LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
 {
 	const uint64_t key = (uint64_t(hash) << 32) | size;
 	{
 		std::lock_guard lock(mutex);
-		if (contents.contains(key))
-			return;
+		if (auto it = contents.find(key); it != contents.end())
+			return it->second.bytes != nullptr;
 		const auto now = G->frame_no.load(std::memory_order_relaxed);
 		if (frame != now) {
 			frame = now;
 			copied = 0;
 		}
 		if (size > (8u << 20) - copied)
-			return;
+			return false;
 		auto oldest = ages.begin();
 		while (contents.size() >= 2048 || size > (32u << 20) - retained) {
 			if (oldest == ages.end())
-				return;
+				return false;
 			auto victim = contents.find(*oldest++);
 			// A null block is reserved by a copy in progress. Workers and pending sources pin their bytes.
 			if (victim->second.bytes.use_count() != 1)
@@ -49,6 +49,7 @@ void LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
 	Dx12CopyWriteCombined(block->data(), bytes, size);
 	std::lock_guard lock(mutex);
 	contents.at(key).bytes = std::move(block);
+	return true;
 }
 
 std::shared_ptr<const LodBytes> LodSnapshots::block(uint32_t hash, uint64_t size)
