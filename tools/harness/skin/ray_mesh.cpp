@@ -44,6 +44,35 @@ int main()
 		overflow.assign(overflow.size(), write);
 		tracker.Submit(overflow, producer, 3, 1);
 		assert(!tracker.Lookup(mesh, 1));
+
+		auto indexed = fetch;
+		auto &uv = std::get<SkinTexcoord>(indexed.binding);
+		uv.index = {123, 0, 3, 1, 2};
+		tracker.Submit({&write, 1}, producer, 4, 2);
+		tracker.Submit({&indexed, 1}, consumer, 5, 2);
+		assert(!tracker.Lookup(mesh, 2));
+		tracker.Submit({&indexed, 1}, producer, 6, 2);
+		assert(tracker.Lookup(mesh, 2)->index == uv.index);
+		uv.index.hash = 456;
+		tracker.Submit({&indexed, 1}, producer, 7, 2);
+		const auto conflict = tracker.Lookup(mesh, 2);
+		assert(conflict && !conflict->index.hash);
+		tracker.Reset(3);
+		tracker.Submit({&indexed, 1}, producer, 8, 2);
+		assert(!tracker.Lookup(mesh, 2));
+		auto next_write = write;
+		auto unindexed = fetch;
+		next_write.generation = indexed.generation = unindexed.generation = 3;
+		uv.primary_count = uv.index.count;
+		const SkinObservation mixed[] = {next_write, unindexed, indexed, unindexed};
+		tracker.Submit(mixed, producer, 9, 3);
+		const auto learned = tracker.Lookup(mesh, 3);
+		assert(learned && learned->index == uv.index && learned->primary_count == uv.primary_count);
+		uv.primary_count = uv.index.count = 6;
+		tracker.Submit({&indexed, 1}, producer, 11, 3);
+		tracker.Submit({&indexed, 1}, producer, 12, 3);
+		const auto different_range = tracker.Lookup(mesh, 3);
+		assert(different_range && different_range->SameView(uv) && !different_range->index.hash);
 	}
 
 	GeometryHistory layouts;

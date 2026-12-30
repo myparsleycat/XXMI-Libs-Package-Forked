@@ -8,6 +8,7 @@
 #include <span>
 #include <unordered_map>
 #include <variant>
+#include "../lod/Observation.h"
 
 struct SkinMesh {
 	UINT64 source_va, source_serial, weights_va, weights_serial;
@@ -21,10 +22,20 @@ struct SkinTexcoord {
 	UINT64 va, serial;
 	UINT bytes, stride;
 	uint32_t hash, data_hash;
+	LodIndex index{};
+	UINT64 index_va = 0, index_serial = 0;
+	UINT index_bytes = 0;
+	UINT primary_count = 0;
 
 	bool SameView(const SkinTexcoord &other) const
 	{
 		return bytes == other.bytes && stride == other.stride && hash == other.hash && data_hash == other.data_hash;
+	}
+
+	bool MatchesPrimary(const SkinTexcoord &other) const
+	{
+		return SameView(other) && index.hash == other.index.hash && index_serial == other.index_serial &&
+			index.width == other.index.width && (index.first ? index.first : index.count) == other.primary_count;
 	}
 };
 
@@ -47,6 +58,8 @@ struct SkinObservation {
 	// A write without a mesh or skip invalidates overlapping producers.
 	std::variant<std::optional<SkinMesh>, SkinTexcoord, SkinCacheSection, SkinDraw> binding;
 	bool skip = false;
+	UINT64 pending_skin = 0;
+	UINT64 *replacement = nullptr;
 };
 
 class SkinMeshTracker {
@@ -66,6 +79,7 @@ class SkinMeshTracker {
 		SkinTexcoord uv;
 		UINT frame;
 		State state = State::Available;
+		bool index_conflict = false;
 	};
 	struct Hash {
 		size_t operator()(const SkinMesh &mesh) const
@@ -85,7 +99,8 @@ public:
 	void Reset(UINT64 config);
 	void Submit(std::span<const SkinObservation> observations, ID3D12CommandQueue *queue, UINT64 order, UINT frame);
 	void Expire(UINT frame);
-	std::optional<SkinTexcoord> Lookup(const SkinMesh &mesh, UINT frame);
+	std::optional<SkinTexcoord> Lookup(const SkinMesh &mesh, UINT frame, bool *unknown = nullptr);
+	std::optional<SkinTexcoord> PendingView(UINT64 output, UINT64 pending);
 };
 
 extern SkinMeshTracker dx12_skin_meshes;

@@ -18,6 +18,8 @@ void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D
 	std::lock_guard lock(mutex);
 	const bool truncated = observations.size() > limit;
 	for (const auto &event : observations) {
+		if (event.replacement)
+			*event.replacement = 0;
 		if (const auto *draw = std::get_if<SkinDraw>(&event.binding)) {
 			*draw->hidden = !truncated && event.generation == generation && Hidden(event, *draw, queue, frame);
 			continue;
@@ -57,6 +59,10 @@ void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D
 		using State = Association::State;
 		const auto &uv = std::get<SkinTexcoord>(event.binding);
 		auto known = associations.find(mesh);
+		if (event.replacement && event.pending_skin == source.write.pending_skin && frame == source.frame) {
+			*event.replacement = known == associations.end() ? !uv.index.first :
+				known->second.state == State::Available && uv.MatchesPrimary(known->second.uv);
+		}
 		if (!uv.hash || uv.bytes != UINT64(mesh.count) * uv.stride) {
 			if (known != associations.end() && known->second.state == State::Available)
 				known->second.state = State::Unavailable;
@@ -69,7 +75,25 @@ void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D
 			known->second.state = State::Conflict;
 			known->second.frame = frame;
 		} else {
-			known->second = {uv, frame};
+			auto &previous = known->second;
+			auto &known_uv = previous.uv;
+			previous.frame = frame;
+			previous.state = State::Available;
+			known_uv.va = uv.va;
+			known_uv.serial = uv.serial;
+			if (!uv.index.hash || previous.index_conflict)
+				continue;
+			const auto primary = known_uv.primary_count;
+			if (known_uv.index.hash && (known_uv.index.hash != uv.index.hash ||
+			    known_uv.index.width != uv.index.width || (!uv.index.first && primary && primary != uv.index.count))) {
+				previous.index_conflict = true;
+				known_uv.index = {};
+				known_uv.primary_count = 0;
+				continue;
+			}
+			known_uv = uv;
+			if (!uv.primary_count)
+				known_uv.primary_count = primary;
 		}
 	}
 }
@@ -101,14 +125,33 @@ bool SkinMeshTracker::Hidden(const SkinObservation &fetch, const SkinDraw &draw,
 	return false;
 }
 
-std::optional<SkinTexcoord> SkinMeshTracker::Lookup(const SkinMesh &mesh, UINT frame)
+std::optional<SkinTexcoord> SkinMeshTracker::Lookup(const SkinMesh &mesh, UINT frame, bool *unknown)
 {
 	std::lock_guard lock(mutex);
 	auto found = associations.find(mesh);
-	if (found == associations.end() || found->second.state != Association::State::Available ||
-		frame - found->second.frame > idle_frames)
+	const bool missing = found == associations.end() || frame - found->second.frame > idle_frames;
+	if (unknown)
+		*unknown = missing;
+	if (missing || found->second.state != Association::State::Available)
 		return std::nullopt;
 	return found->second.uv;
+}
+
+std::optional<SkinTexcoord> SkinMeshTracker::PendingView(UINT64 output, UINT64 pending)
+{
+	std::lock_guard lock(mutex);
+	const auto it = producers.find(output);
+	if (it == producers.end() || it->second.write.pending_skin != pending)
+		return std::nullopt;
+	const auto &mesh = std::get<std::optional<SkinMesh>>(it->second.write.binding);
+	if (!mesh)
+		return std::nullopt;
+	auto known = associations.find(*mesh);
+	if (known == associations.end())
+		return SkinTexcoord{};
+	if (known->second.state != Association::State::Available || !known->second.uv.primary_count)
+		return std::nullopt;
+	return known->second.uv;
 }
 
 void SkinMeshTracker::Expire(UINT frame)
