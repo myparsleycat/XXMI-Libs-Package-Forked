@@ -622,13 +622,6 @@ static size_t Texture2DLength(
 {
 	UINT block_size, padded_width, padded_height;
 
-	// We might simply be able to use SysMemSlicePitch. The documentation
-	// indicates that it has "no meaning" for a 2D texture, but then in the
-	// Remarks section indicates that it should be set to "the size of the
-	// entire 2D surface in bytes"... but somehow I don't trust it - after
-	// all, we don't set it when creating the stereo texture and that works!
-	// https://msdn.microsoft.com/en-us/library/windows/desktop/ff476220(v=vs.85).aspx
-
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
 	UINT mip_width = max(pDesc->Width >> level, 1);

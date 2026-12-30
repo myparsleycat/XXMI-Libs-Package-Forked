@@ -126,20 +126,12 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\hlslcc.h" />
-    <ClInclude Include="include\hlslcc.hpp" />
-    <ClInclude Include="include\pstdint.h" />
     <ClInclude Include="internal_includes\debug.h" />
     <ClInclude Include="internal_includes\decode.h" />
-    <ClInclude Include="internal_includes\hlsl_opcode_funcs_glsl.h" />
-    <ClInclude Include="internal_includes\languages.h" />
     <ClInclude Include="internal_includes\reflect.h" />
-    <ClInclude Include="internal_includes\shaderLimits.h" />
     <ClInclude Include="internal_includes\structs.h" />
     <ClInclude Include="internal_includes\tokens.h" />
     <ClInclude Include="internal_includes\tokensDX9.h" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="internal_includes\hlsl_opcode_funcs.glsl" />
   </ItemGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

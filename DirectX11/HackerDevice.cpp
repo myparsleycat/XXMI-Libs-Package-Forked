@@ -786,8 +786,6 @@ static bool ReplaceHLSLShader(__in UINT64 hash, const wchar_t *pShaderType,
 			// Compile replacement.
 			LogInfo("    compiling replacement HLSL code with shader model %s\n", tmpShaderModel);
 
-			// TODO: Add #defines for StereoParams and IniParams
-
 			ID3DBlob *errorMsgs = nullptr;
 			ID3DBlob *compiledOutput = 0;
 			// Pass the real filename and use the standard include handler so that
@@ -1063,8 +1061,6 @@ static bool DecompileAndPossiblyPatchShader(__in UINT64 hash,
 		tmpShaderModel = shaderModel.c_str();
 
 	LogInfo("    compiling fixed HLSL code with shader model %s, size = %Iu\n", tmpShaderModel, decompiledCode.size());
-
-	// TODO: Add #defines for StereoParams and IniParams
 
 	ID3DBlob *pErrorMsgs = nullptr;
 	ID3DBlob *pCompiledOutput = NULL;
@@ -2150,10 +2146,6 @@ static bool check_texture_override_iteration(TextureOverride *textureOverride)
 
 // Template specialisations to override resource descriptions.
 // TODO: Refactor this to use common code with CustomResource.
-// TODO: Add overrides for BindFlags since they can affect the stereo mode.
-// Maybe MiscFlags as well in case we need to do something like forcing a
-// buffer to be unstructured to allow it to be steroised when
-// StereoFlagsDX10=0x000C000.
 
 template <typename DescType>
 static void override_resource_desc_common_2d_3d(DescType *desc, TextureOverride *textureOverride)
@@ -2240,11 +2232,7 @@ static const DescType* process_texture_override(uint32_t hash,
 		*newDesc = *origDesc;
 		ret = newDesc;
 
-		// We go through each matching texture override applying any
-		// resource description and stereo mode overrides. The texture
-		// overrides with higher priorities come later in the list, so
-		// if there are any conflicts they will override the earlier
-		// lower priority ones.
+		// Higher-priority overrides apply last.
 		for (i = 0; i < matches.size(); i++) {
 			textureOverride = matches[i];
 
@@ -2381,7 +2369,6 @@ static bool heuristic_could_be_possible_resolution(unsigned width, unsigned heig
 	if (width < 640 || height < 480)
 		return false;
 
-	// Assume square textures are not a resolution, like 3D Vision:
 	if (width == height)
 		return false;
 

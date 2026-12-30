@@ -379,13 +379,6 @@ void FrameAnalysisContext::FrameAnalysisLogMiscArray(UINT start, UINT len, void 
 	}
 }
 
-static void FrameAnalysisLogQuery(ID3D11Query *query)
-{
-	D3D11_QUERY_DESC desc;
-
-	query->GetDesc(&desc);
-}
-
 void FrameAnalysisContext::FrameAnalysisLogAsyncQuery(ID3D11Asynchronous *async)
 {
 	AsyncQueryType type;
@@ -592,13 +585,7 @@ void FrameAnalysisContext::Dump2DResourceImmediateCtx(ID3D11Texture2D *staging,
 
 	if ((analyse_options & FrameAnalysisOptions::FMT_2D_JPS) ||
 	    (analyse_options & FrameAnalysisOptions::FMT_2D_AUTO)) {
-		// save a JPS file. This will be missing extra channels (e.g.
-		// transparency, depth buffer, specular power, etc) or bit depth that
-		// can be found in the DDS file, but is generally easier to work with.
-		//
-		// Not all formats can be saved as JPS with this function - if
-		// only dump_rt was specified (as opposed to dump_rt_jps) we
-		// will dump out DDS files for those instead.
+		// JPEG omits channels such as alpha. Automatic mode falls back to DDS if encoding fails.
 		filename.replace(ext, wstring::npos, wic_ext);
 		save_filename.replace(save_ext, wstring::npos, wic_ext);
 		FALogInfo(L"Dumping Texture2D %ls -> %ls\n", filename.c_str(), save_filename.c_str());
@@ -658,11 +645,7 @@ void FrameAnalysisContext::Dump2DResource(ID3D11Texture2D *resource, wchar_t
 	ID3D11Texture2D *staging = resource;
 	D3D11_TEXTURE2D_DESC staging_desc, *desc = orig_desc;
 
-	// In order to de-dupe Texture2D resources, we need to compare their
-	// contents before dumping them to a file, so we copy them into a
-	// staging resource (if we did not already do so earlier for the
-	// reverse stereo blit). DirectXTK will notice this has been done and
-	// skip doing it again.
+	// Deduplication requires reading the texture contents before encoding.
 	resource->GetDesc(&staging_desc);
 	if (DesktopAnalysis::Recording()) {
 		uint64_t bytes = 0;
@@ -721,7 +704,6 @@ HRESULT FrameAnalysisContext::CreateStagingResource(ID3D11Texture2D **resource,
 	// D3D11_RESOURCE_MISC_TEXTURECUBE
 	desc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
 
-	// Must resolve MSAA surfaces before the reverse stereo blit:
 	desc.SampleDesc.Count = 1;
 	desc.SampleDesc.Quality = 0;
 
@@ -1878,10 +1860,9 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 			FALogInfo(L"Skipped dumping Texture1D: %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-			if (analyse_options & FrameAnalysisOptions::FMT_2D_MASK) {
-				if (analyse_options & FrameAnalysisOptions::MONO)
-					Dump2DResource((ID3D11Texture2D*)resource, filename, NULL, format);
-			} else
+			if (analyse_options & FrameAnalysisOptions::FMT_2D_MASK)
+				Dump2DResource((ID3D11Texture2D*)resource, filename, NULL, format);
+			else
 				FALogInfo(L"Skipped dumping Texture2D (No Texture2D formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
@@ -2869,7 +2850,10 @@ void FrameAnalysisContext::update_per_draw_analyse_options()
 
 void FrameAnalysisContext::set_default_dump_formats(bool draw)
 {
-	// Textures: default to .jps when possible, .bin otherwise:
+	// Keep the legacy format bits consistent for deferred dumps.
+	analyse_options &= (FrameAnalysisOptions)~FrameAnalysisOptions::STEREO_MASK;
+	analyse_options |= FrameAnalysisOptions::MONO;
+
 	if (!(analyse_options & FrameAnalysisOptions::FMT_2D_MASK))
 		analyse_options |= FrameAnalysisOptions::FMT_2D_AUTO;
 
@@ -2909,27 +2893,6 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 	}
 	update_per_draw_analyse_options();
 
-	// Update: We now have an option to allow analysis on deferred
-	// contexts, because it can still be useful to dump some types of
-	// resources in these cases. Render and depth targets will be pretty
-	// useless, and their use in texture slots will be similarly useless,
-	// but textures that come from the CPU, constant buffers, vertex
-	// buffers, etc that aren't changed on the GPU can still be useful.
-	//
-	// Later we might want to think about ways  we could analyse render
-	// targets & UAVs in deferred contexts - a simple approach would be to
-	// dump out the back buffer after executing a command list in the
-	// immediate context, however this would only show the combined result
-	// of all the draw calls from the deferred context, and not the results
-	// of the individual draw operations.
-	//
-	// Another more in-depth approach would be to create the stereo
-	// resources now and issue the reverse blits, then dump them all after
-	// executing the command list. Note that the NVAPI call is not
-	// per-context and therefore may have threading issues, and it's not
-	// clear if it would have to be enabled while submitting the copy
-	// commands in the deferred context, or while playing the command queue
-	// in the immediate context, or both.
 	if (!(analyse_options & FrameAnalysisOptions::DEFRD_CTX_MASK) &&
 	   (GetPassThroughOrigContext1()->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)) {
 		draw_call++;
@@ -2944,9 +2907,6 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 			if (hashes[i])
 				ShaderRecords::Save("D3D11", G->analyse_frame_no, draw_call, hashes[i], names[i]);
 	}
-	analyse_options &= (FrameAnalysisOptions)~FrameAnalysisOptions::STEREO_MASK;
-	analyse_options |= FrameAnalysisOptions::MONO;
-
 	set_default_dump_formats(true);
 
 	// Grab the critical section now as we may need it several times during
@@ -3000,10 +2960,6 @@ void FrameAnalysisContext::_FrameAnalysisAfterUpdate(ID3D11Resource *resource,
 		return;
 	}
 
-	// Don't bother trying to dump as stereo - Map/Unmap/Update are inherently mono
-	analyse_options &= (FrameAnalysisOptions)~FrameAnalysisOptions::STEREO_MASK;
-	analyse_options |= FrameAnalysisOptions::MONO;
-
 	set_default_dump_formats(false);
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
@@ -3052,9 +3008,6 @@ void FrameAnalysisContext::FrameAnalysisDump(ID3D11Resource *resource, FrameAnal
 		// analyse_options though.
 		analyse_options |= FrameAnalysisOptions::DEFRD_CTX_DELAY;
 	}
-
-	analyse_options &= (FrameAnalysisOptions)~FrameAnalysisOptions::STEREO_MASK;
-	analyse_options |= FrameAnalysisOptions::MONO;
 
 	set_default_dump_formats(false);
 

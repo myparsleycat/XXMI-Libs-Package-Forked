@@ -9,8 +9,6 @@ int GetResourceFromBindingPoint(const ResourceGroup eGroup, const uint32_t ui32B
 
 void GetConstantBufferFromBindingPoint(const ResourceGroup eGroup, const uint32_t ui32BindPoint, const ShaderInfo* psShaderInfo, ConstantBuffer** ppsConstBuf);
 
-int GetInterfaceVarFromOffset(uint32_t ui32Offset, ShaderInfo* psShaderInfo, ShaderVar** ppsShaderVar);
-
 uint32_t ShaderVarSize(ShaderVarType* psType, uint32_t* singularSize);
 
 int GetShaderVarFromOffset(const uint32_t ui32Vec4Offset,

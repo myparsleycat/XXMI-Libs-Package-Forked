@@ -504,10 +504,6 @@ void wrap_swap_chain(HackerDevice *hackerDevice,
 		}
 	}
 
-	// For 3DMigoto's crash handler emergency switch to windowed mode function:
-	if (overrideSwapChainDesc && !overrideSwapChainDesc->Windowed)
-		last_fullscreen_swap_chain = origSwapChain;
-
 	// When creating a new swapchain, we can assume this is the game creating
 	// the most important object. Return the wrapped swapchain to the game so it
 	// will call our Present.

@@ -1085,17 +1085,6 @@ void RunCommandList(HackerDevice *mHackerDevice,
 	EndSlotCacheScope(mHackerContext);
 }
 
-void RunResourceCommandList(HackerDevice *mHackerDevice,
-		HackerContext *mHackerContext,
-		CommandList *command_list,
-		ID3D11Resource **resource,
-		bool post)
-{
-	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
-			NULL, resource, NULL, post);
-	EndSlotCacheScope(mHackerContext);
-}
-
 void RunViewCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -6357,9 +6346,7 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::EFFECTIVE_DPI:
 			return get_effective_dpi();
 		case ParamOverrideType::SLI:
-			return 0;
 		case ParamOverrideType::STEREO_ACTIVE:
-			return 0;
 		case ParamOverrideType::STEREO_AVAILABLE:
 			return 0;
 		case ParamOverrideType::DX12:
@@ -6535,11 +6522,7 @@ bool CommandListOperand::static_evaluate(float *ret, StaticEvaluation mode)
 			}
 			break;
 		case ParamOverrideType::SLI:
-			*ret = 0.0;
-			return true;
 		case ParamOverrideType::STEREO_ACTIVE:
-			*ret = 0.0;
-			return true;
 		case ParamOverrideType::STEREO_AVAILABLE:
 			*ret = 0.0;
 			return true;
@@ -6937,51 +6920,6 @@ inline bool ParseFloatToken(std::wstring_view input, float& out, size_t& length)
 	return true;
 }
 
-inline bool ParseHashToken(const wstring& input, uint64_t& out, size_t& length)
-{
-	out = 0;
-	length = 0;
-
-	const wchar_t* begin = input.c_str();
-	const wchar_t* p = begin;
-
-	// Optional 0x prefix.
-	if (p[0] == L'0' && (p[1] == L'x' || p[1] == L'X'))
-		p += 2;
-
-	uint64_t value = 0;
-	size_t digits = 0;
-
-	for (; *p; ++p)
-	{
-		unsigned int digit;
-
-		if (*p >= L'0' && *p <= L'9')
-			digit = *p - L'0';
-		else if (*p >= L'a' && *p <= L'f')
-			digit = *p - L'a' + 10;
-		else if (*p >= L'A' && *p <= L'F')
-			digit = *p - L'A' + 10;
-		else
-			break;
-
-		// Maximum 64-bit hash: 16 hexadecimal digits.
-		if (digits >= 16)
-			return false;
-
-		value = (value << 4) | digit;
-		++digits;
-	}
-
-	if (digits == 0)
-		return false;
-
-	out = value;
-	length = static_cast<size_t>(p - begin);
-
-	return true;
-}
-
 #pragma endregion CommandLexer
 
 
@@ -7156,50 +7094,6 @@ bool CommandArgumentReader::GetFilter(ResourceFilterTarget* out, bool is_source,
 	ConsumeToken();
 
 	LogDebugW(L"  ResourceFilterTarget: '%ls'\n", token.c_str());
-
-	return true;
-}
-
-bool CommandArgumentReader::GetFloat(float* out)
-{
-	wstring token;
-
-	if (!PeekToken(&token))
-		return false;
-
-	size_t len;
-
-	if (!ParseFloatToken(token, *out, len) || len != token.size())
-	{
-		SetError(L"Invalid float: " + token, m_peek_start_pos);
-		return false;
-	}
-
-	ConsumeToken();
-
-	LogDebugW(L"  Float: '%ls'\n", token.c_str());
-
-	return true;
-}
-
-bool CommandArgumentReader::GetHash(uint64_t* out)
-{
-	wstring token;
-
-	if (!PeekToken(&token))
-		return false;
-
-	size_t len;
-
-	if (!ParseHashToken(token, *out, len) || len != token.size())
-	{
-		SetError(L"Invalid hash: " + token, m_peek_start_pos);
-		return false;
-	}
-
-	ConsumeToken();
-
-	LogDebugW(L"  Hash: '%ls'\n", token.c_str());
 
 	return true;
 }
@@ -7610,7 +7504,7 @@ static std::wstring_view lex_function(std::wstring_view remain)
 // `token` is the caller's working token, shared across calls:
 // it carries the candidate into each parse_* attempt,
 // and the "Unrecognised identifier" message shows the last candidate it held.
-static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand, wstring& token, const wstring* ini_namespace, CommandListScope* scope, bool resolve)
+static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand, wstring& token, const wstring* ini_namespace, CommandListScope* scope)
 {
 	// Numeric Literal
 	if (std::isdigit(remain[0]) || remain[0] == L'.')
@@ -7629,17 +7523,6 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 		}
 
 		throw CommandListSyntaxError(L"Float not recognized: " + wstring(remain), operand->token_pos);
-	}
-
-	// Compatibility checks run before variables and resources are registered.
-	if (!resolve) {
-		const size_t length = remain[0] == L'$' && !remain.starts_with(L"$pool")
-			? FindVariableTokenEnd(remain, 1)
-			: FindResourceCopyTargetTokenEnd(remain, wcschr(L"@#$", remain[0]) ? 1 : 0);
-		if (!length)
-			throw CommandListSyntaxError(L"Unrecognised identifier", operand->token_pos);
-		token.assign(remain.substr(0, length));
-		return length;
 	}
 
 	// Variable
@@ -7772,7 +7655,7 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 	throw CommandListSyntaxError(L"Unrecognised identifier: " + token, operand->token_pos);
 }
 
-static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, const wstring* ini_namespace, CommandListScope* scope, uint32_t* operator_mask, bool resolve)
+static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, const wstring* ini_namespace, CommandListScope* scope, uint32_t* operator_mask)
 {
 	const wstring& expr = *expression;
 
@@ -7825,9 +7708,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 
 		auto operand = make_shared<CommandListOperand>(friendly_pos, token);
 
-		pos += lex_operand(remain, operand.get(), token, ini_namespace, scope, resolve);
-		if (!resolve)
-			operand->token = token;
+		pos += lex_operand(remain, operand.get(), token, ini_namespace, scope);
 
 		tree->tokens.emplace_back(std::move(operand));
 
@@ -8464,14 +8345,14 @@ static void log_syntax_tree(T token, const char *msg)
 
 #pragma region CommandListExpressions
 
-static std::shared_ptr<CommandListEvaluatable> parse_expression(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope, bool resolve)
+bool CommandListExpression::parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope)
 {
 	CommandListSyntaxTree tree(0);
 
 	uint32_t operator_mask = 0;
 
 	try {
-		tokenise(expression, &tree, ini_namespace, scope, &operator_mask, resolve);
+		tokenise(expression, &tree, ini_namespace, scope, &operator_mask);
 
 		group_parenthesis(&tree);
 
@@ -8511,29 +8392,15 @@ static std::shared_ptr<CommandListEvaluatable> parse_expression(const wstring *e
 		if (operator_mask & OP_OR)
 			transform_operators_recursive(&tree, or_operators, ARRAYSIZE(or_operators), false, false);
 
-		return tree.finalise();
+		evaluatable = tree.finalise();
 	} catch (const CommandListSyntaxError &e) {
-		if (!resolve)
-			return nullptr;
 		LogOverlay(LOG_WARNING_MONOSPACE,
 				"Syntax Error: %S\n"
 				"              %*s: %S\n",
 				expression->c_str(), (int)e.pos+1, "^", e.msg.c_str());
-		return nullptr;
-	}
-}
-
-std::shared_ptr<CommandListEvaluatable> CommandListExpression::parse_unbound(const wstring &expression)
-{
-	return parse_expression(&expression, nullptr, nullptr, false);
-}
-
-bool CommandListExpression::parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope)
-{
-	auto parsed = parse_expression(expression, ini_namespace, scope, true);
-	if (!parsed)
 		return false;
-	evaluatable = std::move(parsed);
+	}
+
 	log_syntax_tree(evaluatable, "Final syntax tree:\n");
 	compile();
 	return true;
@@ -10038,18 +9905,6 @@ bool CustomResource::AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_M
 	bind_flags = (D3D11_BIND_FLAG)(bind_flags | extra_bind_flags);
 
 	return true;
-}
-
-// Takes ownership of data. Must be allocated with malloc() and must not be freed by the caller.
-void CustomResource::InitializeHandleInfo(void* data, size_t data_size)
-{
-	if (!data || !data_size)
-		return;
-
-	if (!handle_info)
-		handle_info = std::make_unique<ResourceHandleInfo>();
-
-	handle_info->SetDataCache(data, data_size);
 }
 
 void CustomResource::SetHashReference(ID3D11Resource *source, UINT origin, UINT size)
@@ -11599,11 +11454,6 @@ float MemberArg::GetValue(CommandListState* state)
 	return variable ? *variable : constant_value;
 }
 
-const std::wstring& MemberArg::GetString() const
-{
-	return constant_string;
-}
-
 IniParserResult SyntaxTarget::extract_arguments(const wchar_t* target, size_t& length, const wchar_t*& args_start, const wchar_t*& args_end)
 {
 	args_start = nullptr;
@@ -11707,40 +11557,9 @@ bool SyntaxTarget::ParseMemberArguments(
 		switch (member.args[i])
 		{
 		case MemberArg::Type::String:
-		{
-			wstring value;
-
-			if (!args.GetToken(&value, CommandArgumentReader::PeekMode::Argument))
+			if (!args.GetToken(&member_args[i].constant_string, CommandArgumentReader::PeekMode::Argument))
 				return args.Fail();
-
-			member_args[i].constant_string = value;
-			member_args[i].type = MemberArg::Type::String;
 			break;
-		}
-
-		case MemberArg::Type::Hash:
-		{
-			uint64_t hash;
-
-			if (!args.GetHash(&hash))
-				return args.Fail();
-
-			member_args[i].constant_hash = hash;
-			member_args[i].type = MemberArg::Type::Hash;
-			break;
-		}
-
-		case MemberArg::Type::Resource:
-		{
-			auto resource = std::make_unique<ResourceCopyTarget>();
-
-			if (!args.GetTarget(resource.get(), true, CommandArgumentReader::PeekMode::Token, false, false))
-				return args.Fail();
-
-			member_args[i].resource = std::move(resource);
-			member_args[i].type = MemberArg::Type::Resource;
-			break;
-		}
 
 		case MemberArg::Type::Filter:
 		{
@@ -11750,12 +11569,10 @@ bool SyntaxTarget::ParseMemberArguments(
 				return args.Fail();
 
 			member_args[i].filter = std::move(filter);
-			member_args[i].type = MemberArg::Type::Filter;
 			break;
 		}
 
 		case MemberArg::Type::Unsigned:
-		case MemberArg::Type::Signed:
 		case MemberArg::Type::Float:
 		{
 			unique_ptr<CommandListExpression> expression;
@@ -11765,7 +11582,6 @@ bool SyntaxTarget::ParseMemberArguments(
 
 			const CommandListOperand *operand = expression->evaluatable->as_operand;
 			MemberArg number;
-			number.type = member.args[i];
 			if (operand && operand->type == ParamOverrideType::VALUE)
 				number.constant_value = operand->val;
 			else if (operand && operand->type == ParamOverrideType::VARIABLE)
@@ -11836,15 +11652,14 @@ bool ShaderTarget::ParseTarget(const wchar_t* target, bool is_source, const wstr
 		return false;
 
 	if (evaluation_mode == ShaderTargetEvaluationMode::MATERIAL_PASS) {
-		layout = FindTextureLayout(member_args[0].GetString(), ini_namespace);
+		layout = FindTextureLayout(member_args[0].constant_string, ini_namespace);
 		if (!layout || std::wstring_view(target, length) != L"ps")
 			return false;
 	}
 	if (evaluation_mode == ShaderTargetEvaluationMode::MATERIAL_SLOT) {
-		const int role = MaterialTextureRole(member_args[0].GetString());
+		const int role = MaterialTextureRole(member_args[0].constant_string);
 		if (role < 0 || std::wstring_view(target, length) != L"ps")
 			return false;
-		member_args[0].type = MemberArg::Type::Unsigned;
 		member_args[0].constant_value = static_cast<float>(role);
 	}
 
@@ -12413,14 +12228,6 @@ IniParserResult ResourceCopyTarget::ParseTargetPipelineSlot(const wchar_t*& targ
 	}
 
 	return IniParserResult::TOKEN_NOT_FOUND;
-}
-
-bool contains_whitespace(const wchar_t* str, size_t len)
-{
-	while (len--)
-		if (iswspace(*str++))
-			return true;
-	return false;
 }
 
 bool ResourceCopyTarget::IsRange() const
@@ -13229,7 +13036,7 @@ static CommandListCommand* parse_layout_operation(
 	}
 
 	// SemanticName must be [A-Z_0-9] with max length of 256.
-	arg0 = dst.member_args[0].GetString();
+	arg0 = dst.member_args[0].constant_string;
 	std::transform(arg0.begin(), arg0.end(), arg0.begin(), ::towupper);
 	if (arg0.size() > 256 || arg0.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != std::wstring::npos)
 		goto bail;
@@ -19327,7 +19134,7 @@ static bool is_frame_state_target(const ResourceCopyTarget &target)
 	if (reads_resource_contents(target.evaluation_mode))
 		return false;
 	for (const MemberArg &arg : target.member_args) {
-		if (arg.resource || arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
+		if (arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
 			return false;
 	}
 	return (!target.pool_dynamic_index_expression || is_frame_state_expression(target.pool_dynamic_index_expression->evaluatable.get()))

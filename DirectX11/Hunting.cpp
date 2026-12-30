@@ -868,10 +868,7 @@ static bool ReloadShader(wchar_t *shaderPath, wchar_t *fileName, HackerDevice *d
 			G->mReloadedShaders[oldShader].replacement_from_regex = false;
 			G->mReloadedShaders[oldShader].replacement_from_fingerprint = false;
 
-			// We do *not* replace the byteCode in the ReloadedShaders map,
-			// since that is used in future CopyToFixes and ShaderRegex which
-			// needs the original bytecode - this was the cause of our duplicate
-			// StereoParams bug.
+			// CopyToFixes and ShaderRegex need the original bytecode.
 
 			// Any shaders that we load from disk are no longer
 			// candidates for auto patching:
@@ -2677,13 +2674,6 @@ void RegisterVisitedVertexBufferNoLock(uint32_t hash, uint32_t slot_id)
 	G->mVisitedVertexBuffers.insert(hash);
 	if (G->overlay_buffer_hash_lifetime >= 0)
 		G->mVisitedVertexBuffersLastSeenFrame[hash] = hunting_frame;
-}
-
-void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
-{
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	RegisterVisitedVertexBufferNoLock(hash, slot_id);
-	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uint32_t, unsigned>* lastSeenFrames)

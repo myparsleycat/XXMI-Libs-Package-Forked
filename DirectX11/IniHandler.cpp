@@ -2747,15 +2747,7 @@ static void ParseConstantsSection()
 	// time initialisation.
 	LogInfo("[Constants]\n");
 
-	// We pass this section in two stages - the first pass is only looking
-	// for global variable declarations, and the second pass is as any
-	// other command list (with one extra flag to tell it not to warn about
-	// the "global" keyword). The reason for this is so that a global
-	// variable defined in an included config file can be set from the
-	// [Constants] section in the main d3dx.ini or potentially another
-	// config file (d3dx_user.ini?). This covers cases such as setting the
-	// 3dvision2sbs mode, but still ensures that setting the variable will
-	// throw an error if 3dvision2sbs.ini was not included.
+	// Register globals from all included files before resolving assignments in [Constants].
 
 	command_list_globals.clear();
 	persistent_variables.clear();
@@ -4542,15 +4534,6 @@ static void parse_texture_override_fuzzy_match(const wchar_t *section, FuzzyText
 			ARRAYSIZE(ResourceDimensions), 1);
 	fuzzy->set_resource_type((D3D11_RESOURCE_DIMENSION)ival);
 
-	// We always use match_usage=default if it is not explicitly specified,
-	// since forcing the stereo mode doesn't make much sense for other
-	// usage types and forcing immutable resources to mono/stereo is
-	// suspected, though not confirmed of possibly contributing to some
-	// driver crashes, and this shouldn't hurt if that is not the case:
-	// https://forums.geforce.com/default/topic/1029242/3d-vision/mass-effect-andromeda-100-plus-10-3d-vision-ready-fix/post/5279617/#5279617
-	//
-	// If someone needs to match a different usage type they can always
-	// explicitly specify it, or match by hash.
 	ival = GetIniEnum(section, L"match_usage",
 			D3D11_USAGE_DEFAULT, &found, L"D3D11_USAGE_",
 			ResourceUsage, ARRAYSIZE(ResourceUsage), 0);
