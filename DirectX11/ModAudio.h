@@ -13,6 +13,23 @@ namespace ModAudio {
 enum class Trigger { Rising, Falling, Change, WhileTrue };
 enum class Retrigger { Ignore, Restart, Overlap };
 
+enum class Status : uint32_t {
+	Stopped = 0,
+	Playing = 2,
+	Finished = 3,
+	Failed = 4,
+};
+
+enum class Property : uint8_t {
+	Invalid,
+	Position,
+	Length,
+	Playing,
+	Status,
+	Volume,
+	Rate,
+};
+
 struct Settings {
 	bool enabled = true;
 	float volume = 1;
@@ -52,9 +69,20 @@ class Command {
 public:
 	explicit Command(unsigned index);
 	bool enabled() const { return session != nullptr; }
-	void play(float gain, bool draw, unsigned frame, float rate = 1, Levels modulation = {});
+	void play(float gain, bool draw, unsigned frame, float rate = 1, Levels modulation = {}, double start_ms = 0);
 	void stop(unsigned duration = UINT32_MAX);
 	void trigger(bool value, bool draw, unsigned frame, Levels modulation = {});
+};
+
+class Query {
+	std::shared_ptr<Session> session;
+	unsigned index = 0;
+
+public:
+	Query() = default;
+	explicit Query(unsigned index);
+	float read(Property property) const;
+	void request_preload() const;
 };
 
 void Cancel();

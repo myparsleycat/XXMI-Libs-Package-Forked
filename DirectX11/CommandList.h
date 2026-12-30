@@ -25,6 +25,7 @@
 #include "HackerInputLayout.h"
 #include "VideoTexture.h"
 #include "WindowInput.h"
+#include "ModAudio.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -2350,6 +2351,7 @@ enum class ParamOverrideType {
 	DLL_GAME_TARGETS,
 	DLL_GAME_TEXTURE_COPY,
 	RESOURCE_FILTER,
+	SOUND,
 };
 static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] = {
 	{L"rt_width", ParamOverrideType::RT_WIDTH},
@@ -2429,6 +2431,10 @@ public:
 	// For scissor rectangle:
 	unsigned scissor;
 
+	// For SOUND type:
+	ModAudio::Query sound_query;
+	ModAudio::Property sound_property;
+
 	CommandListOperand(size_t pos, wstring token=L"") :
 		CommandListToken(pos, token),
 		type(ParamOverrideType::INVALID),
@@ -2436,7 +2442,8 @@ public:
 		param_component(NULL),
 		param_idx(0),
 		var_ftarget(NULL),
-		scissor(0)
+		scissor(0),
+		sound_property(ModAudio::Property::Invalid)
 	{
 		as_operand = this;
 	}
@@ -2449,6 +2456,7 @@ public:
 	bool parse_shader(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_resource_filter(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_scissor(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_sound(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;

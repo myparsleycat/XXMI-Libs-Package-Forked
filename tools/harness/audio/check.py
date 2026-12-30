@@ -18,10 +18,13 @@ CPU = ROOT / "tools/harness/cpu/dx11"
 sys.path.insert(0, str(CPU))
 from check_toggle_lock import F1, F2, F3, F4, F5, F6, F7, RELOAD, process, send
 
+CPU_ARGS = ("warp", "step-input", "virtual-worker-clock", "materials=0", "scenery=0")
+
 
 def install(directory, harness):
     shutil.copy2(harness / "bin/harness.exe", directory)
-    for library in (ROOT / "x64/Release").glob("*.dll"):
+    shutil.copy2(ROOT / "x64/Release/audio-probe/d3d11.dll", directory)
+    for library in (ROOT / "Dependencies").glob("*.dll"):
         shutil.copy2(library, directory)
 
 
@@ -101,7 +104,7 @@ volume = 0.0625
             config.append("play_on_load = 1\n")
     (mod / "Sound.ini").write_text("".join(config))
 
-    args = [directory / "harness.exe", "warp", "step-input", "materials=0", "scenery=0"]
+    args = [directory / "harness.exe", *CPU_ARGS]
     with process(args, directory, stderr_only=True) as (proc, lines):
         observed = Counter()
 
@@ -119,6 +122,8 @@ volume = 0.0625
                 try:
                     line = lines.get(timeout=0.5)
                 except Empty:
+                    if proc.poll() is not None:
+                        raise AssertionError(f"harness exited with 0x{proc.returncode:08X} while waiting for {expected}")
                     continue
                 if line.startswith(("voice ", "stop ", "pcm ")):
                     if line.startswith("voice "):
@@ -205,7 +210,7 @@ run = CommandListStop
 stop_sound = SoundSignal
 stop_sound = SoundFirst
 """)
-    args = [directory / "harness.exe", "warp", "step-input", "materials=0", "scenery=0"]
+    args = [directory / "harness.exe", *CPU_ARGS]
     with patch.dict(os.environ, XXMI_AUDIO_TEST_RECOVERY="1"), process(args, directory, stderr_only=True) as (proc, lines):
         def event():
             deadline = monotonic() + 10
@@ -309,7 +314,7 @@ stop_sound = SoundEngine, 0
 key = F3
 run = CommandListMotor
 [CommandListMotor]
-play_sound = ResourceMotor, 1, $power + 0.75
+play_sound = ResourceMotor, 1, $power + 0.75, 1
 [KeyHit]
 key = F4
 run = CommandListHit
@@ -317,13 +322,13 @@ run = CommandListHit
 play_sound = ResourceHit, 4, 10
 play_sound = ResourceHit, 2, 0.01
 """)
-    args = [directory / "harness.exe", "warp", "step-input", "materials=0", "scenery=0"]
+    args = [directory / "harness.exe", *CPU_ARGS]
     with process(args, directory, stderr_only=True) as (proc, lines):
         def expect(*events):
             for expected in events:
                 while True:
                     line = lines.get(timeout=10)
-                    if line.startswith(("pcm ", "voice ", "gain ", "rate ", "stop ")):
+                    if line.startswith(("pcm ", "voice ", "gain ", "rate ", "stop ", "buf ")):
                         assert line == expected, (line, expected)
                         break
 
@@ -333,7 +338,7 @@ play_sound = ResourceHit, 2, 0.01
         send(proc, f"{F2} 16")
         expect("stop 1.5")
         send(proc, f"{F3} 16")
-        expect("rate 1.5", "voice 0 1")
+        expect("rate 1.5", "buf 48 0 0", "voice 0 1")
         send(proc, "0 30")
         expect("gain 0.5")
         send(proc, "0 220")
@@ -457,6 +462,200 @@ loop = {int(trigger == 'while_true')}
                           "rate 1.5": 1, "rate 2": 1}
 
 
+def make_loop_wav(path, samples=48000, rate=48000, smpl=None, wsmp=None):
+    fmt = struct.pack("<HHIIHH", 1, 1, rate, rate * 2, 2, 16)
+    body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
+    if smpl is not None:
+        start, end = smpl
+        smpl_chunk = struct.pack("<9I6I", 0, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, start, end, 0, 0)
+        body += b"smpl" + struct.pack("<I", len(smpl_chunk)) + smpl_chunk
+    if wsmp is not None:
+        start, length = wsmp
+        wsmp_chunk = struct.pack("<IHhIII4I", 20, 60, 0, 0, 0, 1, 16, 0, start, length)
+        body += b"wsmp" + struct.pack("<I", len(wsmp_chunk)) + wsmp_chunk
+    pcm = bytes(samples * 2)
+    body += b"data" + struct.pack("<I", len(pcm)) + pcm
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+
+
+def check_clock_offset_loops(directory):
+    install(directory, CPU)
+    make_loop_wav(directory / "smpl_loop.wav", samples=48000, rate=48000, smpl=(12000, 35999))
+    (directory / "smpl_once.wav").hardlink_to(directory / "smpl_loop.wav")
+    make_loop_wav(directory / "both_loop.wav", samples=48000, rate=48000,
+                  smpl=(12000, 35999), wsmp=(4800, 19200))
+    (directory / "bad.wav").write_bytes(b"NOT_A_WAV!")
+    with wave.open(str(directory / "probe.wav"), "wb") as output:
+        output.setparams((1, 2, 48000, 0, "NONE", ""))
+        output.writeframes(bytes(256))
+    (directory / "d3dx.ini").write_text("""[System]
+config_initialization_delay = -1
+[Constants]
+global $stage = 0
+[SoundSmplLoop]
+filename = smpl_loop.wav
+loop = 1
+preload = 1
+retrigger = restart
+[SoundSmplOnce]
+filename = smpl_once.wav
+loop = 0
+retrigger = restart
+[SoundWsmpLoop]
+filename = both_loop.wav
+loop = 1
+preload = 1
+retrigger = restart
+[SoundOverlap]
+filename = smpl_loop.wav
+retrigger = overlap
+[SoundBad]
+filename = bad.wav
+preload = 1
+[SoundProbe]
+filename = probe.wav
+preload = 1
+retrigger = overlap
+max_instances = 16
+once_per_frame = 0
+[Present]
+if $stage == 0 && SoundSmplLoop->Length >= 999 && SoundSmplLoop->Length <= 1001 && SoundSmplOnce->Length >= 999 && SoundSmplLoop->Status == 0 && SoundSmplLoop->Playing == 0 && SoundBad->Status == 4 && SoundBad->Playing == 0
+    $stage = 1
+    play_sound = SoundProbe, 0.125
+endif
+if $stage == 1 && SoundWsmpLoop->Status == 2 && SoundWsmpLoop->Playing == 1 && SoundWsmpLoop->Position >= 330 && SoundWsmpLoop->Position <= 370
+    $stage = 2
+    play_sound = SoundProbe, 0.25
+endif
+if $stage == 2 && SoundSmplLoop->Status == 2 && SoundSmplLoop->Position >= 1250 && SoundSmplLoop->Rate == 2
+    $stage = 3
+    play_sound = SoundProbe, 0.375
+endif
+if $stage == 4 && SoundSmplOnce->Status == 2 && SoundSmplOnce->Playing == 1 && SoundSmplOnce->Position >= 880 && SoundSmplOnce->Position <= 920
+    $stage = 5
+    play_sound = SoundProbe, 0.625
+endif
+if $stage == 5 && SoundSmplOnce->Status == 3 && SoundSmplOnce->Playing == 0 && SoundSmplOnce->Position == SoundSmplOnce->Length
+    $stage = 6
+    play_sound = SoundProbe, 0.75
+endif
+if $stage == 7 && SoundSmplOnce->Status == 0 && SoundSmplOnce->Position == 0
+    $stage = 8
+    play_sound = SoundProbe, 0.875
+endif
+if $stage == 8 && SoundOverlap->Playing == 1 && SoundOverlap->Position >= 490 && SoundOverlap->Position <= 560
+    $stage = 9
+    play_sound = SoundProbe, 1
+endif
+[KeyWsmpStart]
+key = F1
+run = CommandListWsmpStart
+[CommandListWsmpStart]
+play_sound = SoundWsmpLoop, 1, 1, 200
+[KeyWsmpPastLoop]
+key = F2
+run = CommandListWsmpPastLoop
+[CommandListWsmpPastLoop]
+play_sound = SoundWsmpLoop, 1, 1, 600
+[KeySmplFast]
+key = F3
+run = CommandListSmplFast
+[CommandListSmplFast]
+stop_sound = SoundWsmpLoop, 0
+play_sound = SoundSmplLoop, 1, 2, 100
+[KeyHardStop]
+key = F4
+run = CommandListHardStop
+[CommandListHardStop]
+stop_sound = SoundSmplLoop, 0
+if $stage == 3 && SoundSmplLoop->Playing == 0 && SoundSmplLoop->Status == 0 && SoundSmplLoop->Position == 0
+    $stage = 4
+    play_sound = SoundProbe, 0.5
+endif
+[KeyOnce]
+key = F5
+run = CommandListOnce
+[CommandListOnce]
+play_sound = SoundSmplOnce, 1, 1, 800
+[KeyClearFinished]
+key = F6
+run = CommandListClearFinished
+[CommandListClearFinished]
+stop_sound = SoundSmplOnce, 0
+$stage = 7
+[KeyOverlap]
+key = F7
+run = CommandListOverlap
+[CommandListOverlap]
+play_sound = SoundOverlap, 1, 1, 2000
+play_sound = SoundOverlap, 0.5, 1, 500
+""")
+    args = [directory / "harness.exe", *CPU_ARGS]
+    with process(args, directory, stderr_only=True) as (proc, lines):
+        def wait_event(expected):
+            deadline = monotonic() + 10
+            seen = []
+            while monotonic() < deadline:
+                try:
+                    line = lines.get(timeout=0.025)
+                except Empty:
+                    send(proc, "0 0")
+                    continue
+                if line.startswith(("voice ", "stop ", "buf ", "rate ")):
+                    seen.append(line)
+                    if line == expected:
+                        return seen
+            raise AssertionError(f"timed out waiting for {expected!r}; seen={seen}")
+
+        # Stage 0 -> 1: preload lengths (including shared clip) and failed clip status
+        wait_event("voice 0.125 0")
+
+        # F1: wsmp priority over smpl + 200ms offset inside loop
+        send(proc, f"{F1} 16")
+        wait_event("buf 9600 4800 19200")
+        wait_event("voice 1 1")
+        send(proc, "0 150")
+        wait_event("voice 0.25 0")
+
+        # F2: offset past wsmp loop end falls back to full-sound loop (LoopBegin=0, LoopLength=0)
+        send(proc, f"{F2} 16")
+        wait_event("buf 28800 0 0")
+        wait_event("voice 1 1")
+
+        # F3: smpl loop with rate=2 and 100ms offset; advances past Length
+        send(proc, f"{F3} 16")
+        wait_event("buf 4800 12000 24000")
+        wait_event("voice 1 1")
+        send(proc, "0 600")
+        wait_event("voice 0.375 0")
+
+        # F4: same-frame instant hard-stop coherence
+        send(proc, f"{F4} 16")
+        wait_event("voice 0.5 0")
+
+        # F5: non-looping playback of smpl WAV clears loop region, progresses to Playing then Finished
+        send(proc, f"{F5} 16")
+        wait_event("buf 38400 0 0")
+        wait_event("voice 1 0")
+        send(proc, "0 100")
+        wait_event("voice 0.625 0")
+        send(proc, "0 150")
+        wait_event("voice 0.75 0")
+
+        # F6: stop_sound clears Finished back to Stopped and Position=0
+        send(proc, f"{F6} 16")
+        wait_event("voice 0.875 0")
+
+        # F7: out-of-range offset falls back to 0; overlap offset works and tracks newest voice
+        send(proc, f"{F7} 16")
+        wait_event("buf 24000 0 0")
+        wait_event("voice 1 0")
+
+        send(proc, "quit")
+        assert proc.wait(timeout=10) == 0
+        print("clock, status, start offset, and wsmp/smpl loop regions")
+
+
 for level in ("info", "debug"):
     with tempfile.TemporaryDirectory() as temp:
         check(Path(temp), level)
@@ -466,6 +665,9 @@ with tempfile.TemporaryDirectory() as temp:
 
 with tempfile.TemporaryDirectory() as temp:
     check_live(Path(temp))
+
+with tempfile.TemporaryDirectory() as temp:
+    check_clock_offset_loops(Path(temp))
 
 if "--frames" in sys.argv:
     for backend in ("dx12", "native", "d3d12"):
