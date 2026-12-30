@@ -587,9 +587,7 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 	if (*patch && !temp_regs.empty())
 		*patch = update_dcl_temps(asm_text, dcl_temps + temp_regs.size());
 
-	// But we can update declarations even if we aren't doing a regex
-	// replace in some cases, so long as the patterns all matched (e.g.
-	// globally disable the driver stereo cb):
+	// A matching pattern can insert declarations without replacing instructions.
 	if (!declarations.empty())
 		*patch = insert_declarations(asm_text, &declarations) || *patch;
 }

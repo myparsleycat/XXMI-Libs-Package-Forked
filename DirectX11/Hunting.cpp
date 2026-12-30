@@ -868,10 +868,7 @@ static bool ReloadShader(wchar_t *shaderPath, wchar_t *fileName, HackerDevice *d
 			G->mReloadedShaders[oldShader].replacement_from_regex = false;
 			G->mReloadedShaders[oldShader].replacement_from_fingerprint = false;
 
-			// We do *not* replace the byteCode in the ReloadedShaders map,
-			// since that is used in future CopyToFixes and ShaderRegex which
-			// needs the original bytecode - this was the cause of our duplicate
-			// StereoParams bug.
+			// CopyToFixes and ShaderRegex need the original bytecode.
 
 			// Any shaders that we load from disk are no longer
 			// candidates for auto patching:

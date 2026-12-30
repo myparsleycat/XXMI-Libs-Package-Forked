@@ -6346,9 +6346,7 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::EFFECTIVE_DPI:
 			return get_effective_dpi();
 		case ParamOverrideType::SLI:
-			return 0;
 		case ParamOverrideType::STEREO_ACTIVE:
-			return 0;
 		case ParamOverrideType::STEREO_AVAILABLE:
 			return 0;
 		case ParamOverrideType::DX12:
@@ -6524,11 +6522,7 @@ bool CommandListOperand::static_evaluate(float *ret, StaticEvaluation mode)
 			}
 			break;
 		case ParamOverrideType::SLI:
-			*ret = 0.0;
-			return true;
 		case ParamOverrideType::STEREO_ACTIVE:
-			*ret = 0.0;
-			return true;
 		case ParamOverrideType::STEREO_AVAILABLE:
 			*ret = 0.0;
 			return true;

@@ -1309,11 +1309,6 @@ STDMETHODIMP HackerUpscalingSwapChain::ResizeBuffers(THIS_
 
 	if (mFakeBackBuffer) // UPSCALE_MODE 0
 	{
-		// TODO: need to consider the new code (G->gForceStereo == 2)
-		// would my stuff work this way? i guess yes. What is with the games that are not calling resize buffer
-		// just try to recreate texture with new game resolution
-		// should be possible without any issues (texture just like the swap chain should not be used at this time point)
-
 		D3D11_TEXTURE2D_DESC fd;
 		mFakeBackBuffer->GetDesc(&fd);
 

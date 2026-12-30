@@ -210,9 +210,6 @@ void HackerContext::FreeDiverted(void *data, size_t size)
 		free(data);
 }
 
-// Save the corresponding HackerDevice, as we need to use it periodically to get
-// access to the StereoParams.
-
 void HackerContext::SetHackerDevice(HackerDevice *pDevice)
 {
 	mHackerDevice = pDevice;
@@ -4084,8 +4081,6 @@ STDMETHODIMP_(void) HackerContext::ClearState(THIS)
 	 mOrigContext1->ClearState();
 	 ResetTrackedPipelineState();
 
-	 // ClearState() will unbind StereoParams and IniParams, so we need to
-	 // rebind them now:
 	 Bind3DMigotoResources();
 }
 
@@ -4166,17 +4161,7 @@ void HackerContext::BindResources()
 void HackerContext::Bind3DMigotoResources()
 {
 	ForgetGameBindings();
-	// Third generation of binding the stereo resources. We used to do this
-	// in the SetShader calls, but that was problematic in certain games
-	// like Akiba's Trip that would unbind all resources between then and
-	// the following draw call. We then did this in the draw/dispatch
-	// calls, which was very succesful, but cost a few percent CPU time
-	// which can add up to a significant drop in framerate in CPU bound
-	// games.
-	//
-	// Our new strategy is to bind them when the context is created, then
-	// make sure that they stay bound in the SetShaderResource() calls. We
-	// do this after the SetHackerDevice call because we need mHackerDevice
+	// SetShaderResources keeps IniParams bound between draws.
 	BindResources<&ID3D11DeviceContext::VSSetShaderResources>();
 	BindResources<&ID3D11DeviceContext::HSSetShaderResources>();
 	BindResources<&ID3D11DeviceContext::DSSetShaderResources>();
@@ -4259,8 +4244,6 @@ void HackerContext::InitIniParams()
 	G->constants_run = true;
 }
 
-// This function makes sure that the StereoParams and IniParams resources
-// remain pinned whenever the game assigns shader resources:
 template <void (__stdcall ID3D11DeviceContext::*OrigSetShaderResources)(THIS_
 		UINT StartSlot,
 		UINT NumViews,

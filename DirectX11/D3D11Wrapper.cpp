@@ -45,15 +45,6 @@ FILE *LogFile = 0;		// off by default.
 bool gLogDebug = false;
 LogVerbosity gLogVerbosity = LogVerbosity::INVALID;
 
-
-// This critical section must be held to avoid race conditions when creating
-// any resource. The nvapi functions used to set the resource creation mode
-// affect global state, so if multiple threads are creating resources
-// simultaneously it is possible for a StereoMode override or stereo/mono copy
-// on one thread to affect another. This should be taken before setting the
-// surface creation mode and released only after it has been restored. If the
-// creation mode is not being set it should still be taken around the actual
-// CreateXXX call.
 CRITICAL_SECTION resource_creation_mode_lock;
 
 // This function checks if 3DMigoto is running in the intended executable - it
@@ -692,44 +683,7 @@ static void ShowDebugInfo(ID3D11Device *origDevice)
 	}
 }
 
-
-// Any request for greater than 11.0 DX needs an E_INVALIDARG return, to match the
-// documented behavior. We want to return an error for any higher level requests,
-// at least for the time being, to avoid having to implement all the possible
-// variants past 11.0, with nothing to show for it.  There's no performance or
-// graphic advantage at present, and game devs need to support Win7, no evil-update
-// until the market shrinks, or there is some compelling advance.
-// Feature level D3D_FEATURE_LEVEL_11_1 requires Win8 (WDDM 1.2)
-// https://msdn.microsoft.com/en-us/library/windows/desktop/ff476875(v=vs.85).aspx
-//
-// Also, when we are called with down-level requests, we need to not wrap the objects
-// and not generate iniParams or StereoTextures, because a bunch of features are 
-// missing there, and can cause problems.  FarCry4 hangs on Win10 because they
-// call with pFeatureLevels=9.2.  As seen in the link, CreateTexture1D does not
-// exist in 9.x, so it's not legal to call that with a 9.x Device.  We will 
-// assume that they don't plan to use that device for the game, and will look
-// only for a DX11 device. No point in supporting DX10 here, too few games to matter.
-// https://msdn.microsoft.com/en-us/library/windows/desktop/ff476150(v=vs.85).aspx#ID3D11Device_CreateTexture1D
-//
-// So current approach is to just force an error for any request that is not 11.0.
-// That seems pretty heavy handed, but testing this technique worked on 15 games,
-// half x32, half x64.  And fixes a hang in FC4 on Win10, and makes Watch_Dogs work.
-// We'd expect this to make games error out, but it's actually working very well
-// during testing.  If this proves problematic later, it's probably worth keeping
-// it as a .ini option to force this mode.
-// (Can be an array. We are looking only at first element. Seems OK.)
-//
-// 7-21-16: Now adding the ability to disable this forcing function, because Marlow 
-// Briggs and Narco Terror do not launch when we do this.  
-// This will now make it a option in the d3dx.ini, default to force DX11, but can be
-// disabled, or forced to always use DX11.
-//
-// pFeatureLevels can be modified here because we have changed the signature from const.
-// If pFeatureLevels comes in null, that is OK, because the default behavior for
-// CreateDevice is to create a DX11 Device.
-// 
-// Returns true if we need to error out with E_INVALIDARG, which is default in d3dx.ini.
-
+// Feature level 9.x lacks the 1D texture used for IniParams.
 static bool ForceDX11(D3D_FEATURE_LEVEL *featureLevels)
 {
 	if (!featureLevels)
@@ -1104,23 +1058,11 @@ HRESULT WINAPI D3D11CreateDeviceAndSwapChain(
 }
 
 
-// -----------------------------------------------------------------------------------------------
-// This is our hook for LoadLibraryExW, handling the loading of our original_* libraries.
-//
-// The hooks are actually installed during load time in DLLMainHook, but called here
-// whenever the game or system calls LoadLibraryExW.  These are here because at this
-// point in the runtime, it is OK to do normal calls like LoadLibrary, and logging
-// is available.  This is normal runtime.
-
-
 static HMODULE ReplaceOnMatch(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags,
 	LPCWSTR our_name, LPCWSTR library)
 {
 	WCHAR fullPath[MAX_PATH];
 	UINT ret;
-
-	// We can use System32 for all cases, because it will be properly rerouted
-	// to SysWow64 by LoadLibraryEx itself.
 
 	ret = GetSystemDirectoryW(fullPath, ARRAYSIZE(fullPath));
 	if (ret == 0 || ret >= ARRAYSIZE(fullPath))
@@ -1128,11 +1070,7 @@ static HMODULE ReplaceOnMatch(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags
 	wcscat_s(fullPath, MAX_PATH, L"\\");
 	wcscat_s(fullPath, MAX_PATH, library);
 
-	// Bypass the known expected call from our wrapped d3d11, where it needs
-	// to call to the system to get APIs. This is a bit of a hack, but if the string
-	// comes in as original_d3d11, that's from us, and needs to switch
-	// to the real one. The test string should have no path attached.
-
+	// The wrapper requests the system DLL by its private name.
 	if (_wcsicmp(lpLibFileName, our_name) == 0)
 	{
 		LogInfoW(L"Hooked_LoadLibraryExW switching to original dll: %s to %s.\n",
@@ -1141,19 +1079,9 @@ static HMODULE ReplaceOnMatch(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags
 		return fnOrigLoadLibraryExW(fullPath, hFile, dwFlags);
 	}
 
-	// For this case, we want to see if it's the game loading d3d11 or nvapi directly
-	// from the system directory, and redirect it to the game folder if so, by stripping
-	// the system path. This is to be case insensitive as we don't know if NVidia will
-	// change that and otherwise break it it with a driver upgrade.
-
 	if (_wcsicmp(lpLibFileName, fullPath) == 0)
 	{
-		// If we are loaded via injection we should load from directory
-		// where the 3DMigoto DLL resides rather than the game directory.
-		// However, if the request is for nvapi and that file is missing
-		// attempting the LoadLibrary by the abolute path will fail. So,
-		// try by the absolute path first, then fall back to just the
-		// library name.
+		// An injected wrapper can reside outside the game directory.
 		if (GetModuleFileName(migoto_handle, fullPath, MAX_PATH)) {
 			wcsrchr(fullPath, L'\\')[1] = '\0';
 			wcscat(fullPath, library);
@@ -1173,39 +1101,6 @@ static HMODULE ReplaceOnMatch(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags
 
 	return NULL;
 }
-
-// Function called for every LoadLibraryExW call once we have hooked it.
-// We want to look for overrides to System32 that we can circumvent.  This only happens
-// in the current process, not system wide.
-//
-// We need to do two things here.  First, we need to bypass all calls that go
-// directly to the System32 folder, because that will circumvent our wrapping
-// of the d3d11 and nvapi APIs. The nvapi itself does this specifically as fake
-// security to avoid proxy DLLs like us.
-// Second, because we are now forcing all LoadLibraryExW calls back to the game
-// folder, we need somehow to allow us access to the original dlls so that we can
-// get the original proc addresses to call.  We do this with the original_* names
-// passed in to this routine.
-//
-// There three use cases:
-// x32 game on x32 OS
-//	 LoadLibraryExW("C:\Windows\system32\d3d11.dll", NULL, 0)
-// x64 game on x64 OS
-//	 LoadLibraryExW("C:\Windows\system32\d3d11.dll", NULL, 0)
-// x32 game on x64 OS
-//	 LoadLibraryExW("C:\Windows\SysWOW64\d3d11.dll", NULL, 0)
-//
-// To be general and simplify the init, we are going to specifically do the bypass
-// for all variants, even though we only know of this happening on x64 games.
-//
-// An important thing to remember here is that System32 is automatically rerouted
-// to SysWow64 by the OS as necessary, so we can use System32 in all cases.
-//
-// It's not clear if we should also hook LoadLibraryW, but we don't have examples
-// where we need that yet.
-
-
-// The storage for the original routine so we can call through.
 
 HMODULE(__stdcall *fnOrigLoadLibraryExW)(
 	_In_       LPCWSTR lpLibFileName,
@@ -1231,13 +1126,7 @@ HMODULE __stdcall Hooked_LoadLibraryExW(_In_ LPCWSTR lpLibFileName, _Reserved_ H
 		return NULL;
 	}
 
-	// Only do these overrides if they are specified in the d3dx.ini file.
-	//  load_library_redirect=0 for off, allowing all through unchanged.
-	//  load_library_redirect=1 for nvapi.dll override only, forced to game folder.
-	//  load_library_redirect=2 for both d3d11.dll and nvapi.dll forced to game folder.
-	// This flag can be set by the proxy loading, because it must be off in that case.
 	if (hook_enabled) {
-
 		if (G->load_library_redirect > 1)
 		{
 			module = ReplaceOnMatch(lpLibFileName, hFile, dwFlags, L"original_d3d11.dll", L"d3d11.dll");

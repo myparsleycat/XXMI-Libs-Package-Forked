@@ -728,13 +728,7 @@ static EnumName_t<const wchar_t *, CustomColorSpace> CustomColorSpaceNames[] = {
 	{NULL, CustomColorSpace::DEFAULT} // End of list marker
 };
 
-// The bind flags are usually set automatically, but there are cases where
-// these can be used to influence driver heuristics (e.g. a buffer that
-// includes a render target or UAV bind flag may be stereoised), so we allow
-// them to be set manually as well. If specified these will *replace* the bind
-// flags 3DMigoto sets automatically - if you use these, you presumably know
-// what you are doing. This enumeration is essentially the same as
-// D3D11_BIND_FLAG, but this allows us to use parse_enum_option_string.
+// Explicit bind flags replace the flags inferred from resource use.
 enum class CustomResourceBindFlags {
 	INVALID         = 0x00000000,
 	VERTEX_BUFFER   = D3D11_BIND_VERTEX_BUFFER,
