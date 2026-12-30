@@ -62,7 +62,13 @@ std::shared_ptr<const LodBytes> LodSnapshots::block(uint32_t hash, uint64_t size
 	return it->second.bytes;
 }
 
-LodGeometry LodSnapshots::skin(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride)
+std::shared_ptr<const LodBytes> LodSnapshots::indices(uint32_t hash, uint32_t size)
+{
+	std::lock_guard lock(mutex);
+	return block(hash, size);
+}
+
+LodGeometry LodSnapshots::mesh(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride)
 {
 	std::lock_guard lock(mutex);
 	return {block(position, uint64_t(count) * stride), {}, block(blend, uint64_t(count) * 32), {}, stride};

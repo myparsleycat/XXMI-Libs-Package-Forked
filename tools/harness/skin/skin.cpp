@@ -354,7 +354,7 @@ int main(int argc, char **argv)
 	bool unused_uv = false, discard_uv = false, submit_uv = false, partial_uv = false;
 	bool lod_parts = false, lod_compact = false, lod_split = false;
 	UINT lod_base = 0;
-	bool lod_instance = false, sparse_palette = false;
+	bool lod_instance = false, sparse_palette = false, unused_landmarks = false, lod_tail = false;
 	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
 	bool registration = false, short_indices = false, toggle_pose = false, search_hits = false, alias_texture = false, written_deltas = false;
 	bool pause_rays = false, warmup_rays = false;
@@ -378,6 +378,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "lod_shifted")) lod_base = 3;
 		else if (!strcmp(argv[a], "lod_instance")) lod_instance = true;
 		else if (!strcmp(argv[a], "sparse_palette")) sparse_palette = true;
+		else if (!strcmp(argv[a], "unused_landmarks")) unused_landmarks = true;
+		else if (!strcmp(argv[a], "lod_tail")) lod_tail = true;
 		else if (!strcmp(argv[a], "rays")) rays = true;
 		else if (!strcmp(argv[a], "private_rays")) private_rays = true;
 		else if (!strcmp(argv[a], "registration")) private_rays = registration = true;
@@ -782,8 +784,10 @@ int main(int argc, char **argv)
 		}
 	}
 	for (UINT y = 0; y + 1 < GY; y++) {
+		// Keep the full draw count while excluding the three rows shared with mode 100.
+		const auto row = unused_landmarks && y < 3 ? y + 3 : y;
 		for (UINT x = 0; x + 1 < GX; x++) {
-			UINT a = y * GX + x, b = a + 1, c = a + GX, d = c + 1;
+			UINT a = row * GX + x, b = a + 1, c = a + GX, d = c + 1;
 			indices.insert(indices.end(), { a, b, c, b, d, c });
 		}
 	}
@@ -1227,6 +1231,9 @@ int main(int argc, char **argv)
 					list->IASetIndexBuffer(&part);
 					list->DrawIndexedInstanced(3, 1, 0, 0, 0);
 				}
+			} else if (lod_tail) {
+				list->DrawIndexedInstanced(GAME_INDICES - 6, 1, 0, 0, 0);
+				list->DrawIndexedInstanced(6, 1, GAME_INDICES - 6, 0, 0);
 			} else if (nonindexed)
 				list->DrawInstanced(6, 1, 0, 0);
 			else

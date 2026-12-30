@@ -9,6 +9,7 @@
 #include <optional>
 #include <mutex>
 #include <memory>
+#include <variant>
 #include "Discovery.h"
 #include "Geometry.h"
 
@@ -79,6 +80,12 @@ struct LodMesh {
 
 using LodPalette = std::bitset<4096>;
 
+struct LodMeshMatch {
+	const LodMesh *mesh = nullptr;
+	uint32_t vertices = 0;
+	std::variant<std::vector<bool>, std::vector<uint16_t>, std::vector<uint32_t>> points;
+};
+
 enum class LodDecision {
 	Ready, Incomplete, Incompatible, Ambiguous, Excluded, Budget
 };
@@ -136,9 +143,11 @@ struct LodProgram {
 	void load_components();
 	bool tracks_component(uint32_t hash, uint32_t uv_stride) const;
 	std::optional<const LodMesh *> component(LodObservation entry, LodBytes data = {});
-	const LodMesh *indexed_mesh(const LodObservation &entry);
-	std::optional<const LodMesh *> skin_mesh(uint32_t position, uint32_t weights, uint32_t count, uint32_t stride,
-		std::span<const uint8_t> positions = {}, std::span<const uint8_t> blend = {}, bool separate_uv = false);
+	std::optional<const LodMesh *> indexed_mesh(const LodObservation &entry);
+	std::optional<const LodMeshMatch *> match_mesh(LodMesh::Layout layout, uint32_t position, uint32_t weights,
+		uint32_t count, uint32_t stride, uint32_t uv_stride,
+		std::span<const uint8_t> positions = {}, std::span<const uint8_t> blend = {});
+	std::optional<bool> validate_draw(const LodMeshMatch &match, const LodIndex &index, uint32_t bytes);
 	static inline std::atomic_uint32_t skin_layouts{}, indexed_layouts{};
 	static bool observes_skin(uint32_t stride, uint32_t weight_stride)
 	{
@@ -232,24 +241,48 @@ private:
 	const LodMesh *match_component(const LodObservation &entry, ComponentCache &cache,
 		std::span<const uint8_t> positions, std::span<const uint8_t> uv, std::span<const uint8_t> weights);
 	bool has_indexed_meshes = false;
-	const LodMesh *identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-		uint32_t stride, LodMesh::Layout layout);
 	struct MeshSource {
 		LodMesh mesh;
+		uint32_t first_point, point_count;
 		LodPalette palette;
 		LodBytes weights;
 		std::unordered_map<LodPalette, LodMesh> corrected;
 	};
+	LodMeshMatch identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
+		uint32_t stride, LodMesh::Layout layout, uint32_t uv_stride);
+	const LodMesh *correct_weights(MeshSource &source, const LodPalette &active);
 	std::vector<MeshSource> meshes;
 	uint32_t corrected_bytes = 0;
-	std::unordered_multimap<uint64_t, uint32_t> landmarks;
-	std::unordered_map<uint64_t, const LodMesh *> indexed_cache;
-	MissCache indexed_misses;
-	struct SkinMatch {
-		uint32_t count, stride;
-		const LodMesh *mesh;
+	struct Landmark {
+		uint32_t source, point;
 	};
-	std::array<std::unordered_map<uint64_t, SkinMatch>, 2> skin_matches;
+	std::unordered_multimap<uint64_t, Landmark> landmarks;
+	std::vector<bool> position_filter;
+	uint32_t match_bytes = 0;
+	struct MeshKey {
+		uint64_t streams;
+		uint32_t uv_stride;
+		bool operator==(const MeshKey &) const = default;
+	};
+	struct MeshHash {
+		size_t operator()(const MeshKey &key) const { return std::hash<uint64_t>{}(key.streams) ^ key.uv_stride; }
+	};
+	struct MeshCache {
+		std::unordered_map<MeshKey, LodMeshMatch, MeshHash> matches;
+		MissCache misses;
+	};
+	std::array<MeshCache, 3> mesh_cache;
+	struct DrawResult {
+		uint64_t generation;
+		const LodMeshMatch *match;
+		LodIndex index;
+		uint32_t bytes;
+		bool accepted;
+	};
+	std::mutex draw_mutex;
+	std::unordered_multimap<uint32_t, DrawResult> draw_results;
+	std::array<uint32_t, 4096> draw_keys{};
+	size_t next_draw = 0;
 	struct Compact : LodLevel {
 		LodObservation target{};
 		std::shared_ptr<LodDirect> plan;

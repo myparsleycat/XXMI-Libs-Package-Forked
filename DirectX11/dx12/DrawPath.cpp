@@ -500,7 +500,7 @@ enum ReachState {
 struct VertexReach {
 	ReachState state;
 	uint64_t generation;
-	const LodMesh *mesh;
+	const LodMeshMatch *mesh;
 	// What was uploaded to the two ranges when this was worked out
 	uint32_t vb_upload, ib_upload;
 	UINT frame;
@@ -954,8 +954,8 @@ static void finish_reach(const ReachKey *key, VertexReach *reach)
 		if (G->lod_program && reach->generation == G->lod_program->generation &&
 		    crc32c_hw(0, data, key->ib_bytes) == reach->ib_upload &&
 		    crc32c_hw(0, data + key->ib_bytes, reach->vb_bytes) == reach->vb_upload) {
-			reach->mesh = G->lod_program->skin_mesh(reach->vb_upload, reach->ib_upload, key->ib_bytes / 32,
-				key->stride, {data + key->ib_bytes, size_t(reach->vb_bytes)}, {data, key->ib_bytes}).value_or(nullptr);
+			reach->mesh = G->lod_program->match_mesh(LodMesh::Layout::SharedUV, reach->vb_upload, reach->ib_upload,
+				key->ib_bytes / 32, key->stride, 0, {data + key->ib_bytes, size_t(reach->vb_bytes)}, {data, key->ib_bytes}).value_or(nullptr);
 			reach->state = REACH_KNOWN;
 			stats.reaches_failed--;
 			stats.reaches_known++;
@@ -1911,7 +1911,7 @@ struct Dx12DrawScope {
 	bool skin_draw_requested;
 	bool requested_texcoord;
 	const TextureOverride *lod_override;
-	const LodMesh *lod_mesh;
+	const LodMeshMatch *lod_match;
 	LodObservation lod_skin;
 	const TextureOverride *texcoord_override;
 	std::optional<SkinMesh> skin_mesh;
@@ -4704,7 +4704,7 @@ struct SkinOutput {
 	UINT64 ray_skin;
 	UINT64 pending_skin;
 	LodIndex lod_index;
-	const LodMesh *lod_mesh;
+	const LodMeshMatch *lod_match;
 	uint64_t lod_generation;
 	std::optional<SkinMesh> texcoord_mesh;
 	// Referenced. The vertices as they were last skinned, which draws read.
@@ -5277,8 +5277,9 @@ static bool pending_skin_matches(const SkinOutput &output, UINT64 address, const
 	}
 	if (first && !view.MatchesPrimary(*first))
 		return false;
-	if (!output.lod_mesh->matches_skin_draw(view.index, view.index_bytes, view.hash, view.bytes, view.stride,
-	    output.weights_count, first ? first->primary_count : view.primary_count))
+	if (!output.lod_match->mesh->matches_skin_draw(view.index, view.index_bytes, view.hash, view.bytes, view.stride,
+	    output.weights_count, first ? first->primary_count : view.primary_count) ||
+	    !G->lod_program->validate_draw(*output.lod_match, view.index, view.index_bytes).value_or(false))
 		return false;
 	if (local)
 		return true;
@@ -5309,7 +5310,7 @@ static std::optional<SkinObservation> check_skin_texcoord(bool indexed, DrawCont
 	    call.InstanceCount == 1 && !scope->list->mRays.predicated) {
 		const auto &ib = game.index_buffer;
 		const auto view = skin_buffer_view(ib.BufferLocation, ib.SizeInBytes, 0, PUBLISHED_INDEX_BUFFER);
-		LodIndex index{view.hash, call.FirstIndex, call.IndexCount, call.InstanceCount, Dx12IndexWidth(ib.Format)};
+		LodIndex index{view.hash, call.FirstIndex, call.IndexCount, call.InstanceCount, Dx12IndexWidth(ib.Format), view.data_hash};
 		if (index.covers(view.bytes)) {
 			observed->index = index;
 			observed->index_va = view.va;
@@ -5325,19 +5326,21 @@ static std::optional<SkinObservation> check_skin_texcoord(bool indexed, DrawCont
 		if (observed && position.StrideInBytes == output->stride && position.SizeInBytes == uint64_t(output->weights_count) * output->stride &&
 		    pending_skin_matches(*output, position.BufferLocation, *observed)) {
 			scope->pending_skin = output->pending_skin;
-			draw.lod_mesh = output->lod_mesh;
+			draw.lod_mesh = output->lod_match->mesh;
 			draw.pending_skin = true;
 		}
 	} else if (output && output->texcoord_mesh) {
 		const auto expected = dx12_skin_meshes.Lookup(*output->texcoord_mesh, G->frame_no);
-		if (output->lod_mesh && G->lod_program && output->lod_generation == G->lod_program->generation &&
+		if (output->lod_match && G->lod_program && output->lod_generation == G->lod_program->generation &&
 		    expected && observed && expected->SameView(*observed) && expected->index_serial == observed->index_serial &&
 		    output->lod_index.hash == observed->index.hash && output->lod_index.width == observed->index.width &&
+		    output->lod_index.data_hash == observed->index.data_hash &&
 		    ((!call.FirstIndex && call.IndexCount == expected->primary_count) ||
-		     (call.FirstIndex == expected->primary_count && !output->lod_mesh->parts[1].empty() &&
-		      (uint64_t(call.FirstIndex) + call.IndexCount) * observed->index.width == observed->index_bytes)))
-			draw.lod_mesh = output->lod_mesh;
-		else if (output->lod_mesh || !expected || (observed && !expected->SameView(*observed)) ||
+		     (call.FirstIndex == expected->primary_count && !output->lod_match->mesh->parts[1].empty() &&
+		      (uint64_t(call.FirstIndex) + call.IndexCount) * observed->index.width == observed->index_bytes)) &&
+		    G->lod_program->validate_draw(*output->lod_match, observed->index, observed->index_bytes).value_or(false))
+			draw.lod_mesh = output->lod_match->mesh;
+		else if (output->lod_match || !expected || (observed && !expected->SameView(*observed)) ||
 		         (output->lod_index.hash && (!observed || output->lod_index != observed->index)))
 			scope->rejected_skin_output = position.BufferLocation;
 	}
@@ -5406,7 +5409,7 @@ static uint32_t published_hash(ID3D11Resource *resource)
 	return hash;
 }
 
-static const LodMesh *discover_skin(const SkinDispatch &skin)
+static const LodMeshMatch *discover_skin(const SkinDispatch &skin)
 {
 	if (!LodProgram::observes_skin(skin.stride, skin.weight_stride) || skin.count < 32 ||
 	    UINT64(skin.count) * (skin.stride + 32) > (8u << 20))
@@ -5424,7 +5427,8 @@ static const LodMesh *discover_skin(const SkinDispatch &skin)
 	    position.bytes != uint64_t(skin.count) * skin.stride || weights.bytes != key.ib_bytes ||
 	    !position.data_hash || !weights.data_hash)
 		return nullptr;
-	if (auto match = G->lod_program->skin_mesh(position.data_hash, weights.data_hash, skin.count, skin.stride))
+	if (auto match = G->lod_program->match_mesh(LodMesh::Layout::SharedUV, position.data_hash, weights.data_hash,
+	    skin.count, skin.stride, 0))
 		return *match;
 	// Observe the indexed consumer while the input readback is pending.
 	Dx12SkinTexcoord(nullptr);
@@ -5473,7 +5477,8 @@ static const TextureOverride *lod_blend(const SkinDispatch &skin)
 	    scope->skin_draw_requested || scope->direct_skin_draw || scope->list->mInRenderPass)
 		return nullptr;
 	const bool registered = G->lod_program->streams.contains(output);
-	const auto *mesh = registered ? nullptr : discover_skin(skin);
+	const auto *match = registered ? nullptr : discover_skin(skin);
+	const auto *mesh = match ? match->mesh : nullptr;
 	if (!registered && !mesh)
 		return nullptr;
 	const auto *uv = Dx12SkinTexcoord(nullptr);
@@ -5484,11 +5489,11 @@ static const TextureOverride *lod_blend(const SkinDispatch &skin)
 		return nullptr;
 	if (!uv || !uv->index.hash) {
 		if (mesh && mesh->bones <= view.size && scope->unknown_skin && scope->skin_mesh)
-			scope->lod_mesh = mesh;
+			scope->lod_match = match;
 		return nullptr;
 	}
 	const auto ib = skin_buffer_view(uv->index_va, uv->index_bytes, 0, PUBLISHED_INDEX_BUFFER);
-	if (ib.serial != uv->index_serial || ib.hash != uv->index.hash)
+	if (ib.serial != uv->index_serial || ib.hash != uv->index.hash || ib.data_hash != uv->index.data_hash)
 		return nullptr;
 	const auto *shader = scope->pipeline->shaders[DX12_STAGE_CS];
 	auto &entry = scope->lod_skin;
@@ -5500,8 +5505,13 @@ static const TextureOverride *lod_blend(const SkinDispatch &skin)
 		plan = G->lod_program->resolve(entry, view.size);
 	} else if (mesh->bones <= view.size && mesh->matches_skin_draw(uv->index, uv->index_bytes, uv->hash,
 	           uv->bytes, uv->stride, skin.count, uv->primary_count)) {
-		scope->lod_mesh = mesh;
-		plan = {LodDecision::Ready, mesh->weights, 1};
+		// The tracker retains the last part drawn. Each consumer validates its own range.
+		entry.index.first = 0;
+		entry.index.count = uv->primary_count;
+		if (G->lod_program->validate_draw(*match, entry.index, uv->index_bytes).value_or(false)) {
+			scope->lod_match = match;
+			plan = {LodDecision::Ready, mesh->weights, 1};
+		}
 	}
 	if (DesktopDiagnostics::active.load(std::memory_order_relaxed) & 2) {
 		static constexpr const char *reasons[] = {"blend_selected", "incomplete", "incompatible", "ambiguous", "excluded", "budget"};
@@ -6147,7 +6157,7 @@ static bool skin_bind_mod_buffer(UINT reg, UINT slot, UINT stride, UINT vertices
 	UINT64 offset;
 	UINT size, start = mod->vb_offsets[slot];
 
-	const auto *mesh = scope->lod_mesh;
+	const auto *mesh = scope->lod_match ? scope->lod_match->mesh : nullptr;
 	if (scope->pending_skin) {
 		auto &input = *mesh->vertex_buffers[slot];
 		input.Substantiate(dx12_shim->shim_device, D3D11_BIND_VERTEX_BUFFER, D3D11_RESOURCE_MISC_FLAG(0));
@@ -6320,8 +6330,8 @@ static void skin_draw(UINT vertices)
 	const SkinDispatch *skin = scope->skin;
 	ID3D12GraphicsCommandList *list = scope->list->mOrig;
 	D3D12_RESOURCE_BARRIER barrier = {};
-	if (scope->lod_mesh && scope->skin_draw_override == scope->lod_mesh->weights)
-		vertices = scope->lod_mesh->vertices;
+	if (scope->lod_match && scope->skin_draw_override == scope->lod_match->mesh->weights)
+		vertices = scope->lod_match->mesh->vertices;
 	UINT64 bytes = (UINT64)vertices * skin->stride;
 	SkinOutput *output;
 
@@ -6410,7 +6420,7 @@ static void skin_draw(UINT vertices)
 	output->pending_skin = scope->pending_skin;
 	if (scope->pending_skin)
 		output->texcoord_mesh = scope->skin_mesh;
-	output->lod_mesh = output->lod_index.hash || scope->pending_skin ? scope->lod_mesh : nullptr;
+	output->lod_match = output->lod_index.hash || scope->pending_skin ? scope->lod_match : nullptr;
 	output->lod_generation = skin_config_generation;
 	if (output->lod_index.hash && (DesktopDiagnostics::active.load(std::memory_order_relaxed) & 2)) {
 		scope->list->mLodProgram = G->lod_program;
@@ -8569,7 +8579,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->skin_draw_bindings.clear();
 	opened->game_list = Dx12DrawScope::GameList::Inactive;
 	opened->skin = NULL;
-	opened->lod_mesh = nullptr;
+	opened->lod_match = nullptr;
 	opened->pending_skin = 0;
 	opened->skin_predicate = nullptr;
 	opened->unknown_skin = false;
@@ -9850,7 +9860,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 				c.lod = LodObservation{G->lod_program->generation, hashes[DX12_STAGE_VS], index,
 					position.hash, uv.hash, weights.data_hash, position.stride, uv.stride, weights.stride,
 					weights.bytes, position.serial, hashes[DX12_STAGE_PS], LodBackend::Dx12, LodSubmission::Original,
-					position.data_hash, uv.data_hash, slots};
+					position.data_hash, uv.data_hash, slots, uv.bytes};
 		}
 	}
 	DesktopAnalysis::CommandScope trace(G->analyse_frame);
@@ -9965,7 +9975,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	const auto &submitted = scope->submitted_skin_draws;
 	if (skip_draw && observation && scope->mod_draw_submitted && G->lod_program) {
 		const auto *output = find_skin_output(list->mState.vertex_buffers[0].BufferLocation);
-		if (output && (output->lod_index.hash || output->lod_mesh))
+		if (output && (output->lod_index.hash || output->lod_match))
 			record_skin_observation(list, *observation);
 	}
 	if (scope->skin_predicate && !index_unbound && (!skip_draw || scope->mod_draw_submitted)) {
@@ -10134,12 +10144,12 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, const D
 		DesktopAnalysis::CommandScope trace(G->analyse_frame);
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
 		// Keep the game's dispatch intact until the indexed fetch validates the pending mesh.
-		if (scope->lod_mesh && scope->unknown_skin && !skip_dispatch && !draw.call_info.skip && !scope->skin_draw_requested &&
+		if (scope->lod_match && scope->unknown_skin && !skip_dispatch && !draw.call_info.skip && !scope->skin_draw_requested &&
 		    !scope->mod_skinned && !dx12_shim->shim_context->mState->vbs[0] &&
 		    !dx12_shim->shim_context->mState->vbs[SKIN_BLEND_SLOT]) {
 			static UINT64 next_skin;
 			scope->pending_skin = ++next_skin;
-			skin_draw(scope->lod_mesh->vertices);
+			skin_draw(scope->lod_match->mesh->vertices);
 		}
 		if (G->analyse_frame && DesktopAnalysis::commands)
 			DesktopAnalysis::commands->Outcome(skip_dispatch ? "skipped" : "issued");

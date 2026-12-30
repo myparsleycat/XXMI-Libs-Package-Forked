@@ -7,13 +7,14 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <unordered_set>
 
 // A seam can duplicate the same weighted position many times. Count it once.
-static uint64_t landmark(const uint8_t *position, const uint8_t *weights)
+static uint64_t landmark(uint32_t position, const uint8_t *weights)
 {
-	return (uint64_t(crc32c_hw(0, position, 12)) << 32) | crc32c_hw(0, weights, 32);
+	return (uint64_t(position) << 32) | crc32c_hw(0, weights, 32);
 }
 
 struct VertexWeights {
@@ -71,12 +72,12 @@ void LodProgram::compile_meshes()
 {
 	meshes.clear();
 	corrected_bytes = 0;
+	match_bytes = 0;
+	draw_results.clear();
+	next_draw = 0;
 	uint32_t source_bytes = 0;
 	landmarks.clear();
-	indexed_cache.clear();
-	for (auto &cache : skin_matches)
-		cache.clear();
-	indexed_misses = {};
+	mesh_cache = {};
 	std::unordered_multimap<uint32_t, const LodStream *> owners;
 	for (const auto &[hash, stream] : streams)
 		owners.emplace(stream.owner, &stream);
@@ -212,7 +213,7 @@ void LodProgram::compile_meshes()
 			const auto *weight = w.data + 32 * i;
 			if (!collect_bones(weight, source.palette))
 				return;
-			unique.insert(landmark(p.data + mesh.stride * i, weight));
+			unique.insert(landmark(crc32c_hw(0, p.data + mesh.stride * i, 12), weight));
 		}
 		if (unique.size() < 32 || landmarks.size() + unique.size() > 1000000)
 			return;
@@ -221,8 +222,10 @@ void LodProgram::compile_meshes()
 		mesh.bones = uint32_t(source.palette.size());
 		while (!source.palette[mesh.bones - 1])
 			--mesh.bones;
+		source.first_point = uint32_t(landmarks.size());
+		source.point_count = uint32_t(unique.size());
 		for (auto key : unique)
-			landmarks.emplace(key, uint32_t(meshes.size()));
+			landmarks.emplace(key, Landmark{uint32_t(meshes.size()), uint32_t(landmarks.size())});
 		(skinned ? compute : indexed) |= 1u << (mesh.stride % 32);
 		meshes.push_back(std::move(source));
 	};
@@ -232,6 +235,9 @@ void LodProgram::compile_meshes()
 	for (const auto &[hash, stream] : streams)
 		if (stream.role == SkinRole::POSITION)
 			compile_mesh(stream.owner, nullptr, &stream);
+	position_filter.assign(std::bit_ceil(landmarks.size() * 8), false);
+	for (const auto &[key, point] : landmarks)
+		position_filter[(key >> 32) & (position_filter.size() - 1)] = true;
 	has_indexed_meshes = indexed != 0;
 	if (indexed || has_components())
 		common_dx11_slots &= LodSlots{0, 1, 2}.dx11_mask();
@@ -241,55 +247,110 @@ void LodProgram::compile_meshes()
 	skin_layouts = compute;
 }
 
-const LodMesh *LodProgram::identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-	uint32_t stride, LodMesh::Layout layout)
+LodMeshMatch LodProgram::identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
+	uint32_t stride, LodMesh::Layout layout, uint32_t uv_stride)
 {
 	const size_t count = weights.size() / 32;
 	if (stride < 12 || count < 32 || count * stride != positions.size() || count * 32 != weights.size())
-		return nullptr;
-	std::unordered_set<uint64_t> seen;
-	std::vector<uint32_t> votes(meshes.size());
-	MeshSource *selected = nullptr;
+		return {};
+	struct Votes { uint32_t total, exclusive; bool repeated; };
+	std::vector<Votes> votes(meshes.size());
+	std::vector<bool> seen;
+	std::vector<uint32_t> points;
+	uint32_t selected = UINT32_MAX;
 	const auto threshold = (std::max)(size_t(32), (count + 99) / 100);
 	LodPalette active;
-	for (size_t i = 0; i < count; ++i) {
+	for (uint32_t i = 0; i < count; ++i) {
 		const auto *weight = weights.data() + i * 32;
 		if (!collect_bones(weight, active))
-			return nullptr;
-		const auto key = landmark(positions.data() + i * stride, weight);
-		auto [it, end] = landmarks.equal_range(key);
-		if (it == end || !seen.insert(key).second)
+			return {};
+		const auto position = crc32c_hw(0, positions.data() + i * stride, 12);
+		if (!position_filter[position & (position_filter.size() - 1)])
 			continue;
+		auto [it, end] = landmarks.equal_range(landmark(position, weight));
+		if (it == end)
+			continue;
+		Landmark owner{};
+		uint32_t matches = 0;
+		bool distinct = false;
 		for (; it != end; ++it) {
-			auto &source = meshes[it->second];
-			const auto &mesh = source.mesh;
-			if (mesh.stride != stride || mesh.layout != layout || ++votes[it->second] != threshold)
+			const auto &mesh = meshes[it->second.source].mesh;
+			if (mesh.stride != stride || mesh.layout != layout || (uv_stride && mesh.uv_stride != uv_stride))
 				continue;
-			if (selected)
-				return nullptr;
-			selected = &source;
+			if (seen.empty()) {
+				seen.resize(landmarks.size());
+				points.resize(count, UINT32_MAX);
+			}
+			owner = it->second;
+			++matches;
+			distinct = !seen[owner.point];
+			if (!distinct)
+				continue;
+			seen[owner.point] = true;
+			if (++votes[owner.source].total == threshold) {
+				if (selected != UINT32_MAX)
+					return {};
+				selected = owner.source;
+			}
+		}
+		if (matches == 1) {
+			points[i] = owner.point;
+			votes[owner.source].exclusive += distinct;
+			votes[owner.source].repeated |= !distinct;
 		}
 	}
-	if (!selected)
-		return nullptr;
+	if (selected == UINT32_MAX || votes[selected].exclusive < threshold)
+		return {};
+	auto &source = meshes[selected];
+	// A bit per vertex suffices unless several vertices can vote for the same point.
+	const bool repeated = votes[selected].repeated;
+	const bool narrow = source.point_count <= UINT16_MAX;
+	const auto bytes = repeated ? count * (narrow ? 2 : 4) : (count + 31) / 32 * 4;
+	if (bytes > (32u << 20) - match_bytes)
+		return {};
+	LodMeshMatch match{correct_weights(source, active), uint32_t(count)};
+	if (!match.mesh)
+		return {};
+	if (!repeated) {
+		auto &supported = match.points.emplace<std::vector<bool>>(count);
+		for (size_t i = 0; i < count; ++i)
+			if (points[i] - source.first_point < source.point_count)
+				supported[i] = true;
+	} else if (narrow) {
+		auto &ids = match.points.emplace<std::vector<uint16_t>>(count);
+		for (size_t i = 0; i < count; ++i) {
+			const auto point = points[i] - source.first_point;
+			ids[i] = point < source.point_count ? uint16_t(point) : UINT16_MAX;
+		}
+	} else {
+		for (auto &point : points)
+			point = point - source.first_point < source.point_count ? point - source.first_point : UINT32_MAX;
+		match.points = std::move(points);
+	}
+	match_bytes += uint32_t(bytes);
+	return match;
+}
+
+const LodMesh *LodProgram::correct_weights(MeshSource &source, const LodPalette &active)
+{
 	// A lower LOD may leave holes even inside a full-size matrix buffer.
-	const auto missing = selected->palette & ~active;
+	const auto missing = source.palette & ~active;
 	if (missing.none())
-		return &selected->mesh;
-	auto &cache = selected->corrected;
+		return &source.mesh;
+	auto &cache = source.corrected;
 	if (auto it = cache.find(missing); it != cache.end())
 		return &it->second;
-	const auto bytes = uint32_t(selected->weights.size());
+	const auto bytes = uint32_t(source.weights.size());
 	if (bytes > (32u << 20) - corrected_bytes)
 		return nullptr;
-	auto mesh = selected->mesh;
+	auto mesh = source.mesh;
 	mesh.corrected = weight_buffer(mesh.weights->ini_section, bytes, malloc(bytes));
 	if (!mesh.corrected)
 		return nullptr;
 	auto *data = static_cast<uint8_t *>(mesh.corrected->initial_data);
 	for (uint32_t offset = 0; offset < bytes; offset += sizeof(VertexWeights)) {
 		VertexWeights before, after{};
-		memcpy(&before, selected->weights.data() + offset, sizeof(before));
+		memcpy(&before, source.weights.data() + offset, sizeof(before));
 		unsigned count = 0;
 		float sum = 0;
 		bool changed = false;
@@ -311,10 +372,10 @@ const LodMesh *LodProgram::identify(std::span<const uint8_t> positions, std::spa
 				value /= sum;
 		memcpy(data + offset, changed ? &after : &before, sizeof(before));
 	}
-	while (!active[mesh.bones - 1] || !selected->palette[mesh.bones - 1])
+	while (!active[mesh.bones - 1] || !source.palette[mesh.bones - 1])
 		--mesh.bones;
 	mesh.vertex_buffers[2] = mesh.corrected.get();
-	if (layout == LodMesh::Layout::Indexed) {
+	if (mesh.layout == LodMesh::Layout::Indexed) {
 		mesh.binding = weight_binding(*mesh.weights, mesh.corrected.get(), 2);
 		mesh.weights = mesh.binding.get();
 	}
@@ -683,31 +744,113 @@ bool LodMesh::matches_skin_draw(const LodIndex &index, uint32_t bytes, uint32_t 
 	return !parts[1].empty() && index.first == primary && (uint64_t(primary) + index.count) * index.width == bytes;
 }
 
-std::optional<const LodMesh *> LodProgram::skin_mesh(uint32_t position, uint32_t weights, uint32_t count, uint32_t stride,
-	std::span<const uint8_t> positions, std::span<const uint8_t> blend, bool separate_uv)
+static uint32_t integer_at(const uint8_t *data, unsigned width)
 {
-	const auto key = (uint64_t(position) << 32) | weights;
-	std::lock_guard lock(mutex);
-	auto &cache = skin_matches[separate_uv];
-	if (auto found = cache.find(key); found != cache.end()) {
-		const auto &hit = found->second;
-		return hit.stride == stride && hit.count == count ? hit.mesh : nullptr;
+	uint32_t value = 0;
+	memcpy(&value, data, width);
+	return value;
+}
+
+std::optional<bool> LodProgram::validate_draw(const LodMeshMatch &match, const LodIndex &index, uint32_t bytes)
+{
+	const auto matches = [&](const DrawResult &result) {
+		return result.generation == generation && result.match == &match && result.index == index &&
+			result.bytes == bytes;
+	};
+	const uint32_t key = index.data_hash ^ index.first ^ index.count ^ uint32_t(uintptr_t(&match) >> 4);
+	static thread_local std::array<DrawResult, 64> results{};
+	auto &result = results[key % results.size()];
+	if (matches(result))
+		return result.accepted;
+	if (!index.data_hash || !index.covers(bytes) || !snapshots)
+		return false;
+	const auto cached = [&] {
+		auto [it, end] = draw_results.equal_range(key);
+		for (; it != end; ++it) {
+			if (matches(it->second)) {
+				result = it->second;
+				return true;
+			}
+		}
+		return false;
+	};
+	{
+		std::lock_guard lock(draw_mutex);
+		if (cached())
+			return result.accepted;
 	}
+	const auto indices = snapshots->indices(index.data_hash, bytes);
+	if (!indices)
+		return std::nullopt;
+	// The producer can feed several ranges. Count each referenced vertex and each
+	// exclusive weighted position once, even at seams.
+	const auto *data = indices->data() + size_t(index.first) * index.width;
+	const auto accepted = std::visit([&]<class T>(const std::vector<T> &points) {
+		std::vector<bool> visited(points.size()), counted;
+		if constexpr (!std::is_same_v<T, bool>)
+			counted.resize(match.mesh->vertices);
+		uint32_t references = 0, votes = 0;
+		for (uint32_t i = 0; i < index.count; ++i) {
+			const auto vertex = index.width == 2 ? integer_at(data + i * 2, 2) : integer_at(data + i * 4, 4);
+			if (vertex >= points.size())
+				return false;
+			if (visited[vertex])
+				continue;
+			visited[vertex] = true;
+			++references;
+			if constexpr (std::is_same_v<T, bool>) {
+				votes += points[vertex];
+			} else {
+				const auto point = points[vertex];
+				if (point != (std::numeric_limits<T>::max)() && !counted[point]) {
+					counted[point] = true;
+					++votes;
+				}
+			}
+		}
+		return votes && votes * 100 >= references;
+	}, match.points);
+	std::lock_guard lock(draw_mutex);
+	if (cached())
+		return result.accepted;
+	result = {generation, &match, index, bytes, accepted};
+	if (draw_results.size() == draw_keys.size())
+		draw_results.erase(draw_results.find(draw_keys[next_draw]));
+	draw_keys[next_draw] = key;
+	next_draw = (next_draw + 1) % draw_keys.size();
+	draw_results.emplace(key, result);
+	return result.accepted;
+}
+
+std::optional<const LodMeshMatch *> LodProgram::match_mesh(LodMesh::Layout layout, uint32_t position, uint32_t weights,
+	uint32_t count, uint32_t stride, uint32_t uv_stride, std::span<const uint8_t> positions, std::span<const uint8_t> blend)
+{
+	const MeshKey key{(uint64_t(position) << 32) | weights, uv_stride};
+	std::lock_guard lock(mutex);
+	auto &cache = mesh_cache[size_t(layout)];
+	if (auto found = cache.matches.find(key); found != cache.matches.end()) {
+		const auto &hit = found->second;
+		return hit.mesh->stride == stride && hit.vertices == count ? &hit : nullptr;
+	}
+	if (cache.misses.contains(key.streams, uv_stride + 1) || cache.matches.size() >= 4096)
+		return nullptr;
 	LodGeometry geometry;
 	if (positions.empty()) {
-		geometry = snapshots->skin(position, weights, count, stride);
+		geometry = snapshots->mesh(position, weights, count, stride);
 		if (!geometry.position || !geometry.blend)
 			return std::nullopt;
 		positions = *geometry.position;
 		blend = *geometry.blend;
 	}
-	const auto *mesh = identify(positions, blend, stride, separate_uv ? LodMesh::Layout::SeparateUV : LodMesh::Layout::SharedUV);
-	if (skin_matches[0].size() + skin_matches[1].size() < 4096)
-		cache.emplace(key, SkinMatch{count, stride, mesh});
-	return mesh;
+	auto match = identify(positions, blend, stride, layout, uv_stride);
+	if (!match.mesh) {
+		cache.misses.remember(key.streams, uv_stride + 1);
+		return nullptr;
+	}
+	return &cache.matches.emplace(key, std::move(match)).first->second;
 }
 
-const LodMesh *LodProgram::indexed_mesh(const LodObservation &entry)
+std::optional<const LodMesh *> LodProgram::indexed_mesh(const LodObservation &entry)
 {
 	if (has_components() && snapshots && entry.backend != LodBackend::Vulkan && entry.slots == LodSlots{0, 1, 2} &&
 	    !entry.index.first && entry.index.width == 2 && entry.index.data_hash && entry.index.count >= 30 &&
@@ -717,31 +860,21 @@ const LodMesh *LodProgram::indexed_mesh(const LodObservation &entry)
 		split.output = 0;
 		return component(split).value_or(nullptr);
 	}
-	if (!has_indexed_meshes || !snapshots || entry.slots != LodSlots{0, 1, 2} || entry.index.first ||
-	    !entry.index.data_hash || !entry.position_data || entry.blend_stride != 32 || !entry.blend ||
+	const auto vertices = entry.blend_bytes / 32;
+	if (!has_indexed_meshes || !snapshots || entry.slots != LodSlots{0, 1, 2} || entry.index.first || entry.index.count % 3 ||
+	    !entry.index.data_hash || !entry.position_data || !entry.uv_data || !entry.uv_stride || !entry.blend ||
+	    entry.blend_stride != 32 || entry.blend_bytes % 32 || vertices < 32 || uint64_t(vertices) * entry.uv_stride != entry.uv_bytes ||
 	    G->mTextureOverrideMap.contains(entry.index.hash) || G->mTextureOverrideMap.contains(entry.output) ||
 	    G->mTextureOverrideMap.contains(entry.uv))
 		return nullptr;
-	const uint64_t key = (uint64_t(entry.position_data) << 32) | entry.blend;
-	std::lock_guard lock(mutex);
-	auto found = indexed_cache.find(key);
-	if (found == indexed_cache.end()) {
-		if (indexed_cache.size() >= 4096 || indexed_misses.contains(key))
-			return nullptr;
-		const auto geometry = snapshots->find(entry);
-		// The complete replacement supplies its own indices. A Vulkan pool region
-		// can have a verified index hash without retaining the original bytes.
-		if (!geometry.position || !geometry.blend || !geometry.uv)
-			return nullptr;
-		const auto *mesh = identify(*geometry.position, *geometry.blend, entry.stride, LodMesh::Layout::Indexed);
-		if (!mesh) {
-			indexed_misses.remember(key);
-			return nullptr;
-		}
-		found = indexed_cache.emplace(key, mesh).first;
-	}
-	const auto *mesh = found->second;
-	return mesh->stride == entry.stride && mesh->uv_stride == entry.uv_stride ? mesh : nullptr;
+	const auto *match = match_mesh(LodMesh::Layout::Indexed, entry.position_data, entry.blend,
+		vertices, entry.stride, entry.uv_stride).value_or(nullptr);
+	if (!match)
+		return nullptr;
+	const auto valid = validate_draw(*match, entry.index, entry.index.count * entry.index.width);
+	if (!valid)
+		return std::nullopt;
+	return *valid ? match->mesh : nullptr;
 }
 
 static unsigned integer_width(const CustomResource &resource)
@@ -759,13 +892,6 @@ static bool read_table(FileContents &table, const CustomResource &resource, uint
 	return width && !resource.written_by_command_list && resource.override_type == CustomResourceType::BUFFER &&
 		resource.override_byte_width <= 0 && table.open(resource.filename.c_str()) && table.identity.size &&
 		table.identity.size <= limit && table.identity.size % width == 0 && table.read();
-}
-
-static uint32_t integer_at(const uint8_t *data, unsigned width)
-{
-	uint32_t value = 0;
-	memcpy(&value, data, width);
-	return value;
 }
 
 static bool prepare_weights(LodDirect &plan, void *data)

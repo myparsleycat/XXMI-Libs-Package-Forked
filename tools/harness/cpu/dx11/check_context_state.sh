@@ -27,3 +27,7 @@ python "$common/make_lod.py" "$run" dx11 skin separate-uv
 "$run/context_state.exe" "$(cygpath -aw "$run")" separate-uv
 python "$common/make_lod.py" "$run" dx11 packed
 "$run/context_state.exe" "$(cygpath -aw "$run")" split
+python "$common/make_lod.py" "$run" dx11 automatic contested
+"$run/context_state.exe" "$(cygpath -aw "$run")" contested
+python "$common/make_lod.py" "$run" dx11 automatic contested wide-uv
+"$run/context_state.exe" "$(cygpath -aw "$run")" automatic

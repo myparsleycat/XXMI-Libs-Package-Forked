@@ -819,6 +819,9 @@ run_lod() (
 	result=$(cd "$dir" && ./harness.exe --lod-automatic --frames 10)
 	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD0 discovery failed: $result"; exit 1; }
 	echo 'LOD0 discovery: OK'
+	python "$here/../common/make_lod.py" "$dir" vk automatic unreferenced
+	result=$(cd "$dir" && ./harness.exe --lod-automatic --frames 10)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Unused vertices selected a LOD: $result"; exit 1; }
 	python "$here/../common/make_lod.py" "$dir" vk sparse
 	result=$(cd "$dir" && ./harness.exe --lod-automatic --frames 10)
 	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "Sparse palette failed: $result"; exit 1; }

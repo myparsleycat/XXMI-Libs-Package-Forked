@@ -329,7 +329,7 @@ private:
 	DrawContext *mLodDraw = nullptr;
 	struct SkinOutput {
 		Microsoft::WRL::ComPtr<ID3D11Buffer> original, replacement;
-		const LodMesh *mesh = nullptr;
+		const struct LodMeshMatch *match = nullptr;
 		uint32_t frame, position, uv, blend, count;
 		LodIndex primary{};
 		bool bound;
@@ -337,11 +337,13 @@ private:
 	std::unordered_map<ID3D11Buffer *, SkinOutput> lod_outputs;
 	struct SkinReadback {
 		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
-		uint32_t position, blend, count, stride;
+		uint32_t index_hash, index_bytes;
+		uint32_t position, blend, count, stride, uv_stride;
 		bool separate_uv;
 	};
 	SkinReadback lod_readback{};
 	void FinishLodReadback();
+	void ReadLodIndices(ID3D11Buffer *buffer, uint32_t hash, uint32_t bytes);
 	uint64_t lod_generation = 0;
 	uint32_t lod_output_bytes = 0;
 	uint32_t lod_frame = 0;

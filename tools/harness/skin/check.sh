@@ -251,6 +251,8 @@ python check_analysis.py || ok=0
 	run_case 100 'uv reuse_at=6 skinqueue' 'bar low' '' 7
 	run_case 100 'unuseduv reuse_at=6' 'square' '' 7
 	run_case 100 'uv second' 'bar low second' '' 30
+	run_case 100 'uv unused_landmarks' 'square' '' 30
+	run_case 105 'uv lod_tail' 'bar low' '' 30
 	run_case 101 'uv second' 'square second' '' 30
 	run_case 102 'uv second' 'bar low second' '' 30
 	run_case 103 'uv sparse_palette' 'bar low' '' 30

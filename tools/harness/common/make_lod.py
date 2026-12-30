@@ -117,7 +117,11 @@ if mode in ('automatic', 'sparse', 'skin'):
     replacement += weights[len(replacement):]
     if mode == 'skin':
         positions = b''.join(struct.pack('<4f', *p, 0) for p in struct.iter_unpack('<3f', positions))
+    if sys.argv[2] == 'dx11':
+        indices = struct.pack('<6H', 0, 4, 5, 0, 5, 6)
     (folder / 'streams.buf').write_bytes(positions + uv + weights + indices)
+    if sys.argv[2] == 'vk' and 'unreferenced' not in sys.argv[4:]:
+        positions = positions[:48] + positions[:48] + positions[96:]
     with (folder / 'test.ini').open('w') as ini:
         partial = sys.argv[2] == 'dx11' and mode != 'skin'
         guarded = mode == 'skin' and 'guarded' in sys.argv[4:]
@@ -155,6 +159,16 @@ if mode in ('automatic', 'sparse', 'skin'):
             else:
                 ini.write('handling = skip\nib = ResourceIndex\n')
                 ini.write('if $ready\n    drawindexed = 6, 0, 0\nendif\n' if guarded else 'drawindexed = 6, 0, 0\n')
+    if 'contested' in sys.argv[4:]:
+        rival_stride = 8 if 'wide-uv' in sys.argv[4:] else 4
+        (folder / 'RivalUV.buf').write_bytes(bytes(40 * rival_stride))
+        (folder / 'Rival.buf').write_bytes(bytes(9 * 12) + positions[9 * 12:])
+        with (folder / 'rival.ini').open('w') as ini:
+            for i, (name, stride) in enumerate([('Rival', 12), ('RivalUV', rival_stride), ('Weights', 32), ('Index', 0)]):
+                ini.write(f'[Resource{name}]\ntype = Buffer\nfilename = {name}.buf\n')
+                ini.write(f'stride = {stride}\n' if stride else 'format = R16_UINT\n')
+                ini.write(f'[TextureOverride{name}]\nhash = 0bade00{i}\n')
+                ini.write(f'vb{i} = Resource{name}\n' if stride else 'handling = skip\nib = ResourceIndex\ndrawindexed = 6, 0, 0\n')
     sys.exit(0)
 if mode == 'chain':
     indices = indices[:6] + struct.pack('<3H', 0, 2, 1) + indices[6:]

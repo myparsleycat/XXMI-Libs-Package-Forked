@@ -118,7 +118,7 @@ static void check_constant_buffer_ranges(ID3D11Device *device, ID3D11DeviceConte
 			"the context wrapper forwards D3D11.1 constant buffer ranges");
 }
 
-enum class LodCase { Direct, Split, Skin, SeparateUV };
+enum class LodCase { Direct, Split, Skin, SeparateUV, Contested };
 
 template<unsigned Count = 4>
 static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, LodCase mode = LodCase::Direct)
@@ -126,6 +126,7 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 	const bool separate_uv = mode == LodCase::SeparateUV;
 	const bool skin = mode == LodCase::Skin || separate_uv;
 	const bool split = mode == LodCase::Split;
+	const uint16_t unrelated_indices[]{0, 1, 2, 0, 2, 3};
 	const auto buffer = [&](const auto &values, UINT bind) {
 		D3D11_BUFFER_DESC desc{sizeof(values), skin ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE, bind};
 		D3D11_SUBRESOURCE_DATA data{values};
@@ -254,6 +255,10 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 			context->Unmap(readback.Get(), 0);
 		};
 		skin_mesh();
+		const auto unrelated = buffer(unrelated_indices, D3D11_BIND_INDEX_BUFFER);
+		context->IASetIndexBuffer(unrelated.Get(), DXGI_FORMAT_R16_UINT, 0);
+		check_draw(6, .75f, .75f, "unused skin vertices do not identify a draw");
+		context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
 		check_draw(6, .25f, .25f, separate_uv ? "indexed draw reads replacement skin and separate UVs" : "first draw reads replacement skin and weights");
 		if (separate_uv) {
 			context->VSSetShader(extended_shader.Get(), nullptr, 0);
@@ -362,20 +367,9 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 	ID3D11Buffer *streams[]{positions.Get(), uv.Get(), weights.Get()};
 	const UINT strides[]{12, 4, 32}, offsets[]{0, 0, 0};
 	context->IASetVertexBuffers(base, 3, streams, strides, offsets);
-	if constexpr (Count != 40)
-		context->DrawIndexed(3, 0, 0);
-	for (unsigned i = 0; i < (Count == 4 ? 4 : 3); ++i) {
-		if (i == 3) {
-			// The previous position buffer is still bound, but the layout reads another slot.
-			elements[0].InputSlot = base + 3;
-			ComPtr<ID3D11InputLayout> other;
-			require(device->CreateInputLayout(elements, 3, code->GetBufferPointer(), code->GetBufferSize(), &other),
-				"create alternate position layout");
-			context->IASetVertexBuffers(base + 3, 1, streams, strides, offsets);
-			context->IASetInputLayout(other.Get());
-		}
+	const auto check_weights = [&](UINT count, float weight, const char *contract) {
 		context->SOSetTargets(1, stream.GetAddressOf(), offsets);
-		context->DrawIndexed(i == 2 ? 3 : 6, 0, 0);
+		context->DrawIndexed(count, 0, 0);
 		context->SOSetTargets(0, nullptr, nullptr);
 		ComPtr<ID3D11Buffer> actual;
 		context->IAGetVertexBuffers(base + 2, 1, &actual, nullptr, nullptr);
@@ -384,23 +378,59 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 		D3D11_MAPPED_SUBRESOURCE mapped;
 		require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "read LOD vertex output");
 		const auto *vertex = static_cast<const float *>(mapped.pData);
-		const auto weight = i == 1 ? .25f : .75f;
-		expect(vertex[0] == weight && vertex[1] == 1 - weight && vertex[2] == 0 && vertex[3] == 1,
-			i == 3 ? "LOD ignores slots missing from the input layout" : "LOD applies the translated palette only to the matching draw");
+		expect(vertex[0] == weight && vertex[1] == 1 - weight && vertex[2] == 0 && vertex[3] == 1, contract);
 		context->Unmap(readback.Get(), 0);
-	}
-	context->IASetInputLayout(layout.Get());
-	if constexpr (Count == 40)
+	};
+	if constexpr (Count != 40)
+		context->DrawIndexed(3, 0, 0);
+	check_weights(6, .75f, "an incomplete observation keeps the original weights");
+	if (mode == LodCase::Contested) {
+		check_weights(6, .75f, "shared landmarks cannot qualify a competing mesh");
 		return;
+	}
+	check_weights(6, .25f, "LOD applies the replacement weights to the matching draw");
+	check_weights(3, .75f, "a partial draw keeps the original weights");
+	const auto evict_snapshots = [&] {
+		for (UINT i = 0; i < 2048; ++i) {
+			const UINT other[]{i, 12345};
+			buffer(other, D3D11_BIND_VERTEX_BUFFER);
+		}
+	};
+	if constexpr (Count == 40) {
+		const uint32_t short_uv[4]{};
+		const auto partial = buffer(short_uv, D3D11_BIND_VERTEX_BUFFER);
+		context->IASetVertexBuffers(1, 1, partial.GetAddressOf(), strides + 1, offsets);
+		check_weights(6, .75f, "a cached mesh still requires a full UV stream");
+		context->IASetVertexBuffers(1, 1, uv.GetAddressOf(), strides + 1, offsets);
+		const auto unrelated = buffer(unrelated_indices, D3D11_BIND_INDEX_BUFFER);
+		context->IASetIndexBuffer(unrelated.Get(), DXGI_FORMAT_R16_UINT, 0);
+		check_weights(6, .75f, "a cached mesh does not replace an unrelated index buffer");
+		context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
+		check_weights(6, .25f, "a rejected index buffer does not invalidate a matching draw");
+		const uint16_t alternate[]{0, 6, 5, 0, 5, 4};
+		const auto evicted = buffer(alternate, D3D11_BIND_INDEX_BUFFER);
+		evict_snapshots();
+		context->IASetIndexBuffer(evicted.Get(), DXGI_FORMAT_R16_UINT, 0);
+		check_weights(6, .75f, "missing index data keeps the original draw");
+		require(swap->Present(0, 0), "advance index readback frame");
+		check_weights(6, .25f, "a matching index buffer recovers after snapshot eviction");
+		return;
+	}
 	if constexpr (Count == 4) {
+		// The previous position buffer is still bound, but the layout reads another slot.
+		elements[0].InputSlot = base + 3;
+		ComPtr<ID3D11InputLayout> other;
+		require(device->CreateInputLayout(elements, 3, code->GetBufferPointer(), code->GetBufferSize(), &other),
+			"create alternate position layout");
+		context->IASetVertexBuffers(base + 3, 1, streams, strides, offsets);
+		context->IASetInputLayout(other.Get());
+		check_weights(6, .75f, "LOD ignores slots missing from the input layout");
+		context->IASetInputLayout(layout.Get());
 		if (base) {
 			for (unsigned i = 0; i < 601; ++i)
 				require(swap->Present(0, 0), "expire LOD history");
 		} else {
-			for (unsigned i = 0; i < 2048; ++i) {
-				const UINT other[]{i, 12345};
-				buffer(other, D3D11_BIND_VERTEX_BUFFER);
-			}
+			evict_snapshots();
 		}
 	}
 	const auto compact = [&](const auto &values) {
@@ -474,6 +504,8 @@ int wmain(int argc, wchar_t **argv)
 		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::Split);
 	else if (argc == 3 && !wcscmp(argv[2], L"automatic"))
 		check_lod<40>(device.Get(), context.Get(), swap.Get(), 0);
+	else if (argc == 3 && !wcscmp(argv[2], L"contested"))
+		check_lod<40>(device.Get(), context.Get(), swap.Get(), 0, LodCase::Contested);
 	else if (argc == 3 && !wcscmp(argv[2], L"padded"))
 		check_lod<6>(device.Get(), context.Get(), swap.Get(), 0);
 	else

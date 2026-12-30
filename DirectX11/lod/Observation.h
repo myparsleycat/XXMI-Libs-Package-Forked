@@ -39,6 +39,7 @@ struct LodObservation {
 	LodSubmission submission = LodSubmission::Original;
 	uint32_t position_data = 0, uv_data = 0;
 	LodSlots slots{};
+	uint32_t uv_bytes = 0;
 	bool operator==(const LodObservation &) const = default;
 };
 

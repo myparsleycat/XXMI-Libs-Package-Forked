@@ -10,9 +10,15 @@ The mesh override must check the game's pixel textures before binding the replac
 
 The mapping applies only to the identified writes. Reads, dynamic slots, post commands and explicit material mappings retain their existing behavior. Set `auto_lod = 0` on the index override to disable this behavior for that mesh. In a command capture, compare the slot recorded for `this` with the slot recorded for the later pixel texture write.
 
-## Separate skinning and indexed draws on D3D11 and D3D12
+## Automatic mesh identification
 
-When the game skins vertices before drawing them, the engine can identify a replacement from the input positions and weights. A candidate needs distinct matching pairs for at least 1% of the input vertices, with a minimum of 32 pairs. Each pair uses the first 12 bytes of the position and all 32 bytes of the weights and bone indices. Multiple qualifying meshes prevent selection.
+For full mesh replacements on indexed draws and separate skinning passes, the engine compares the first 12 bytes of each position and all 32 bytes of its weights and bone indices. Candidates must match the input layout and position stride. Indexed draws and D3D11 skinning with a shared UV stream also require the input UV stride. A candidate needs distinct matching pairs for at least 1% of the input vertices, with a minimum of 32 pairs. Two qualifying candidates block selection. The selected mesh must meet the same threshold after excluding every pair shared with another compatible candidate.
+
+Each index range must reference distinct exclusive pairs covering at least 1% of the distinct vertices it uses. The 32-pair minimum applies to the full input only. Reusing an index or duplicating a weighted position at a seam adds no votes. Unavailable index data and out-of-bounds indices leave the original draw in place.
+
+The engine checks UV eligibility on each draw. Changing UV contents alone does not require rescanning the index buffer. A cached index check requires the same candidate, index contents, format, buffer size and range. Each configuration retains up to 32 MiB of vertex masks and seam mappings and 4096 index checks. Each thread also caches 64 recent checks. D3D11 can read back a missing index snapshot on the immediate context and retry on a later frame.
+
+## Separate skinning and indexed draws on D3D11 and D3D12
 
 With both inputs in the snapshot cache, the engine can prepare a separate skinned buffer before the first indexed draw of a new LOD. The draw must use the matching output, UV layout and index range in the same frame. The primary range must start at zero. An optional second range must follow it and end at the end of the index buffer. An explicit UV or index override prevents this substitution. Missing snapshots can delay recovery while a nonblocking readback completes.
 

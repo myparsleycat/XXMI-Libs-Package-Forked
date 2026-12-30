@@ -2317,9 +2317,8 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		new ResourceReleaseTracker(*ppBuffer);
-		if (data_hash && ((pNewDesc->Usage == D3D11_USAGE_IMMUTABLE &&
-		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER))) ||
-		    (pNewDesc->Usage == D3D11_USAGE_DEFAULT && (pNewDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER))))
+		if (data_hash && (pNewDesc->Usage == D3D11_USAGE_IMMUTABLE || pNewDesc->Usage == D3D11_USAGE_DEFAULT) &&
+		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
 			LodSnapshots::capture(data_hash, pInitialData->pSysMem, pDesc->ByteWidth);
 		if (G->hunting && pDesc)
 			RememberResourceInfo(hash, pDesc, !!data_hash);

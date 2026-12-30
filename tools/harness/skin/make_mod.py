@@ -232,7 +232,7 @@ post cs-t0 = null
                 values[i] -= base
     ib = struct.pack(f'<{count}H', *values)
 V = GX * GY
-if 100 <= mode <= 104:
+if 100 <= mode <= 105:
     from ctypes import c_float
     def coordinate(start, n, steps):
         scale = c_float(c_float(.6).value * n).value
@@ -254,7 +254,7 @@ if mode == 97:
     struct.pack_into('<I', blend, 16, 1)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
-if 92 <= mode <= 104:
+if 92 <= mode <= 105:
     with open(os.path.join(out, 'uv.buf'), 'wb') as f:
         f.write(bytes(4 * (len(pos) // 40)))
     with open(os.path.join(out, 'skin.ini'), 'w') as f:
@@ -334,6 +334,14 @@ handling = skip
 hash = {index}
 match_first_index = 0
 {'run = CommandListMaterial' if mode == 102 else ''}
+ib = ResourceSkinIB
+drawindexed = {count}, 0, 0
+''')
+            if mode == 105:
+                f.write(f'''
+[TextureOverrideTail]
+hash = {index}
+match_first_index = 1590
 ib = ResourceSkinIB
 drawindexed = {count}, 0, 0
 ''')

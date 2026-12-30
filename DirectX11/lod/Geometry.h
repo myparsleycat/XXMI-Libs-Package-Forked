@@ -32,7 +32,8 @@ public:
 				snapshots->keep(hash, data, uint32_t(size));
 	}
 	LodGeometry find(const LodObservation &entry);
-	LodGeometry skin(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride);
+	std::shared_ptr<const LodBytes> indices(uint32_t hash, uint32_t size);
+	LodGeometry mesh(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride);
 private:
 	std::shared_ptr<const LodBytes> block(uint32_t hash, uint64_t size);
 	static inline std::atomic<uint32_t> limit;

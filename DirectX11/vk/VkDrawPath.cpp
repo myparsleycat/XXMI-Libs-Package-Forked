@@ -5324,7 +5324,7 @@ static bool upload_note_wanted(VkImage image, uint32_t level, int outcome)
 // mapped before: what it holds is what the CPU wrote, which the CPU reads
 // without anything to wait for.
 static bool hash_unmapped(VkDeviceMemory memory, VkDeviceSize start, VkDeviceSize bytes, uint32_t *data_hash, const char **why,
-		MappedHere *counted)
+		MappedHere *counted, bool capture_indices = false)
 {
 	SRWLOCK *lock = VkModsMapLock(memory);
 	UINT64 started, took, longest;
@@ -5352,8 +5352,11 @@ static bool hash_unmapped(VkDeviceMemory memory, VkDeviceSize start, VkDeviceSiz
 	if (ok) {
 		started = ticks();
 		ok = api.MapMemory(mods_device, memory, start, bytes, 0, &data) == VK_SUCCESS;
-		if (ok && data)
+		if (ok && data) {
 			*data_hash = Dx12Crc32cWriteCombined(0, (const BYTE*)data, (size_t)bytes);
+			if (capture_indices)
+				LodSnapshots::capture(*data_hash, data, bytes);
+		}
 		if (ok)
 			api.UnmapMemory(mods_device, memory);
 		ok = ok && data;
@@ -6920,7 +6923,7 @@ static void note_upload(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes
 		map.emplace_hint(i, offset, IndexUpload{ bytes, hash });
 }
 
-static bool mesh_buffer(VkBuffer buffer, VkDeviceSize *size)
+static bool mesh_buffer(VkBuffer buffer, VkDeviceSize *size, bool *index = nullptr)
 {
 	auto found = buffers.find(buffer);
 
@@ -6930,6 +6933,8 @@ static bool mesh_buffer(VkBuffer buffer, VkDeviceSize *size)
 	if (found == buffers.end() || !(found->second.usage & usage))
 		return false;
 	*size = found->second.size;
+	if (index)
+		*index = (found->second.usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) != 0;
 	return true;
 }
 
@@ -6961,14 +6966,18 @@ void VkModsCopyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, uint32_t 
 void VkModsUpdateBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize bytes, const void *data)
 {
 	VkDeviceSize size;
+	bool index;
 
 	AcquireSRWLockShared(&memory_lock);
-	bool known = mesh_buffer(dst, &size);
+	bool known = mesh_buffer(dst, &size, &index);
 	ReleaseSRWLockShared(&memory_lock);
 	if (!known)
 		return;
 
-	note_index_write(cmd, { INDEX_UPDATE, dst, offset, bytes, VK_NULL_HANDLE, 0, crc32c_hw(0, data, (size_t)bytes) });
+	const auto hash = crc32c_hw(0, data, (size_t)bytes);
+	if (index)
+		LodSnapshots::capture(hash, data, bytes);
+	note_index_write(cmd, { INDEX_UPDATE, dst, offset, bytes, VK_NULL_HANDLE, 0, hash });
 }
 
 void VkModsFillBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize bytes)
@@ -6988,7 +6997,7 @@ void VkModsFillBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, Vk
 
 // The hash of what a copy reads now, 0 if there is no telling. Only of a source
 // the GPU does not write: the commands before the copy may have, mapped or not.
-static uint32_t copy_source_hash(const IndexWrite &write)
+static uint32_t copy_source_hash(const IndexWrite &write, bool capture_indices)
 {
 	VkDeviceMemory unmapped = VK_NULL_HANDLE;
 	VkDeviceSize start = 0;
@@ -7002,6 +7011,8 @@ static uint32_t copy_source_hash(const IndexWrite &write)
 		data = mapped_bytes(write.src, write.src_offset, write.bytes);
 		if (data) {
 			hash = Dx12Crc32cWriteCombined(0, data, (size_t)write.bytes);
+			if (capture_indices)
+				LodSnapshots::capture(hash, data, write.bytes);
 		} else if (from->second.memory && write.src_offset + write.bytes <= from->second.size) {
 			// As VkModsCopyBufferToImage has it: the game may have
 			// unmapped the memory it filled the source through
@@ -7011,7 +7022,7 @@ static uint32_t copy_source_hash(const IndexWrite &write)
 	}
 	ReleaseSRWLockShared(&memory_lock);
 
-	if (unmapped && !hash_unmapped(unmapped, start, write.bytes, &hash, &why, &uploads_mapped_here))
+	if (unmapped && !hash_unmapped(unmapped, start, write.bytes, &hash, &why, &uploads_mapped_here, capture_indices))
 		hash = 0;
 	return hash;
 }
@@ -7029,15 +7040,16 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 	start = G->vk_dump_hashes ? ticks() : 0;
 	auto &submitting = pending_index_writes();
 	for (IndexWrite write : *state->index_writes) {
+		bool index;
 		AcquireSRWLockShared(&memory_lock);
-		fits = mesh_buffer(write.dst, &size) && write.offset + write.bytes <= size;
+		fits = mesh_buffer(write.dst, &size, &index) && write.offset + write.bytes <= size;
 		ReleaseSRWLockShared(&memory_lock);
 
 		// Written all the same where the hash is 0, which only forgets
 		if (!fits || !upload_wanted(write.bytes))
 			write.hash = 0;
 		else if (write.kind == INDEX_COPY)
-			write.hash = copy_source_hash(write);
+			write.hash = copy_source_hash(write, index);
 		if (write.hash && write.kind != INDEX_FILL) {
 			InterlockedIncrement(&uploads_hashed);
 			InterlockedAdd64(&uploads_hashed_bytes, write.bytes);
@@ -11372,7 +11384,7 @@ static std::optional<LodObservation> observe_indexed_draw(const CmdState &state,
 		return {};
 	const UINT inputs[]{slots.position, slots.uv, slots.blend};
 	LodIndex index{hash, call.FirstIndex, call.IndexCount, call.InstanceCount, bytes / call.IndexCount, generation ? hash : 0};
-	uint32_t hashes[3], strides[3], blend_bytes = 0;
+	uint32_t hashes[3], strides[3], uv_bytes = 0, blend_bytes = 0;
 	uint64_t serial = 0;
 	for (UINT i = 0; i < 3; ++i) {
 		const UINT slot = inputs[i];
@@ -11392,13 +11404,15 @@ static std::optional<LodObservation> observe_indexed_draw(const CmdState &state,
 		hashes[i] = region_hash(state.vbs[slot], entry, begin, UINT(end - begin), state.index_writes, generation);
 		if (!hashes[i])
 			return {};
+		if (i == 1)
+			uv_bytes = UINT(end - begin);
 		if (i == 2)
 			blend_bytes = UINT(end - begin);
 	}
 	return LodObservation{program.generation, state.pipeline->shaders[DX12_STAGE_VS], index,
 		hashes[0], hashes[1], hashes[2], strides[0], strides[1], strides[2], blend_bytes, serial,
 		state.pipeline->shaders[DX12_STAGE_PS], LodBackend::Vulkan, LodSubmission::Original,
-		hashes[0], hashes[1], slots};
+		hashes[0], hashes[1], slots, uv_bytes};
 }
 
 bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
