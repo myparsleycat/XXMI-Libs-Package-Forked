@@ -1342,11 +1342,8 @@ struct MemberArg
 	enum class Type {
 		None = 0,
 		Float,
-		Signed,
 		Unsigned,
 		String,
-		Hash,
-		Resource,
 		Filter,
 	};
 
@@ -1355,19 +1352,15 @@ struct MemberArg
 	MemberArg(MemberArg&&) noexcept;
 	MemberArg& operator=(MemberArg&&) noexcept;
 
-	Type type = Type::None;
 	float constant_value = 0.0f;
 	const float *variable = nullptr;
 
 	unique_ptr<CommandListExpression> expression;
 
 	std::wstring constant_string;
-	uint64_t constant_hash = 0;
-	std::unique_ptr<ResourceCopyTarget> resource;
 	std::unique_ptr<ResourceFilterTarget> filter;
 
 	float GetValue(CommandListState* state);
-	const std::wstring& GetString() const;
 };
 
 enum class IniParserResult : uint8_t {
@@ -3074,7 +3067,6 @@ public:
 	bool GetVariable(CommandListVariable*& out, bool is_source, PeekMode mode = PeekMode::Token);
 	bool GetTarget(ResourceCopyTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true, bool allow_range = false);
 	bool GetFilter(ResourceFilterTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true);
-	bool GetHash(uint64_t* out);
 	bool GetExpression(unique_ptr<CommandListExpression>* out);
 
 	bool ConsumeSeparator(SeparatorMode separator_mode);

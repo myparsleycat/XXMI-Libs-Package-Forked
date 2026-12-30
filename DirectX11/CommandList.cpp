@@ -6926,51 +6926,6 @@ inline bool ParseFloatToken(std::wstring_view input, float& out, size_t& length)
 	return true;
 }
 
-inline bool ParseHashToken(const wstring& input, uint64_t& out, size_t& length)
-{
-	out = 0;
-	length = 0;
-
-	const wchar_t* begin = input.c_str();
-	const wchar_t* p = begin;
-
-	// Optional 0x prefix.
-	if (p[0] == L'0' && (p[1] == L'x' || p[1] == L'X'))
-		p += 2;
-
-	uint64_t value = 0;
-	size_t digits = 0;
-
-	for (; *p; ++p)
-	{
-		unsigned int digit;
-
-		if (*p >= L'0' && *p <= L'9')
-			digit = *p - L'0';
-		else if (*p >= L'a' && *p <= L'f')
-			digit = *p - L'a' + 10;
-		else if (*p >= L'A' && *p <= L'F')
-			digit = *p - L'A' + 10;
-		else
-			break;
-
-		// Maximum 64-bit hash: 16 hexadecimal digits.
-		if (digits >= 16)
-			return false;
-
-		value = (value << 4) | digit;
-		++digits;
-	}
-
-	if (digits == 0)
-		return false;
-
-	out = value;
-	length = static_cast<size_t>(p - begin);
-
-	return true;
-}
-
 #pragma endregion CommandLexer
 
 
@@ -7145,28 +7100,6 @@ bool CommandArgumentReader::GetFilter(ResourceFilterTarget* out, bool is_source,
 	ConsumeToken();
 
 	LogDebugW(L"  ResourceFilterTarget: '%ls'\n", token.c_str());
-
-	return true;
-}
-
-bool CommandArgumentReader::GetHash(uint64_t* out)
-{
-	wstring token;
-
-	if (!PeekToken(&token))
-		return false;
-
-	size_t len;
-
-	if (!ParseHashToken(token, *out, len) || len != token.size())
-	{
-		SetError(L"Invalid hash: " + token, m_peek_start_pos);
-		return false;
-	}
-
-	ConsumeToken();
-
-	LogDebugW(L"  Hash: '%ls'\n", token.c_str());
 
 	return true;
 }
@@ -11527,11 +11460,6 @@ float MemberArg::GetValue(CommandListState* state)
 	return variable ? *variable : constant_value;
 }
 
-const std::wstring& MemberArg::GetString() const
-{
-	return constant_string;
-}
-
 IniParserResult SyntaxTarget::extract_arguments(const wchar_t* target, size_t& length, const wchar_t*& args_start, const wchar_t*& args_end)
 {
 	args_start = nullptr;
@@ -11635,40 +11563,9 @@ bool SyntaxTarget::ParseMemberArguments(
 		switch (member.args[i])
 		{
 		case MemberArg::Type::String:
-		{
-			wstring value;
-
-			if (!args.GetToken(&value, CommandArgumentReader::PeekMode::Argument))
+			if (!args.GetToken(&member_args[i].constant_string, CommandArgumentReader::PeekMode::Argument))
 				return args.Fail();
-
-			member_args[i].constant_string = value;
-			member_args[i].type = MemberArg::Type::String;
 			break;
-		}
-
-		case MemberArg::Type::Hash:
-		{
-			uint64_t hash;
-
-			if (!args.GetHash(&hash))
-				return args.Fail();
-
-			member_args[i].constant_hash = hash;
-			member_args[i].type = MemberArg::Type::Hash;
-			break;
-		}
-
-		case MemberArg::Type::Resource:
-		{
-			auto resource = std::make_unique<ResourceCopyTarget>();
-
-			if (!args.GetTarget(resource.get(), true, CommandArgumentReader::PeekMode::Token, false, false))
-				return args.Fail();
-
-			member_args[i].resource = std::move(resource);
-			member_args[i].type = MemberArg::Type::Resource;
-			break;
-		}
 
 		case MemberArg::Type::Filter:
 		{
@@ -11678,12 +11575,10 @@ bool SyntaxTarget::ParseMemberArguments(
 				return args.Fail();
 
 			member_args[i].filter = std::move(filter);
-			member_args[i].type = MemberArg::Type::Filter;
 			break;
 		}
 
 		case MemberArg::Type::Unsigned:
-		case MemberArg::Type::Signed:
 		case MemberArg::Type::Float:
 		{
 			unique_ptr<CommandListExpression> expression;
@@ -11693,7 +11588,6 @@ bool SyntaxTarget::ParseMemberArguments(
 
 			const CommandListOperand *operand = expression->evaluatable->as_operand;
 			MemberArg number;
-			number.type = member.args[i];
 			if (operand && operand->type == ParamOverrideType::VALUE)
 				number.constant_value = operand->val;
 			else if (operand && operand->type == ParamOverrideType::VARIABLE)
@@ -11764,15 +11658,14 @@ bool ShaderTarget::ParseTarget(const wchar_t* target, bool is_source, const wstr
 		return false;
 
 	if (evaluation_mode == ShaderTargetEvaluationMode::MATERIAL_PASS) {
-		layout = FindTextureLayout(member_args[0].GetString(), ini_namespace);
+		layout = FindTextureLayout(member_args[0].constant_string, ini_namespace);
 		if (!layout || std::wstring_view(target, length) != L"ps")
 			return false;
 	}
 	if (evaluation_mode == ShaderTargetEvaluationMode::MATERIAL_SLOT) {
-		const int role = MaterialTextureRole(member_args[0].GetString());
+		const int role = MaterialTextureRole(member_args[0].constant_string);
 		if (role < 0 || std::wstring_view(target, length) != L"ps")
 			return false;
-		member_args[0].type = MemberArg::Type::Unsigned;
 		member_args[0].constant_value = static_cast<float>(role);
 	}
 
@@ -13149,7 +13042,7 @@ static CommandListCommand* parse_layout_operation(
 	}
 
 	// SemanticName must be [A-Z_0-9] with max length of 256.
-	arg0 = dst.member_args[0].GetString();
+	arg0 = dst.member_args[0].constant_string;
 	std::transform(arg0.begin(), arg0.end(), arg0.begin(), ::towupper);
 	if (arg0.size() > 256 || arg0.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789") != std::wstring::npos)
 		goto bail;
@@ -19247,7 +19140,7 @@ static bool is_frame_state_target(const ResourceCopyTarget &target)
 	if (reads_resource_contents(target.evaluation_mode))
 		return false;
 	for (const MemberArg &arg : target.member_args) {
-		if (arg.resource || arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
+		if (arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
 			return false;
 	}
 	return (!target.pool_dynamic_index_expression || is_frame_state_expression(target.pool_dynamic_index_expression->evaluatable.get()))
