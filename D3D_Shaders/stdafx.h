@@ -91,9 +91,7 @@ HRESULT disassembler(vector<byte_t> *buffer, vector<byte_t> *ret, const char *co
 		int hexdump = 0, bool d3dcompiler_46_compat = false,
 		bool disassemble_undecipherable_data = false,
 		bool patch_cb_offsets = false);
-HRESULT disassemblerDX9(vector<byte_t> *buffer, vector<byte_t> *ret, const char *comment);
 vector<byte_t> assembler(vector<char> *asmFile, vector<byte_t> origBytecode, vector<AssemblerParseError> *parse_errors = NULL);
-vector<byte_t> assemblerDX9(vector<char> *asmFile);
 void writeLUT();
 HRESULT AssembleFluganWithSignatureParsing(vector<char> *assembly, vector<byte_t> *result_bytecode, vector<AssemblerParseError> *parse_errors = NULL);
 vector<byte_t> AssembleFluganWithOptionalSignatureParsing(vector<char> *assembly, bool assemble_signatures, vector<byte_t> *orig_bytecode, vector<AssemblerParseError> *parse_errors = NULL);

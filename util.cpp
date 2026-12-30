@@ -1,5 +1,6 @@
 #include <util.h>
 
+#include <d3d9.h>
 #include <sddl.h>
 #include <io.h>
 #include <fcntl.h>
@@ -8,12 +9,8 @@
 #include <chrono>
 
 // FIXME: Move any dependencies from these headers into common:
-#if MIGOTO_DX == 9
-#include "DirectX9\Overlay.h"
-#elif MIGOTO_DX == 11
 #include "DirectX11\HackerDevice.h"
 #include "DirectX11\HackerContext.h"
-#endif // MIGOTO_DX
 
 // Sometimes game directories get funny permissions that cause us problems. I
 // have no clue how or why this happens, and the usual way to deal with it is
@@ -183,25 +180,14 @@ std::string NameFromIID(IID id)
 	if (__uuidof(IUnknown) == id)
 		return "IUnknown";
 
-	// FIXME: We should probably have these IIDs defined regardless of target
-	// to catch potential cases where multiple versions of 3DMigoto are
-	// coexisting and the devices get mixed up
-#if MIGOTO_DX == 11
 	if (IID_HackerDevice == id)
 		return "HackerDevice";
 	if (IID_HackerContext == id)
 		return "HackerContext";
-#elif MIGOTO_DX == 9
-	// FIXME: DX9 GUIDs are not using the correct macros, and need verification
-	// that they haven't been copy + pasted
-	//if (IID_D3D9Wrapper_IDirect3DDevice9 == id)
-	//	return "3DMigotoDevice9";
-#endif
 
-#ifdef _D3D9_H_
 	if (__uuidof(IDirect3DDevice9) == id)
 		return "IDirect3DDevice9";
-#endif // _D3D9_H_
+
 
 #ifdef __d3d10_h__
 	if (__uuidof(ID3D10Multithread) == id)
@@ -466,44 +452,6 @@ float get_effective_dpi()
 	return fret;
 }
 
-#if MIGOTO_DX == 9
-void save_om_state(IDirect3DDevice9 *device, struct OMState *state)
-{
-	DWORD i;
-
-	// OMGetRenderTargetAndUnorderedAccessViews is a poorly designed API as
-	// to use it properly to get all RTVs and UAVs we need to pass it some
-	// information that we don't know. So, we have to do a few extra steps
-	// to find that info.
-	D3DCAPS9 caps;
-	device->GetDeviceCaps(&caps);
-	if (state->rtvs.size() != caps.NumSimultaneousRTs)
-		state->rtvs.resize(caps.NumSimultaneousRTs);
-	state->NumRTVs = 0;
-	for (i = 0; i < caps.NumSimultaneousRTs; i++) {
-		IDirect3DSurface9 *rt = NULL;
-		device->GetRenderTarget(i, &rt);
-		state->rtvs[i] = rt;
-		if (rt) {
-			state->NumRTVs = i + 1;
-		}
-	}
-	device->GetDepthStencilSurface(&state->dsv);
-}
-
-void restore_om_state(IDirect3DDevice9 *device, struct OMState *state)
-{
-	UINT i;
-	for (i = 0; i < state->NumRTVs; i++) {
-		device->SetRenderTarget(i, state->rtvs[i]);
-		if (state->rtvs[i])
-			state->rtvs[i]->Release();
-	}
-	device->SetDepthStencilSurface(state->dsv);
-	if (state->dsv)
-		state->dsv->Release();
-}
-#elif MIGOTO_DX == 11
 void save_om_state(ID3D11DeviceContext *context, struct OMState *state)
 {
 	int i;
@@ -766,7 +714,6 @@ void install_crash_handler(int level)
 	LogInfo("  > Installed 3DMigoto crash handler, previous exception filter: %p, previous error mode: %x\n",
 			old_handler, old_mode);
 }
-#endif
 
 uint32_t popcount(uint32_t x)
 {
