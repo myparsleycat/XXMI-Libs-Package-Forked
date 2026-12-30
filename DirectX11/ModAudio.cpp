@@ -5,11 +5,11 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <intrin.h>
 #include <list>
 #include <memory>
+#include <ranges>
 #include <unordered_map>
 #include <utility>
 
@@ -29,10 +29,85 @@ struct Stop {
 struct Pulse {
 	Levels levels{0, 0};
 	unsigned time = 0, stops = 0;
+	double start_ms = 0;
 
 	bool live(unsigned generation, unsigned now) const
 	{
 		return levels.rate > 0 && stops == generation && now - time <= 250;
+	}
+};
+
+struct TelemetrySnapshot {
+	double length_ms = 0;
+	double anchor_ms = 0;
+	int64_t anchor_qpc = 0;
+	float effective_rate = 0;
+	float max_extrap_ms = 0;
+	float volume = 1;
+	float rate = 1;
+	uint32_t status = uint32_t(Status::Stopped);
+	uint32_t stop_generation = 0;
+	uint8_t looping = 0;
+	uint8_t clip_failed = 0;
+};
+
+struct Telemetry {
+	std::atomic<uint64_t> seq{0};
+	std::atomic<double> length_ms{0};
+	std::atomic<double> anchor_ms{0};
+	std::atomic<int64_t> anchor_qpc{0};
+	std::atomic<float> effective_rate{0};
+	std::atomic<float> max_extrap_ms{0};
+	std::atomic<float> volume{1};
+	std::atomic<float> rate{1};
+	std::atomic<uint32_t> status{uint32_t(Status::Stopped)};
+	std::atomic<uint32_t> stop_generation{0};
+	std::atomic<uint8_t> looping{0};
+	std::atomic<uint8_t> clip_failed{0};
+
+	void write(const TelemetrySnapshot &s) noexcept
+	{
+		uint64_t current_seq = seq.load(std::memory_order_relaxed);
+		seq.store(current_seq + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		length_ms.store(s.length_ms, std::memory_order_relaxed);
+		anchor_ms.store(s.anchor_ms, std::memory_order_relaxed);
+		anchor_qpc.store(s.anchor_qpc, std::memory_order_relaxed);
+		effective_rate.store(s.effective_rate, std::memory_order_relaxed);
+		max_extrap_ms.store(s.max_extrap_ms, std::memory_order_relaxed);
+		volume.store(s.volume, std::memory_order_relaxed);
+		rate.store(s.rate, std::memory_order_relaxed);
+		status.store(s.status, std::memory_order_relaxed);
+		stop_generation.store(s.stop_generation, std::memory_order_relaxed);
+		looping.store(s.looping, std::memory_order_relaxed);
+		clip_failed.store(s.clip_failed, std::memory_order_relaxed);
+		seq.store(current_seq + 2, std::memory_order_release);
+	}
+
+	TelemetrySnapshot read() const noexcept
+	{
+		TelemetrySnapshot s;
+		for (;;) {
+			uint64_t before = seq.load(std::memory_order_acquire);
+			if (before & 1) {
+				_mm_pause();
+				continue;
+			}
+			s.length_ms = length_ms.load(std::memory_order_relaxed);
+			s.anchor_ms = anchor_ms.load(std::memory_order_relaxed);
+			s.anchor_qpc = anchor_qpc.load(std::memory_order_relaxed);
+			s.effective_rate = effective_rate.load(std::memory_order_relaxed);
+			s.max_extrap_ms = max_extrap_ms.load(std::memory_order_relaxed);
+			s.volume = volume.load(std::memory_order_relaxed);
+			s.rate = rate.load(std::memory_order_relaxed);
+			s.status = status.load(std::memory_order_relaxed);
+			s.stop_generation = stop_generation.load(std::memory_order_relaxed);
+			s.looping = looping.load(std::memory_order_relaxed);
+			s.clip_failed = clip_failed.load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (seq.load(std::memory_order_relaxed) == before)
+				return s;
+		}
 	}
 };
 
@@ -42,34 +117,17 @@ struct Control {
 	std::atomic<uint64_t> condition{0};
 	std::atomic<Levels> modulation{};
 	std::atomic<unsigned> users{0};
-
-	// Keep both floats, timestamp and stop generation coherent across draw threads.
-	alignas(16) long long pulse[2]{};
-
-	bool publish(Pulse &expected, Pulse value)
-	{
-		auto bits = std::bit_cast<std::array<long long, 2>>(value);
-		alignas(16) auto old = std::bit_cast<std::array<long long, 2>>(expected);
-		if (_InterlockedCompareExchange128(pulse, bits[1], bits[0], old.data()))
-			return true;
-		expected = std::bit_cast<Pulse>(old);
-		return false;
-	}
-
-	Pulse read()
-	{
-		Pulse value{};
-		publish(value, value);
-		return value;
-	}
+	std::atomic<bool> preload_requested{false};
+	Telemetry telemetry;
+	std::atomic<Pulse> pulse{};
 
 	Pulse latest(unsigned generation)
 	{
-		auto value = read();
+		auto value = pulse.load();
 		while (value.levels.rate && value.stops == generation) {
 			if (value.live(generation, unsigned(GetTickCount64())))
 				return value;
-			if (publish(value, {}))
+			if (pulse.compare_exchange_strong(value, {}))
 				break;
 		}
 		return {};
@@ -89,6 +147,7 @@ struct Request {
 	uint64_t time, condition = 0;
 	float rate = 1;
 	Levels modulation{};
+	double start_ms = 0;
 };
 
 struct alignas(MEMORY_ALLOCATION_ALIGNMENT) Entry {
@@ -112,9 +171,14 @@ struct Session {
 	Session(Settings settings, std::vector<Sound> sounds)
 		: settings(settings), sounds(std::move(sounds)), controls(this->sounds.size())
 	{
-		for (unsigned i = 0; i < this->sounds.size(); ++i)
+		for (unsigned i = 0; i < this->sounds.size(); ++i) {
 			if (this->sounds[i].dynamic && this->sounds[i].loop)
 				dynamic.push_back(i);
+			TelemetrySnapshot initial;
+			initial.volume = this->sounds[i].levels.volume;
+			initial.rate = this->sounds[i].levels.rate;
+			controls[i].telemetry.write(initial);
+		}
 		InitializeSListHead(&available);
 		InitializeSListHead(&pending);
 		for (auto &entry : entries)
@@ -168,6 +232,7 @@ std::shared_ptr<Session> current;
 struct Samples {
 	std::unique_ptr<uint8_t[]> buffer;
 	size_t bytes = 0;
+	uint32_t loop_start = 0, loop_length = 0, source_rate = 0;
 
 	uint8_t *allocate(WAVEFORMATEX format, size_t size)
 	{
@@ -177,6 +242,44 @@ struct Samples {
 		return buffer.get() + sizeof(format);
 	}
 };
+
+int64_t qpc_now() noexcept
+{
+	LARGE_INTEGER value{};
+	QueryPerformanceCounter(&value);
+	return value.QuadPart;
+}
+
+double qpc_to_ms(int64_t delta) noexcept
+{
+	static const double scale = [] {
+		LARGE_INTEGER freq{};
+		QueryPerformanceFrequency(&freq);
+		return freq.QuadPart ? 1000.0 / double(freq.QuadPart) : 0.0;
+	}();
+	return double(delta) * scale;
+}
+
+bool offset_to_sample(double start_ms, uint32_t sample_rate, size_t total_samples, uint32_t &sample) noexcept
+{
+	double pos = start_ms * double(sample_rate) / 1000.0;
+	if (!(pos >= 0.0) || !(pos < double(total_samples)))
+		return false;
+	sample = uint32_t(pos);
+	return true;
+}
+
+// XAudio2 rejects a buffer carrying a loop region when not looping, when the
+// region extends past the audio data, or when PlayBegin starts at or past it.
+void drop_unusable_loop_region(bool loop, uint32_t play_begin, size_t total_samples,
+		UINT32 &loop_begin, UINT32 &loop_length) noexcept
+{
+	uint64_t loop_end = uint64_t(loop_begin) + loop_length;
+	if (loop && loop_length && loop_end <= total_samples && play_begin < loop_end)
+		return;
+	loop_begin = 0;
+	loop_length = 0;
+}
 
 size_t clip_limit(const Session &session)
 {
@@ -199,6 +302,8 @@ HRESULT read_wave(const FileContents &file, const Session &session, Samples &sam
 	auto &format = wave.Format;
 	size_t data = 0, length = 0;
 	bool have_format = false;
+	bool have_wsmp = false, have_smpl = false;
+	uint32_t wsmp_start = 0, wsmp_length = 0, smpl_start = 0, smpl_length = 0;
 	for (size_t pos = sizeof(header); pos < end;) {
 		if (session.cancelled)
 			return E_ABORT;
@@ -223,11 +328,68 @@ HRESULT read_wave(const FileContents &file, const Session &session, Samples &sam
 				return S_FALSE;
 			data = pos;
 			length = chunk.size;
+		} else if (!memcmp(chunk.id, "wsmp", 4) && !have_wsmp && chunk.size >= 20) {
+			struct {
+				uint32_t cbSize;
+				uint16_t usUnityNote;
+				int16_t sFineTune;
+				int32_t lAttenuation;
+				uint32_t fulOptions;
+				uint32_t cSampleLoops;
+			} dls{};
+			static_assert(sizeof(dls) == 20);
+			if (file.read_into(reinterpret_cast<uint8_t*>(&dls), pos, sizeof(dls)) &&
+					dls.cbSize >= sizeof(dls) && dls.cbSize <= chunk.size &&
+					dls.cSampleLoops <= (chunk.size - dls.cbSize) / 16) {
+				for (uint32_t j = 0; j < dls.cSampleLoops; ++j) {
+					struct { uint32_t cbSize, loopType, loopStart, loopLength; } loop{};
+					static_assert(sizeof(loop) == 16);
+					if (!file.read_into(reinterpret_cast<uint8_t*>(&loop),
+							pos + dls.cbSize + size_t(j) * sizeof(loop), sizeof(loop)))
+						break;
+					if (loop.loopType == 0 || loop.loopType == 1) {
+						wsmp_start = loop.loopStart;
+						wsmp_length = loop.loopLength;
+						have_wsmp = true;
+						break;
+					}
+				}
+			}
+		} else if (!memcmp(chunk.id, "smpl", 4) && !have_smpl && chunk.size >= 36) {
+			uint32_t smpl[9]{};
+			if (file.read_into(reinterpret_cast<uint8_t*>(smpl), pos, sizeof(smpl))) {
+				uint32_t loop_count = smpl[7];
+				if (loop_count <= (chunk.size - 36) / 24) {
+					for (uint32_t j = 0; j < loop_count; ++j) {
+						uint32_t loop[6]{};
+						if (!file.read_into(reinterpret_cast<uint8_t*>(loop),
+								pos + 36 + size_t(j) * sizeof(loop), sizeof(loop)))
+							break;
+						if (loop[1] == 0 && loop[3] >= loop[2]) {
+							uint64_t loop_len = uint64_t(loop[3]) - loop[2] + 1;
+							if (loop_len <= UINT32_MAX) {
+								smpl_start = loop[2];
+								smpl_length = uint32_t(loop_len);
+								have_smpl = true;
+								break;
+							}
+						}
+					}
+				}
+			}
 		}
 		pos += padded;
 	}
 	if (!have_format || !length || !format.nChannels || !format.nSamplesPerSec || !format.nBlockAlign)
 		return E_INVALIDARG;
+	samples.source_rate = format.nSamplesPerSec;
+	if (have_wsmp) {
+		samples.loop_start = wsmp_start;
+		samples.loop_length = wsmp_length;
+	} else if (have_smpl) {
+		samples.loop_start = smpl_start;
+		samples.loop_length = smpl_length;
+	}
 	if (format.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
 		if (format.cbSize < sizeof(wave) - sizeof(format))
 			return E_INVALIDARG;
@@ -278,6 +440,10 @@ HRESULT decode(const std::wstring &path, const Session &session, Samples &sample
 	if (!channels || channels > 2 || rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE ||
 			(bits != 8 && bits != 16 && bits != 24 && bits != 32))
 		return E_INVALIDARG;
+	if (samples.source_rate && samples.source_rate != rate) {
+		samples.loop_start = 0;
+		samples.loop_length = 0;
+	}
 
 	const size_t limit = clip_limit(session);
 	std::vector<uint8_t> pcm;
@@ -321,6 +487,7 @@ HRESULT decode(const std::wstring &path, const Session &session, Samples &sample
 struct Clip {
 	std::wstring path;
 	Clip *source = this;
+	double length_ms = 0;
 	std::list<Clip*>::iterator position;
 	bool failed = false, queued = false, preload = false;
 	std::shared_ptr<DirectX::SoundEffect> effect;
@@ -346,6 +513,7 @@ struct Decoder {
 	HRESULT load()
 	{
 		alias = nullptr;
+		samples = {};
 		FileContents file;
 		if (!file.open(clip->path.c_str()))
 			return HRESULT_FROM_WIN32(file.error);
@@ -440,13 +608,25 @@ struct Voice {
 	float fade_from = 0;
 	Levels applied;
 	uint64_t last;
+	uint32_t sample_rate = 0;
+	uint64_t last_samples = 0;
+	double start_ms = 0;
+	double anchor_ms = 0;
+	int64_t anchor_qpc = 0;
+	double quantum_budget_ms = 10.0;
+	bool loop = false;
 	bool fading = false;
+	bool finished = false;
 
 	Voice(Session &session, Request request, const std::shared_ptr<DirectX::SoundEffect> &effect,
-			std::unique_ptr<IXAudio2SourceVoice, DestroySource> source, Levels initial, uint64_t now)
+			std::unique_ptr<IXAudio2SourceVoice, DestroySource> source, Levels initial, uint64_t now,
+			uint32_t sample_rate, double start_ms, int64_t start_qpc)
 		: session(session), request(request), effect(effect), source(std::move(source)),
 		  volume{initial.volume, initial.volume}, rate{initial.rate, initial.rate},
-		  envelope{0, 1, now, session.sounds[request.index].fade_in}, applied(initial), last(now)
+		  envelope{0, 1, now, session.sounds[request.index].fade_in}, applied(initial), last(now),
+		  sample_rate(sample_rate),
+		  start_ms(start_ms), anchor_ms(start_ms), anchor_qpc(start_qpc),
+		  loop(session.sounds[request.index].loop)
 	{
 		auto &sound = session.sounds[request.index];
 		if (sound.fade_in || (sound.compatible && sound.loop && sound.fade_ms))
@@ -462,9 +642,18 @@ struct Voice {
 	bool update(uint64_t now)
 	{
 		XAUDIO2_VOICE_STATE state{};
-		source->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
-		if (!state.BuffersQueued)
+		source->GetState(&state, 0);
+		if (!state.BuffersQueued) {
+			finished = !loop;
 			return false;
+		}
+		int64_t qpc = qpc_now();
+		if (state.SamplesPlayed != last_samples) {
+			last_samples = state.SamplesPlayed;
+			anchor_ms = start_ms + double(last_samples) * 1000.0 / sample_rate;
+			anchor_qpc = qpc;
+			quantum_budget_ms = 10.0;
+		}
 
 		auto &sound = session.sounds[request.index];
 		auto &control = session.controls[request.index];
@@ -483,14 +672,14 @@ struct Voice {
 			if (next.volume <= 0)
 				return false;
 		} else if (sound.compatible && sound.loop) {
-			auto pulse = control.read();
+			auto pulse = control.pulse.load();
 			now = GetTickCount64();
 			bool live = pulse.live(request.stops, unsigned(now));
 			uint64_t elapsed = now - last;
 			if (!live && pulse.levels.rate && pulse.stops == request.stops) {
 				// A late update may span both the hold interval and the fade.
 				elapsed = (std::min)(elapsed, uint64_t(unsigned(now) - pulse.time - 250));
-				control.publish(pulse, {});
+				control.pulse.compare_exchange_strong(pulse, {});
 			}
 			float target = live ? pulse.levels.volume : 0;
 			float step = sound.fade_ms > 0 ? elapsed / sound.fade_ms : 4.f;
@@ -508,8 +697,14 @@ struct Voice {
 		last = now;
 		if (next.volume != applied.volume && FAILED(source->SetVolume(next.volume)))
 			return false;
-		if (next.rate != applied.rate && FAILED(source->SetFrequencyRatio(next.rate)))
-			return false;
+		if (next.rate != applied.rate) {
+			if (FAILED(source->SetFrequencyRatio(next.rate)))
+				return false;
+			double dt = std::clamp(qpc_to_ms(qpc - anchor_qpc), 0.0, quantum_budget_ms);
+			anchor_ms += dt * double(applied.rate);
+			anchor_qpc = qpc;
+			quantum_budget_ms -= dt;
+		}
 		applied = next;
 		return true;
 	}
@@ -519,6 +714,10 @@ struct Channel {
 	Clip *clip;
 	uint64_t next_play = 0;
 	uint64_t condition = 0, playing_loop = 0;
+	uint32_t last_stop_gen = 0;
+	bool start_failed = false;
+	bool finished = false;
+	bool published = false;
 };
 
 class Player final : private DirectX::IVoiceNotify {
@@ -565,6 +764,58 @@ class Player final : private DirectX::IVoiceNotify {
 		}
 	}
 
+	void publish_channel(unsigned index, const Voice *voice)
+	{
+		auto &channel = channels[index];
+		auto &sound = session.sounds[index];
+		auto &control = session.controls[index];
+		uint32_t stops = control.stopped.load(std::memory_order_relaxed).count;
+		if (!voice && stops != channel.last_stop_gen) {
+			channel.finished = false;
+			channel.start_failed = false;
+			channel.last_stop_gen = stops;
+		}
+
+		TelemetrySnapshot snap;
+		const auto &clip = *channel.clip->source;
+		snap.length_ms = clip.length_ms;
+		snap.clip_failed = clip.failed;
+		snap.volume = sound.levels.volume;
+		snap.rate = sound.levels.rate;
+		snap.stop_generation = stops;
+		if (voice) {
+			snap.status = uint32_t(Status::Playing);
+			snap.anchor_ms = voice->anchor_ms;
+			snap.anchor_qpc = voice->anchor_qpc;
+			snap.effective_rate = voice->applied.rate;
+			snap.max_extrap_ms = float(voice->quantum_budget_ms);
+			snap.volume = voice->applied.volume;
+			snap.rate = voice->applied.rate;
+			snap.stop_generation = voice->request.stops;
+			snap.looping = voice->loop ? 1 : 0;
+		} else if (clip.failed || channel.start_failed) {
+			snap.status = uint32_t(Status::Failed);
+		} else if (channel.finished) {
+			snap.status = uint32_t(Status::Finished);
+			// XAudio2 resets SamplesPlayed at XAUDIO2_END_OF_STREAM.
+			snap.anchor_ms = clip.length_ms;
+		}
+		control.telemetry.write(snap);
+	}
+
+	void publish_all_telemetry()
+	{
+		for (const auto &voice : std::views::reverse(voices)) {
+			auto index = voice.request.index;
+			if (!std::exchange(channels[index].published, true))
+				publish_channel(index, &voice);
+		}
+		for (unsigned i = 0; i < channels.size(); ++i) {
+			if (!std::exchange(channels[i].published, false))
+				publish_channel(i, nullptr);
+		}
+	}
+
 	void finish()
 	{
 		auto &clip = *decoder.clip;
@@ -597,10 +848,16 @@ class Player final : private DirectX::IVoiceNotify {
 			return;
 		auto *format = reinterpret_cast<const WAVEFORMATEX*>(samples.buffer.get());
 		auto *data = samples.buffer.get() + sizeof(*format);
+		uint64_t total_samples = format->nBlockAlign ? samples.bytes / format->nBlockAlign : 0;
+		uint32_t loop_start = samples.loop_start, loop_length = samples.loop_length;
+		if (!loop_length || uint64_t(loop_start) + loop_length > total_samples)
+			loop_start = loop_length = 0;
 		try {
-			clip.effect = std::make_shared<DirectX::SoundEffect>(&engine, samples.buffer, format, data, samples.bytes);
+			clip.effect = std::make_shared<DirectX::SoundEffect>(
+					&engine, samples.buffer, format, data, samples.bytes, loop_start, loop_length);
 			used += samples.bytes;
 			clip.position = cache.insert(cache.end(), &clip);
+			clip.length_ms = double(total_samples) * 1000.0 / format->nSamplesPerSec;
 		} catch (const std::exception &error) {
 			clip.failed = true;
 			LogWarningW(L"Audio: invalid format %ls (%hs)\n", clip.path.c_str(), error.what());
@@ -656,13 +913,16 @@ class Player final : private DirectX::IVoiceNotify {
 			auto &control = session.controls[request.index];
 			auto modulation = sound.dynamic && sound.loop && (request.condition || control.users)
 				? control.modulation.load() : request.modulation;
-			auto initial = pulse ? control.latest(request.stops).levels : combine(sound, request, modulation);
+			const auto current_pulse = pulse ? control.latest(request.stops) : Pulse{};
+			auto initial = pulse ? current_pulse.levels : combine(sound, request, modulation);
 			if (pulse && !initial.volume)
 				return;
 			IXAudio2SourceVoice *source = nullptr;
 			auto *output = engine.GetInterface();
-			if (!output || FAILED(output->CreateSourceVoice(&source, clip.effect->GetFormat(), 0,
+			const auto *format = clip.effect->GetFormat();
+			if (!output || !format || FAILED(output->CreateSourceVoice(&source, format, 0,
 					pulse || (sound.loop && sound.dynamic) ? 8.f : (std::max)(1.f, initial.rate)))) {
+				channel.start_failed = true;
 				defer_loop(request, true);
 				return;
 			}
@@ -672,21 +932,44 @@ class Player final : private DirectX::IVoiceNotify {
 			clip.effect->FillSubmitBuffer(buffer, wma);
 			buffer.Flags = XAUDIO2_END_OF_STREAM;
 			buffer.LoopCount = sound.loop ? XAUDIO2_LOOP_INFINITE : 0;
+			size_t total_samples = clip.effect->GetSampleDuration();
+			const double start_ms = pulse ? current_pulse.start_ms : request.start_ms;
+			double applied_start_ms = 0.0;
+			if (start_ms != 0.0) {
+				uint32_t begin = 0;
+				if (offset_to_sample(start_ms, format->nSamplesPerSec, total_samples, begin)) {
+					buffer.PlayBegin = begin;
+					buffer.PlayLength = UINT32(total_samples - begin);
+					applied_start_ms = double(begin) * 1000.0 / format->nSamplesPerSec;
+				} else {
+					LogInfoW(L"Audio: start offset %g ms is outside %ls, playing from the start\n",
+							start_ms, clip.path.c_str());
+				}
+			}
+			drop_unusable_loop_region(sound.loop, buffer.PlayBegin, total_samples,
+					buffer.LoopBegin, buffer.LoopLength);
 			float gain = sound.fade_in || (pulse && sound.fade_ms) ? 0 : initial.volume;
 			if (FAILED(source->SetVolume(gain)) ||
 					FAILED(source->SetFrequencyRatio(initial.rate)) ||
 					FAILED(source->SubmitSourceBuffer(&buffer)) ||
 					!session.valid(request) || FAILED(source->Start())) {
+				channel.start_failed = true;
 				defer_loop(request, true);
 				return;
 			}
-			voices.emplace_back(session, request, clip.effect, std::move(owner), initial, GetTickCount64());
+			int64_t start_qpc = qpc_now();
+			channel.start_failed = false;
+			channel.finished = false;
+			channel.last_stop_gen = request.stops;
+			voices.emplace_back(session, request, clip.effect, std::move(owner), initial, GetTickCount64(),
+					format->nSamplesPerSec, applied_start_ms, start_qpc);
 			if (!request.condition || request.condition != channel.playing_loop)
 				channel.next_play = request.time + sound.cooldown;
 			if (request.condition && sound.loop)
 				channel.playing_loop = request.condition;
 			cache.splice(cache.end(), cache, clip.position);
 		} catch (const std::exception &error) {
+			channel.start_failed = true;
 			LogInfoW(L"Audio: cannot play %ls (%hs)\n", clip.path.c_str(), error.what());
 		}
 	}
@@ -747,9 +1030,14 @@ class Player final : private DirectX::IVoiceNotify {
 	// AudioEngine tears down the master voice inside Update, before it returns false.
 	void OnCriticalError() override
 	{
-		for (auto &voice : voices)
+		for (auto &voice : voices) {
+			auto &channel = channels[voice.request.index];
+			channel.finished = false;
+			channel.last_stop_gen = session.controls[voice.request.index].stopped.load(std::memory_order_relaxed).count;
 			defer_loop(voice.request);
+		}
 		voices.clear();
+		publish_all_telemetry();
 	}
 	void OnReset() override {}
 	void OnUpdate() override {}
@@ -763,13 +1051,14 @@ public:
 	explicit Player(Session &session) : session(session), decoder{session}
 	{
 		engine.SetMasterVolume(session.settings.volume);
-		for (auto &sound : session.sounds) {
+		for (unsigned i = 0; i < session.sounds.size(); ++i) {
+			auto &sound = session.sounds[i];
 			auto &clip = files[sound.path];
 			clip.path = sound.path;
 			if ((sound.trigger == Trigger::WhileTrue || sound.compatible) && sound.loop)
-				automatic.push_back((unsigned)channels.size());
+				automatic.push_back(i);
 			channels.push_back({&clip});
-			if (sound.preload)
+			if (sound.preload || session.controls[i].preload_requested.load(std::memory_order_relaxed))
 				schedule(clip, true);
 		}
 		engine.RegisterNotify(this, false);
@@ -813,6 +1102,10 @@ public:
 			auto released = voices.remove_if([&](auto &voice) {
 				if (voice.update(now))
 					return false;
+				auto &channel = channels[voice.request.index];
+				channel.finished = voice.finished;
+				channel.last_stop_gen = voice.finished ? voice.request.stops :
+					session.controls[voice.request.index].stopped.load(std::memory_order_relaxed).count;
 				defer_loop(voice.request);
 				return true;
 			});
@@ -837,6 +1130,10 @@ public:
 					(blocked && (released || (full && waiting.size() < session.entries.size())))) {
 				retry = loop_retry = 0;
 				blocked = false;
+				for (unsigned i = 0; i < channels.size(); ++i) {
+					if (session.controls[i].preload_requested.load(std::memory_order_relaxed))
+						schedule(*channels[i].clip->source, true);
+				}
 				for (auto index : automatic) {
 					auto &channel = channels[index];
 					auto &control = session.controls[index];
@@ -851,6 +1148,7 @@ public:
 						submit({index, stops, 1, now, value, 1, control.modulation.load()});
 				}
 			}
+			publish_all_telemetry();
 			if (!decoder.clip && (!jobs.empty() || !preloads.empty())) {
 				auto &queue = jobs.empty() ? preloads : jobs;
 				decoder.clip = queue.front();
@@ -967,7 +1265,7 @@ bool Edge::fire(bool value, Trigger trigger, bool play_on_load, unsigned epoch)
 
 Command::Command(unsigned index) : session(current), index(index) {}
 
-void Command::play(float gain, bool draw, unsigned frame, float rate, Levels modulation)
+void Command::play(float gain, bool draw, unsigned frame, float rate, Levels modulation, double start_ms)
 {
 	if (!session || session->cancelled || !std::isfinite(gain) || !std::isfinite(rate) ||
 			!std::isfinite(modulation.volume) || !std::isfinite(modulation.rate))
@@ -977,14 +1275,17 @@ void Command::play(float gain, bool draw, unsigned frame, float rate, Levels mod
 	unsigned stops = control.stopped.load().count;
 	gain = std::clamp(gain, 0.f, sound.compatible ? 4.f : 1.f);
 	if (sound.compatible && sound.loop) {
-		auto before = control.read();
+		auto before = control.pulse.load();
 		Pulse next{{gain, std::clamp(rate, 0.05f, 8.f)}, 0, stops};
+		bool starting;
 		do {
 			next.time = unsigned(GetTickCount64());
 			if (control.stopped.load().count != stops)
 				return;
-		} while (!control.publish(before, next));
-		if (gain && (!before.live(stops, next.time) || !before.levels.volume)) {
+			starting = !before.live(stops, next.time) || !before.levels.volume;
+			next.start_ms = starting ? start_ms : before.start_ms;
+		} while (!control.pulse.compare_exchange_weak(before, next));
+		if (gain && starting) {
 			session->changed = true;
 			SetEvent(session->wake);
 		}
@@ -997,7 +1298,62 @@ void Command::play(float gain, bool draw, unsigned frame, float rate, Levels mod
 		if (last_draw.load(std::memory_order_relaxed) == stamp || last_draw.exchange(stamp) == stamp)
 			return;
 	}
-	enqueue(*session, {index, stops, gain, GetTickCount64(), 0, rate, modulation});
+	enqueue(*session, {index, stops, gain, GetTickCount64(), 0, rate, modulation, start_ms});
+}
+
+Query::Query(unsigned index) : session(current), index(index) {}
+
+float Query::read(Property property) const
+{
+	if (!session || session->cancelled)
+		return 0;
+	auto &control = session->controls[index];
+	auto snap = control.telemetry.read();
+	auto stop = control.stopped.load(std::memory_order_relaxed);
+	bool hard_stopped = stop.count != snap.stop_generation && stop.duration == 0;
+
+	switch (property) {
+	case Property::Length:
+		return float(snap.length_ms);
+	case Property::Status:
+		if (snap.clip_failed)
+			return float(uint32_t(Status::Failed));
+		if (hard_stopped)
+			return float(uint32_t(Status::Stopped));
+		return float(snap.status);
+	case Property::Playing:
+		if (snap.clip_failed || hard_stopped)
+			return 0;
+		return snap.status == uint32_t(Status::Playing) ? 1.f : 0.f;
+	case Property::Position: {
+		if (snap.clip_failed || hard_stopped)
+			return 0;
+		if (snap.status == uint32_t(Status::Finished))
+			return float(snap.anchor_ms);
+		if (snap.status != uint32_t(Status::Playing))
+			return 0;
+		double dt = std::clamp(qpc_to_ms(qpc_now() - snap.anchor_qpc), 0.0, double(snap.max_extrap_ms));
+		double pos = snap.anchor_ms + dt * double(snap.effective_rate);
+		if (!snap.looping && snap.length_ms > 0.0)
+			pos = (std::min)(pos, snap.length_ms);
+		return float(pos);
+	}
+	case Property::Volume:
+		return hard_stopped ? session->sounds[index].levels.volume : snap.volume;
+	case Property::Rate:
+		return hard_stopped ? session->sounds[index].levels.rate : snap.rate;
+	}
+	return 0;
+}
+
+void Query::request_preload() const
+{
+	if (!session || session->cancelled)
+		return;
+	if (!session->controls[index].preload_requested.exchange(true)) {
+		session->changed = true;
+		SetEvent(session->wake);
+	}
 }
 
 void Command::stop(unsigned duration)

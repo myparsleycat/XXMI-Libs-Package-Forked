@@ -1,4 +1,8 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'DirectX11'">
+    <IntDir>$(IntDir)audio-probe\</IntDir>
+    <OutDir>$(OutDir)audio-probe\</OutDir>
+  </PropertyGroup>
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'DirectX11'">
     <ClCompile Update="ModAudio.cpp">
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>

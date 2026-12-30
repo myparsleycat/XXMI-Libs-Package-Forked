@@ -1178,12 +1178,26 @@ void Frame(HackerDevice *device)
 		UpdateLevels(index, modulations[index]->evaluate(device));
 }
 
+static bool find_sound_index(const wstring &name, const wstring *ini_namespace, unsigned &index)
+{
+	auto it = names.end();
+	wstring qualified;
+	if (get_namespaced_section_name_lower(&name, ini_namespace, &qualified))
+		it = names.find(qualified);
+	if (it == names.end())
+		it = names.find(name);
+	if (it == names.end())
+		return false;
+	index = it->second;
+	return true;
+}
+
 class SoundCommand final : public CommandListCommand {
 public:
 	enum class Action { Play, Stop, Trigger };
 	Command command;
 	Action action;
-	std::unique_ptr<CommandListExpression> argument, rate;
+	std::unique_ptr<CommandListExpression> argument, rate, offset;
 	std::shared_ptr<Modulation> modulation;
 
 	explicit SoundCommand(unsigned index) : command(index), modulation(modulations[index]) { leaves_bindings_alone = true; }
@@ -1191,7 +1205,8 @@ public:
 	bool optimise(HackerDevice *device) override
 	{
 		bool changed = argument && argument->optimise(device);
-		return (rate && rate->optimise(device)) || changed;
+		changed = (rate && rate->optimise(device)) || changed;
+		return (offset && offset->optimise(device)) || changed;
 	}
 
 	void run(CommandListState *state) override
@@ -1216,7 +1231,9 @@ public:
 		if (action == Action::Trigger)
 			command.trigger(value != 0, state->call_info != nullptr, frame, levels);
 		else
-			command.play(value, state->call_info != nullptr, frame, rate ? rate->evaluate(state) : 1, levels);
+			command.play(value, state->call_info != nullptr, frame,
+					rate ? rate->evaluate(state) : 1, levels,
+					offset ? double(offset->evaluate(state)) : 0.0);
 	}
 };
 }
@@ -2177,18 +2194,13 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		using Action = ModAudio::SoundCommand::Action;
 		auto *list = explicit_command_list ? explicit_command_list : pre_command_list;
 		CommandArgumentReader args(key, *val, section, ini_namespace, list->scope);
-		wstring name, qualified;
+		wstring name;
 		if (!args.GetToken(&name, CommandArgumentReader::PeekMode::Argument))
 			return args.Fail();
-		auto &sounds = ModAudio::names;
-		auto it = sounds.end();
-		if (get_namespaced_section_name_lower(&name, ini_namespace, &qualified))
-			it = sounds.find(qualified);
-		if (it == sounds.end())
-			it = sounds.find(name);
-		if (it == sounds.end())
+		unsigned index;
+		if (!ModAudio::find_sound_index(name, ini_namespace, index))
 			return false;
-		auto sound = std::make_unique<ModAudio::SoundCommand>(it->second);
+		auto sound = std::make_unique<ModAudio::SoundCommand>(index);
 		sound->action = !wcscmp(key, L"stop_sound") ? Action::Stop :
 				!wcscmp(key, L"trigger_sound") ? Action::Trigger : Action::Play;
 		if (sound->action == Action::Trigger || !args.Finished()) {
@@ -2197,6 +2209,10 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		}
 		if (sound->action == Action::Play && !args.Finished()) {
 			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&sound->rate))
+				return args.Fail();
+		}
+		if (sound->action == Action::Play && !args.Finished()) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&sound->offset))
 				return args.Fail();
 		}
 		if (!args.Finished())
@@ -6358,6 +6374,8 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::DLL_SAMPLER_SLOTS:
 			// SamplerBindCommand ignores *-s# lines on D3D12 and Vulkan
 			return dx12_shim ? 0.0f : 1.0f;
+		case ParamOverrideType::SOUND:
+			return sound_query.read(sound_property);
 		// XXX: If updating this list, be sure to also update
 		// XXX: operand_allowed_in_context()
 	}
@@ -7642,6 +7660,13 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 		// Must be attempted after target, otherwise it'll win over slots (e.g. `vs` over `vs-cb0`).
 		if (!has_prefix)
 		{
+			// Parse sound property (e.g. `SoundFoo->Position`).
+			if (operand->parse_sound(&token, ini_namespace, scope))
+			{
+				LogDebugW(L"      Sound: \"%ls\"\n", token.c_str());
+				return len_target;
+			}
+
 			// Parse shader (e.g. `vs`, `cs`).
 			if (operand->parse_shader(&token, ini_namespace, scope))
 			{
@@ -9022,6 +9047,7 @@ static bool operand_allowed_in_context(ParamOverrideType type, CommandListScope 
 		case ParamOverrideType::DLL_GAME_TARGETS:
 		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 		case ParamOverrideType::DLL_SAMPLER_SLOTS:
+		case ParamOverrideType::SOUND:
 			return true;
 	}
 	return false;
@@ -9191,6 +9217,44 @@ bool CommandListOperand::parse_scissor(const wstring* operand, const wstring* in
 		return operand_allowed_in_context(type, scope);
 	}
 	return false;
+}
+
+bool CommandListOperand::parse_sound(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
+{
+	static EnumName_t<const wchar_t *, ModAudio::Property> SoundPropertyNames[] = {
+		{L"position", ModAudio::Property::Position},
+		{L"length", ModAudio::Property::Length},
+		{L"playing", ModAudio::Property::Playing},
+		{L"status", ModAudio::Property::Status},
+		{L"volume", ModAudio::Property::Volume},
+		{L"rate", ModAudio::Property::Rate},
+		{NULL, ModAudio::Property::Invalid}
+	};
+	size_t member = operand->find(L"->");
+	if (member == wstring::npos)
+		return false;
+
+	wstring name = operand->substr(0, member);
+	std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+	unsigned index;
+	if (!ModAudio::find_sound_index(name, ini_namespace, index))
+		return false;
+
+	wstring property_name = operand->substr(member + 2);
+	std::transform(property_name.begin(), property_name.end(), property_name.begin(), ::towlower);
+	ModAudio::Property property = lookup_enum_val<const wchar_t*, ModAudio::Property>(
+			SoundPropertyNames, property_name.c_str(), ModAudio::Property::Invalid);
+	if (property == ModAudio::Property::Invalid)
+		return false;
+
+	type = ParamOverrideType::SOUND;
+	sound_query = ModAudio::Query(index);
+	sound_property = property;
+	if (!operand_allowed_in_context(type, scope))
+		return false;
+	if (property == ModAudio::Property::Length)
+		sound_query.request_preload();
+	return true;
 }
 
 bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
@@ -19173,7 +19237,8 @@ static bool command_is_frame_state(CommandListCommand *command)
 {
 	if (auto sound = dynamic_cast<ModAudio::SoundCommand *>(command))
 		return (!sound->argument || is_frame_state_expression(sound->argument->evaluatable.get())) &&
-				(!sound->rate || is_frame_state_expression(sound->rate->evaluatable.get()));
+				(!sound->rate || is_frame_state_expression(sound->rate->evaluatable.get())) &&
+				(!sound->offset || is_frame_state_expression(sound->offset->evaluatable.get()));
 	if (auto capture = dynamic_cast<CaptureMouseCommand *>(command))
 		return capture->output != nullptr;
 	if (auto branch = dynamic_cast<IfCommand *>(command))
@@ -19373,6 +19438,8 @@ static void classify_present_readbacks()
 					track(sound->argument->evaluatable.get(), sound);
 				if (sound->rate)
 					track(sound->rate->evaluatable.get(), sound);
+				if (sound->offset)
+					track(sound->offset->evaluatable.get(), sound);
 				if (sound->modulation && sound->action != ModAudio::SoundCommand::Action::Stop) {
 					track(sound->modulation->volume.evaluatable.get(), sound);
 					track(sound->modulation->rate.evaluatable.get(), sound);

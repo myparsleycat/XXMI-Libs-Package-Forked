@@ -92,13 +92,14 @@ static HWND window;
 
 static std::atomic<uint64_t> virtual_us = 1000ull * 1000000;
 static thread_local bool frame_clock;
+static bool virtual_worker_clock;
 static thread_local LARGE_INTEGER wait_start;
 static LARGE_INTEGER qpf;
 static bool key_down[256];
 
 static BOOL WINAPI my_QueryPerformanceCounter(LARGE_INTEGER *out)
 {
-	if (!frame_clock)
+	if (!frame_clock && !virtual_worker_clock)
 		return QueryPerformanceCounter(out);
 	out->QuadPart = (LONGLONG)(virtual_us * (uint64_t)qpf.QuadPart / 1000000);
 	if (wait_start.QuadPart) {
@@ -1256,6 +1257,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "reload")) reload = true;
 		else if (!strcmp(a, "concurrent-bind")) concurrent_bind = true;
 		else if (!strcmp(a, "step-input")) step_input = check = true;
+		else if (!strcmp(a, "virtual-worker-clock")) virtual_worker_clock = true;
 		else if (!strcmp(a, "user32-hooks")) user32_test = true;
 		else if (!strncmp(a, "reload-cwd=", 11)) {
 			reload = true;
