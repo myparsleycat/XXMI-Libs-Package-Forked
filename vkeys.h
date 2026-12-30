@@ -193,16 +193,3 @@ static int ParseVKey(const wchar_t *name)
 
 	return -1;
 }
-
-// Reverse lookup of key back to string name
-
-static wstring GetKeyName(int key)
-{
-	for (int i = 0; i < ARRAYSIZE(VKMappings); i++) {
-		if (VKMappings[i].val == key) {
-			return (VKMappings[i].name);
-		}
-	}
-
-	return (L"missing");
-}

@@ -1085,17 +1085,6 @@ void RunCommandList(HackerDevice *mHackerDevice,
 	EndSlotCacheScope(mHackerContext);
 }
 
-void RunResourceCommandList(HackerDevice *mHackerDevice,
-		HackerContext *mHackerContext,
-		CommandList *command_list,
-		ID3D11Resource **resource,
-		bool post)
-{
-	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
-			NULL, resource, NULL, post);
-	EndSlotCacheScope(mHackerContext);
-}
-
 void RunViewCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -7160,28 +7149,6 @@ bool CommandArgumentReader::GetFilter(ResourceFilterTarget* out, bool is_source,
 	return true;
 }
 
-bool CommandArgumentReader::GetFloat(float* out)
-{
-	wstring token;
-
-	if (!PeekToken(&token))
-		return false;
-
-	size_t len;
-
-	if (!ParseFloatToken(token, *out, len) || len != token.size())
-	{
-		SetError(L"Invalid float: " + token, m_peek_start_pos);
-		return false;
-	}
-
-	ConsumeToken();
-
-	LogDebugW(L"  Float: '%ls'\n", token.c_str());
-
-	return true;
-}
-
 bool CommandArgumentReader::GetHash(uint64_t* out)
 {
 	wstring token;
@@ -10040,18 +10007,6 @@ bool CustomResource::AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_M
 	return true;
 }
 
-// Takes ownership of data. Must be allocated with malloc() and must not be freed by the caller.
-void CustomResource::InitializeHandleInfo(void* data, size_t data_size)
-{
-	if (!data || !data_size)
-		return;
-
-	if (!handle_info)
-		handle_info = std::make_unique<ResourceHandleInfo>();
-
-	handle_info->SetDataCache(data, data_size);
-}
-
 void CustomResource::SetHashReference(ID3D11Resource *source, UINT origin, UINT size)
 {
 	handle_info.reset();
@@ -12413,14 +12368,6 @@ IniParserResult ResourceCopyTarget::ParseTargetPipelineSlot(const wchar_t*& targ
 	}
 
 	return IniParserResult::TOKEN_NOT_FOUND;
-}
-
-bool contains_whitespace(const wchar_t* str, size_t len)
-{
-	while (len--)
-		if (iswspace(*str++))
-			return true;
-	return false;
 }
 
 bool ResourceCopyTarget::IsRange() const

@@ -153,19 +153,8 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	}
 	assign(mState->ib, (ID3D11Buffer*)NULL);
 
-	// The stages are as ResetState would leave them by now, and they are
-	// most of the state: this runs after every draw a mod changed
+	// Avoid clearing the shader stages twice after every draw changed by a mod.
 	memset(&mState->cs_uavs, 0, sizeof(*mState) - offsetof(ShimState, cs_uavs));
-	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
-	for (FLOAT &factor : mState->blend_factor)
-		factor = 1.0f;
-	mState->sample_mask = 0xffffffff;
-	mChanged = true;
-}
-
-void ShimContext::ResetState()
-{
-	memset(mState, 0, sizeof(*mState));
 	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
 	for (FLOAT &factor : mState->blend_factor)
 		factor = 1.0f;

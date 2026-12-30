@@ -524,25 +524,6 @@ int GetResourceFromBindingPoint(const ResourceGroup eGroup, uint32_t const ui32B
     return 0;
 }
 
-int GetInterfaceVarFromOffset(uint32_t ui32Offset, ShaderInfo* psShaderInfo, ShaderVar** ppsShaderVar)
-{
-    uint32_t i;
-    ConstantBuffer* psThisPointerConstBuffer = psShaderInfo->psThisPointerConstBuffer;
-
-    const uint32_t ui32NumVars = (uint32_t)psThisPointerConstBuffer->asVars.size();
-
-    for(i=0; i<ui32NumVars; ++i)
-    {
-        if(ui32Offset >= psThisPointerConstBuffer->asVars[i].ui32StartOffset && 
-            ui32Offset < (psThisPointerConstBuffer->asVars[i].ui32StartOffset + psThisPointerConstBuffer->asVars[i].ui32Size))
-	    {
-		    *ppsShaderVar = &psThisPointerConstBuffer->asVars[i];
-		    return 1;
-	    }
-    }
-    return 0;
-}
-
 // Added to calculate structure sizes rather than assume 4 bytes -DSS
 uint32_t ShaderVarSize(ShaderVarType* psType, uint32_t* singularSize)
 {
@@ -832,19 +813,6 @@ void LoadShaderInfo(const uint32_t ui32MajorVersion,
 		ReadOutputSignatures(pui32OutputsWithStreams, psInfo, 0, 1);
 	if(pui32PatchConstants)
 		ReadPatchConstantSignatures(pui32PatchConstants, psInfo, 0, 0);
-
-    {
-        uint32_t i;
-        for(i=0; i<psInfo->ui32NumConstantBuffers;++i)
-        {
-            std::string cbufName = psInfo->psConstantBuffers[i].Name;
-            std::string cbufThisPointer = "$ThisPointer";
-            if(cbufName.compare(cbufThisPointer) == 0)
-            {
-                psInfo->psThisPointerConstBuffer = &psInfo->psConstantBuffers[i];
-            }
-        }
-    }
 }
 
 void FreeShaderInfo(ShaderInfo* psShaderInfo)

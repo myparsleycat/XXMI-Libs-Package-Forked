@@ -90,23 +90,6 @@ static void log_pcre2_error_nonl(int err, const char *fmt, ...)
 	LogInfo(": %s\n", buf);
 }
 
-static bool get_shader_model(std::string *asm_text, std::string *shader_model)
-{
-	size_t shader_model_pos;
-
-	for (
-		shader_model_pos = asm_text->find("\n");
-		shader_model_pos != std::string::npos && (*asm_text)[shader_model_pos + 1] == '/';
-		shader_model_pos = asm_text->find("\n", shader_model_pos + 1)
-	) {}
-
-	if (shader_model_pos == std::string::npos)
-		return false;
-
-	*shader_model = asm_text->substr(shader_model_pos + 1, asm_text->find("\n", shader_model_pos + 1) - shader_model_pos - 1);
-	return true;
-}
-
 // ShaderCache begin Regex
 static bool find_dcl_end(std::string *asm_text, size_t *dcl_end_pos)
 {

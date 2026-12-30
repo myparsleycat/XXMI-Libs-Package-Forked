@@ -194,18 +194,6 @@ static std::wstring utf8_first_line_to_wstring(const char *data, size_t size)
 	return utf8_to_wstring(data, newline ? newline : data + size);
 }
 
-static void BeepSuccess() 
-{
-	// High beep for success
-	Beep(1800, 400);
-}
-
-static void BeepShort() 
-{
-	// Short High beep
-	Beep(1800, 100);
-}
-
 static void BeepFailure() 
 {
 	// Bonk sound for failure.
@@ -920,13 +908,6 @@ static HRESULT CreateAsmTextFile(wchar_t* fileDirectory, UINT64 hash, const wcha
 	}
 }
 
-// Specific variant to name files, so we know they are HLSL text.
-
-static HRESULT CreateHLSLTextFile(UINT64 hash, string hlslText)
-{
-
-}
-
 // -----------------------------------------------------------------------------------------------
 
 // Parses the name of one of the IniParam constants: x, y, z, w, x1, y1, ..., z7, w7
@@ -1000,7 +981,6 @@ struct OMState {
 void save_om_state(ID3D11DeviceContext *context, struct OMState *state);
 void restore_om_state(ID3D11DeviceContext *context, struct OMState *state);
 
-extern IDXGISwapChain *last_fullscreen_swap_chain;
 void install_crash_handler(int level);
 // 3DM-<time>.dmp in the working directory, of the threads as they are when
 // ExceptionInfo is NULL

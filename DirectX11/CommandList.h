@@ -940,7 +940,6 @@ public:
 	}
 
 	bool AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_MISC_FLAG extra_misc_flags, bool recursive = true);
-	void InitializeHandleInfo(void* data, size_t data_size);
 	void SetHashReference(ID3D11Resource *source, UINT origin, UINT size);
 	void SetHandleInfo(ID3D11Resource *source, size_t offset, size_t data_size, CustomResource *source_custom, UINT origin);
 	void CopyHashStateFrom(const CustomResource &src);
@@ -3001,10 +3000,6 @@ struct CommandListCheckedSlots {
 // invocation. Other locals can carry a value across draws and need the
 // same assignment checks as globals.
 bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandListCheckedSlots *slots, unsigned depth = 0);
-void RunResourceCommandList(HackerDevice *mHackerDevice,
-		HackerContext *mHackerContext,
-		CommandList *command_list, ID3D11Resource **resource,
-		bool post);
 void RunViewCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, ID3D11View *view,
@@ -3080,7 +3075,6 @@ public:
 	bool GetVariable(CommandListVariable*& out, bool is_source, PeekMode mode = PeekMode::Token);
 	bool GetTarget(ResourceCopyTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true, bool allow_range = false);
 	bool GetFilter(ResourceFilterTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true);
-	bool GetFloat(float* out);
 	bool GetHash(uint64_t* out);
 	bool GetExpression(unique_ptr<CommandListExpression>* out);
 
@@ -3088,7 +3082,6 @@ public:
 	bool Finished();
 
 	const wstring& Error() const { return m_error; }
-	size_t ErrorPosition() const { return m_error_pos; }
 	bool Fail() const;
 
 private:

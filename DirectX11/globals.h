@@ -671,7 +671,6 @@ struct Globals
 	DrawCallInfo gSelectedIndexBufferDrawInfo;
 	DrawCallInfo gSelectedVertexBufferDrawInfo;
 
-	float mVisitedBuffersLastPurgeTime;
 	std::unordered_map<uint32_t, unsigned> mVisitedIndexBuffersLastSeenFrame;
 	std::unordered_map<uint32_t, unsigned> mVisitedVertexBuffersLastSeenFrame;
 

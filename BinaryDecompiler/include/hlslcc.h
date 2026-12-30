@@ -334,7 +334,6 @@ struct ShaderInfo
 
     uint32_t ui32NumConstantBuffers;
     ConstantBuffer* psConstantBuffers;
-    ConstantBuffer* psThisPointerConstBuffer;
 
     uint32_t ui32NumClassTypes;
     ClassType* psClassTypes;
@@ -363,7 +362,6 @@ struct ShaderInfo
 		ui32NumResourceBindings(0),
 		ui32NumConstantBuffers(0),
 		psConstantBuffers(0),
-		psThisPointerConstBuffer(0),
 		psClassTypes(0),
 		ui32NumClassTypes(0),
 		psClassInstances(0),

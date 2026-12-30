@@ -379,13 +379,6 @@ void FrameAnalysisContext::FrameAnalysisLogMiscArray(UINT start, UINT len, void 
 	}
 }
 
-static void FrameAnalysisLogQuery(ID3D11Query *query)
-{
-	D3D11_QUERY_DESC desc;
-
-	query->GetDesc(&desc);
-}
-
 void FrameAnalysisContext::FrameAnalysisLogAsyncQuery(ID3D11Asynchronous *async)
 {
 	AsyncQueryType type;

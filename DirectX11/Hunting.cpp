@@ -2679,13 +2679,6 @@ void RegisterVisitedVertexBufferNoLock(uint32_t hash, uint32_t slot_id)
 		G->mVisitedVertexBuffersLastSeenFrame[hash] = hunting_frame;
 }
 
-void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
-{
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	RegisterVisitedVertexBufferNoLock(hash, slot_id);
-	LeaveCriticalSection(&G->mCriticalSection);
-}
-
 static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uint32_t, unsigned>* lastSeenFrames)
 {
 	for (auto it = lastSeenFrames->begin(); it != lastSeenFrames->end(); )
