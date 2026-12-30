@@ -7577,7 +7577,7 @@ static std::wstring_view lex_function(std::wstring_view remain)
 // `token` is the caller's working token, shared across calls:
 // it carries the candidate into each parse_* attempt,
 // and the "Unrecognised identifier" message shows the last candidate it held.
-static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand, wstring& token, const wstring* ini_namespace, CommandListScope* scope, bool resolve)
+static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand, wstring& token, const wstring* ini_namespace, CommandListScope* scope)
 {
 	// Numeric Literal
 	if (std::isdigit(remain[0]) || remain[0] == L'.')
@@ -7596,17 +7596,6 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 		}
 
 		throw CommandListSyntaxError(L"Float not recognized: " + wstring(remain), operand->token_pos);
-	}
-
-	// Compatibility checks run before variables and resources are registered.
-	if (!resolve) {
-		const size_t length = remain[0] == L'$' && !remain.starts_with(L"$pool")
-			? FindVariableTokenEnd(remain, 1)
-			: FindResourceCopyTargetTokenEnd(remain, wcschr(L"@#$", remain[0]) ? 1 : 0);
-		if (!length)
-			throw CommandListSyntaxError(L"Unrecognised identifier", operand->token_pos);
-		token.assign(remain.substr(0, length));
-		return length;
 	}
 
 	// Variable
@@ -7739,7 +7728,7 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 	throw CommandListSyntaxError(L"Unrecognised identifier: " + token, operand->token_pos);
 }
 
-static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, const wstring* ini_namespace, CommandListScope* scope, uint32_t* operator_mask, bool resolve)
+static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, const wstring* ini_namespace, CommandListScope* scope, uint32_t* operator_mask)
 {
 	const wstring& expr = *expression;
 
@@ -7792,9 +7781,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 
 		auto operand = make_shared<CommandListOperand>(friendly_pos, token);
 
-		pos += lex_operand(remain, operand.get(), token, ini_namespace, scope, resolve);
-		if (!resolve)
-			operand->token = token;
+		pos += lex_operand(remain, operand.get(), token, ini_namespace, scope);
 
 		tree->tokens.emplace_back(std::move(operand));
 
@@ -8431,14 +8418,14 @@ static void log_syntax_tree(T token, const char *msg)
 
 #pragma region CommandListExpressions
 
-static std::shared_ptr<CommandListEvaluatable> parse_expression(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope, bool resolve)
+bool CommandListExpression::parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope)
 {
 	CommandListSyntaxTree tree(0);
 
 	uint32_t operator_mask = 0;
 
 	try {
-		tokenise(expression, &tree, ini_namespace, scope, &operator_mask, resolve);
+		tokenise(expression, &tree, ini_namespace, scope, &operator_mask);
 
 		group_parenthesis(&tree);
 
@@ -8478,29 +8465,15 @@ static std::shared_ptr<CommandListEvaluatable> parse_expression(const wstring *e
 		if (operator_mask & OP_OR)
 			transform_operators_recursive(&tree, or_operators, ARRAYSIZE(or_operators), false, false);
 
-		return tree.finalise();
+		evaluatable = tree.finalise();
 	} catch (const CommandListSyntaxError &e) {
-		if (!resolve)
-			return nullptr;
 		LogOverlay(LOG_WARNING_MONOSPACE,
 				"Syntax Error: %S\n"
 				"              %*s: %S\n",
 				expression->c_str(), (int)e.pos+1, "^", e.msg.c_str());
-		return nullptr;
-	}
-}
-
-std::shared_ptr<CommandListEvaluatable> CommandListExpression::parse_unbound(const wstring &expression)
-{
-	return parse_expression(&expression, nullptr, nullptr, false);
-}
-
-bool CommandListExpression::parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope)
-{
-	auto parsed = parse_expression(expression, ini_namespace, scope, true);
-	if (!parsed)
 		return false;
-	evaluatable = std::move(parsed);
+	}
+
 	log_syntax_tree(evaluatable, "Final syntax tree:\n");
 	compile();
 	return true;
