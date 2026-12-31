@@ -775,8 +775,10 @@ int main(int argc, char **argv)
 		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 	if (unused_blend)
 		layout.push_back({ "BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
-	if (previous_uv)
+	if (previous_uv) {
+		layout.front().AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
 		layout.push_back({ "POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT, 3, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	}
 	if (merged) {
 		layout.push_back({ "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, n), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 		// Every mod vertex carries the transformed first game vertex for comparison.
@@ -947,8 +949,9 @@ int main(int argc, char **argv)
 		}
 	}
 	const UINT index_size = UINT(indices.size() * (compact_indices ? sizeof(UINT16) : sizeof(UINT)));
-	ID3D12Resource *index_buffer = upload(list, &staging, compact_indices ? (void *)compact.data() : (void *)indices.data(),
-		index_size, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	const void *index_data = compact_indices ? static_cast<const void *>(compact.data()) : indices.data();
+	ID3D12Resource *index_buffer = upload(list, &staging, index_data, index_size, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	Microsoft::WRL::ComPtr<ID3D12Resource> cache_indices;
 	if (private_rays && !palette_rays) {
 		const UINT16 triangles[] = {0xffff, 0xffff, 0, 1, 2, 3, 4, 5};
@@ -957,7 +960,6 @@ int main(int argc, char **argv)
 		cache_indices.Attach(upload(list, &staging, triangles + start, (end - start) * sizeof(UINT16),
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER));
 	}
-	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	Microsoft::WRL::ComPtr<ID3D12Heap> cell_heap;
 	Microsoft::WRL::ComPtr<ID3D12Resource> cell_indices;
 	if (native_parts && second) {
@@ -980,7 +982,7 @@ int main(int argc, char **argv)
 		}
 	}
 	if (reupload_at)
-		index_gpu = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_COPY_SOURCE);
+		index_gpu = upload(list, &staging, index_data, index_size, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	ID3D12Resource *skinned = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
 		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
 	ID3D12Resource *previous_skin = merged || rotate ? create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
@@ -1208,7 +1210,7 @@ int main(int argc, char **argv)
 		}
 		if (reupload_at && (f == reupload_at || f == 2 * reupload_at)) {
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
-			list->CopyBufferRegion(index_buffer, 0, f == reupload_at ? index_gpu : index_staging, 0, indices.size() * sizeof(UINT));
+			list->CopyBufferRegion(index_buffer, 0, f == reupload_at ? index_gpu : index_staging, 0, index_size);
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 		}
 		UINT meshes2 = f >= second_at ? (UINT)skinned2.size() : 0;

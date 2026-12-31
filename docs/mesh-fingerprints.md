@@ -116,7 +116,7 @@ The worker compares SHA-256 digests of ordered XYZ, texcoord bytes, blend bytes,
 | --- | --- |
 | D3D11 | Immutable original buffers. A deferred list contributes observations only when executed. Immediate stream output can supply position for a blend-only consumer when a fresh, full point-list producer and current source streams agree. |
 | D3D12 | Tracked default-heap uploads with matching views, resource serials and queue visibility. Recheck at submission using the existing predication path. Separate compute skinning uses the additional checks below. |
-| Vulkan | Matching vertex and index updates recorded in the command buffer. The layout uses float3 position, a four-byte unsigned attribute and float4 weights. A uint4 bone index attribute can follow the weights at byte 16 of the same 32-byte stream. Complete mesh references distinguish passes that declare this attribute from those that omit it. Host-mapped and compute-produced meshes lack sufficient evidence. |
+| Vulkan | Matching vertex and index updates recorded in the command buffer. The layout uses float3 position, a four-byte unsigned attribute and float4 weights. A uint4 bone index attribute can follow the weights at byte 16 of the same 32-byte stream. Complete mesh references distinguish passes that declare this attribute from those that omit it. Host-mapped and compute-produced meshes lack sufficient evidence. Buffers with shader device address usage are excluded from fingerprint matching even if shaders only read them, because writes through device addresses are not tracked. |
 
 ### D3D12 compute skinning
 

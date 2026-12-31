@@ -27,7 +27,7 @@ for api in "$@"; do
             settings+=(Hunting.dx12_dump_hashes=1)
             before=(./skin.exe mesh placed_index frames=24)
             after=(./skin.exe mesh32 frames=16)
-            cases+=(skip parts post post-rebound)
+            cases+=(skip parts post post-rebound dual-post filter-index)
             ;;
         vk)
             bash ../vk/setup.sh "$dir" "$dll"
@@ -118,11 +118,17 @@ for api in "$@"; do
     done
     if [[ $api == dx11 ]]; then
         python make_ini.py "$dir/d3dx.ini" "${settings[@]}" Rendering.mesh_fingerprints=2
+        python make_lod.py "$dir" dx11 mesh original independent empty-dual
+        out=$(cd "$dir" && "${before[@]}")
+        [[ $(grep 'independent:' <<< "$out" | tail -n 4 | grep -Fxc 'independent: 0.125 0.375 0.250 2') == 4 ]]
+        [[ ! -d "$dir/ShaderCache/Shaders/v2/Observations/Buffers" ]]
         python make_lod.py "$dir" dx11 mesh original independent
         (cd "$dir" && "${before[@]}" --wait-for-reference > /dev/null)
-        python make_lod.py "$dir" dx11 mesh updated independent invalid-dual
-        out=$(cd "$dir" && "${after[@]}")
-        [[ $(grep 'independent:' <<< "$out" | tail -n 4 | grep -Fxc 'independent: -0.500 0.000 0.750 0') == 4 ]]
-        echo 'dx11 invalid dual selectors with learned references OK'
+        for selector in invalid-dual empty-dual; do
+            python make_lod.py "$dir" dx11 mesh updated independent "$selector"
+            out=$(cd "$dir" && "${after[@]}")
+            [[ $(grep 'independent:' <<< "$out" | tail -n 4 | grep -Fxc 'independent: -0.500 0.000 0.750 0') == 4 ]]
+            echo "dx11 $selector with learned references OK"
+        done
     fi
 done

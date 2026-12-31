@@ -584,7 +584,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 
 		if (first != wline->npos)
 			val = wline->substr(first);
-		else {
+		else if (_wcsicmp(key.c_str(), L"fingerprint") || _wcsnicmp(section->c_str(), L"TextureOverride", 15)) {
 			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			// Retain explicit empty settings for automatic material selection without overriding valid values.

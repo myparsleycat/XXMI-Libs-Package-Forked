@@ -1384,6 +1384,9 @@ void VkModsBufferCreated(VkBuffer buffer, const VkBufferCreateInfo *info)
 
 	created.size = info->size;
 	created.usage = info->usage;
+	if (auto *flags = static_cast<const VkBufferUsageFlags2CreateInfoKHR *>(
+	    find_in_chain(info->pNext, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR)))
+		created.usage = VkBufferUsageFlags(flags->usage);
 
 	forget_uploads(buffer);
 	AcquireSRWLockExclusive(&memory_lock);
@@ -7121,7 +7124,8 @@ void VkModsUpdateBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, 
 	const auto hash = crc32c_hw(0, data, (size_t)bytes);
 	const bool mesh = LodSnapshots::verifying() &&
 		(usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) && !(usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-		 VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)) &&
+		 VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+		 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) &&
 		offset <= size && bytes <= size - offset && (index || bytes == size);
 	const auto version = index || mesh ? LodSnapshots::capture(hash, data, bytes) : 0;
 	note_index_write(cmd, { INDEX_UPDATE, dst, offset, bytes, VK_NULL_HANDLE, 0, hash });
@@ -11943,7 +11947,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 				if (!mirror || mirror->size != binding.vertices * binding.stride)
 					continue;
 				if (index)
-					api.CmdBindIndexBuffer(cmd, mirror->buffer, mirror->offset,
+					bind_ib(mirror->buffer, mirror->offset,
 						binding.stride == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 				else
 					api.CmdBindVertexBuffers(cmd, slot, 1, &mirror->buffer, &mirror->offset);
@@ -11958,7 +11962,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 			unsigned long slot;
 			_BitScanForward(&slot, restore);
 			if (slot == MAX_VBS)
-				api.CmdBindIndexBuffer(cmd, state->ib, state->ib_offset, state->index_type);
+				bind_ib(state->ib, state->ib_offset, state->index_type);
 			else
 				api.CmdBindVertexBuffers(cmd, slot, 1, state->vbs + slot, state->vb_offsets + slot);
 		}

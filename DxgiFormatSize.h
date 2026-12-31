@@ -94,11 +94,9 @@ inline uint32_t dxgi_format_size(DXGI_FORMAT format)
 	}
 }
 
-template<class Element>
-inline uint32_t input_element_offset(const Element &element, uint32_t &next)
+inline uint32_t input_element_offset(DXGI_FORMAT format, uint32_t offset, uint32_t &next)
 {
-	const auto size = dxgi_format_size(element.Format);
-	auto offset = element.AlignedByteOffset;
+	const auto size = dxgi_format_size(format);
 	if (offset == UINT32_MAX && size) {
 		const auto mask = size >= 4 ? 3u : size - 1;
 		if (next <= UINT32_MAX - mask)
@@ -106,4 +104,10 @@ inline uint32_t input_element_offset(const Element &element, uint32_t &next)
 	}
 	next = size && offset <= UINT32_MAX - size ? offset + size : UINT32_MAX;
 	return offset;
+}
+
+template<class Element>
+inline uint32_t input_element_offset(const Element &element, uint32_t &next)
+{
+	return input_element_offset(element.Format, element.AlignedByteOffset, next);
 }

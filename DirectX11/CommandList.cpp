@@ -1339,20 +1339,22 @@ void optimise_command_lists(HackerDevice *device)
 		//
 		// FIXME: This should itself ignore any checktextureoverrides
 		// inside these command lists
-		for (auto &tolkv : G->mTextureOverrideMap) {
-			for (TextureOverride &to : tolkv.second) {
-				ignore_cto_pre = ignore_cto_pre && to.command_list.noop();
-				ignore_cto_post = ignore_cto_post && to.post_command_list.noop();
-			}
-		}
-		for (auto &to : G->buffer_overrides) {
-			ignore_cto_pre = ignore_cto_pre && to.command_list.noop() && to.post_command_list.noop();
-			ignore_cto_post = ignore_cto_post && to.post_command_list.noop();
-		}
-		for (auto &tof : G->mFuzzyTextureOverrides) {
-			ignore_cto_pre = ignore_cto_pre && tof->texture_override->command_list.noop();
-			ignore_cto_post = ignore_cto_post && tof->texture_override->post_command_list.noop();
-		}
+		const auto check_override = [&](TextureOverride &to) {
+			if (!ignore_cto_pre && !ignore_cto_post)
+				return;
+			const bool fingerprint = to.buffer_tokens && !to.buffer_tokens->empty();
+			const bool post_noop = (!fingerprint || to.filter_index == FLT_MAX) && to.post_command_list.noop();
+			// A post check can only reuse a fingerprint selected by the pre check.
+			ignore_cto_pre = ignore_cto_pre && (!fingerprint || post_noop) && to.command_list.noop();
+			ignore_cto_post = ignore_cto_post && post_noop;
+		};
+		for (auto &[hash, overrides] : G->mTextureOverrideMap)
+			for (auto &to : overrides)
+				check_override(to);
+		for (auto &to : G->buffer_overrides)
+			check_override(to);
+		for (auto &tof : G->mFuzzyTextureOverrides)
+			check_override(*tof->texture_override);
 
 		// Nested branches are registered after their parents. Visit them
 		// first so an empty else-if chain collapses in a single pass.

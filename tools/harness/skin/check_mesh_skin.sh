@@ -62,6 +62,11 @@ cmp untouched.bmp different.bmp
 run repeated reorder_weights change_tangent repeat_skin rotate
 cmp exact.bmp repeated.bmp
 run previous previous_uv
+run fallback previous_uv nodll
+if cmp -s previous.bmp fallback.bmp; then
+    echo 'The previous-pose override did not change the frame'
+    exit 1
+fi
 run motion previous_uv change_tangent reorder_weights
 cmp previous.bmp motion.bmp
 python ../make_mod.py Mods/skin 107

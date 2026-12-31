@@ -1633,13 +1633,20 @@ int main(int argc, char **argv)
 		constants[12] = constants[13] = constants[14] = 0;
 	memcpy((char*)pool_mapped + 2048 + 4096, constants, sizeof(constants));
 
-	// Four bones at 16384. The shader adds the second to the colour, which
-	// is nothing here.
+	// Keep storage usage off the mesh pool so its index uploads can be captured.
 	float bones[16] = { 0.25f, 0.5f, 0.75f, 1 };
 	VkDescriptorBufferInfo bones_info = { pool_buffer, 16384, 8 << 20 };
+	VkDeviceMemory bones_memory = VK_NULL_HANDLE;
+	void *bones_mapped = (char*)pool_mapped + bones_info.offset;
+	if (mesh_draw && !transfer) {
+		bones_info.buffer = make_buffer(bones_info.range, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &bones_memory);
+		bones_info.offset = 0;
+		CHECK(vk.MapMemory(device, bones_memory, 0, VK_WHOLE_SIZE, 0, &bones_mapped));
+	}
 	VkWriteDescriptorSet bones_write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-	memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
-	float *range_bone = (float*)((char*)pool_mapped + 16384 + 4096);
+	memcpy(bones_mapped, bones, sizeof(bones));
+	float *range_bone = (float*)((char*)bones_mapped + 4096);
 	range_bone[0] = 0;
 	range_bone[1] = 0.75f;
 	range_bone[2] = 0;
@@ -2044,9 +2051,9 @@ int main(int argc, char **argv)
 		if (aux_queue) {
 			// Only the final draw has the expected colour. Reading a recycled
 			// buffer before the mod's compute pass completes gives black.
-			memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
+			memcpy(bones_mapped, bones, sizeof(bones));
 			if (!last)
-				memset((char*)pool_mapped + 16384, 0, 3 * sizeof(float));
+				memset(bones_mapped, 0, 3 * sizeof(float));
 			if (block_auxiliary || present_previous || signal_frame) {
 				VkTimelineSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
 				wait.waitSemaphoreValueCount = 1;
@@ -2060,7 +2067,7 @@ int main(int argc, char **argv)
 			}
 		}
 		if (bonetick && pool_path) {
-			((float*)((char*)pool_mapped + 16384))[0] = (float)(frames % 200 + 20) / 255.0f;
+			static_cast<float *>(bones_mapped)[0] = (float)(frames % 200 + 20) / 255.0f;
 			range_bone[1] = (float)(235 - frames % 200) / 255.0f;
 			memcpy(range_bone + 8, range_bone, 4 * sizeof(float));
 		}
@@ -2559,6 +2566,10 @@ int main(int argc, char **argv)
 	}
 	vk.DestroyBuffer(device, shot, NULL);
 	vk.FreeMemory(device, shot_memory, NULL);
+	if (bones_memory) {
+		vk.DestroyBuffer(device, bones_info.buffer, NULL);
+		vk.FreeMemory(device, bones_memory, NULL);
+	}
 	vk.DestroyBuffer(device, pool_buffer, NULL);
 	vk.FreeMemory(device, pool_memory, NULL);
 	vk.DestroySampler(device, sampler, NULL);

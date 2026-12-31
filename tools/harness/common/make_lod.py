@@ -83,6 +83,8 @@ if mode == 'mesh':
             return f"{exact}\nfingerprint = {token[:-64]}{'f' * 64}\nfingerprint = {token}"
         if selector == 'invalid-dual':
             return f'{exact}\nfingerprint = {token[:-1]}'
+        if selector == 'empty-dual':
+            return f'{exact}\nfingerprint ='
         if selector == 'invalid-exact':
             return f'hash = {buffer_hash(current, 2)}\nfingerprint = {token[:-1]}'
         if selector in ('exact-first', 'exact-last'):
@@ -131,6 +133,22 @@ match_index_count = {3 if selector == 'range' else 6}
 type = Buffer
 format = R16_UINT
 filename = index.buf
+'''
+        if selector == 'dual-post':
+            check += '\nif $seen\n  handling = skip\nendif'
+            declarations = f'''[Constants]
+global $seen = 0
+
+[TextureOverrideIndices]
+hash = {anchors['ib']}
+{identify('ib', indices)}
+post $seen = 1
+'''
+        if selector == 'filter-index':
+            check += '\nif ib == 17\n  handling = skip\nendif'
+            declarations = f'''[TextureOverrideIndices]
+{identify('ib', indices)}
+filter_index = 17
 '''
         if selector in ('post', 'post-rebound'):
             (folder / 'index.buf').write_bytes(current)
