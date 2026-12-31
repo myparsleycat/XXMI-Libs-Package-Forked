@@ -29,6 +29,7 @@
 #include "dx12/Dxc.h"
 #include "FrameCapture.h"
 #include "dx12/PipelineRegistry.h"
+#include "dx12/RecentShaders.h"
 #include "vk/SpirvTools.h"
 #include "vk/VkScope.h"
 
@@ -1390,6 +1391,14 @@ static void ToggleDx12Mods(HackerDevice *device, void *private_data)
 		Dx12ToggleMods();
 }
 
+static void DumpRecentDxil(HackerDevice *, void *)
+{
+	if (dx12_shim && !VkModsHaveDevice())
+		RecentShaders::Dump();
+	else
+		LogOverlay(LOG_NOTICE, "Recent shader capture requires D3D12.\n");
+}
+
 static void _AnalyseFrameStop()
 {
 	G->analyse_frame = false;
@@ -2537,6 +2546,8 @@ void ParseHuntingSection()
 	// For comparing a D3D12 game with and without what mods do to it.
 	// Like reload_config this is not only for hunting.
 	RegisterIniKeyBinding(L"Hunting", L"disable_dx12_mods", ToggleDx12Mods, NULL, noRepeat, NULL);
+	const bool capture = RegisterIniKeyBinding(L"Hunting", L"dump_recent_dxil", DumpRecentDxil, NULL, noRepeat, NULL);
+	RecentShaders::Configure(capture, GetIniInt(L"Hunting", L"dump_recent_dxil_window", 5, NULL));
 
 	// We're interested in performance measurements even in release mode
 	// (possibly even especially in release mode), particularly if we want

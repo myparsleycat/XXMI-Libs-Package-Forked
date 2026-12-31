@@ -1,5 +1,6 @@
 #include "../ShaderRecords.h"
 #include "PipelineRegistry.h"
+#include "RecentShaders.h"
 #include "RayTrace.h"
 
 #include <algorithm>
@@ -382,6 +383,7 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 }
 
 struct GameShader : Dx12ShaderInfo {
+	RecentShaders::Usage usage;
 	DxilPatchState patch;
 	ShaderBindings declared;
 	ShaderSamplers sampler_modes;
@@ -395,6 +397,7 @@ struct ShaderAccess : Dx12ShaderInfo {
 };
 
 struct Dx12ShaderSource : Dx12ShaderInfo, std::enable_shared_from_this<Dx12ShaderSource> {
+	RecentShaders::Usage *recent;
 	std::shared_ptr<ShaderRecovery::Queue> recovery;
 	std::unique_ptr<BYTE[]> bytes;
 	ShaderSamplers sampler_modes;
@@ -414,6 +417,11 @@ static std::shared_mutex shader_lock;
 static std::unordered_multimap<UINT64, std::unique_ptr<GameShader>> shaders;
 static std::map<size_t, GameShader*> shader_list;
 static size_t shader_cursor;
+
+RecentShaders::Usage &RecentShaders::Usage::Of(const Dx12ShaderInfo &shader)
+{
+	return *shader.source->recent;
+}
 
 std::weak_ptr<const Dx12ShaderInfo> Dx12ShaderOwner(const Dx12ShaderInfo &shader)
 {
@@ -814,6 +822,7 @@ static const Dx12ShaderInfo *shader_info(Dx12PipelineInfo &pipeline, Dx12ShaderS
 			source = std::move(live);
 		else {
 			static_cast<Dx12ShaderInfo&>(*source) = *record;
+			source->recent = &record->usage;
 			source->bytecode = source->bytes.get();
 			source->source = source.get();
 			source->sampler_modes = record->sampler_modes;
