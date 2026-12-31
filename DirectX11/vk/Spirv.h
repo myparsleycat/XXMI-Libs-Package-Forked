@@ -2,6 +2,7 @@
 #include "../../ShaderFingerprint/TextureAccess.h"
 
 #include <string>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -49,6 +50,11 @@ struct SpirvBinding {
 	}
 	bool is_sampler() const { return kind == SPIRV_SAMPLER || kind == SPIRV_TEXTURE_SAMPLER; }
 };
+
+struct SpirvConstantRemap {
+	uint32_t set, binding, replacement;
+};
+bool SpirvRemapConstants(std::vector<uint32_t> &code, std::span<const SpirvConstantRemap> remaps, uint32_t set);
 
 struct SpirvInfo {
 	bool valid;

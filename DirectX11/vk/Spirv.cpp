@@ -1069,6 +1069,46 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 	info->valid = true;
 }
 
+bool SpirvRemapConstants(std::vector<uint32_t> &code, std::span<const SpirvConstantRemap> remaps, uint32_t set)
+{
+	struct Decorations {
+		uint32_t *set, *binding;
+	};
+	std::unordered_map<uint32_t, Decorations> locations;
+	std::vector<bool> changed(remaps.size());
+	for (size_t i = 5; i < code.size();) {
+		auto *word = code.data() + i;
+		const auto count = word[0] >> 16;
+		const auto op = word[0] & 0xffff;
+		if (!count || count > code.size() - i)
+			return false;
+		if (op == OpDecorate && count == 4) {
+			if (word[2] == DecorationDescriptorSet)
+				locations[word[1]].set = word + 3;
+			else if (word[2] == DecorationBinding)
+				locations[word[1]].binding = word + 3;
+		} else if (op == OpVariable && count >= 4 && word[3] == StorageUniform) {
+			auto found = locations.find(word[2]);
+			if (found != locations.end()) {
+				auto [source, binding] = found->second;
+				for (size_t index = 0; index < remaps.size(); ++index) {
+					const auto &remap = remaps[index];
+					if (source && binding && *source == remap.set && *binding == remap.binding) {
+						if (changed[index])
+							return false;
+						*source = set;
+						*binding = remap.replacement;
+						changed[index] = true;
+						break;
+					}
+				}
+			}
+		}
+		i += count;
+	}
+	return std::ranges::find(changed, false) == changed.end();
+}
+
 void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses)
 {
 	reflect(code, words, info, accesses, nullptr);

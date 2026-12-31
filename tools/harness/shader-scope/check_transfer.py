@@ -150,6 +150,35 @@ endif
                     if render(root, args.dll, api, mode, "root-restored", cleared) != visible:
                         raise AssertionError("dxil: clearing root constants affected the next mesh")
                 else:
+                    scale = """[ResourceScale]
+type = Buffer
+format = R32_FLOAT
+data = 0.5 0 0 0 0 0.5 0 0 0 0 1 0 0 0 0 1
+"""
+                    shared = "float4 ps(VSOut i) : SV_Target { return float4(i.uv, scene[0].x, 1) + i.extra; }"
+                    override = """[ShaderRegexSharedConstants]
+shader_model = vs_4_0
+handling = skip
+{pixel}
+{vertex}
+drawindexed = INDEX_COUNT, 0, 0
+"""
+                    transform = f"if index_count == {count}\n    vs-cb0 = ref ResourceScale\nendif"
+                    vertex = scale + override.format(pixel="", vertex=transform)
+                    scaled = render(root, args.dll, api, mode, "scale-control", vertex)
+                    if scaled in (original, expected):
+                        raise AssertionError("vk: vertex override did not scale the scene")
+                    if render(root, args.dll, api, mode, "shared-vertex", vertex, shared) != scaled:
+                        raise AssertionError("vk: the vertex override changed the shared pixel constants")
+                    pixel = override.format(pixel="ps-cb0 = null", vertex="")
+                    zero = "float4 ps(VSOut i) : SV_Target { return float4(i.uv, 0, 1) + i.extra; }"
+                    if render(root, args.dll, api, mode, "shared-pixel", pixel, shared) != render(
+                            root, args.dll, api, mode, "pixel-control", "", zero):
+                        raise AssertionError("vk: unbinding pixel constants changed the shared vertex transform")
+                    both = scale + override.format(pixel="ps-cb0 = null", vertex=transform)
+                    if render(root, args.dll, api, mode, "shared-both", both, shared) != render(
+                            root, args.dll, api, mode, "both-control", vertex, zero):
+                        raise AssertionError("vk: distinct overrides of the same descriptor were not preserved")
                     copied = "[ResourceScene]\n" + redraw.format(binding="ResourceScene = copy vs-cb0\n    vs-cb0 = ref ResourceScene")
                     if render(root, args.dll, api, mode, "mapped-copy", copied) != original:
                         raise AssertionError("vk: mapped scene copy lost the transform")
