@@ -49,7 +49,7 @@ def render(root, dll, api, mode, case, rule, pixel=None, occlusion=False, unmap_
     subprocess.run([sys.executable, harness / "common/make_ini.py", directory / "d3dx.ini",
                     "Loader.target=harness.exe", "Loader.require_admin=false", "System.check_foreground_window=0",
                     "System.skip_early_includes_load=0", "System.config_initialization_delay=0",
-                    "Logging.unbuffered=1", "Logging.log_level=info"], check=True)
+                    "Logging.unbuffered=1", "Logging.log_level=info", f"Logging.shader_cache_stats={int(api == 'vk')}"], check=True)
     for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
         shutil.copy2(harness.parents[1] / "Dependencies" / name, directory)
     shutil.copy2(dll, directory / "d3d11.dll")

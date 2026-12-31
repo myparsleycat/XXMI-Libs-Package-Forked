@@ -4543,7 +4543,7 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 	size_t i;
 
 	for (i = 0; i < sizeof(*functions) / sizeof(void*); i++) {
-		if (!function[i]) {
+		if (!function[i] && i != offsetof(VkModsApi, CmdBindIndexBuffer2KHR) / sizeof(void*)) {
 			VkDumpNote("*** Mods: a function of the Vulkan device was not found, mods cannot draw\n");
 			return;
 		}
@@ -8903,7 +8903,18 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 			if (!shader || slot >= shader->cbs.size() || !shader->cbs[slot].bytes)
 				continue;
 			const bool shared = (game->pipeline->shared_constants[stage] & (1u << slot)) != 0;
-			if (!shared && *count == MAX_REPLACED) {
+			if (shared) {
+				const auto &cb = shader->cbs[slot];
+				AcquireSRWLockShared(&descriptor_lock);
+				const auto *set = cb.set < MAX_SETS ? find_set(game->sets[cb.set]) : nullptr;
+				const auto *binding = set && cb.binding < set->layout->bindings.size() ? &set->layout->bindings[cb.binding] : nullptr;
+				const bool single = binding && binding->buffer && binding->count == 1;
+				ReleaseSRWLockShared(&descriptor_lock);
+				if (!single) {
+					mod_draw_failed("the shared constant buffer requires a single buffer descriptor");
+					return false;
+				}
+			} else if (*count == MAX_REPLACED) {
 				mod_draw_failed("too many constant buffer replacements");
 				return false;
 			}
@@ -9661,9 +9672,11 @@ static void patch_pipeline_job(PatchJob &job)
 	if (!placed && made)
 		retire_object(VK_OBJECT_TYPE_PIPELINE, (uint64_t)made);
 	ReleaseSRWLockExclusive(&registry_lock);
-	if (placed && (RenderTrace::enabled() || ShaderStats::enabled))
-		RenderTrace::shader({operation, job.recovery->frame.load(), job.hash, job.programs[job.stage]->identity,
+	if (placed && (RenderTrace::enabled() || ShaderStats::enabled)) {
+		const auto &program = job.programs[job.stage];
+		RenderTrace::shader({operation, job.recovery->frame.load(), job.hash, program ? program->identity : 0,
 			UINT64(job.layout), result, attempt, due, job.recovery->pending()});
+	}
 	// Until here, for the device not to go before what was made of it is
 	// where forgetting the device finds it
 	ReleaseSRWLockShared(&vk_variant_build_lock);
