@@ -1082,7 +1082,7 @@ static void VKAPI_CALL Hooked_vkCmdBindIndexBuffer(VkCommandBuffer cmd, VkBuffer
 		if (vk_dump_active)
 			VkDumpBindIndexBuffer(cmd, buffer, offset, type);
 		if (draw_path(cmd))
-			VkModsBindIndexBuffer(cmd, buffer, offset, type);
+			VkModsBindIndexBuffer(cmd, buffer, offset, VK_WHOLE_SIZE, type);
 	}
 	next_CmdBindIndexBuffer(cmd)(cmd, buffer, offset, type);
 }
@@ -1113,7 +1113,7 @@ static void VKAPI_CALL Hooked_vkCmdBindIndexBuffer2KHR(VkCommandBuffer cmd, VkBu
 		if (vk_dump_active)
 			VkDumpBindIndexBuffer(cmd, buffer, offset, type);
 		if (draw_path(cmd))
-			VkModsBindIndexBuffer(cmd, buffer, offset, type);
+			VkModsBindIndexBuffer(cmd, buffer, offset, size, type);
 	}
 	next_CmdBindIndexBuffer2KHR(cmd)(cmd, buffer, offset, size, type);
 }
@@ -2054,6 +2054,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.GetPhysicalDeviceFormatProperties = (PFN_vkGetPhysicalDeviceFormatProperties)vulkan_export(vulkan, "vkGetPhysicalDeviceFormatProperties");
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
+		api.CmdBindIndexBuffer2KHR = next.CmdBindIndexBuffer2KHR;
 		api.CreateDescriptorPool = (PFN_vkCreateDescriptorPool)get(device, "vkCreateDescriptorPool");
 		api.DestroyDescriptorPool = next.DestroyDescriptorPool;
 		api.AllocateDescriptorSets = next.AllocateDescriptorSets;

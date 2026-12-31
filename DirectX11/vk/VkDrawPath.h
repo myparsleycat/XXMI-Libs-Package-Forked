@@ -102,6 +102,7 @@ struct VkModsApi {
 	PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties;
 	PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
 	PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
+	PFN_vkCmdBindIndexBuffer2KHR CmdBindIndexBuffer2KHR;
 	PFN_vkCreateDescriptorPool CreateDescriptorPool;
 	PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
 	PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
@@ -223,7 +224,7 @@ bool VkDispatchWanted();
 bool VkModsDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect, const std::function<void()> &issue);
 void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
-void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
+void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type);
 void VkModsSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo *info);
 // The game destroyed a layout, which is kept: see Hooked_vkDestroyDescriptorSetLayout
 void VkModsSetLayoutKept();

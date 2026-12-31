@@ -42,7 +42,8 @@
 #          vkCmdBindIndexBuffer2KHR (--bind2): the pixels have to be those of
 #          vkCmdBindVertexBuffers and vkCmdBindIndexBuffer. Needs Vulkan
 #          1.3, VK_EXT_extended_dynamic_state and VK_KHR_maintenance5, and
-#          fails naming what the device lacks
+#          fails naming what the device lacks. Check the auto draw counts
+#          for a pooled index buffer with and without an explicit range.
 #   resetsets test_texture and test_cb_ranges, whose mods read the texture
 #          and the buffers of the game's descriptor sets, with the descriptor
 #          pool reset and its sets allocated and written again every frame,
@@ -485,6 +486,42 @@ run_bind2() {
 			ok=0
 		fi
 	done
+	python -I - <<'EOF' || ok=0
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+for options, command, count in [
+    ([], "drawindexed", (16 * 1024 * 1024 - 256) // 2),
+    (["--bind2"], "drawindexedinstanced", 6),
+]:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for pattern in ("harness.exe", "*.dll", "*.spv"):
+            for file in Path.cwd().glob(pattern):
+                shutil.copyfile(file, root / file.name)
+        (root / "d3dx.ini").write_text(f"""[Loader]
+target = harness.exe
+[System]
+check_foreground_window = 0
+[Hunting]
+hunting = 1
+analyse_frame = NO_VK_F24
+[ShaderRegexRedraw]
+shader_model = vs_4_0
+if index_count == 3
+    handling = skip
+    {command} = auto
+endif
+""")
+        subprocess.run([root / "harness.exe", "--pool", "--tail", *options, "--frames", "8", "--min-seconds", "0"],
+                       cwd=root, check=True, timeout=60, stdout=subprocess.PIPE)
+        draws = [line for log in root.glob("FrameAnalysis/FrameAnalysis-*/log.txt")
+                 for line in log.read_text().splitlines() if " mod DrawIndexedInstanced(" in line]
+        assert draws and all(f"IndexCountPerInstance:{count}," in line for line in draws), (command, count, draws)
+        print(f"bind2: {command} = auto drew {count} indices")
+EOF
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 

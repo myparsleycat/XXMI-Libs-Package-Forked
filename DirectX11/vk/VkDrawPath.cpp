@@ -5677,6 +5677,7 @@ struct CmdState : BoundSets {
 	VkPipeline compute_pipeline;
 	VkBuffer ib;
 	VkDeviceSize ib_offset;
+	VkDeviceSize ib_size;
 	VkIndexType index_type;
 	VkBuffer vbs[MAX_VBS];
 	VkDeviceSize vb_offsets[MAX_VBS];
@@ -6225,12 +6226,13 @@ void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count
 	}
 }
 
-void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type)
+void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type)
 {
 	CmdState *state = cmd_state(cmd);
 
 	state->ib = buffer;
 	state->ib_offset = offset;
+	state->ib_size = size;
 	state->index_type = type;
 }
 
@@ -7469,7 +7471,7 @@ static PublishedBuffer *mesh_binding(VkBuffer buffer, UINT slot)
 	auto *entry = publish_buffer(buffer, slot);
 	if (entry && !G->track_region_hashes && G->hunting == HUNTING_MODE_ENABLED &&
 			entry->object->r.desc.Width <= UINT_MAX) {
-		auto hash = region_hash(buffer, entry, 0, entry->object->mDesc.ByteWidth, scope->state.index_writes);
+		auto hash = region_hash(buffer, entry, 0, (UINT)entry->object->r.desc.Width, scope->state.index_writes);
 		CriticalSectionGuard(&G->mResourcesLock);
 		auto &info = G->mResources[entry->object];
 		if (info.hash != hash) {
@@ -7505,10 +7507,18 @@ ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format)
 	if (scope->state.index_type != VK_INDEX_TYPE_UINT16 && scope->state.index_type != VK_INDEX_TYPE_UINT32)
 		return NULL;
 
-	if (!scope->ib)
-		scope->ib = mesh_binding(scope->state.ib, MAX_VBS);
-	if (!scope->ib)
-		return NULL;
+	if (!scope->ib) {
+		const auto &state = scope->state;
+		scope->ib = mesh_binding(state.ib, MAX_VBS);
+		if (!scope->ib)
+			return NULL;
+
+		// The shim exposes offset zero at the start of the current binding.
+		auto *buffer = scope->ib->object;
+		const auto width = buffer->r.desc.Width;
+		const auto remaining = state.ib_offset < width ? width - state.ib_offset : 0;
+		buffer->mDesc.ByteWidth = (UINT)min(min(remaining, state.ib_size), (VkDeviceSize)UINT_MAX);
+	}
 
 	*format = scope->state.index_type == VK_INDEX_TYPE_UINT16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
 	return scope->ib->object;
@@ -8263,7 +8273,11 @@ static void bind_ib(VkBuffer buffer, VkDeviceSize offset, VkIndexType type)
 {
 	if (scope->bound_ib == buffer && scope->bound_ib_offset == offset && scope->bound_index_type == type)
 		return;
-	api.CmdBindIndexBuffer(scope->cmd, buffer, offset, type);
+	const auto &game = scope->state;
+	if (buffer == game.ib && game.ib_size != VK_WHOLE_SIZE && api.CmdBindIndexBuffer2KHR)
+		api.CmdBindIndexBuffer2KHR(scope->cmd, buffer, offset, game.ib_size - (offset - game.ib_offset), type);
+	else
+		api.CmdBindIndexBuffer(scope->cmd, buffer, offset, type);
 	scope->bound_ib = buffer;
 	scope->bound_ib_offset = offset;
 	scope->bound_index_type = type;
@@ -8553,8 +8567,13 @@ static bool bind_for_mod(const ShimState *mod, ModDrawBatch *draw)
 
 	if (scope->ib && mod->ib == scope->ib->object) {
 		// The game's own, set again by the mod
+		if (mod->ib_offset >= scope->ib->object->mDesc.ByteWidth) {
+			mod_draw_failed("the index buffer offset is outside the game's binding");
+			return false;
+		}
 		draw->ib = game->ib;
 		draw->ib_offset = game->ib_offset + mod->ib_offset;
+		draw->ib_bytes = scope->ib->object->mDesc.ByteWidth - mod->ib_offset;
 		draw->index_type = game->index_type;
 		return true;
 	}
@@ -10977,7 +10996,7 @@ void VkScopeDump(FrameCapture &session, ID3D11Resource *resource, const std::wst
 	capture_pass(session, [&](const RenderPass &pass) {
 		SetBuffer source{};
 		if (scope->ib && scope->ib->object == resource)
-			source = {state.ib, state.ib_offset, VK_WHOLE_SIZE};
+			source = {state.ib, state.ib_offset, state.ib_size};
 		for (UINT slot = 0; slot < MAX_VBS; ++slot)
 			if (auto *vb = scope->vertex_bindings[slot]; vb && vb->object == resource)
 				source = {state.vbs[slot], state.vb_offsets[slot], VK_WHOLE_SIZE};
@@ -11262,7 +11281,7 @@ static void capture_draw(DrawCallInfo call)
 			bool ib = desc.kind == Kind::Index;
 			auto offset = ib ? state.ib_offset : state.vb_offsets[desc.slot];
 			uint64_t bytes = 0;
-			auto data = capture_buffer(cmd, {ib ? state.ib : state.vbs[desc.slot], offset, VK_WHOLE_SIZE}, &bytes);
+			auto data = capture_buffer(cmd, {ib ? state.ib : state.vbs[desc.slot], offset, ib ? state.ib_size : VK_WHOLE_SIZE}, &bytes);
 			if (batch)
 				batch->Add({session.frame, session.number, ib ? "ib" : "vb" + std::to_string(desc.slot), ib ? "ib" : "vb",
 					bytes, 0, offset, desc.stride, ib ? 0 : layout, unsigned(desc.format), unsigned(primitive)});
