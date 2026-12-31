@@ -1,5 +1,7 @@
 """Synthetic D3D11/D3D12 callback-scope checks, without a game or its assets."""
 import argparse
+import configparser
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -145,6 +147,35 @@ def check_cb_log(directory):
     log = (directory / "d3d11_log.txt").read_text(encoding="utf-8", errors="replace")
     if "Unrecognised entry:" in log or "Error compiling" in log:
         raise AssertionError(f"{directory.name}: invalid configuration or shader")
+
+
+def check_recent_shaders(exe, dll, dependencies, output, shaders):
+    directory = output / "dx12_recent"
+    prepare_cb_case(exe, dll, dependencies, directory)
+    (directory / "Mods").mkdir()
+    ini = configparser.ConfigParser()
+    ini.read(directory / "d3dx.ini", encoding="utf-8")
+    ini["System"].update(check_foreground_window="0", config_initialization_delay="-1")
+    # The first Present precedes all draws. Reload to re-arm the inverted key.
+    ini["Hunting"].update(reload_config="NO_VK_F19", dump_recent_dxil="NO_VK_F24")
+    with (directory / "d3dx.ini").open("w", encoding="utf-8") as stream:
+        ini.write(stream)
+    execute(exe, ["dx12-recent", directory / "d3d11.dll", shaders], directory)
+    manifests = list(directory.glob("DxilCapture-*/manifest.csv"))
+    if len(manifests) != 1:
+        raise AssertionError(f"Expected one recent capture with hunting off, got {len(manifests)}")
+    manifest, = manifests
+    with manifest.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    # Two indexed draws, three direct dispatches and two ExecuteIndirect calls.
+    expected = [("vs", "slices.bin", 2), ("ps", "ps.bin", 2), ("cs", "cb_cs.bin", 5)]
+    assert [(row["stage"], int(row["draw_hits"])) for row in rows] == [(stage, hits) for stage, _, hits in expected], rows
+    for row, (_, source, _) in zip(rows, expected):
+        original = (shaders / source).read_bytes()
+        assert row["status"] == "saved" and row["hash"] == fnv64(original), row
+        assert (manifest.parent / row["file"]).read_bytes() == original
+    print("dx12/recent: PASS", flush=True)
+    return dict(api="dx12", mode="recent", passed=True)
 
 
 def check_constant_reads_dx11(exe, dll, dependencies, output, shaders, vs):
@@ -439,6 +470,8 @@ bind_flags = {'depth_stencil' if depth else 'render_target'} shader_resource
             cases.append(dict(api=api, mode=mode, pixels=actual, notes=notes,
                               late_draws=late_draws, passed=True))
             print(f"{api}/{mode}: PASS {actual}", flush=True)
+    if not options.cb_only:
+        cases.append(check_recent_shaders(exe, dll, dependencies, output, shaders))
     cases.append(check_constant_reads_dx11(exe, dll, dependencies, output, shaders, vs))
     cases.append(check_constant_reads(exe, dll, dependencies, output, shaders, vs))
     for mode in ("slices", "indirect"):

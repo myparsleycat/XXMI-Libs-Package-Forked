@@ -10,6 +10,7 @@
 #include "FrameBoundary.h"
 #include "RayTrace.h"
 #include "RasterCapture.h"
+#include "RecentShaders.h"
 #include "ShimObjects.h"
 #include "ShimPipeline.h"
 
@@ -36,6 +37,8 @@ public:
 	void refresh_markers() override { Dx12HookLatencyMarkers(0); }
 	void prepare_pipelines() override { Dx12ShimMakeComputePipelinesAhead(); }
 	void frame_ended() override {
+		if (RecentShaders::enabled.load(std::memory_order_relaxed))
+			RecentShaders::Expire();
 		chain->mQueue->mDevice->mShaderRecovery->run();
 		Dx12DrawPathFrameEnded();
 	}

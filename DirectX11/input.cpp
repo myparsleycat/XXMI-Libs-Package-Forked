@@ -506,7 +506,7 @@ bool InputButtonList::CheckState()
 
 static std::vector<class InputAction *> actions;
 
-void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
+bool RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 		shared_ptr<InputListener> listener, int auto_repeat, int down_delay,
 		int up_delay, InputDisableScope input_disable_scope,
 		shared_ptr<const vector<wstring>> toggle_lock_directories)
@@ -529,7 +529,7 @@ void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 			} catch (KeyParseError) {
 				LogOverlayW(LOG_WARNING, L"WARNING: UNABLE TO PARSE KEY BINDING %ls=%ls\n",
 						iniKey, keyName);
-				return;
+				return false;
 			}
 		}
 	}
@@ -554,6 +554,7 @@ void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 
 	LogInfoW(L"  %s=%s\n", iniKey, keyName);
 	actions.push_back(action);
+	return true;
 }
 
 bool RegisterIniKeyBinding(LPCWSTR app, LPCWSTR iniKey,
@@ -566,8 +567,7 @@ bool RegisterIniKeyBinding(LPCWSTR app, LPCWSTR iniKey,
 	if (!GetIniString(app, iniKey, 0, keyName, MAX_PATH))
 		return false;
 
-	RegisterKeyBinding(iniKey, keyName, callbacks, auto_repeat, 0, 0, input_disable_scope);
-	return true;
+	return RegisterKeyBinding(iniKey, keyName, callbacks, auto_repeat, 0, 0, input_disable_scope);
 }
 
 // Format a key binding from the ini file into a user friendly manner, intended

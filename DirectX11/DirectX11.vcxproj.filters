@@ -151,6 +151,7 @@
     <ClCompile Include="dx12\RayGeometry.cpp" />
     <ClCompile Include="dx12\RayScene.cpp" />
     <ClCompile Include="dx12\PipelineRegistry.cpp" />
+    <ClCompile Include="dx12\RecentShaders.cpp" />
     <ClCompile Include="dx12\ResourceTracker.cpp" />
     <ClCompile Include="dx12\TextureHash.cpp" />
     <ClCompile Include="dx12\UploadHashGpu.cpp" />
@@ -354,6 +355,7 @@
     <ClInclude Include="dx12\RayMesh.h" />
     <ClInclude Include="dx12\RayScene.h" />
     <ClInclude Include="dx12\PipelineRegistry.h" />
+    <ClInclude Include="dx12\RecentShaders.h" />
     <ClInclude Include="dx12\ResourceTracker.h" />
     <ClInclude Include="dx12\TextureHash.h" />
     <ClInclude Include="dx12\UploadHashGpu.h" />

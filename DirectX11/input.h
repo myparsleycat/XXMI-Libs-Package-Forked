@@ -168,7 +168,7 @@ public:
 // Right now these are the only two combinations we need, but feel free to add 
 // more variants as needed.
 
-void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
+bool RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 		shared_ptr<InputListener> listener, int auto_repeat, int down_delay,
 		int up_delay, InputDisableScope input_disable_scope = InputDisableScope::INVALID,
 		shared_ptr<const vector<wstring>> toggle_lock_directories = nullptr);

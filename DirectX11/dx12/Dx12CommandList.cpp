@@ -12,6 +12,7 @@
 #include "Dx12Device.h"
 #include "FrameDump.h"
 #include "HashDump.h"
+#include "RecentShaders.h"
 #include "ResourceTracker.h"
 #include "TextureHash.h"
 
@@ -248,6 +249,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawInstanced(UINT VertexCountPe
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "draw", VertexCountPerInstance, InstanceCount, StartVertexLocation, 0);
 	mDraws++;
+	if (RecentShaders::enabled.load(std::memory_order_relaxed) && VertexCountPerInstance && InstanceCount)
+		RecentShaders::Record(Dx12ListPipeline(this));
 	if (Dx12DrawWanted(this) && Dx12Draw(this, false, VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation))
 		return;
 	if (mDepthCopy.source)
@@ -262,6 +265,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawIndexedInstanced(UINT IndexC
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indexed", IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation);
 	mDraws++;
+	if (RecentShaders::enabled.load(std::memory_order_relaxed) && IndexCountPerInstance && InstanceCount)
+		RecentShaders::Record(Dx12ListPipeline(this));
 	if (Dx12DrawWanted(this) && Dx12Draw(this, true, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation))
 		return;
 	if (mDepthCopy.source)
@@ -277,6 +282,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "dispatch", ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ, 0);
 	mDispatches++;
+	if (RecentShaders::enabled.load(std::memory_order_relaxed) && ThreadGroupCountX && ThreadGroupCountY && ThreadGroupCountZ)
+		RecentShaders::Record(Dx12ListPipeline(this));
 	if (Dx12DrawWanted(this) && Dx12Dispatch(this, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
 		return;
 	if (mRays.TracksCommands())
@@ -335,11 +342,14 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 	if (FAILED(pCommandSignature->GetPrivateData(Dx12IndirectSignature::key, &size, &info)) || size != sizeof(info))
 		info = {};
 	const bool dispatch = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	const bool draw = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+	if (RecentShaders::enabled.load(std::memory_order_relaxed) && MaxCommandCount && info.arguments &&
+	    (dispatch || draw || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH))
+		RecentShaders::Record(Dx12ListPipeline(this));
 	const Dx12IndirectCommand command{info, pCommandSignature, MaxCommandCount, pArgumentBuffer,
 		ArgumentBufferOffset, pCountBuffer, CountBufferOffset};
 	const bool handled = dispatch && MaxCommandCount && Dx12DrawWanted(this) && Dx12Dispatch(this, 0, 0, 0, &command);
-	if (!handled && G->analyse_frame && MaxCommandCount && info.arguments && (info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
-			info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)) {
+	if (!handled && G->analyse_frame && MaxCommandCount && info.arguments && (draw || dispatch)) {
 		Dx12ShimLock();
 		DrawCallInfo call;
 		call.type = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? DrawCall::DispatchIndirect :
@@ -377,6 +387,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCou
 {
 	mDepthCopy.source = nullptr;
 	mDraws++;
+	if (RecentShaders::enabled.load(std::memory_order_relaxed) && ThreadGroupCountX && ThreadGroupCountY && ThreadGroupCountZ)
+		RecentShaders::Record(Dx12ListPipeline(this));
 	mOrig->DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 	if (mRays.TracksCommands())
 		mRays.Unsupported(this, "mesh");

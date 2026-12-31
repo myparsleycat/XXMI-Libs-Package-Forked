@@ -160,13 +160,16 @@ struct ConstantDispatches {
             const auto address = i == 4 ? unreadable->GetGPUVirtualAddress()
                 : constants->GetGPUVirtualAddress() + (base + i * stride) * sizeof(UINT);
             list->SetComputeRootConstantBufferView(0, address);
-            if (indirect && warmup && i == 2) {
+            if (slices && i == 2) {
+                // Dispatches 0 and 2 write the same slice. The draw needs the second write.
                 D3D12_RESOURCE_BARRIER barrier = {};
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 barrier.UAV.pResource = offsets.Get();
                 list->ResourceBarrier(1, &barrier);
+            }
+            if (indirect && warmup && i == 2)
                 list->ExecuteIndirect(indirect.Get(), 2, constants.Get(), 16, constants.Get(), 12);
-            } else if (indirect && !warmup && i == 3)
+            else if (indirect && !warmup && i == 3)
                 list->ExecuteIndirect(indirect.Get(), 1, constants.Get(), 0, nullptr, 0);
             else
                 list->Dispatch(i + 1, 24, 1);
@@ -183,6 +186,8 @@ struct ConstantDispatches {
 };
 
 static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, std::wstring_view api) {
+    const bool recent = api == L"dx12-recent";
+    if (recent) api = L"dx12-indirect";
     const bool early = api == L"dx12-early";
     ComPtr<IDXGIFactory4> f; check(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)));
     ComPtr<IDXGIAdapter> a; check(f->EnumWarpAdapter(IID_PPV_ARGS(&a)));
@@ -270,7 +275,22 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, std
     D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {}; src.pResource = target.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.pResource = rb.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = foot; l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     check(l->Close()); ID3D12CommandList *lists[] = {l.Get()}; q->ExecuteCommandLists(1, lists); wait(q.Get(), fence.Get(), ++tick, event.get()); check(d->GetDeviceRemovedReason());
     void *mapped; D3D12_RANGE range = {0, (SIZE_T)bytes}; check(rb->Map(0, &range, &mapped)); Pixels result = pixels((unsigned char *)mapped + foot.Offset, foot.Footprint.RowPitch); D3D12_RANGE empty = {}; rb->Unmap(0, &empty);
-    check(swap->Present(0, 0)); wait(q.Get(), fence.Get(), ++tick, event.get()); return result;
+    if (recent) {
+        l.Reset();
+        pso.Reset();
+        dispatches.pipeline.Reset();
+    }
+    check(swap->Present(0, 0)); wait(q.Get(), fence.Get(), ++tick, event.get());
+    if (recent) {
+        const auto deadline = GetTickCount64() + 5000;
+        while (GetTickCount64() < deadline) {
+            for (const auto &entry : fs::directory_iterator(fs::current_path()))
+                if (entry.path().filename().native().starts_with(L"DxilCapture-") && std::ifstream(entry.path() / "manifest.csv"))
+                    return result;
+            Sleep(10);
+        }
+    }
+    return result;
 }
 static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, std::wstring_view api) {
     const bool early = api == L"dx11-early";
@@ -564,7 +584,7 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
         return 0;
     }
     const std::wstring_view api = argv[1];
-    const bool indirect = api == L"dx12-indirect" || api == L"dx12-dispatch-indirect";
+    const bool indirect = api == L"dx12-indirect" || api == L"dx12-dispatch-indirect" || api == L"dx12-recent";
     const bool slices = indirect || api == L"dx12-slices" || api == L"dx12-dispatch";
     const bool constants = slices || api == L"dx12-cb" || api == L"dx12-cb-warm" || api == L"dx12-cb-indirect";
     const bool d3d12 = constants || api == L"dx12-patch" || api == L"dx12" || api == L"dx12-warm" || api == L"dx12-early";
