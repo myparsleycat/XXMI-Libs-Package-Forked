@@ -5,6 +5,9 @@ from pathlib import Path
 draw = Path(sys.argv[1]).read_text(encoding="utf-8-sig")
 context = Path(sys.argv[2]).read_text(encoding="utf-8-sig")
 types = draw[draw.index("struct SetBinding {"):draw.index("static SRWLOCK descriptor_lock")]
+if "graphics_stages[" in types:
+    stages = draw.index("static constexpr VkShaderStageFlags graphics_stages[]")
+    types = draw[stages:draw.index("\n};", stages) + 3] + "\n" + types
 view_start = draw.find("struct GameView {")
 if view_start < 0:
     view_start = draw.index("static std::unordered_map<VkImageView, VkImage> game_views;")
