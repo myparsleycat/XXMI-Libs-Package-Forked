@@ -603,7 +603,9 @@ void Runtime::match(const Program &program, Entry &entry)
 			auto *first = index->producer(entry.input.producer(), &entry);
 			if (!first)
 				return;
-			if (blocked || (first != &entry && first->link.load(std::memory_order_relaxed) != selected)) {
+			if (blocked || first->producer_blocked ||
+			    (first != &entry && first->link.load(std::memory_order_relaxed) != selected)) {
+				first->producer_blocked = true;
 				first->link.store(0, std::memory_order_release);
 				blocked = true;
 			}

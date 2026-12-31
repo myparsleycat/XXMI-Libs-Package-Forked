@@ -86,6 +86,7 @@ class Runtime {
 	enum class State : uint32_t { Free, Writing, Observed, Queued, Done };
 	struct Entry {
 		std::atomic<State> state{};
+		bool producer_blocked = false;
 		Input input;
 		BindingSet bindings;
 		Role source;
