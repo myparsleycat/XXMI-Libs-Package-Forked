@@ -34,6 +34,13 @@ struct DrawCallInfo
 	UINT args_offset;
 
 	bool skip, hunting_skip;
+	uint64_t mesh_generation = 0;
+	uint32_t mesh_slot = 0, mesh_source = 0, mesh_target = UINT_MAX;
+	bool mesh_checked = false, mesh_draw = false;
+	bool mesh_complete = false;
+	uint32_t mesh_recovery = 0;
+	uint32_t mesh_bindings = 0, mesh_checked_slots = 0;
+	const class CheckTextureOverrideCommand *mesh_applied = nullptr;
 
 	DrawCallInfo() :
 		type(DrawCall::Invalid),

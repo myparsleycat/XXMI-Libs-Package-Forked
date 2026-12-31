@@ -10,6 +10,8 @@
 #include "ResourceLoading.h"
 #include "ShaderCache.h"
 #include "lod/Program.h"
+#include "mesh/Runtime.h"
+#include "mesh/Capture.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -582,7 +584,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 
 		if (first != wline->npos)
 			val = wline->substr(first);
-		else {
+		else if (_wcsicmp(key.c_str(), L"fingerprint") || _wcsnicmp(section->c_str(), L"TextureOverride", 15)) {
 			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			// Retain explicit empty settings for automatic material selection without overriding valid values.
@@ -2656,7 +2658,8 @@ static void ParseCommandList(const wchar_t *id,
 				// allowed duplicate keys *except for these
 				// whitelisted entries*, so check for
 				// duplicates here:
-				if (!whitelisted_keys.insert(*key).second && !(*key == L"match_fingerprint" && !_wcsnicmp(id, L"Fingerprint", 11)))
+				if (!whitelisted_keys.insert(*key).second && !(*key == L"match_fingerprint" && !_wcsnicmp(id, L"Fingerprint", 11)) &&
+				    !(*key == L"fingerprint" && !_wcsnicmp(id, L"TextureOverride", 15)))
 					IniWarningW(L"Duplicate non-command list key found: %ls\n - [%ls]\n", key->c_str(), id);
 
 				continue;
@@ -2956,6 +2959,14 @@ static constexpr const wchar_t *FingerprintKeys[] = {
 	L"match_ps_fingerprint", L"map_resources", nullptr
 };
 
+static std::string fingerprint_ascii(const wstring &value)
+{
+	std::string result;
+	for (wchar_t c : value)
+		result += c < 128 ? char(towlower(c)) : '?';
+	return result;
+}
+
 static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section,
 	std::vector<ShaderFingerprint::Selector> *companions = nullptr,
 	std::vector<ShaderFingerprint::Binding> *bindings = nullptr)
@@ -2972,19 +2983,13 @@ static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const
 				(_wcsicmp(key, L"match_fingerprint") && !seen.insert(key).second))))
 			return {};
 	}
-	auto ascii = [](const wstring &value) {
-		std::string result;
-		for (wchar_t c : value)
-			result += c < 128 ? char(towlower(c)) : '?';
-		return result;
-	};
 	auto value = [&](const wchar_t *name, const char *fallback = "") -> std::string {
 		auto *text = GetIniWstring(id, name);
-		return text ? ascii(*text) : std::string(fallback);
+		return text ? fingerprint_ascii(*text) : std::string(fallback);
 	};
 	std::vector<std::string> tokens;
 	for (auto &token : GetIniStringMultipleKeys(id, L"match_fingerprint"))
-		tokens.push_back(ascii(token));
+		tokens.push_back(fingerprint_ascii(token));
 	std::optional<uint64_t> hash;
 	for (const auto *key : {L"hash", L"hash_dx12", L"hash_vulkan"}) {
 		if (!seen.contains(key))
@@ -4161,6 +4166,7 @@ void GetShaderRegexSources(std::vector<ShaderRegexSource> *groups, std::set<wstr
 // function. Used by ParseCommandList to find any unrecognised lines.
 const wchar_t *const TextureOverrideIniKeys[] = {
 	L"hash",
+	L"fingerprint",
 	L"format",
 	L"width",
 	L"height",
@@ -4358,11 +4364,12 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 		if (override_vertex_count > 0) {
 			// Ensure that stride is specified.
 			int override_byte_stride = GetIniInt(id, L"override_byte_stride", -1, NULL);
-			if (override_byte_stride <= 0) {
+			if (override_byte_stride <= 0 || override_vertex_count > INT_MAX / override_byte_stride) {
 				LogOverlayW(LOG_DIRE, L"Failed to detect stride for override_vertex_count=%d, please set override_byte_stride!\n - [%ls]\n", override_vertex_count, override->ini_section.c_str());
 				return;
 			}
 			// Override buffer size according to section params.
+			override->override_byte_stride = override_byte_stride;
 			override->override_byte_width = override_byte_stride * override_vertex_count;
 
 			// Handle UAV resize
@@ -4692,6 +4699,7 @@ struct SkinOverrideCommands {
 	bool conflicting_weights = false;
 	unsigned ib_writes = 0, uv_writes = 0;
 	bool vb0_written = false;
+	bool draws_bound_vertices = false;
 };
 
 enum class SkinWeights { NATIVE, REPLACEMENT, UNKNOWN };
@@ -4700,6 +4708,7 @@ struct SkinInputState {
 	const CustomResource *vertices = nullptr;
 	SkinWeights weights = SkinWeights::NATIVE;
 	std::map<const CustomResource *, const CustomResource *> references;
+	bool vb0_bound = false;
 	auto operator<=>(const SkinInputState &) const = default;
 };
 
@@ -4759,6 +4768,7 @@ static SkinInputs merge_skin_branches(SkinInputs yes, SkinInputs no)
 		auto [entry, inserted] = merged.try_emplace(std::pair{ input.vertices, input.weights }, input);
 		if (inserted)
 			continue;
+		entry->second.vb0_bound |= input.vb0_bound;
 		auto &known = entry->second.references;
 		for (auto &[resource, source] : known) {
 			if (source != skin_file_source(input, resource))
@@ -4853,9 +4863,11 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 						else
 							input.references.erase(destination);
 					} else if (dynamic_slot) {
+						input.vb0_bound = false;
 						input.vertices = nullptr;
 						input.weights = SkinWeights::UNKNOWN;
 					} else if (dst.slot == 0) {
+						input.vb0_bound = source != nullptr;
 						// A shape-key result can replace the base positions without changing
 						// their layout. This proves palette compatibility, not mesh identity.
 						if (input.vertices && source && source->override_type == CustomResourceType::RAW_BUFFER &&
@@ -4887,9 +4899,11 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			int count;
 			if (static_skin_draw_count(draw, &count)) {
 				++scan.effects;
-				for (const auto &input : inputs)
+				for (const auto &input : inputs) {
+					found->draws_bound_vertices |= input.vb0_bound;
 					if (input.vertices && input.weights != SkinWeights::UNKNOWN)
 						found->positions.push_back({ input.vertices, { count, input.weights == SkinWeights::NATIVE } });
+				}
 			}
 		} else if (const auto *run = dynamic_cast<const RunExplicitCommandList *>(command)) {
 			// A shared list may be called by hundreds of branches. With no
@@ -5140,6 +5154,30 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 				if (inputs.empty())
 					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
 				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, scan);
+			}
+			if (!native && hash && !override.buffer_tokens && G->mesh_fingerprints != Mesh::Mode::Disabled &&
+			    (!commands.positions.empty() || !commands.bindings.empty())) {
+				const auto &name = ini_sections.at(override.ini_section).ini_namespace;
+				const auto owner = owners.try_emplace(name, uint32_t(owners.size())).first->second;
+				for (const auto &[key, binding] : commands.bindings)
+					if (binding.index && binding.resource && binding.command->dst.type == ResourceCopyTargetType::INDEX_BUFFER &&
+					    !binding.resource->written_by_command_list && Dx12IndexWidth(binding.resource->override_format))
+						candidates.skin.parts.emplace(&override, owner);
+				if (commands.positions.size() == 1 && commands.weights && !commands.conflicting_weights &&
+				    commands.draw_texcoord && overrides.size() == 1 && !override.allows_duplicate_hash()) {
+					const auto &[position, layout] = commands.positions.front();
+					const auto count = uint32_t(layout.count);
+					if (!layout.native_weights && count && count <= vertices_in(position) &&
+					    count <= vertices_in(commands.weights) && count <= vertices_in(commands.draw_texcoord)) {
+						auto [bones, added] = bone_counts.try_emplace({commands.weights, count});
+						if (added)
+							bones->second = lod_bone_count(*commands.weights, count);
+						if (bones->second)
+							candidates.skin.rules.emplace(hash, Mesh::SkinRule{&override, position, commands.weights,
+								commands.draw_texcoord, count, bones->second, uint32_t(position->override_stride),
+								uint32_t(commands.draw_texcoord->override_stride), owner});
+					}
+				}
 			}
 			if (lod && hash && role == SkinRole::NONE && (resize || commands.vb0_written || commands.weights ||
 			    !commands.positions.empty() || !commands.bindings.empty())) {
@@ -5447,6 +5485,8 @@ static void ParseTextureOverrideSections()
 	uint32_t hash;
 	bool found;
 	TextureOverrideMap texture_overrides;
+	TextureOverrideList buffer_overrides;
+	bool has_tokens = false;
 	FuzzyTextureOverrides fuzzy_overrides;
 	decltype(G->fuzzy_texture_overrides_by_dimension) fuzzy_by_dimension;
 	map<uint32_t, int> max_byte_width_map;
@@ -5463,6 +5503,7 @@ static void ParseTextureOverrideSections()
 	G->skin_blend_by_texcoord.clear();
 	G->dx12_inferred_skin_candidates.groups.clear();
 	G->dx12_inferred_skin_candidates.position_resources.clear();
+	G->dx12_inferred_skin_candidates.skin = {};
 
 	lower = ini_sections.lower_bound(wstring(L"TextureOverride"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
@@ -5474,7 +5515,28 @@ static void ParseTextureOverrideSections()
 		LogInfo("[%S]\n", id);
 
 		hash = (uint32_t)GetIniHash(id, L"Hash", 0, &found);
-		if (!found) {
+		std::optional<std::vector<Mesh::BufferToken>> tokens;
+		if (i->second.kv_map.contains(L"fingerprint")) {
+			if (texture_override_section_has_fuzzy_match_keys(i->second) ||
+			    (!found && i->second.kv_map.contains(L"hash"))) {
+				IniWarningW(L"Buffer fingerprint requires a valid optional hash and no fuzzy resource filters\n - [%ls]\n", id);
+				continue;
+			}
+			// Even an invalid declaration must opt this hash out of automatic learning.
+			tokens.emplace();
+			for (const auto &value : GetIniStringMultipleKeys(id, L"fingerprint")) {
+				auto token = Mesh::BufferToken::parse(fingerprint_ascii(value));
+				if (!token) {
+					IniWarningW(L"Invalid buffer fingerprint\n - [%ls]\n", id);
+					continue;
+				}
+				tokens->push_back(*token);
+			}
+			if (tokens->empty() && !found)
+				continue;
+			has_tokens |= !tokens->empty() || vk_mods_active;
+		}
+		if (!found && !tokens) {
 			if (texture_override_section_has_fuzzy_match_keys(i->second)) {
 				parse_texture_override_fuzzy_match(id, fuzzy_overrides);
 				continue;
@@ -5487,10 +5549,12 @@ static void ParseTextureOverrideSections()
 		if (texture_override_section_has_fuzzy_match_keys(i->second))
 			IniWarningW(L"Cannot use hash= and match options together!\n - [%ls]\n", id);
 
-		auto &overrides = texture_overrides[hash];
+		auto &overrides = found ? texture_overrides[hash] : buffer_overrides;
 		override = &overrides.emplace_back();
 		override->ini_section = id;
-		override->desktop_hash = hash;
+		override->buffer_tokens = std::move(tokens);
+		if (found)
+			override->desktop_hash = hash;
 		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(id));
 
 		const wstring *skin_group = GetIniWstring(id, L"dx12_skin_group");
@@ -5509,6 +5573,8 @@ static void ParseTextureOverrideSections()
 
 		// Important that we do *not* register the command lists yet:
 		parse_texture_override_common(id, override, false);
+		if (!found)
+			continue;
 
 		// Warn if same hash is used two or more times in sections that
 		// do not have a draw context match or match_priority:
@@ -5568,6 +5634,10 @@ static void ParseTextureOverrideSections()
 		}
 	}
 
+	for (auto &to : buffer_overrides) {
+		registered_command_lists.push_back(&to.command_list);
+		registered_command_lists.push_back(&to.post_command_list);
+	}
 	infer_skin_candidates(texture_overrides, lod.get());
 	if (lod)
 		lod->compile_direct();
@@ -5586,7 +5656,23 @@ static void ParseTextureOverrideSections()
 	G->any_expand_region_copy = false;
 	G->any_deny_cpu_read = false;
 
-	auto note_resource_overrides = [](const TextureOverride &to) {
+	Mesh::ResizeIndex sizes;
+	std::vector<const TextureOverride *> resize_sections;
+	std::set<Mesh::BufferToken> skin_inputs;
+	SkinCommandScan skin_scan;
+	auto note_resource_overrides = [&](const TextureOverride &to) {
+		if (to.buffer_tokens && G->extended_rendering && G->allow_buffer_resize && !dx12_shim && !vk_mods_active) {
+			if (to.override_byte_width > 0)
+				resize_sections.push_back(&to);
+			if (!to.command_list.commands.empty() && std::ranges::any_of(*to.buffer_tokens, &Mesh::BufferToken::skin_input)) {
+				SkinOverrideCommands commands;
+				scan_skin_commands(to.command_list, SkinInputs{ {} }, &commands, skin_scan);
+				if (commands.draws_bound_vertices)
+					for (const auto &token : *to.buffer_tokens)
+						if (token.skin_input())
+							skin_inputs.insert(token);
+			}
+		}
 		if (to.override_byte_width != -1)
 			G->any_override_byte_width = true;
 		if (to.override_num_elements != -1)
@@ -5597,6 +5683,8 @@ static void ParseTextureOverrideSections()
 			G->any_deny_cpu_read = true;
 	};
 
+	for (const auto &to : buffer_overrides)
+		note_resource_overrides(to);
 	for (auto &tolkv : texture_overrides) {
 		for (TextureOverride &to : tolkv.second)
 			note_resource_overrides(to);
@@ -5613,24 +5701,28 @@ static void ParseTextureOverrideSections()
 		note_resource_overrides(*tof->texture_override);
 	}
 
+	for (const auto *section : resize_sections)
+		sizes.add(*section, skin_inputs);
+
 	// Creation threads keep using the previous rules while the new configuration is parsed.
 	{
 		CriticalSectionGuard(&G->resource_creation_overrides_lock);
 		G->mTextureOverrideMap.swap(texture_overrides);
-		if (lod) {
-			// Immutable uploads can precede the first Present that loads mod includes.
-			if (!G->gConfigInitialized && G->gSkipEarlyIncludesLoad)
-				lod->largest = 4u << 20;
-			if (lod->largest) {
-				if (G->lod_program)
-					lod->snapshots = G->lod_program->snapshots;
-				if (!lod->snapshots)
-					lod->snapshots = std::make_shared<LodSnapshots>();
-			}
-		}
+		G->buffer_overrides.swap(buffer_overrides);
+		G->buffer_sizes = std::move(sizes);
+		if (G->mesh_program && G->mesh_program->runtime)
+			G->mesh_program->runtime->retire();
+		G->mesh_program.reset();
+		// Immutable uploads can precede the first Present that loads mod includes.
+		const bool pending_includes = !G->gConfigInitialized && G->gSkipEarlyIncludesLoad;
+		if (lod && pending_includes)
+			lod->largest = 4u << 20;
 		if (G->lod_program)
 			G->lod_program->retire();
-		LodSnapshots::activate(lod ? lod->snapshots : nullptr, lod ? lod->largest : 0);
+		auto snapshots = LodSnapshots::activate(lod ? lod->largest : 0, G->mesh_fingerprints != Mesh::Mode::Disabled ||
+			(G->extended_rendering && (pending_includes || has_tokens)) || Mesh::capture_enabled());
+		if (lod && lod->largest)
+			lod->snapshots = std::move(snapshots);
 		G->lod_program = std::move(lod);
 		G->mFuzzyTextureOverrides.swap(fuzzy_overrides);
 		G->fuzzy_texture_overrides_by_dimension.swap(fuzzy_by_dimension);
@@ -7408,6 +7500,11 @@ void LoadConfigFile(bool parallel_shaders)
 	G->dx12_defer_upload_hash = min(max(0, GetIniInt(L"Rendering", L"dx12_defer_upload_hash", 1, NULL)), 2);
 
 	G->analyse_fingerprints = GetIniBool(L"Rendering", L"analyse_fingerprints", false, NULL);
+	const int mesh_mode = GetIniInt(L"Rendering", L"mesh_fingerprints", 0, nullptr);
+	if (mesh_mode < 0 || mesh_mode > 2)
+		IniWarningW(L"[Rendering] mesh_fingerprints must be 0, 1 or 2. Disabling mesh fingerprints.\n");
+	G->mesh_fingerprints = G->extended_rendering && mesh_mode >= 1 && mesh_mode <= 2 ?
+		Mesh::Mode(mesh_mode) : Mesh::Mode::Disabled;
 	G->dhash_mip_size = GetIniInt(L"Rendering", L"dhash_mip_size", 256, NULL);
 	G->dhash_allow_rehash = GetIniBool(L"Rendering", L"dhash_allow_rehash", false, NULL);
 

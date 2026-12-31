@@ -1677,12 +1677,6 @@ public:
 	void SetResource(CommandListState *state, const ResourceCopyInfo &binding, const UINT *source_stride = nullptr,
 			const ResourceCopyOperation *operation = nullptr);
 
-	void FindTextureOverrides(
-			CommandListState *state,
-			bool *resource_found,
-			TextureOverrideMatches *matches);
-	// The same matching, for a resource already resolved,
-	// which is how a filter index comparison gets at it without resolving again:
 	void MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches);
 	float TextureFilterIndex(CommandListState *state);
 
@@ -2714,6 +2708,7 @@ public:
 		uint8_t refetch_first;
 		uint8_t refetch_count;
 		bool repeated;
+		uint32_t remaining_vertex_slots = 0;
 	};
 	// Slots read by all fetches of a batch together. Also bounds the number
 	// of fetches, which run() relies on to track them in a bitmask:
@@ -2721,6 +2716,8 @@ public:
 
 	std::vector<Fetch> fetches;
 	std::vector<Check> checks;
+	uint32_t vertex_slots = 0;
+	bool checks_index = false;
 
 	CheckTextureOverrideBatch()
 	{

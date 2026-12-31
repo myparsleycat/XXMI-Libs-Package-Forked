@@ -1,5 +1,6 @@
 #include "ShaderRecords.h"
 #include "FrameCapture.h"
+#include "mesh/Capture.h"
 #include "desktop/Commands.h"
 #include "desktop/Analysis.h"
 #include "util.h"
@@ -106,6 +107,11 @@ FrameCapture &FrameCapture::Open(const char *api)
 	return *capture;
 }
 
+Mesh::BufferInput Mesh::scope_buffer(uint32_t slot, const DrawCallInfo &call)
+{
+	return VkInDrawScope() ? vulkan_buffer(slot, call) : dx12_buffer(slot);
+}
+
 void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY topology,
 		std::span<const D3D11_INPUT_ELEMENT_DESC> elements,
 		const std::function<std::shared_ptr<CaptureReadback>(const CapturedBuffer&)> &copy)
@@ -113,12 +119,22 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 	auto mesh = std::make_shared<CapturedMesh>();
 	mesh->call = call;
 	mesh->topology = topology;
+	auto log_buffer = [&](UINT slot) {
+		if (G->analyse_fingerprints) {
+			const auto token = ::Mesh::export_token(::Mesh::scope_buffer(slot, call));
+			if (!token.empty())
+				fprintf(log, " fingerprint=%s", token.c_str());
+		}
+		fputc('\n', log);
+	};
 	if (call.IndexCount) {
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		auto *buffer = Dx12ScopeIndexBuffer(&format);
 		auto hash = ScopeMeshHash(buffer, call, format, 0);
-		if (log)
-			fprintf(log, "       ib=%08x\n", hash);
+		if (log) {
+			fprintf(log, "       ib=%08x", hash);
+			log_buffer(UINT_MAX);
+		}
 		const bool vertex_text = (options & Options::DUMP_VB) && (options & Options::FMT_BUF_TXT);
 		if (((options & Options::DUMP_IB) || vertex_text) && DesktopAnalysis::ReserveResource()) {
 			CapturedBuffer desc{Kind::Index, -1, 0, format, mesh};
@@ -132,8 +148,10 @@ void FrameCapture::Mesh(DrawCallInfo &call, UINT slots, D3D11_PRIMITIVE_TOPOLOGY
 		UINT stride = 0;
 		auto *buffer = Dx12ScopeVertexBuffer(slot, &stride);
 		auto hash = ScopeMeshHash(buffer, call, DXGI_FORMAT_UNKNOWN, stride);
-		if (log)
-			fprintf(log, "       vb%d=%08x\n", slot, hash);
+		if (log) {
+			fprintf(log, "       vb%d=%08x", slot, hash);
+			log_buffer(slot);
+		}
 		if ((options & Options::DUMP_VB) && DesktopAnalysis::ReserveResource()) {
 			CapturedBuffer desc{Kind::Vertex, slot, stride, DXGI_FORMAT_UNKNOWN, mesh};
 			Buffer(Name(L"vb" + std::to_wstring(slot), hash), desc, copy(desc));

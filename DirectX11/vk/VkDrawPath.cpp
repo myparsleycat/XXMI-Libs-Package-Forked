@@ -56,6 +56,7 @@
 #include "../globals.h"
 #include "../HackerContext.h"
 #include "../Hunting.h"
+#include "../mesh/Capture.h"
 #include "../ResourceHash.h"
 #include "../ShaderRegex.h"
 #include "../ShaderDeclarations.h"
@@ -93,6 +94,7 @@ enum TimedPart {
 // Since the last report, with the lock of dx12/Bridge.h held
 static struct {
 	unsigned draws, skipped, mod_draws, mod_draws_failed;
+	unsigned mesh_untracked;
 	unsigned slow[SLOW_REASONS];
 	unsigned regions_hashed, regions_checked, regions_unmapped, regions_uploaded;
 	unsigned mirrored, mirrored_from_gpu;
@@ -307,6 +309,9 @@ struct Pipeline {
 	// The vertex bindings it was created with, if that is known: a bit for
 	// each, and their strides
 	bool vbs_known;
+	LodSlots mesh_slots{};
+	bool mesh_indices_declared = false;
+	std::array<Mesh::BufferLayout, MAX_VBS> mesh_layouts{};
 	bool triangle_list;
 	UINT vbs, vbs_per_instance;
 	UINT vb_strides[MAX_VBS];
@@ -848,6 +853,7 @@ void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInf
 }
 
 static std::shared_ptr<BlendTargets> pipeline_targets(VkRenderPass pass);
+static DXGI_FORMAT dxgi_format(VkFormat format);
 
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info)
 {
@@ -930,6 +936,10 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	} else {
 		entry = spare_pipelines.back();
 		spare_pipelines.pop_back();
+		entry->mesh_slots = {};
+		entry->mesh_indices_declared = false;
+		entry->mesh_layouts = {};
+		std::fill_n(entry->vb_strides, MAX_VBS, 0);
 	}
 	entry->handle = pipeline;
 	entry->pipeline_layout = info->layout;
@@ -992,7 +1002,56 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		entry->vb_strides[binding->binding] = binding->stride;
 	}
 	entry->vbs_known = !!input;
+	uint32_t used = 0, bone_indices = 0, repeated = 0;
+	for (i = 0; input && i < input->vertexAttributeDescriptionCount; ++i) {
+		const auto &a = input->pVertexAttributeDescriptions[i];
+		if (a.binding >= MAX_VBS || a.binding >= 32 || (entry->vbs_per_instance & (1u << a.binding)))
+			continue;
+		auto &layout = entry->mesh_layouts[a.binding];
+		const auto stride = entry->vb_strides[a.binding];
+		const auto bit = 1u << a.binding;
+		if (stride == 32 && a.offset == 16 && a.format == VK_FORMAT_R32G32B32A32_UINT) {
+			repeated |= bone_indices & bit;
+			bone_indices |= bit;
+			continue;
+		}
+		if (used & bit)
+			repeated |= bit;
+		else if (a.format == VK_FORMAT_R32G32B32_SFLOAT)
+			layout = {Mesh::Role::Position, stride, a.offset};
+		else if (!a.offset && a.format == VK_FORMAT_R32G32B32A32_SFLOAT && stride == 32)
+			layout = {Mesh::Role::Blend, stride};
+		else if (a.format == VK_FORMAT_R8G8B8A8_UINT || a.format == VK_FORMAT_R32G32_SFLOAT ||
+		    a.format == VK_FORMAT_R16G16_SFLOAT || a.format == VK_FORMAT_R32_SFLOAT)
+			layout = {Mesh::Role::Texcoord, stride, a.offset, uint32_t(dxgi_format(a.format))};
+		used |= bit;
+	}
+	LodSlots slots{255, 255, 255};
+	for (auto mask = used; mask; mask &= mask - 1) {
+		const auto slot = uint8_t(std::countr_zero(mask));
+		const auto bit = 1u << slot;
+		auto &layout = entry->mesh_layouts[slot];
+		if ((repeated & bit) || ((bone_indices & bit) && layout.role != Mesh::Role::Blend) || !layout.valid()) {
+			layout = {};
+			continue;
+		}
+		if (layout.role == Mesh::Role::Position && !layout.offset)
+			slots.position = slot;
+		else if (layout.role == Mesh::Role::Blend)
+			slots.blend = slot;
+		else if (layout.format == DXGI_FORMAT_R8G8B8A8_UINT && layout.stride == 4)
+			slots.uv = slot;
+	}
+	if (input && !entry->vbs_per_instance && slots.position < MAX_VBS && slots.uv < MAX_VBS && slots.blend < MAX_VBS &&
+	    (!bone_indices || bone_indices == (1u << slots.blend)) &&
+	    input->vertexAttributeDescriptionCount == (bone_indices ? 4u : 3u)) {
+		entry->mesh_slots = slots;
+		entry->mesh_indices_declared = bone_indices != 0;
+	}
 	if (vertex_part) {
+		entry->mesh_slots = vertex_part->mesh_slots;
+		entry->mesh_indices_declared = vertex_part->mesh_indices_declared;
+		entry->mesh_layouts = vertex_part->mesh_layouts;
 		entry->vbs = vertex_part->vbs;
 		entry->vbs_per_instance = vertex_part->vbs_per_instance;
 		entry->triangle_list = vertex_part->triangle_list;
@@ -1325,6 +1384,9 @@ void VkModsBufferCreated(VkBuffer buffer, const VkBufferCreateInfo *info)
 
 	created.size = info->size;
 	created.usage = info->usage;
+	if (auto *flags = static_cast<const VkBufferUsageFlags2CreateInfoKHR *>(
+	    find_in_chain(info->pNext, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR)))
+		created.usage = VkBufferUsageFlags(flags->usage);
 
 	forget_uploads(buffer);
 	AcquireSRWLockExclusive(&memory_lock);
@@ -5663,6 +5725,16 @@ struct BoundSets {
 	uint32_t dynamic[MAX_SETS][MAX_DYNAMIC];
 };
 
+struct MeshUpdates {
+	struct Write {
+		VkDeviceSize offset;
+		Mesh::View view;
+		bool whole;
+	};
+	std::unordered_map<VkBuffer, Write> writes;
+	Mesh::Batch submissions;
+};
+
 struct CmdState : BoundSets {
 	uint32_t recording, capture_pass;
 
@@ -5702,6 +5774,7 @@ struct CmdState : BoundSets {
 	// Made once and kept by the handle: the state is copied for every scope.
 	std::vector<IndexWrite> *index_writes;
 	std::shared_ptr<LodBatch> lod;
+	std::shared_ptr<MeshUpdates> mesh;
 };
 
 // One for every handle there has been, which is what lets a thread remember
@@ -5849,6 +5922,15 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 		if (!secondary)
 			continue;
 		primary->shown += secondary->shown;
+		if (primary->mesh)
+			primary->mesh->writes.clear();
+		if (secondary->mesh && secondary->mesh->submissions.count) {
+			if (!primary->mesh)
+				primary->mesh = std::make_shared<MeshUpdates>();
+			const auto &batch = secondary->mesh->submissions;
+			for (size_t j = 0; j < batch.count; ++j)
+				primary->mesh->submissions.append(batch.tickets[j]);
+		}
 		if (secondary->lod && (secondary->lod->truncated || !secondary->lod->entries.empty())) {
 			if (!primary->lod)
 				primary->lod = std::make_shared<LodBatch>();
@@ -6099,7 +6181,8 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 	for (i = 0; i < count; i++) {
 		CmdState *state = known_cmd_state(cmds[i]);
 
-		if (state && (state->has_mods || (state->lod && !state->lod->entries.empty())))
+		if (state && (state->has_mods || (state->lod && !state->lod->entries.empty()) ||
+		    (state->mesh && state->mesh->submissions.count)))
 			states.push_back(state);
 	}
 	if (states.empty())
@@ -6111,6 +6194,8 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 		return;
 	}
 	for (CmdState *state : states) {
+		if (state->mesh)
+			state->mesh->submissions.submit();
 		if (state->lod && !state->lod->truncated && G->lod_program && dx12_shim)
 			G->lod_program->submit(state->lod->entries, uintptr_t(dx12_shim->hacker_device), G->frame_no, uintptr_t(queue));
 		if (state->has_mods && state->pending)
@@ -6987,7 +7072,7 @@ static bool mesh_buffer(VkBuffer buffer, VkDeviceSize *size, bool *index = nullp
 	auto found = buffers.find(buffer);
 
 	VkBufferUsageFlags usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-	if (G->hunting == HUNTING_MODE_ENABLED || G->track_region_hashes)
+	if (G->hunting == HUNTING_MODE_ENABLED || G->track_region_hashes || LodSnapshots::verifying())
 		usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 	if (found == buffers.end() || !(found->second.usage & usage))
 		return false;
@@ -7005,6 +7090,8 @@ static void note_index_write(VkCommandBuffer cmd, const IndexWrite &write)
 	if (!state->index_writes)
 		state->index_writes = new std::vector<IndexWrite>();
 	state->index_writes->push_back(write);
+	if (state->mesh)
+		state->mesh->writes.erase(write.dst);
 }
 
 void VkModsCopyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy *regions)
@@ -7029,14 +7116,26 @@ void VkModsUpdateBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, 
 
 	AcquireSRWLockShared(&memory_lock);
 	bool known = mesh_buffer(dst, &size, &index);
+	const auto usage = known ? buffers.at(dst).usage : 0;
 	ReleaseSRWLockShared(&memory_lock);
 	if (!known)
 		return;
 
 	const auto hash = crc32c_hw(0, data, (size_t)bytes);
-	if (index)
-		LodSnapshots::capture(hash, data, bytes);
+	const bool mesh = LodSnapshots::verifying() &&
+		(usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) && !(usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		 VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+		 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) &&
+		offset <= size && bytes <= size - offset && (index || bytes == size);
+	const auto version = index || mesh ? LodSnapshots::capture(hash, data, bytes) : 0;
 	note_index_write(cmd, { INDEX_UPDATE, dst, offset, bytes, VK_NULL_HANDLE, 0, hash });
+	if (mesh && version > 1) {
+		auto &updates = cmd_state(cmd)->mesh;
+		if (!updates)
+			updates = std::make_shared<MeshUpdates>();
+		if (updates->writes.size() < 2048)
+			updates->writes[dst] = {offset, {version, hash, hash, uint32_t(bytes)}, bytes == size};
+	}
 }
 
 void VkModsFillBuffer(VkCommandBuffer cmd, VkBuffer dst, VkDeviceSize offset, VkDeviceSize bytes)
@@ -7261,6 +7360,29 @@ static bool draw_is_boring(Pipeline *pipeline, const CmdState *state, bool index
 	// A frame being analysed has the dumps of the command lists do
 	// something, which the filter takes them not to
 	*reason = SLOW_SETTINGS;
+	if (indexed && state->mesh && pipeline->mesh_slots && Mesh::Runtime::interested(count))
+		return false;
+	if (state->mesh && Mesh::Runtime::monitoring()) {
+		if (indexed && Mesh::Runtime::watches_index()) {
+			if (Mesh::Runtime::interested_index(count, 1))
+				return false;
+			if (!G->track_region_hashes && state->ib && !state->ib_offset) {
+				const auto it = state->mesh->writes.find(state->ib);
+				if (it != state->mesh->writes.end() && it->second.whole &&
+				    Mesh::Runtime::interested_index(it->second.view.bytes, state->index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4))
+					return false;
+			}
+		}
+		for (auto mask = pipeline->vbs & state->vbs_bound & Mesh::Runtime::watched_streams(); mask; mask &= mask - 1) {
+			unsigned long slot;
+			_BitScanForward(&slot, mask);
+			if (!pipeline->mesh_layouts[slot].stride)
+				continue;
+			auto it = state->mesh->writes.find(state->vbs[slot]);
+			if (it != state->mesh->writes.end() && Mesh::Runtime::interested_stream(slot, it->second.view.bytes))
+				return false;
+		}
+	}
 	if (indexed && !first && packed_component_input(*pipeline, *state))
 		return false;
 	if (indexed && pipeline->vbs_known && LodProgram::observing(pipeline->shaders[DX12_STAGE_VS], pipeline->vbs))
@@ -7316,6 +7438,8 @@ struct Scope {
 	// The index buffer once the engine has asked for it
 	PublishedBuffer *ib;
 	PublishedBuffer *vertex_bindings[MAX_VBS];
+	const Mesh::Binding *buffer_rules[MAX_VBS + 1];
+	UINT buffer_mask;
 	// What the draws of mods have left bound, where that is not what the
 	// game has
 	UINT vbs_changed;
@@ -11540,6 +11664,84 @@ static const LodMesh *packed_component(const CmdState &state, UINT count, LodPro
 	return program.component(entry, std::move(copy)).value_or(nullptr);
 }
 
+Mesh::BufferInput Mesh::vulkan_buffer(uint32_t slot, const DrawCallInfo &call)
+{
+	const auto &state = scope->state;
+	const bool index = slot == UINT32_MAX;
+	if (!state.mesh || (!index && (slot >= MAX_VBS || !(state.vbs_bound & (1u << slot)))))
+		return {};
+	const auto buffer = index ? state.ib : state.vbs[slot];
+	const auto offset = index ? state.ib_offset : state.vb_offsets[slot];
+	const auto found = state.mesh->writes.find(buffer);
+	if (found == state.mesh->writes.end() || found->second.offset != offset || (!index && !found->second.whole))
+		return {};
+	const auto width = state.index_type == VK_INDEX_TYPE_UINT16 ? 2u : state.index_type == VK_INDEX_TYPE_UINT32 ? 4u : 0u;
+	const auto layout = index ? BufferLayout{Role::Index, width} : state.pipeline->mesh_layouts[slot];
+	if (index) {
+		const auto end = (uint64_t(call.FirstIndex) + call.IndexCount) * width;
+		if (!width || end > found->second.view.bytes ||
+		    ((!found->second.whole || G->track_region_hashes) && (call.FirstIndex || end != found->second.view.bytes)))
+			return {};
+	}
+	return {found->second.view, layout, LodBackend::Vulkan, slot};
+}
+
+Mesh::BufferDecision Mesh::observe_vulkan_buffer(BufferCheck &check, uint32_t slot)
+{
+	const auto input = vulkan_buffer(slot, *check.state.call_info);
+	if (!input.view.version)
+		return {};
+	const auto &program = *G->mesh_program;
+	const auto &layout = input.layout;
+	const bool index = slot == UINT32_MAX;
+	const auto decision = check.observe(input);
+	if (decision.ticket.generation && !decision.hash)
+		scope->state.mesh->submissions.append(decision.ticket);
+	const auto *rule = decision.hash ? check.replacement : nullptr;
+	if (!rule && !decision.declared && check.exact && check.exact == input.view.hash) {
+		if (auto it = program.exact_selectors.find(check.exact); it != program.exact_selectors.end())
+			rule = &it->second;
+		else if (program.mode == Mode::Recover) {
+			auto binding = program.buffers.find(check.exact);
+			if (binding != program.buffers.end())
+				rule = &binding->second;
+		}
+	}
+	if (rule && rule->slot == slot && layout.valid() &&
+	    uint64_t(rule->vertices) * layout.stride == input.view.bytes && (index || rule->stride == layout.stride)) {
+		const auto binding = index ? MAX_VBS : slot;
+		scope->buffer_rules[binding] = rule;
+		scope->buffer_mask |= 1u << binding;
+	}
+	return decision;
+}
+
+static void observe_mesh(const CmdState &state, DrawCallInfo &call, const Mesh::Program &program)
+{
+	const auto &pipeline = *state.pipeline;
+	const auto slots = pipeline.mesh_slots;
+	if (!slots || !pipeline.triangle_list || !program.by_count.contains(call.IndexCount) ||
+	    (state.vbs_bound & slots.mask()) != slots.mask())
+		return;
+	Mesh::Input input{};
+	input.format = {LodBackend::Vulkan, slots, pipeline.mesh_indices_declared, DXGI_FORMAT_R8G8B8A8_UINT,
+		{pipeline.vb_strides[slots.position], 0, 4}};
+	input.range = {call.FirstIndex, call.IndexCount, int32_t(call.FirstVertex)};
+	input.width = state.index_type == VK_INDEX_TYPE_UINT16 ? 2 : state.index_type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+	const UINT streams[]{slots.position, slots.uv, slots.blend};
+	const auto &writes = state.mesh->writes;
+	for (unsigned i = 0; i < 4; ++i) {
+		const auto buffer = i == 3 ? state.ib : state.vbs[streams[i]];
+		const auto offset = i == 3 ? state.ib_offset : state.vb_offsets[streams[i]];
+		auto found = writes.find(buffer);
+		if (found == writes.end() || found->second.offset != offset || (i < 3 && !found->second.whole))
+			return;
+		input.views[i] = found->second.view;
+	}
+	if (uint64_t(call.IndexCount) * input.width == input.views[3].bytes)
+		program.runtime->observe(program, input, call);
+}
+
 static std::optional<LodObservation> observe_indexed_draw(const CmdState &state, const DrawCallInfo &call, const LodProgram &program)
 {
 	VkDeviceSize offset;
@@ -11654,6 +11856,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	opened.indexed = indexed;
 	opened.ib = NULL;
 	std::fill_n(opened.vertex_bindings, MAX_VBS, nullptr);
+	opened.buffer_mask = 0;
 	opened.vbs_changed = 0;
 	opened.ib_changed = false;
 	memcpy(opened.vbs, state->vbs, sizeof(opened.vbs));
@@ -11687,6 +11890,12 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, first, 0, first_instance, NULL, 0);
 
 	mod_draws_before = stats.mod_draws;
+	if (G->mesh_program && G->mesh_program->runtime && indexed && instances == 1 && !first_instance && !hunting_only) {
+		if (state->mesh)
+			observe_mesh(*state, c.call_info, *G->mesh_program);
+		else if (G->vk_dump_hashes && G->mesh_program->by_count.contains(count))
+			++stats.mesh_untracked;
+	}
 	if (G->lod_program && indexed && instances == 1 && !vertex_offset && !first_instance && !hunting_only) {
 		if (!first && packed_component_input(*state->pipeline, *state))
 			c.lod_mesh = packed_component(*state, count, *G->lod_program);
@@ -11722,10 +11931,41 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 			if (auto variant = fixed_pipeline(pipeline))
 				bind_pipeline(variant);
 		}
+		UINT restore = 0;
+		if (opened.buffer_mask && !opened.mod_draws_failed && !c.lod_plan && !c.lod_mesh) {
+			const auto &mod = *dx12_shim->shim_context->mState;
+			for (auto mask = opened.buffer_mask; mask; mask &= mask - 1) {
+				unsigned long slot;
+				_BitScanForward(&slot, mask);
+				const auto &binding = *opened.buffer_rules[slot];
+				const bool index = slot == MAX_VBS;
+				auto *buffer = index ? mod.ib : mod.vbs[slot];
+				if (!buffer || buffer != G->mesh_resources[binding.resource]->resource ||
+				    (index ? mod.ib_offset != 0 : mod.vb_offsets[slot] || mod.vb_strides[slot] != binding.stride))
+					continue;
+				auto *mirror = mirror_of(static_cast<ShimBuffer *>(buffer));
+				if (!mirror || mirror->size != binding.vertices * binding.stride)
+					continue;
+				if (index)
+					bind_ib(mirror->buffer, mirror->offset,
+						binding.stride == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+				else
+					api.CmdBindVertexBuffers(cmd, slot, 1, &mirror->buffer, &mirror->offset);
+				restore |= 1u << slot;
+			}
+		}
 		if (indexed)
 			draw_indexed(cmd, count, instances, first, vertex_offset, first_instance);
 		else
 			draw(cmd, count, instances, first, first_instance);
+		for (; restore; restore &= restore - 1) {
+			unsigned long slot;
+			_BitScanForward(&slot, restore);
+			if (slot == MAX_VBS)
+				bind_ib(state->ib, state->ib_offset, state->index_type);
+			else
+				api.CmdBindVertexBuffers(cmd, slot, 1, state->vbs + slot, state->vb_offsets + slot);
+		}
 		if (weights) {
 			c.lod->submission = LodSubmission::Blend;
 			const UINT slot = c.lod->slots.blend;
@@ -11751,6 +11991,10 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
 	const bool recorded_remaining_draws = record_mod_draws();
+	if (c.call_info.mesh_generation && !c.call_info.mesh_recovery && !opened.mod_draws_failed && (c.call_info.mesh_source ?
+	    c.call_info.mesh_draw && !game_drawn && recorded_remaining_draws :
+	    game_drawn && !recorded_pre_draws && !recorded_remaining_draws && !c.lod_plan && !c.lod_mesh))
+		state->mesh->submissions.append({c.call_info.mesh_generation, c.call_info.mesh_slot});
 	if ((recorded_pre_draws || recorded_remaining_draws) && ShimNative())
 		reads_shim(VkShimDrawValue());
 	if (!game_drawn && opened.mod_draws_failed)
@@ -11918,6 +12162,8 @@ static void report()
 		sprintf_s(dx12_frame_text, " (D3D12 frame %u)", dx12_frame);
 
 	// A note is cut off past a thousand characters
+	if (stats.mesh_untracked)
+		VkDumpNote("  Mesh fingerprints: %u indexed draws without tracked uploads in this command buffer\n", stats.mesh_untracked);
 	if (stats.direct_buffers || stats.direct_images)
 		VkDumpNote("  Native file allocations used directly: %u buffers, %u images\n", stats.direct_buffers, stats.direct_images);
 	VkDumpNote("Mods, frame %u%s, since the last of these lines: the engine saw %u draws and skipped %u, mods drew %u times "

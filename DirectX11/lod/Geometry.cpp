@@ -7,49 +7,104 @@
 #include <deque>
 #include <string_view>
 
-void LodSnapshots::activate(std::shared_ptr<LodSnapshots> snapshots, uint32_t largest)
+std::shared_ptr<LodSnapshots> LodSnapshots::activate(uint32_t largest, bool mesh)
 {
-	current.store(std::move(snapshots));
-	if (limit.exchange(largest) && !largest)
+	auto snapshots = largest || mesh ? current.load() : nullptr;
+	if (!snapshots && (largest || mesh))
+		snapshots = std::make_shared<LodSnapshots>();
+	current.store(snapshots);
+	verify.store(mesh);
+	lod_limit.store(largest);
+	const auto bytes = mesh ? (std::max)(largest, 4u << 20) : largest;
+	if (limit.exchange(bytes) && !bytes)
 		invalidate_buffers();
+	return snapshots;
 }
 
-bool LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
+void LodSnapshots::prefer(std::unordered_set<uint32_t> sizes)
+{
+	std::lock_guard lock(mutex);
+	if (sizes == preferred)
+		return;
+	preferred = std::move(sizes);
+	ages[0].splice(ages[0].end(), ages[1]);
+	for (auto it = ages[0].begin(); it != ages[0].end();) {
+		auto entry = it++;
+		if (preferred.contains(uint32_t(*entry)))
+			ages[1].splice(ages[1].end(), ages[0], entry);
+	}
+}
+
+uint64_t LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
 {
 	const uint64_t key = (uint64_t(hash) << 32) | size;
+	const bool strict = verify.load(std::memory_order_relaxed);
 	{
-		std::lock_guard lock(mutex);
-		if (auto it = contents.find(key); it != contents.end())
-			return it->second.bytes != nullptr;
+		std::unique_lock lock(mutex);
+		if (auto it = contents.find(key); it != contents.end()) {
+			const auto &entry = it->second;
+			if (!entry.bytes || !strict)
+				return entry.bytes ? 1 : 0;
+			const auto version = entry.version;
+			auto saved = entry.bytes;
+			lock.unlock();
+			return memcmp(saved->data(), data, size) == 0 ? version : 0;
+		}
 		const auto now = G->frame_no.load(std::memory_order_relaxed);
 		if (frame != now) {
 			frame = now;
 			copied = 0;
 		}
-		if (size > (8u << 20) - copied)
+		const auto priority = lod_limit.load(std::memory_order_relaxed);
+		if (size > (8u << 20) - copied || (priority && size > priority && copied + size > (4u << 20) &&
+		    !preferred.contains(size))) {
+			++totals.rejected;
 			return false;
-		auto oldest = ages.begin();
-		while (contents.size() >= 2048 || size > (32u << 20) - retained) {
-			if (oldest == ages.end())
-				return false;
-			auto victim = contents.find(*oldest++);
-			// A null block is reserved by a copy in progress. Workers and pending sources pin their bytes.
-			if (victim->second.bytes.use_count() != 1)
-				continue;
-			retained -= uint32_t(victim->second.bytes->size());
-			ages.erase(victim->second.age);
-			contents.erase(victim);
+		}
+		// Large scenes upload unrelated buffers between a declared stream and its first draw.
+		// Prefer declared sizes within the same total budget, without pinning them.
+		const auto full = [&] { return contents.size() >= 2048 || retained + size > (32u << 20); };
+		for (auto &queue : ages) {
+			for (auto oldest = queue.begin(); oldest != queue.end() && full();) {
+				auto victim = contents.find(*oldest++);
+				if (victim->second.bytes.use_count() != 1)
+					continue;
+				retained -= uint32_t(victim->second.bytes->size());
+				queue.erase(victim->second.age);
+				contents.erase(victim);
+			}
+		}
+		if (full()) {
+			++totals.rejected;
+			return false;
 		}
 		copied += size;
-		contents.emplace(key, Block{nullptr, ages.insert(ages.end(), key)});
+		static std::atomic<uint64_t> next{2};
+		auto &queue = history(size);
+		contents.emplace(key, Block{nullptr, queue.insert(queue.end(), key), next.fetch_add(1)});
 		retained += size;
+		totals.copied += size;
+		totals.peak_retained = (std::max)(totals.peak_retained, retained);
+		totals.peak_frame_copy = (std::max)(totals.peak_frame_copy, copied);
 	}
 	const auto *bytes = static_cast<const uint8_t *>(data);
 	auto block = std::make_shared<LodBytes>(size);
 	Dx12CopyWriteCombined(block->data(), bytes, size);
 	std::lock_guard lock(mutex);
-	contents.at(key).bytes = std::move(block);
-	return true;
+	auto &entry = contents.at(key);
+	entry.bytes = std::move(block);
+	return strict ? entry.version : 1;
+}
+
+std::shared_ptr<const LodBytes> LodSnapshots::resolve(uint32_t hash, uint32_t size, uint64_t version)
+{
+	std::lock_guard lock(mutex);
+	auto it = contents.find((uint64_t(hash) << 32) | size);
+	if (it == contents.end() || it->second.version != version)
+		return {};
+	auto &queue = history(size);
+	queue.splice(queue.end(), queue, it->second.age);
+	return it->second.bytes;
 }
 
 std::shared_ptr<const LodBytes> LodSnapshots::block(uint32_t hash, uint64_t size)
@@ -59,7 +114,8 @@ std::shared_ptr<const LodBytes> LodSnapshots::block(uint32_t hash, uint64_t size
 	auto it = contents.find((uint64_t(hash) << 32) | size);
 	if (it == contents.end())
 		return {};
-	ages.splice(ages.end(), ages, it->second.age);
+	auto &queue = history(uint32_t(size));
+	queue.splice(queue.end(), queue, it->second.age);
 	return it->second.bytes;
 }
 

@@ -35,6 +35,11 @@ float4 vs(float3 p : POSITION, float3 modAnchor : NORMAL, float3 gameAnchor : PO
 {
     return float4(p, all(abs(modAnchor - gameAnchor) < 1e-5) ? 1 : -1);
 }
+#elif defined(PREVIOUS_UV)
+float4 vs(float3 p : POSITION, float3 previous : POSITION1, float uv : TEXCOORD) : SV_Position
+{
+    return float4(p.x, previous.y, uv, 1);
+}
 #elif defined(UV)
 float4 vs(float3 p : POSITION, float uv : TEXCOORD) : SV_Position { return float4(p.xy, uv, 1); }
 #elif defined(UNUSED_UV)

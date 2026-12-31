@@ -198,6 +198,30 @@ static ID3D12Resource* upload_unhashed(ID3D12GraphicsCommandList *list, std::vec
 	return buffer;
 }
 
+static ID3D12Resource* upload_placed(ID3D12GraphicsCommandList *list, std::vector<ID3D12Resource*> *staging,
+		const void *data, UINT64 bytes, D3D12_RESOURCE_STATES state, Microsoft::WRL::ComPtr<ID3D12Heap> &heap,
+		bool aliased = false, bool uav = false)
+{
+	D3D12_HEAP_DESC allocation = {};
+	allocation.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+	allocation.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+	allocation.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+	CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&heap)));
+	auto *source = upload(list, staging, data, bytes, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	staging->push_back(source);
+	auto desc = source->GetDesc();
+	if (uav)
+		desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	Microsoft::WRL::ComPtr<ID3D12Resource> alias;
+	if (aliased)
+		CHECK(device->CreatePlacedResource(heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&alias)));
+	ID3D12Resource *buffer;
+	CHECK(device->CreatePlacedResource(heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer)));
+	list->CopyBufferRegion(buffer, 0, source, 0, bytes);
+	transition(list, buffer, D3D12_RESOURCE_STATE_COPY_DEST, state);
+	return buffer;
+}
+
 static bool signature_1_1;
 
 static ID3D12RootSignature* root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc)
@@ -350,9 +374,14 @@ int main(int argc, char **argv)
 	UINT second_shader_at = 0;
 	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	bool skin_motion = false, merged = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
-	bool shared_weights = false, conflicting_uv = false, split_skin = false, skin_queue = false, rotate = false;
+	bool shared_weights = false, conflicting_uv = false, split_skin = false, skin_queue = false, rotate = false, previous_uv = false;
 	bool unused_uv = false, discard_uv = false, submit_uv = false, partial_uv = false;
 	bool lod_parts = false, lod_compact = false, lod_split = false;
+	bool mesh_draw = false, mesh32 = false, reorder_weights = false, change_tangent = false, repeat_skin = false;
+	bool compact_indices = false;
+	bool placed_position = false, alias_position = false;
+	bool placed_index = false, alias_index = false;
+	bool uav_position = false, publish_position = false;
 	UINT lod_base = 0;
 	bool lod_instance = false, sparse_palette = false, unused_landmarks = false, lod_tail = false;
 	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
@@ -373,6 +402,18 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strcmp(argv[a], "nodll")) load_dll = false;
 		else if (!strcmp(argv[a], "lod_parts")) lod_parts = true;
+		else if (!strcmp(argv[a], "mesh")) mesh_draw = true;
+		else if (!strcmp(argv[a], "mesh32")) mesh_draw = mesh32 = true;
+		else if (!strcmp(argv[a], "reorder_weights")) reorder_weights = true;
+		else if (!strcmp(argv[a], "placed_position")) placed_position = true;
+		else if (!strcmp(argv[a], "placed_index")) placed_index = true;
+		else if (!strcmp(argv[a], "alias_index")) placed_index = alias_index = true;
+		else if (!strcmp(argv[a], "alias_position")) placed_position = alias_position = true;
+		else if (!strcmp(argv[a], "uav_position")) placed_position = uav_position = true;
+		else if (!strcmp(argv[a], "publish_position")) placed_position = uav_position = publish_position = true;
+		else if (!strcmp(argv[a], "change_tangent")) change_tangent = true;
+		else if (!strcmp(argv[a], "compact_indices")) compact_indices = true;
+		else if (!strcmp(argv[a], "repeat_skin")) repeat_skin = true;
 		else if (!strcmp(argv[a], "lod_compact")) lod_compact = true;
 		else if (!strcmp(argv[a], "lod_split")) lod_split = true;
 		else if (!strcmp(argv[a], "lod_shifted")) lod_base = 3;
@@ -452,6 +493,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "splitskin")) split_skin = true;
 		else if (!strcmp(argv[a], "skinqueue")) skin_queue = true;
 		else if (!strcmp(argv[a], "rotate")) rotate = true;
+		else if (!strcmp(argv[a], "previous_uv")) previous_uv = rotate = uv = skin_motion = true;
 		else if (!strcmp(argv[a], "sameib")) shared_ib = true;
 		else {
 			printf("unknown argument %s\n", argv[a]);
@@ -701,9 +743,9 @@ int main(int argc, char **argv)
 		draw_signature_desc.NumParameters = ARRAYSIZE(draw_parameters);
 	}
 	ID3D12RootSignature *draw_signature = root_signature(&draw_signature_desc);
-	const bool lod = lod_parts || lod_compact || lod_split;
+	const bool lod = lod_parts || lod_compact || lod_split || mesh_draw;
 	std::vector<char> vs = read_file(lod ? "lod_vs.cso" : merged ? "draw_vs_merged.cso" : private_rays ? "draw_vs_capture.cso" :
-		bindings ? "draw_vs_bindings.cso" : place_vector ? "draw_vs_place.cso" :
+		bindings ? "draw_vs_bindings.cso" : previous_uv ? "draw_vs_previous.cso" : place_vector ? "draw_vs_place.cso" :
 		unused_uv ? "draw_vs_unused_uv.cso" : uv ? "draw_vs_uv.cso" : "draw_vs.cso");
 	std::vector<char> ps = read_file(lod ? "lod_ps.cso" : private_rays ? "draw_ps_capture.cso" : bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
 	UINT place_offset = skin_motion ? 256 : 0;
@@ -733,6 +775,10 @@ int main(int argc, char **argv)
 		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 	if (unused_blend)
 		layout.push_back({ "BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	if (previous_uv) {
+		layout.front().AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
+		layout.push_back({ "POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT, 3, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	}
 	if (merged) {
 		layout.push_back({ "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, n), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 		// Every mod vertex carries the transformed first game vertex for comparison.
@@ -779,8 +825,9 @@ int main(int argc, char **argv)
 			v.p[2] = 0.5f;
 			v.n[2] = 1;
 			v.t[0] = 1;
-			v.t[3] = 1;
-			weights[y * GX + x] = { { 1, 0, 0, 0 }, { 0, 0, 0, 0 } };
+			v.t[3] = change_tangent ? -1.f : 1.f;
+			auto &weight = weights[y * GX + x];
+			weight.w[reorder_weights ? 1 : 0] = 1;
 		}
 	}
 	for (UINT y = 0; y + 1 < GY; y++) {
@@ -822,11 +869,11 @@ int main(int argc, char **argv)
 	ID3D12GraphicsCommandList *list;
 	CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0], NULL, IID_PPV_ARGS(&list)));
 	std::vector<ID3D12Resource*> staging;
+	Microsoft::WRL::ComPtr<ID3D12Heap> index_heap;
 	Microsoft::WRL::ComPtr<ID3D12Resource> lod_buffers[8];
 	D3D12_VERTEX_BUFFER_VIEW lod_streams[6];
 	D3D12_INDEX_BUFFER_VIEW lod_indices[2];
-	if (lod_split) {
-		std::ifstream file("Mods/streams.buf", std::ios::binary);
+	if (lod_split || mesh_draw) {
 		const auto level = [&](UINT part, const auto &mesh) {
 			const auto stream = [&](UINT slot, const auto &data) {
 				auto &buffer = lod_buffers[3 * part + slot];
@@ -837,11 +884,20 @@ int main(int argc, char **argv)
 			stream(1, mesh.uv);
 			stream(2, mesh.weights);
 			auto &buffer = lod_buffers[6 + part];
-			buffer.Attach(upload(list, &staging, mesh.indices, sizeof(mesh.indices), D3D12_RESOURCE_STATE_INDEX_BUFFER));
-			lod_indices[part] = {buffer->GetGPUVirtualAddress(), sizeof(mesh.indices), DXGI_FORMAT_R16_UINT};
+			buffer.Attach(placed_index && mesh_draw
+				? upload_placed(list, &staging, mesh.indices, sizeof(mesh.indices), D3D12_RESOURCE_STATE_INDEX_BUFFER, index_heap, alias_index)
+				: upload(list, &staging, mesh.indices, sizeof(mesh.indices), D3D12_RESOURCE_STATE_INDEX_BUFFER));
+			lod_indices[part] = {buffer->GetGPUVirtualAddress(), sizeof(mesh.indices),
+				sizeof(mesh.indices[0]) == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
 		};
-		level(0, SplitLodInputs<3>(file));
-		level(1, SplitLodInputs<2>(file));
+		if (lod_split) {
+			std::ifstream file("Mods/streams.buf", std::ios::binary);
+			level(0, SplitLodInputs<3>(file));
+			level(1, SplitLodInputs<2>(file));
+		} else if (mesh32)
+			level(0, LodInputs<4, 4, uint32_t>{});
+		else
+			level(0, LodInputs<4, 4>{});
 	} else if (lod) {
 		LodInputs mesh;
 		const auto stream = [&](unsigned slot, const auto &data) {
@@ -866,7 +922,11 @@ int main(int argc, char **argv)
 		}
 	}
 	const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	ID3D12Resource *vertex_buffer = upload(list, &staging, vertices.data(), vertices.size() * sizeof(Vertex), read);
+	Microsoft::WRL::ComPtr<ID3D12Heap> position_heap;
+	const auto vertex_bytes = vertices.size() * sizeof(Vertex);
+	ID3D12Resource *vertex_buffer = placed_position
+		? upload_placed(list, &staging, vertices.data(), vertex_bytes, read, position_heap, alias_position, uav_position)
+		: upload(list, &staging, vertices.data(), vertex_bytes, read);
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
 	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
 	ID3D12Resource *bone_buffer = upload(list, &staging, bones, 2 * sizeof(bones[0]), read);
@@ -880,7 +940,18 @@ int main(int argc, char **argv)
 			bones[1][7] = 0.85f;
 		moved_bone = upload(list, &staging, bones, (merged ? 3 : 2) * sizeof(bones[0]), read);
 	}
-	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	std::vector<UINT16> compact;
+	if (compact_indices) {
+		for (auto value : indices) {
+			if (value > UINT16_MAX)
+				return 1;
+			compact.push_back(UINT16(value));
+		}
+	}
+	const UINT index_size = UINT(indices.size() * (compact_indices ? sizeof(UINT16) : sizeof(UINT)));
+	const void *index_data = compact_indices ? static_cast<const void *>(compact.data()) : indices.data();
+	ID3D12Resource *index_buffer = upload(list, &staging, index_data, index_size, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	Microsoft::WRL::ComPtr<ID3D12Resource> cache_indices;
 	if (private_rays && !palette_rays) {
 		const UINT16 triangles[] = {0xffff, 0xffff, 0, 1, 2, 3, 4, 5};
@@ -889,26 +960,14 @@ int main(int argc, char **argv)
 		cache_indices.Attach(upload(list, &staging, triangles + start, (end - start) * sizeof(UINT16),
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER));
 	}
-	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	Microsoft::WRL::ComPtr<ID3D12Heap> cell_heap;
 	Microsoft::WRL::ComPtr<ID3D12Resource> cell_indices;
 	if (native_parts && second) {
 		constexpr UINT16 a = 7 * GX;
 		const UINT16 cell[] = {0, a, a + 1, a + GX, a + 1, a + GX + 1, a + GX, 0};
-		if (separate_build) {
-			D3D12_HEAP_DESC heap = {};
-			heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-			heap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-			heap.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-			CHECK(device->CreateHeap(&heap, IID_PPV_ARGS(&cell_heap)));
-			auto *source = upload(list, &staging, cell, sizeof(cell), D3D12_RESOURCE_STATE_COPY_SOURCE);
-			staging.push_back(source);
-			auto desc = source->GetDesc();
-			CHECK(device->CreatePlacedResource(cell_heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
-				nullptr, IID_PPV_ARGS(&cell_indices)));
-			list->CopyBufferRegion(cell_indices.Get(), 0, source, 0, sizeof(cell));
-			transition(list, cell_indices.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-		} else
+		if (separate_build)
+			cell_indices.Attach(upload_placed(list, &staging, cell, sizeof(cell), read, cell_heap));
+		else
 			cell_indices.Attach(upload(list, &staging, cell, sizeof(cell), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
 	}
 	D3D12_VERTEX_BUFFER_VIEW uv_views[2] = {};
@@ -923,7 +982,7 @@ int main(int argc, char **argv)
 		}
 	}
 	if (reupload_at)
-		index_gpu = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_COPY_SOURCE);
+		index_gpu = upload(list, &staging, index_data, index_size, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	ID3D12Resource *skinned = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
 		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
 	ID3D12Resource *previous_skin = merged || rotate ? create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
@@ -965,6 +1024,15 @@ int main(int argc, char **argv)
 	uav.Buffer.NumElements = GAME_VERTICES;
 	uav.Buffer.StructureByteStride = sizeof(Vertex);
 	device->CreateUnorderedAccessView(skinned, NULL, &uav, { cpu.ptr + 3 * view_size });
+	if (uav_position) {
+		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> staging_heap;
+		D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
+		CHECK(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&staging_heap)));
+		auto source = staging_heap->GetCPUDescriptorHandleForHeapStart();
+		device->CreateUnorderedAccessView(vertex_buffer, nullptr, &uav, source);
+		if (publish_position)
+			device->CopyDescriptorsSimple(1, {cpu.ptr + 1023 * view_size}, source, desc.Type);
+	}
 	if (indirect_unused) {
 		device->CreateUnorderedAccessView(nullptr, nullptr, &uav, {cpu.ptr + 8 * view_size});
 		device->CreateUnorderedAccessView(skinned, nullptr, &uav, {cpu.ptr + 12 * view_size});
@@ -1063,7 +1131,7 @@ int main(int argc, char **argv)
 	}
 
 	D3D12_VERTEX_BUFFER_VIEW vb_view = { skinned->GetGPUVirtualAddress(), GAME_VERTICES * (UINT)sizeof(Vertex), sizeof(Vertex) };
-	D3D12_INDEX_BUFFER_VIEW ib_view = { index_buffer->GetGPUVirtualAddress(), (UINT)(indices.size() * sizeof(UINT)), DXGI_FORMAT_R32_UINT };
+	D3D12_INDEX_BUFFER_VIEW ib_view = { index_buffer->GetGPUVirtualAddress(), index_size, compact_indices ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT };
 	D3D12_INDEX_BUFFER_VIEW ib_view_reuse = ib_view;
 	if (index_buffer2)
 		ib_view_reuse = { index_buffer2->GetGPUVirtualAddress(), (UINT)(indices2.size() * sizeof(UINT)), DXGI_FORMAT_R32_UINT };
@@ -1142,7 +1210,7 @@ int main(int argc, char **argv)
 		}
 		if (reupload_at && (f == reupload_at || f == 2 * reupload_at)) {
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
-			list->CopyBufferRegion(index_buffer, 0, f == reupload_at ? index_gpu : index_staging, 0, indices.size() * sizeof(UINT));
+			list->CopyBufferRegion(index_buffer, 0, f == reupload_at ? index_gpu : index_staging, 0, index_size);
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 		}
 		UINT meshes2 = f >= second_at ? (UINT)skinned2.size() : 0;
@@ -1199,8 +1267,9 @@ int main(int argc, char **argv)
 			list->SetPipelineState(draw_pso);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			list->IASetVertexBuffers(0, 1, &vb_square);
-			if (merged) {
-				list->IASetVertexBuffers(1, 1, &vb_square);
+			if (merged || previous_uv) {
+				if (merged)
+					list->IASetVertexBuffers(1, 1, &vb_square);
 				auto last = vb_view;
 				last.BufferLocation = (f % 2 ? skinned : previous_skin)->GetGPUVirtualAddress();
 				list->IASetVertexBuffers(3, 1, &last);
@@ -1216,15 +1285,21 @@ int main(int argc, char **argv)
 			}
 			if (uv)
 				list->IASetVertexBuffers(1, 1, &uv_views[uv_index]);
+			if (repeat_skin) {
+				for (unsigned pass = 1; pass < 32; ++pass)
+					list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
+				list->ClearRenderTargetView(target, clear, 0, NULL);
+			}
 			if (two_pass || conflicting_uv)
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			if (conflicting_uv)
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
-			if (lod_compact || lod_split) {
-				const auto variant = lod_split ? f >= frame_count / 2 : (f / 2) % 2;
+			if (lod_compact || lod_split || mesh_draw) {
+				const auto variant = lod_split ? f >= frame_count / 2 : lod_compact && (f / 2) % 2;
 				list->IASetVertexBuffers(lod_base, 3, lod_streams + 3 * variant);
 				list->IASetIndexBuffer(&lod_indices[variant]);
-				list->DrawIndexedInstanced(lod_split ? 42 : variant ? 3 : 6, 1, 0, 0, 0);
+				for (unsigned pass = 0; pass < (mesh_draw ? 32u : 1u); ++pass)
+					list->DrawIndexedInstanced(lod_split ? 42 : variant ? 3 : 6, 1, 0, 0, 0);
 			} else if (lod_parts) {
 				list->IASetVertexBuffers(lod_base, 3, lod_streams);
 				for (auto &part : lod_indices) {
@@ -1403,7 +1478,14 @@ int main(int argc, char **argv)
 			probe.Record(last, visibility_table, indirect_visibility, split);
 		}
 		CHECK(last->Close());
-		if ((split_skin || skin_queue) && overwrite_part && f + 1 == frame_count) {
+		if (mesh_draw && overwrite_part && f + 1 == frame_count) {
+			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&prefix_list)));
+			auto *positions = lod_buffers[0].Get();
+			transition(prefix_list.Get(), positions, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+			prefix_list->CopyBufferRegion(positions, 12, staging[0], 0, 4);
+			transition(prefix_list.Get(), positions, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			CHECK(prefix_list->Close());
+		} else if ((split_skin || skin_queue) && overwrite_part && f + 1 == frame_count) {
 			// Submit a write between the already submitted skin and the recorded consumer.
 			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&prefix_list)));
 			transition(prefix_list.Get(), skinned, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);

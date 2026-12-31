@@ -12,6 +12,7 @@
 #include <variant>
 #include "Discovery.h"
 #include "Geometry.h"
+#include "../mesh/Weights.h"
 
 enum class SkinRole;
 struct TextureOverride;
@@ -78,7 +79,7 @@ struct LodMesh {
 		uint32_t uv_step, uint32_t count, uint32_t primary) const;
 };
 
-using LodPalette = std::bitset<4096>;
+using LodPalette = std::bitset<Mesh::palette_size>;
 
 struct LodMeshMatch {
 	const LodMesh *mesh = nullptr;

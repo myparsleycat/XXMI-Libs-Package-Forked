@@ -160,6 +160,7 @@ public:
 	// What each descriptor of the heap refers to, see DescriptorShadow.h.
 	// NULL for sampler heaps.
 	Dx12DescriptorSlot *mSlots;
+	std::atomic<bool> mMeshUavs{false};
 	std::unique_ptr<std::atomic<UINT>[]> mRayVersions;
 	std::unique_ptr<UINT16[]> mBufferStrides;
 	// Bits only accumulate. Overwrites and hash collisions can add work but cannot hide another slot.

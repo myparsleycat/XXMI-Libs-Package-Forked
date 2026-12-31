@@ -52,6 +52,7 @@ public:
 	bool mTied;
 	// Draws since the last present, across all queues of the device.
 	std::atomic<SubmittedDraws> mSubmittedDraws{};
+	std::atomic<bool> mOpaqueUavWrites{false};
 	// Independent descriptor writes may overlap. Ray table snapshots need
 	// the shadow metadata and the CPU mirror from the same publication.
 	Dx12Ray::DescriptorLock mRayDescriptors;

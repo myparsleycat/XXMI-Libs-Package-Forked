@@ -36,6 +36,7 @@ struct BufferRange {
 	// one being checked replaces it, so that an older result is not taken.
 	bool pending;
 	UINT64 check;
+	UINT64 mesh_version;
 };
 
 static SRWLOCK buffer_lock = SRWLOCK_INIT;
@@ -58,6 +59,7 @@ static UINT64 check_serial;
 struct MovedRange {
 	ID3D12Resource *resource;
 	UINT64 offset, version, check;
+	bool static_source;
 };
 static std::multimap<UINT64, MovedRange> pending_moves;
 
@@ -203,6 +205,7 @@ static bool write_range(ID3D12Resource *resource, UINT64 offset, UINT64 bytes, b
 	range.valid = false;
 	range.pending = false;
 	range.check = 0;
+	range.mesh_version = 0;
 	range.unmapped = unmapped;
 	range.version = *version = ++range_versions;
 	range.queue = NULL;
@@ -316,13 +319,16 @@ static bool source_kept(Dx12BufferWrite *write, ID3D12CommandQueue *queue, bool 
 	for (Dx12BufferWrite::Range &range : write->ranges) {
 		const BufferRange &kept = map->second.find(range.offset)->second;
 		bool pending = kept.pending && kept.check;
+		const auto version = write->static_source && !pending ? kept.mesh_version : 0;
 
-		if (range.data_hash != kept.data_hash || range.valid != kept.valid || range.pending != pending || range.check != kept.check)
+		if (range.data_hash != kept.data_hash || range.valid != kept.valid || range.pending != pending ||
+		    range.check != kept.check || range.mesh_version != version)
 			*changed = true;
 		range.data_hash = kept.data_hash;
 		range.valid = kept.valid;
 		range.pending = pending;
 		range.check = kept.check;
+		range.mesh_version = version;
 	}
 	return true;
 }
@@ -338,6 +344,7 @@ static void hash_upload(Dx12BufferWrite *write)
 	BYTE *data = NULL;
 
 	write->hashed = false;
+	write->mesh_version = 0;
 	write->deferred = false;
 	write->partial = 0;
 	write->partial_crc = 0;
@@ -350,7 +357,7 @@ static void hash_upload(Dx12BufferWrite *write)
 	if (Dx12HashUploadBytes(data + write->src_offset, write->bytes, &write->partial, &write->partial_crc, true, defer)) {
 		write->hashed = true;
 		write->data_hash = write->partial_crc;
-		LodSnapshots::capture(write->data_hash, data + write->src_offset, write->bytes);
+		write->mesh_version = LodSnapshots::capture(write->data_hash, data + write->src_offset, write->bytes);
 	} else {
 		write->deferred = true;
 	}
@@ -381,7 +388,7 @@ static void place_write(Dx12BufferWrite *write, bool hashed, ID3D12CommandQueue 
 		UINT hot = same != map.end() && same->second.bytes == write->bytes ? same->second.hot : 0;
 
 		erase_overlaps(map, write->dst_offset, write->bytes, false);
-		map[write->dst_offset] = { write->bytes, write->data_hash, hashed, false, write->frame, hot, version, queue, order, write->deferred };
+		map[write->dst_offset] = { write->bytes, write->data_hash, hashed, false, write->frame, hot, version, queue, order, write->deferred, 0, write->mesh_version };
 	} else {
 		erase_overlaps(map, write->dst_offset, write->bytes, false);
 		if (hashed) {
@@ -396,10 +403,10 @@ static void place_write(Dx12BufferWrite *write, bool hashed, ID3D12CommandQueue 
 					UINT64 check = ++check_serial;
 
 					map[offset] = { range.bytes, range.data_hash, range.valid, true, frame, 0, version, queue, order, true, check };
-					pending_moves.insert({ range.check, { write->dst, offset, version, check } });
+					pending_moves.insert({ range.check, { write->dst, offset, version, check, write->static_source } });
 					InterlockedIncrement64(&dx12_buffer_stats.copy_deferred);
 				} else {
-					map[offset] = { range.bytes, range.data_hash, true, true, frame, 0, version, queue, order };
+					map[offset] = { range.bytes, range.data_hash, true, true, frame, 0, version, queue, order, false, 0, range.mesh_version };
 				}
 				if (range.valid && !range.pending)
 					moved->push_back({ write->dst, offset, { range.bytes, range.data_hash, frame } });
@@ -447,6 +454,10 @@ static void defer_upload(const Dx12BufferWrite *write, std::vector<Dx12BufferUpl
 	UINT64 check = ++check_serial;
 
 	if (range) {
+		if (range->mesh_version > 1) {
+			stamp_write(write->dst, write->dst_offset, write->bytes);
+			range->mesh_version = 0;
+		}
 		range->pending = true;
 		range->check = check;
 	}
@@ -532,6 +543,14 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 	bool sample = false;
 	for (Dx12BufferWrite &write : *writes) {
 		sample |= write.sample;
+		if (write.static_source && !write.ranges.empty()) {
+			Dx12ResourceInfo info;
+			if (!Dx12GetResourceInfo(write.src, &info) || !info.static_mesh_buffer()) {
+				write.static_source = false;
+				// A pending copy may still carry the previous execution's static-source proof.
+				write.version = 0;
+			}
+		}
 		if (write.upload && write.executed && (write.hashed || write.deferred))
 			hash_upload_scoped(&write, hash_ticks);
 	}
@@ -555,7 +574,8 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 				continue;
 			}
 			if (write.hashed && range) {
-				if (!range->valid || range->data_hash != write.data_hash) {
+				if (!range->valid || range->data_hash != write.data_hash || range->mesh_version != write.mesh_version) {
+					range->mesh_version = write.mesh_version;
 					range->data_hash = write.data_hash;
 					range->valid = true;
 					stamp_write(write.dst, write.dst_offset, write.bytes);
@@ -603,9 +623,9 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 		Dx12DumpBuffer(hash.resource, hash.offset, &hash.hash);
 }
 
-void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_hash)
+void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_hash, UINT64 mesh_version)
 {
-	std::vector<MovedRange> work = { { upload->dst, upload->dst_offset, upload->version, upload->check } };
+	std::vector<MovedRange> work = { { upload->dst, upload->dst_offset, upload->version, upload->check, true } };
 	std::vector<MovedHash> done;
 	bool copy = false, first_hash = false;
 
@@ -622,6 +642,7 @@ void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_has
 				range = &i->second;
 		}
 		if (range) {
+			range->mesh_version = at.static_source ? mesh_version : 0;
 			range->pending = false;
 			range->check = 0;
 			if (!copy && data_hash && !range->valid)
@@ -640,8 +661,10 @@ void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_has
 		// of, even when the range has been written again since
 		if (at.check) {
 			auto moves = pending_moves.equal_range(at.check);
-			for (auto i = moves.first; i != moves.second; ++i)
+			for (auto i = moves.first; i != moves.second; ++i) {
 				work.push_back(i->second);
+				work.back().static_source &= at.static_source;
+			}
 			pending_moves.erase(moves.first, moves.second);
 		}
 		copy = true;
@@ -671,9 +694,9 @@ void Dx12HashBufferUploadNow(const Dx12BufferUpload *upload)
 		return;
 	}
 	Dx12HashUploadBytes(data + rest.src_offset, rest.bytes, &rest.hashed, &rest.crc, true, false);
-	LodSnapshots::capture(rest.crc, data + rest.src_offset, rest.bytes);
+	auto version = LodSnapshots::capture(rest.crc, data + rest.src_offset, rest.bytes);
 	rest.upload->Unmap(0, NULL);
-	Dx12BufferHashDone(&rest, &rest.crc);
+	Dx12BufferHashDone(&rest, &rest.crc, version);
 }
 
 void Dx12AbandonBufferWrites(Dx12ListBufferWrites *writes)
@@ -738,6 +761,7 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		return;
 	if (!src_info.cpu_accessible || src_info.heap_type == D3D12_HEAP_TYPE_READBACK) {
 		write.src = src;
+		write.static_source = src_info.static_mesh_buffer();
 		AcquireSRWLockExclusive(&buffer_lock);
 		note_move(&write);
 		ReleaseSRWLockExclusive(&buffer_lock);
@@ -777,6 +801,7 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		if (range != resource->second.end() && range->second.version == write.version) {
 			if (write.hashed) {
 				range->second.data_hash = write.data_hash;
+				range->second.mesh_version = write.mesh_version;
 				range->second.valid = true;
 				stamp_write(dst, dst_offset, bytes);
 				placed = true;
@@ -829,6 +854,7 @@ bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash 
 			hash->bytes = range->second.bytes;
 			hash->data_hash = range->second.data_hash;
 			hash->frame = range->second.frame;
+			hash->mesh_version = range->second.order && !range->second.pending ? range->second.mesh_version : 0;
 			found = true;
 		}
 	}
@@ -869,6 +895,7 @@ bool Dx12FindListBufferHash(const Dx12ListBufferWrites *writes, ID3D12Resource *
 				hash->bytes = write.bytes;
 				hash->data_hash = write.data_hash;
 				hash->frame = write.frame;
+				hash->mesh_version = 0;
 				return true;
 			}
 		}

@@ -262,6 +262,15 @@ namespace Profiling {
 		extern std::atomic<INT64> threshold;
 		extern std::atomic<bool> command_detail;
 		extern std::atomic<unsigned> depth_copies_reused;
+		namespace BufferFingerprint {
+			inline std::atomic<unsigned> requests, snapshots, digests, reused, hits, cached_hits, misses, uploads, replacements, changes;
+
+			inline void count(std::atomic<unsigned> &counter)
+			{
+				if (threshold.load(std::memory_order_relaxed))
+					counter.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
 
 		// A frame is logged for taking threshold_ms, or relative times
 		// the recent average, whichever is given

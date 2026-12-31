@@ -20,6 +20,7 @@
 #include "ResourceLoading.h"
 #include "ShaderRegex.h"
 #include "CommandList.h"
+#include "mesh/Program.h"
 #include "profiling.h"
 #include "lock.h"
 
@@ -334,6 +335,7 @@ struct SkinBlendOverride {
 };
 
 struct Dx12InferredSkinCandidates {
+	Mesh::SkinProgram skin;
 	std::vector<std::vector<Dx12SkinCandidate>> groups;
 	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidateGroupRef>> outputs;
 	std::unordered_map<uint32_t, std::vector<const CustomResource *>> position_resources;
@@ -342,6 +344,7 @@ struct Dx12InferredSkinCandidates {
 
 struct TextureOverride {
 	std::wstring ini_section;
+	std::optional<std::vector<Mesh::BufferToken>> buffer_tokens;
 	std::wstring dx12_skin_group;
 	SkinRole dx12_skin_role = SkinRole::NONE;
 	int format;
@@ -350,6 +353,7 @@ struct TextureOverride {
 	float width_multiply;
 	float height_multiply;
 	int override_byte_width;
+	uint32_t override_byte_stride = 0;
 	int override_num_elements;
 	std::vector<int> iterations;
 	bool expand_region_copy;
@@ -740,7 +744,12 @@ struct Globals
 
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
+	TextureOverrideList buffer_overrides;
+	Mesh::ResizeIndex buffer_sizes;
 	std::shared_ptr<struct LodProgram> lod_program;
+	Mesh::Mode mesh_fingerprints = Mesh::Mode::Disabled;
+	std::shared_ptr<const Mesh::Program> mesh_program;
+	std::vector<CustomResource *> mesh_resources;
 	std::unordered_map<const TextureOverride*, PaletteDeclaration> dx12_palette_ranges;
 	std::shared_ptr<struct PaletteMeshCache> dx12_palette_meshes;
 	std::unordered_map<UINT, PaletteDeclaration::Registration> dx12_skin_registrations;

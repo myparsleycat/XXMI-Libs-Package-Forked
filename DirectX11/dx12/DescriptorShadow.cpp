@@ -136,8 +136,20 @@ void Dx12ShadowUnorderedAccessView(ID3D12Resource *resource, const D3D12_UNORDER
 
 	if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
 		offset = std::bit_cast<UINT64>(decltype(Dx12DescriptorSlot::target){UINT16(desc->Texture2D.MipSlice), 0, 1, UINT16(desc->Texture2D.PlaneSlice)});
-	write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+	auto *slot = write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, offset, size, stride);
+#ifdef _WIN64
+	if (resource && (!desc || desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER)) {
+		auto *heap = slot ? Dx12HeapFromCpuHandle(dest) : nullptr;
+		if (!heap || heap->mGpuStart)
+			Dx12InvalidateMeshInput(resource);
+		else if (!heap->mMeshUavs.load(std::memory_order_relaxed)) {
+			Dx12ResourceInfo info;
+			if (Dx12GetResourceInfo(resource, &info) && info.mesh_read_only)
+				heap->mMeshUavs.store(true, std::memory_order_relaxed);
+		}
+	}
+#endif
 }
 
 void Dx12ShadowRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
@@ -185,15 +197,26 @@ static void copy_slots(D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HA
 	Dx12DescriptorSlot *dest_slots = Dx12SlotsFromCpuHandle(dest, count);
 	Dx12DescriptorSlot *src_slots;
 
-	if (!dest_slots)
-		return;
-
 	// Copied from a heap we know nothing about
 	src_slots = Dx12SlotsFromCpuHandle(src, count);
 #ifdef _WIN64
-	auto *target = Dx12HeapFromCpuHandle(dest);
+	auto *target = dest_slots ? Dx12HeapFromCpuHandle(dest) : nullptr;
+	auto *source = src_slots ? Dx12HeapFromCpuHandle(src) : nullptr;
+	// Only GPU-visible descriptors grant write access. CPU staging heaps
+	// can forward an unpublished view through any number of copies.
+	if (source && source->mMeshUavs.load(std::memory_order_relaxed)) {
+		if (target && !target->mGpuStart) {
+			if (!target->mMeshUavs.load(std::memory_order_relaxed))
+				target->mMeshUavs.store(true, std::memory_order_relaxed);
+		} else {
+			for (UINT i = 0; i < count; ++i)
+				if (src_slots[i].kind == DX12_VIEW_UAV && (!src_slots[i].dimension || src_slots[i].dimension == D3D12_UAV_DIMENSION_BUFFER))
+					Dx12InvalidateMeshInput(src_slots[i].resource);
+		}
+	}
+	if (!target)
+		return;
 	if (target->mRayVersions) {
-		auto *source = Dx12HeapFromCpuHandle(src);
 		auto *strides = src_slots && source->mBufferStrides ? source->mBufferStrides.get() + (src_slots - source->mSlots) : nullptr;
 		for (UINT i = 0; i < count; ++i)
 			publish_slot(target, dest_slots + i, src_slots ? src_slots[i] : Dx12DescriptorSlot{}, strides ? strides[i] : 0);
@@ -201,12 +224,14 @@ static void copy_slots(D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HA
 	}
 	if (target->mBufferStrides) {
 		auto *strides = target->mBufferStrides.get() + (dest_slots - target->mSlots);
-		auto *source = Dx12HeapFromCpuHandle(src);
 		if (src_slots && source->mBufferStrides)
 			memmove(strides, source->mBufferStrides.get() + (src_slots - source->mSlots), count * sizeof(UINT16));
 		else
 			memset(strides, 0, count * sizeof(UINT16));
 	}
+#else
+	if (!dest_slots)
+		return;
 #endif
 	if (!src_slots) {
 		memset(dest_slots, 0, count * sizeof(Dx12DescriptorSlot));

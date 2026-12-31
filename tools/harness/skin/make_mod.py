@@ -55,6 +55,7 @@
 # Mode 85 combines a position skip with a replacement identified by its UV stream.
 # Mode 86 restricts the skip to the original vertex count at dispatch.
 # Modes 92–97 share a skinning list across LODs. Only 92 has the current weights hash.
+# Modes 106 and 107 select the same skinning draw by Blend and Position respectively.
 # 94 changes a caller's guard and 95 lacks the last 40 input vertices.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
@@ -254,6 +255,86 @@ if mode == 97:
     struct.pack_into('<I', blend, 16, 1)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
+if mode in (106, 107):
+    tokens = {}
+    if len(sys.argv) > 3:
+        with open(sys.argv[3], encoding='utf-8', errors='replace') as log:
+            for field in log.read().split():
+                if field.startswith('fingerprint=bf1:'):
+                    token = field.partition('=')[2]
+                    role = token.split(':')[1]
+                    assert tokens.setdefault(role, token) == token
+        assert {'position', 'blend', 'ib', 'texcoord'} <= tokens.keys(), tokens
+
+    def identify(role, key):
+        return 'fingerprint = ' + tokens[role] if tokens else 'hash = ' + key
+
+    with open(os.path.join(out, 'uv.buf'), 'wb') as f:
+        f.write(bytes(4 * V))
+    with open(os.path.join(out, 'skin.ini'), 'w') as f:
+        if mode == 107:
+            f.write(f'''[TextureOverrideCoordinates]
+{identify('texcoord', 'bac59802')}
+vb1 = ResourceSkinUV
+checktextureoverride = ib
+
+''')
+        if tokens:
+            source = 'blend' if mode == 106 else 'position'
+            f.write(f'''[TextureOverrideCapacity]
+fingerprint = {tokens[source]}
+override_byte_stride = 40
+override_vertex_count = {V + 40}
+
+''')
+        f.write(f'''[TextureOverrideBodySkin]
+{identify('blend', '69bfccb7') if mode == 106 else identify('position', 'b96ad156')}
+handling = skip
+if DRAW_TYPE == 1
+    vb2 = ResourceSkinBlend
+    vb0 = ResourceSkinPosition
+    draw = {V}, 0
+elif DRAW_TYPE == 2 || DRAW_TYPE == 4
+    vb1 = ResourceSkinUV
+    vb2 = ResourceSkinBlend
+    checktextureoverride = ib
+endif
+
+[TextureOverrideBodyIB]
+{identify('ib', '52a140fd')}
+handling = skip
+
+[TextureOverrideBodyPart]
+{identify('ib', '52a140fd')}
+match_first_index = 0
+handling = skip
+ib = ResourceSkinIB
+run = CommandListBody
+
+[CommandListBody]
+drawindexed = {count}, 0, 0
+
+[ResourceSkinPosition]
+type = Buffer
+stride = 40
+filename = pos.buf
+
+[ResourceSkinBlend]
+type = Buffer
+stride = 32
+filename = blend.buf
+
+[ResourceSkinUV]
+type = Buffer
+stride = 4
+filename = uv.buf
+
+[ResourceSkinIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = ib.buf
+''')
+    sys.exit(0)
 if 92 <= mode <= 105:
     with open(os.path.join(out, 'uv.buf'), 'wb') as f:
         f.write(bytes(4 * (len(pos) // 40)))

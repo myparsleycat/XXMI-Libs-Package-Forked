@@ -166,6 +166,10 @@
     <ClCompile Include="lod\Runtime.cpp" />
     <ClCompile Include="lod\MappingStore.cpp" />
     <ClCompile Include="lod\Geometry.cpp" />
+    <ClCompile Include="mesh\Features.cpp" />
+    <ClCompile Include="mesh\ReferenceStore.cpp" />
+    <ClCompile Include="mesh\Runtime.cpp" />
+    <ClCompile Include="mesh\Program.cpp" />
     <ClCompile Include="dx12\Dxc.cpp" />
     <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
@@ -377,6 +381,14 @@
     <ClInclude Include="lod\Discovery.h" />
     <ClInclude Include="lod\MappingStore.h" />
     <ClInclude Include="lod\Geometry.h" />
+    <ClInclude Include="mesh\Features.h" />
+    <ClInclude Include="mesh\BufferIndex.h" />
+    <ClInclude Include="mesh\Weights.h" />
+    <ClInclude Include="mesh\ReferenceStore.h" />
+    <ClInclude Include="mesh\Runtime.h" />
+    <ClInclude Include="mesh\Capture.h" />
+    <ClInclude Include="mesh\Declaration.h" />
+    <ClInclude Include="mesh\Program.h" />
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />

@@ -47,27 +47,13 @@ uint64_t CalculateInputLayoutHash(const D3D11_INPUT_ELEMENT_DESC* pElements, UIN
 	return (static_cast<uint64_t>(signatureHash) << 32) | static_cast<uint64_t>(layoutHash);
 }
 
-static UINT element_end(const D3D11_INPUT_ELEMENT_DESC &element, UINT next)
-{
-	const UINT size = dxgi_format_size(element.Format);
-	if (!size)
-		return UINT_MAX;
-	UINT offset = element.AlignedByteOffset;
-	if (offset == D3D11_APPEND_ALIGNED_ELEMENT) {
-		const UINT alignment = (std::min)(size, 4u);
-		if (next > UINT_MAX - (alignment - 1))
-			return UINT_MAX;
-		offset = (next + alignment - 1) & ~(alignment - 1);
-	}
-	return offset <= UINT_MAX - size ? offset + size : UINT_MAX;
-}
-
 HackerInputLayout::HackerInputLayout(
 	ID3D11InputLayout* orig, const D3D11_INPUT_ELEMENT_DESC* pElements, UINT numElements, const void* shaderSignature, SIZE_T signatureSize, uint64_t hash
 ) : mOrigLayout(orig)
 {
 	mElements.resize(numElements);
 	mSemanticNames.resize(numElements);
+	mMeshInputs = Mesh::Declaration::parse(pElements, numElements);
 
 	UINT next = 0;
 	for (UINT i = 0; i < numElements; ++i)
@@ -79,7 +65,7 @@ HackerInputLayout::HackerInputLayout(
 			auto &slots = element.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA ? mInstanceSlots : mVertexSlots;
 			slots |= 1u << slot;
 			if (slot == 1) {
-				next = element_end(element, next);
+				input_element_offset(element, next);
 				mUVExtent = (std::max)(mUVExtent, next);
 			}
 		}
@@ -119,7 +105,7 @@ ID3D11InputLayout *HackerInputLayout::SplitBlendLayout(ID3D11Device *device, UIN
 	for (auto &element : elements) {
 		if (element.InputSlot != 1)
 			continue;
-		next = element_end(element, next);
+		input_element_offset(element, next);
 		if (next <= uvStride)
 			continue;
 		if (!indices && next == uvStride + 8 && element.Format == DXGI_FORMAT_R16G16B16A16_UINT) {

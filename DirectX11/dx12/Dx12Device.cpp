@@ -558,6 +558,8 @@ void STDMETHODCALLTYPE Dx12Device::CreateUnorderedAccessView(ID3D12Resource *pRe
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
 		Dx12ShadowUnorderedAccessView(pResource, pDesc, DestDescriptor);
+		if (pCounterResource)
+			Dx12InvalidateMeshInput(pCounterResource);
 	}
 	mOrig->CreateUnorderedAccessView(pResource, pCounterResource, pDesc, Dx12OrigCpuHandle(DestDescriptor));
 	Profiling::Spike::SampledScope spike_mirror(Profiling::Spike::DX12_MIRROR);

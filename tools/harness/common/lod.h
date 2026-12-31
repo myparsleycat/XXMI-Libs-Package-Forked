@@ -5,12 +5,12 @@
 #include <cstring>
 #include <fstream>
 
-template<unsigned Count = 4>
+template<unsigned Count = 4, unsigned PositionWidth = 3, class Index = uint16_t>
 struct LodInputs {
-	float positions[Count][3];
+	float positions[Count][PositionWidth];
 	uint32_t uv[Count];
 	float weights[Count][8];
-	uint16_t indices[6];
+	Index indices[6];
 
 	LodInputs()
 	{
