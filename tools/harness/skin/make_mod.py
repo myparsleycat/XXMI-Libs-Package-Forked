@@ -163,7 +163,7 @@ if split_draws:
                 split = 38 * side * 4
                 tile = tiles[band - 1][:split] + tile[split:]
             texture.write(tile)
-    generated = mode == 73 and 'auxiliary' not in sys.argv
+    generated = mode == 73 and 'auxiliary' not in sys.argv and 'twopass' not in sys.argv
     for reverse in ([True, False] if mode == 72 else [False]):
         if draws:
             draws += parts
@@ -174,7 +174,11 @@ if split_draws:
                 draws += f'cs-t0 = ResourceBand{3 - diffuse}\nrun = CustomShaderTile\n'
             color = 'ResourceTile' if generated else f'ResourceBand{diffuse}'
             draw = f'ps-t0 = {color}\nps-t1 = ResourceBand{3 - diffuse}\ndrawindexed = {n}, {start}, {base}\n'
+            if 'twopass' in sys.argv and band == 1:
+                draw = f'if !$reduced\n{draw}endif\n'
             draws += f'if !$mod_enabled\n{draw}endif\n' if mode == 71 and band == 2 else draw
+    if 'twopass' in sys.argv:
+        draws += '$reduced = 1 - $reduced\n\n[Constants]\nglobal $reduced = 0\n'
     if 'auxiliary' in sys.argv:
         draws += """
 if $effect

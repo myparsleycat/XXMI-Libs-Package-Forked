@@ -185,7 +185,7 @@ std::optional<Recording::SceneInputs> Recording::VisibilityInputs(UINT64 skin, U
 	if (!producer || !write || !surface || !skin || producer->pose.skin != skin ||
 			producer->pose.native != surface->original.vertices || write->resource != producer->pose.native.resource ||
 			write->dispatch != producer->dispatch || write->dispatch != dispatch ||
-			surface->number != draw || surface->unsupported || surface->auxiliary || surface->outputs.empty())
+			surface->number != draw || surface->predicate || surface->unsupported || surface->auxiliary || surface->outputs.empty())
 		return {};
 	const auto *bottom = std::get_if<Bottom>(&commands[3].command);
 	const auto *bottom_ready = std::get_if<Barrier>(&commands[4].command);
@@ -285,6 +285,82 @@ void History::RevokeHidden(const Geometry &geometry, bool skipped)
 		ForgetHidden(address);
 }
 
+static bool ordered_subset(const Selection &smaller, const Selection &larger)
+{
+	if (smaller.runs.empty() || smaller.runs.size() >= larger.runs.size())
+		return false;
+	// Omitted draws shift first_primitive in the packed BLAS, but never the source index range.
+	auto next = smaller.runs.begin();
+	for (const auto &run : larger.runs) {
+		if (!run.packed)
+			return false;
+		if (next != smaller.runs.end() && next->packed && next->address == run.address &&
+				next->packed->key == run.packed->key)
+			++next;
+	}
+	return next == smaller.runs.end();
+}
+
+void Match::Observe(const Surface &surface, Location submission)
+{
+	++passes;
+	auto reject = [&] {
+		conflict = true;
+		selected.reset();
+	};
+	Selection next;
+	if (surface.unsupported || (surface.outputs.empty() && !surface.skipped))
+		return reject();
+	next.runs.reserve(surface.outputs.size());
+	for (const auto &draw : surface.outputs)
+		if (!next.Add(pose, draw))
+			return reject();
+
+	if (!selected) {
+		selected = std::move(next);
+	} else if (*selected != next) {
+		// Require nested passes in either submission order. Distinct partial passes
+		// cannot validate one another just because a larger pass contains both.
+		if (next.runs.size() < selected->runs.size()) {
+			auto upper = std::ranges::lower_bound(subsets, next.runs.size(), {}, [](const Selection &s) { return s.runs.size(); });
+			if (upper != subsets.end() && *upper == next)
+				return;
+			if (!ordered_subset(next, upper == subsets.end() ? *selected : *upper) ||
+					(upper != subsets.begin() && !ordered_subset(*std::prev(upper), next)))
+				return reject();
+			subsets.insert(upper, std::move(next));
+			return;
+		}
+		if (!ordered_subset(*selected, next))
+			return reject();
+		subsets.push_back(std::move(*selected));
+		selected = std::move(next);
+		has_base_pass = has_color_pass = false;
+		replacement.reset();
+		producer = color = {};
+		materials.reset();
+	}
+	if (!surface.auxiliary) {
+		has_base_pass = true;
+		has_color_pass |= surface.writes_color;
+	}
+	if (surface.materials) {
+		if (!color.queue)
+			materials = surface.materials;
+		else if (materials && Dx12QueueAfter(submission.queue, color.queue, color.order)) {
+			auto common = std::make_shared<HitMaterials>(*materials);
+			common->Merge(*surface.materials);
+			materials = std::move(common);
+		} else
+			materials.reset();
+		color = submission;
+	}
+	if (surface.skipped || !surface.replacement.expired()) {
+		replacement = surface.replacement;
+		producer = submission;
+	}
+}
+
 std::vector<Scene> History::Submit(const Recording &recording, Location submission, UINT now, UINT config)
 {
 	std::vector<Scene> scenes;
@@ -300,7 +376,7 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 					const auto &build = builds.at(address);
 					const auto &input = build.inputs.front();
 					const auto &geometry = input.triangle.geometry;
-					if (!input.triangle.slot && !input.mesh->conflict && input.mesh->confirmed &&
+					if (!input.triangle.slot && !input.mesh->conflict && input.mesh->Confirmed() &&
 							CurrentVersion(geometry.vertices.resource) == input.vertex_version &&
 							CurrentVersion(geometry.indices.resource) == input.mesh->index_version &&
 							CurrentVersion(build.result.resource) == build.version)
@@ -384,6 +460,10 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 				poses.emplace(write->resource, Version{submission, *it->second, now});
 			}
 		} else if (auto *surface = std::get_if<Surface>(&command)) {
+			// A failed buffer or producer check executes the native draw, even for a requested skip.
+			std::optional<Surface> native;
+			if (surface->predicate && !*surface->predicate)
+				surface = &native.emplace(surface->original, surface->number, std::vector<Draw>{}, true);
 			const auto &geometry = surface->original;
 			if (!surface->auxiliary) {
 				const bool skip = !surface->unsupported && surface->skipped && surface->outputs.empty();
@@ -397,35 +477,8 @@ std::vector<Scene> History::Submit(const Recording &recording, Location submissi
 				if (!hidden_bottoms.empty())
 					RevokeHidden(geometry, skip);
 			}
-			auto mesh = find_mesh(geometry);
-			if (!mesh || mesh->conflict)
-				continue;
-			Selection next;
-			++mesh->passes;
-			mesh->confirmed |= !surface->auxiliary;
-			if (surface->unsupported || (surface->outputs.empty() && !surface->skipped) ||
-					!std::ranges::all_of(surface->outputs, [&](auto &draw) { return next.Add(mesh->pose, draw); }) ||
-					(mesh->selected && *mesh->selected != next)) {
-				mesh->conflict = true;
-				mesh->selected.reset();
-			} else if (!mesh->selected) {
-				mesh->selected = std::move(next);
-			}
-			if (!mesh->conflict && surface->materials) {
-				if (!mesh->color.queue)
-					mesh->materials = surface->materials;
-				else if (mesh->materials && after(mesh->color)) {
-					auto common = std::make_shared<HitMaterials>(*mesh->materials);
-					common->Merge(*surface->materials);
-					mesh->materials = std::move(common);
-				} else
-					mesh->materials.reset();
-				mesh->color = submission;
-			}
-			if (!mesh->conflict && (surface->skipped || !surface->replacement.expired())) {
-				mesh->replacement = surface->replacement;
-				mesh->producer = submission;
-			}
+			if (auto mesh = find_mesh(geometry); mesh && !mesh->conflict)
+				mesh->Observe(*surface, submission);
 		} else if (auto *bottom = std::get_if<Bottom>(&command)) {
 			overwrite(bottom->result.address);
 			if (!bottom->result.resource)
@@ -632,7 +685,7 @@ std::optional<SubmittedScene> History::Resolve(Location consumer, UINT64 address
 			continue;
 		bool changed = false, valid = true;
 		for (const auto &[triangle, match, vertex_version, index_version] : build.inputs) {
-			if (match->conflict || (match->selected && !match->confirmed) ||
+			if (match->conflict || (match->selected && !match->Confirmed()) ||
 					CurrentVersion(triangle.geometry.vertices.resource) != vertex_version ||
 					CurrentVersion(triangle.geometry.indices.resource) != index_version) {
 				valid = false;

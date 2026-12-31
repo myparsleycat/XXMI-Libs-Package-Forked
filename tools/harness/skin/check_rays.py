@@ -22,7 +22,7 @@ def capture(mode, expected, command="rays", probe=(), *, pose=False, registratio
             toggle_pose=False, delayed_presents=0, alias_texture=False, written_deltas=False, require_mod_id=False,
             raster_pose=False, shape_keys=False, search_hits=False, frames=2, hide_section=False, check_vertex_view=False,
             remap=False, pixel_patch=False, skip_only=False, hide_all=False, native_section=False, raster_guards=False, wide=False, short_tail=False, large_mesh=False):
-    options = ["auxiliary"] if probe and "auxiliary" in probe else []
+    options = [option for option in probe if option in ("auxiliary", "twopass")]
     subprocess.run([sys.executable, here / "make_mod.py", mod, str(mode), *options], check=True)
     if short_tail:
         (mod / "short.buf").write_bytes((mod / "ib.buf").read_bytes()[:12 * 2])
@@ -64,10 +64,11 @@ global $object_detected = 0
 global $mod_enabled = 1
 """)
                 if not hide_section and not shape_keys:
+                    # The held pose starts at frame 312 regardless of when the INIs finish loading.
                     ini.write("""
 global $step = 0
 [Present]
-$step = $step + 1
+$step = FRAME_NUMBER + 1
 """)
                 if hide_section:
                     ini.write(fr"""
@@ -251,7 +252,7 @@ if $mod_enabled
     {"endif" if hide_section else ""}
 """)
                     if not hide_section and not shape_keys:
-                        ini.write("if $step == 310 || $step == 312\ndrawindexed = 3, 9, 100\nendif\n")
+                        ini.write("if $step == 312 || $step == 314\ndrawindexed = 3, 9, 100\nendif\n")
                     if remap:
                         ini.write(f"""
 [CommandListSectionMaterial]
@@ -567,7 +568,8 @@ dispatch = 1, 1, 1
                 effect = 255 if wide or short_tail or (remap and not pixel_patch) else 13
                 expected_frames[5:] = [(6, mod_color, (37, 29, effect))] * 5
                 if remap:
-                    expected_frames[7] = (6, mod_color, (91, 29, effect))
+                    # A null diffuse skips CachePixel's red/blue swap before ShaderRegex takes effect.
+                    expected_frames[7] = (6, mod_color, (91, 29, mod_color[2] if pixel_patch else effect))
                 expected_frames[8] = (6, mod_color, (37, 29, 13))
             # The indirect writer overwrites current positions on 306. On 307 only history is lost.
             if skip_only:
@@ -602,7 +604,7 @@ dispatch = 1, 1, 1
     if probe:
         original = "0 0" if "late_scene" in probe else "1 0"
         redirected = "--visibility" in sys.argv and not {
-            "partial_blas", "late_scene", "share_after_close", "overwrite_part", "indirect_overwrite"}.intersection(probe)
+            "partial_blas", "late_scene", "share_after_close", "overwrite_part", "indirect_overwrite", "masked_pass"}.intersection(probe)
         if mode == 77:
             assert f"visibility moved bar: {int(redirected)} 0" in picture, picture
         if "trace_surface" in probe:
@@ -635,7 +637,7 @@ dispatch = 1, 1, 1
             first_cell = "0" if redirected and "native_parts" not in probe else left
             assert f"visibility left cell: {first_cell} {left}" in picture, picture
     assert expected in next(line for line in picture.splitlines() if "mod bar where it is in its file" in line)
-    assert ("DRAWN" if animated else "empty") in next(
+    assert ("DRAWN" if animated and "masked_pass" not in probe else "empty") in next(
         line for line in picture.splitlines() if "mod bar where its compute shader moves it" in line)
     if split:
         registered = (registration and "--registration" in sys.argv and registration_result >= 0
@@ -688,6 +690,7 @@ def check_mixed_masks():
                                 "multiple_rows", "split_blas", "trace_parts"))
 
 
+material_scene = ("palette_rays", "visibility_rays", "visibility_table", "split_visibility", "joined_parts", "multiple_rows")
 if "--runtime" in sys.argv:
     outputs = (trace, run / "dx12_raster.jsonl", run / "dx12_diagnostics")
     before = [p.stat().st_mtime_ns if p.exists() else None for p in outputs]
@@ -695,8 +698,8 @@ if "--runtime" in sys.argv:
     check_skin_cache_skip()
     check_mixed_masks()
     capture(77, "empty", probe=("visibility_rays", "multiple_rows"), frames=5)
-    capture(73, "empty", "palette_rays", probe=("palette_rays", "visibility_rays", "visibility_table",
-                                               "split_visibility", "joined_parts", "multiple_rows", "trace_surface"), frames=5)
+    for passes in [(), ("twopass",), ("twopass", "masked_pass")]:
+        capture(73, "empty", "palette_rays", probe=(*material_scene, "trace_surface", *passes), frames=5)
     capture(67, "empty", "private_rays", pose=True, raster_pose=True, raster_guards=True)
     capture(67, "empty", "private_rays", pose=True, raster_pose=True, hide_section=True, short_tail=True)
     capture(71, "empty", "private_rays", pose=True, frames=6)
@@ -808,7 +811,6 @@ if "--visibility" in sys.argv:
     assert expected[0] != expected[1]
     assert [(p["slot"], p.get("materials")) for p in parts] == [(0, expected[0]), (3, expected[1])], parts
 
-material_scene = ("palette_rays", "visibility_rays", "visibility_table", "split_visibility", "joined_parts", "multiple_rows")
 parts_scene = (*material_scene, "trace_parts")
 if "--materials" in sys.argv:
     capture(75, "empty", "palette_rays", probe=("palette_rays", "visibility_rays", "visibility_table",
@@ -819,6 +821,9 @@ if "--materials" in sys.argv:
     dual_scene, = (event["ray_scene_candidate"] for event in dual if "ray_scene_candidate" in event)
     assert dual_scene["hit_geometry"] and dual_scene["private"] == dual_scene["hit_scene"], dual_scene
     capture(73, "empty", "palette_rays", probe=(*material_scene, "trace_surface", "auxiliary"))
+    reduced = capture(73, "empty", "palette_rays", probe=(*material_scene, "trace_surface", "twopass"))
+    assert [e["draw"] for e in reduced if e["type"] == "mod"] == [1, 1, 2]
+    capture(73, "empty", "palette_rays", probe=(*material_scene, "trace_surface", "twopass", "masked_pass"))
     capture(73, "empty", "palette_rays", probe=(*material_scene, "trace_surface", "separate_build"))
     surface_report = analyze_events(surfaces)
     assert surface_report["hit_scene_proposals"] == {"draw_geometry": 1}

@@ -896,7 +896,7 @@ struct CacheFrame {
 // Its rays probe the game's square and the position of the mod's bar.
 static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12Resource *cache_indices,
 		const Dx12Ray::VertexStream &capture, bool palette_rays, HitTexture &texture, bool toggle_pose, UINT delayed_presents,
-		bool written_deltas, bool search_hits, CacheFrame *frame = nullptr)
+		bool written_deltas, bool search_hits, bool local_uav, CacheFrame *frame = nullptr)
 {
 	auto *captured = capture.buffer.Get();
 	using Microsoft::WRL::ComPtr;
@@ -1595,7 +1595,11 @@ static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12
 
 	ComPtr<ID3D12RootSignature> global_root, local_root;
 	D3D12_DESCRIPTOR_RANGE outputs = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0};
-	parameters[1].DescriptorTable = {1, &outputs};
+	if (local_uav) {
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		parameters[1].Descriptor = {0, 0};
+	} else
+		parameters[1].DescriptorTable = {1, &outputs};
 	D3D12_ROOT_SIGNATURE_DESC global_signature = {2, &parameters[4]};
 	D3D12_ROOT_SIGNATURE_DESC scene_signature = {2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE};
 	CHECK(D3D12SerializeRootSignature(&global_signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
@@ -1740,7 +1744,7 @@ static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12
 	device->CreateShaderResourceView(inputs.Get(), &raw, cpu_slot(native_streams));
 	raw.Buffer.FirstElement = 4;
 	device->CreateShaderResourceView(inputs.Get(), &raw, cpu_slot(native_streams + 1));
-	auto output_handle = gpu_slot(64);
+	const UINT64 output_handle = local_uav ? output->GetGPUVirtualAddress() : gpu_slot(64).ptr;
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
 	uav.Format = DXGI_FORMAT_R32_TYPELESS;
 	uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;

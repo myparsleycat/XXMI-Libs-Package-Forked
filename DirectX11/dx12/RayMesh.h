@@ -182,6 +182,9 @@ struct Surface {
 	bool unsupported;
 	bool skipped = false;
 	bool auxiliary = false;
+	bool writes_color = false;
+	// Pinned by the command list. The queue resolves this before History::Submit.
+	const UINT64 *predicate = nullptr;
 	std::weak_ptr<SceneStorage> replacement;
 	std::shared_ptr<const HitMaterials> materials;
 };
@@ -316,13 +319,18 @@ struct Match {
 	Pose pose;
 	UINT64 index_version;
 	std::optional<Selection> selected;
+	std::vector<Selection> subsets;
 	UINT passes = 0;
 	bool conflict = false;
-	bool confirmed = false;
+	bool has_base_pass = false;
+	bool has_color_pass = false;
 	std::weak_ptr<SceneStorage> replacement;
 	Location producer = {};
 	Location color = {};
 	std::shared_ptr<const HitMaterials> materials;
+
+	bool Confirmed() const { return subsets.empty() ? has_base_pass : has_color_pass; }
+	void Observe(const Surface &surface, Location submission);
 };
 
 struct Candidate {

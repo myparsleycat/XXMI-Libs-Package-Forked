@@ -340,7 +340,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 	if (FAILED(pCommandSignature->GetPrivateData(Dx12IndirectSignature::key, &size, &info)) || size != sizeof(info))
 		info = {};
 	const bool dispatch = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-	if (MaxCommandCount && (!info.arguments || info.writes_uav || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS))
+	if (MaxCommandCount && (!info.arguments || info.writes_uav))
 		mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	const Dx12IndirectCommand command{info, pCommandSignature, MaxCommandCount, pArgumentBuffer,
 		ArgumentBufferOffset, pCountBuffer, CountBufferOffset};
@@ -365,7 +365,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 		Dx12ShimUnlock();
 	}
 	if (MaxCommandCount && info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)
-		mRays.RecordDXR();
+		mRays.RecordRayDispatch(mDevice);
 	if (!handled)
 		command.Issue(this);
 	if (!handled && MaxCommandCount && (dispatch || !info.arguments)) {
@@ -437,9 +437,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyRaytracingAccelerationStruct
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc)
 {
-	mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	mDispatches++;
-	mRays.RecordDXR();
+	mRays.RecordRayDispatch(mDevice);
 	InterlockedIncrement64(&dx12_stats.dispatch_rays);
 	if (mRays.TracksScene() && pDesc)
 		mRays.Trace(this, *pDesc);

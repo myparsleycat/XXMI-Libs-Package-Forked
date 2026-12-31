@@ -5637,7 +5637,7 @@ static bool record_buffer_proof(const Mesh::BufferDecision &decision, Mesh::Role
 	auto *list = scope->list;
 	const auto mask = 1u << uint32_t(role);
 	const auto *prerequisite = decision.hash ? scope->skin_predicate : nullptr;
-	if (decision.hash && (list->mInRenderPass || list->mRays.TracksScene() || scope->rejected_indices ||
+	if (decision.hash && (list->mInRenderPass || scope->rejected_indices ||
 	    scope->mod_draw_submitted || list->mRays.predicated || (prerequisite && !scope->buffer_predicate)))
 		return false;
 	static_assert(std::tuple_size_v<decltype(list->mMeshProofs)> <= 16);
@@ -10910,7 +10910,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 			DesktopAnalysis::commands->Outcome("fallback");
 	} else if (list->mRays.TracksScene() && indexed && skip_draw && !index_unbound &&
 			scope->game_list != Dx12DrawScope::GameList::Failed) {
-		list->mRays.Skipped(list);
+		list->mRays.Skipped(list, scope->selected_predicate ? scope->selected_predicate : scope->skin_predicate);
 		if (dx12_track_ray_meshes && !skin_outputs.empty()) {
 			const auto *vs = pipeline->shaders[DX12_STAGE_VS];
 			auto *output = find_skin_output(list->mState.vertex_buffers[0].BufferLocation);

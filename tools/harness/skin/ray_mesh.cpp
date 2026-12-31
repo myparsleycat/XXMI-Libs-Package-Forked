@@ -205,7 +205,10 @@ int main()
 		resolved = hidden.Resolve({consumer, 5}, top.result.address, 4, {1}, live);
 		assert(resolved && resolved->hidden_bottoms == std::vector{bottom.result});
 		Surface native{geometry, 1, {}, true};
-		for (Command change : std::vector<Command>{native, Write{10}, Write{11}, Write{12}, Invalidate{}}) {
+		const UINT64 rejected = 0;
+		auto failed_skip = skip;
+		failed_skip.predicate = &rejected;
+		for (Command change : std::vector<Command>{native, failed_skip, Write{10}, Write{11}, Write{12}, Invalidate{}}) {
 			auto revoked = hidden;
 			revoked.Submit({1, {{1, change}}}, {consumer, 6}, 4, 1);
 			assert(!revoked.Resolve({consumer, 7}, top.result.address, 4, {1}, live));
@@ -381,6 +384,59 @@ int main()
 	IndexKey key_b{2, 4, 36, 2, 9, pose.count, 4};
 	selected.runs[0].packed = IndexBlock::Create(key_a, a).value();
 	selected.runs[1].packed = IndexBlock::Create(key_b, b).value();
+	{
+		auto full_storage = std::make_shared<SceneStorage>();
+		auto reduced_storage = std::make_shared<SceneStorage>();
+		Surface full = draw;
+		full.outputs[0].packed = selected.runs[0].packed;
+		full.outputs[1].packed = selected.runs[1].packed;
+		full.writes_color = true;
+		full.replacement = full_storage;
+		std::vector<MaterialTexture> textures[2];
+		full.materials = std::make_shared<HitMaterials>(textures, HitCoordinates{});
+		Surface reduced{geometry, 2, {full.outputs[1]}};
+		reduced.writes_color = true;
+		reduced.replacement = reduced_storage;
+		reduced.materials = std::make_shared<HitMaterials>(std::span(textures).first(1), HitCoordinates{});
+		Bottom bottom{{12, 65536}, 0, 1, true, {}, 1};
+		Top top{{13, 73728}, {14, 81920}, 1, full_storage};
+		auto resolve = [&](std::initializer_list<Surface> surfaces) {
+			History passes;
+			passes.Submit(skin, {producer, 1}, 1, 1);
+			passes.Submit({1, {{1, bottom}, {2, Barrier{12}}, {3, top}, {4, Barrier{13}}}, {{geometry, 0}}},
+				{consumer, 2}, 1, 1);
+			UINT64 order = 3;
+			for (const auto &surface : surfaces)
+				passes.Submit({1, {{1, surface}}}, {consumer, order++}, 1, 1);
+			return passes.Resolve({consumer, order}, top.result.address, 1, {1}, live);
+		};
+		for (bool reduced_first : {false, true}) {
+			auto result = reduced_first ? resolve({reduced, full, reduced}) : resolve({full, reduced});
+			assert(result && result->objects.size() == 1);
+			const auto &part = result->objects.front().parts.at(0);
+			assert(part.replacement == full_storage && part.materials == full.materials);
+			assert(part.producer.order == (reduced_first ? 4 : 3));
+		}
+		assert(!resolve({full, reduced, Surface{geometry, 3, {full.outputs[0]}}}));
+		assert(!resolve({full, Surface{geometry, 2, {}, false, true}}));
+		UINT64 selected_draw = 0;
+		auto guarded = full;
+		guarded.predicate = &selected_draw;
+		assert(!resolve({guarded, reduced}));
+		selected_draw = 1;
+		assert(resolve({guarded, reduced}));
+		auto depth = full;
+		depth.writes_color = false;
+		depth.materials.reset();
+		assert(!resolve({reduced, depth}));
+		auto effect = full;
+		effect.auxiliary = true;
+		assert(!resolve({effect, reduced}));
+		auto changed = key_b;
+		++changed.version;
+		reduced.outputs.front().packed = IndexBlock::Create(changed, b).value();
+		assert(!resolve({full, reduced}));
+	}
 	UINT packed[15];
 	assert(selected.CopyIndices(pose.count, packed));
 	assert(packed[0] == 0 && packed[5] == 3 && packed[6] == 19 && packed[7] == 4 && packed[14] == 6);

@@ -63,6 +63,7 @@ struct Dx12RayRecording {
 	UINT session = dx12_ray_session.load();
 	bool has_dxr = false;
 	void RecordDXR();
+	void RecordRayDispatch(Dx12Device *device);
 	bool Active() const { return session && session == dx12_ray_session; }
 	bool TracksCommands() const { return Active() && dx12_track_ray_commands; }
 	bool TracksScene() const { return Active() && dx12_track_scene; }
@@ -257,7 +258,7 @@ struct Dx12RayRecording {
 	void BindTexture(Dx12GraphicsCommandList *list, UINT slot, UINT parameter, UINT offset, const struct ShimView &view);
 	void Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT count, UINT instances, UINT start, INT base, UINT first,
 		class ShimBuffer *buffer = nullptr, const struct Dx12ShaderInfo *pixel = nullptr);
-	void Skipped(Dx12GraphicsCommandList *list);
+	void Skipped(Dx12GraphicsCommandList *list, const UINT64 *predicate);
 	void RejectedIndices(Dx12GraphicsCommandList *list, const D3D12_INDEX_BUFFER_VIEW &view, UINT start, UINT count);
 	void BuildMesh(Dx12GraphicsCommandList *list, ID3D12Resource *positions, UINT64 skin_write, UINT count, UINT stride);
 	void Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, bool overrides = false);

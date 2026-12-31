@@ -90,5 +90,22 @@ for mode in 106 107; do
     cmp original.bmp direct_overwritten.bmp
     run direct_queued reorder_weights change_tangent compact_indices skinqueue
     cmp exact.bmp direct_queued.bmp
+    python ../../common/make_ini.py d3dx.ini Rendering.dx12_ray_tracing=2 Rendering.auto_lod=0 \
+        System.check_foreground_window=0 Hunting.dx12_dump_hashes=1 Rendering.dx12_debug_layer=1
+    run reflected visibility_rays visibility_table split_visibility multiple_rows twopass
+    cmp exact.bmp reflected.bmp
+    grep -q '^visibility square/bar: 0 1 then 1 0' reflected.log
+    # Automatic tracking starts on the present following the first BLAS build.
+    uav=uav_position
+    if [ "$mode" = 106 ]; then
+        run published_blend rays delayed_presents=1 publish_blend
+        cmp original.bmp published_blend.bmp
+        run local_root rays delayed_presents=1 uav_blend local_uav
+        cmp original.bmp local_root.bmp
+        uav=uav_blend
+    fi
+    run after_rays "$uav" warmup_rays rays delayed_presents=1 visibility_rays visibility_table split_visibility twopass
+    cmp exact.bmp after_rays.bmp
+    grep -q '^visibility square/bar: 0 1 then 1 0' after_rays.log
 done
 echo 'Compute skin selectors match the exact override'

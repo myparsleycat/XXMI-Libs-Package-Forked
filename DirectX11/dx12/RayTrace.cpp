@@ -943,6 +943,32 @@ static Dx12Ray::HitCoordinates raster_overrides(json *event, const Dx12RayRecord
 	return coordinates;
 }
 
+static bool writes_color(Dx12GraphicsCommandList *list, UINT targets)
+{
+	const auto *pipeline = Dx12ListPipeline(list);
+	if (!pipeline || !pipeline->sample_mask)
+		return false;
+	const auto &state = list->mState;
+	if (state.has_depth_stencil && state.depth_stencil.resource) {
+		const auto depth = pipeline->DepthStencil();
+		if (Dx12DepthStencilAccess::From(depth).blocks_color || (depth.StencilEnable &&
+				depth.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER &&
+				depth.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER))
+			return false;
+	}
+	for (auto mask = targets & pipeline->color_writes; mask; mask &= mask - 1) {
+		auto *target = state.render_targets[std::countr_zero(mask)].resource;
+		if (!target)
+			continue;
+		if (pipeline->sample_mask & 1)
+			return true;
+		Dx12ResourceInfo info;
+		if (Dx12GetResourceInfo(target, &info) && UINT(std::countr_zero(pipeline->sample_mask)) < info.desc.SampleDesc.Count)
+			return true;
+	}
+	return false;
+}
+
 void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT count, UINT instances, UINT start, INT base,
 		UINT first, ShimBuffer *buffer, const Dx12ShaderInfo *pixel)
 {
@@ -1022,7 +1048,7 @@ void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT c
 					event["raster_fallback"] = fetch.raster_fallback;
 			}
 			// A custom effect can accompany ordinary draws in just one pass.
-			// History requires a second, complete pass with exactly the same base mesh.
+			// The selected base mesh must also appear without the custom effect.
 			if (kind == DrawKind::Auxiliary && skin && instances == 1 && !first)
 				surface->auxiliary = true;
 			else if (kind != DrawKind::Mod || instances != 1 || first)
@@ -1031,6 +1057,8 @@ void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT c
 				Dx12Ray::Draw draw{vertices, indices, start, count, base, skin};
 				if (skin) {
 					auto packed = pack_draw(*this, draw, buffer);
+					const auto targets = pixel ? pixel->target_mask & ((1u << state.render_target_count) - 1) : 0;
+					surface->writes_color = (surface->outputs.empty() || surface->writes_color) && writes_color(list, targets);
 					if (!capture && !ray_materials) {
 						if (packed)
 							draw.packed = std::move(*packed);
@@ -1038,7 +1066,6 @@ void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT c
 						advance(*this);
 						return;
 					}
-					const auto targets = pixel ? pixel->target_mask & ((1u << state.render_target_count) - 1) : 0;
 					if (capture) {
 						event["skin_write"] = skin;
 						event["color_targets"] = targets;
@@ -1122,12 +1149,15 @@ void Dx12RayRecording::RejectedIndices(Dx12GraphicsCommandList *list, const D3D1
 		advance(*this);
 }
 
-void Dx12RayRecording::Skipped(Dx12GraphicsCommandList *list)
+void Dx12RayRecording::Skipped(Dx12GraphicsCommandList *list, const UINT64 *predicate)
 {
 	if (meshes.commands.empty())
 		return;
 	auto *surface = std::get_if<Dx12Ray::Surface>(&meshes.commands.back().command);
-	if (surface && surface->number == list->mDraws && surface->outputs.empty() && !surface->unsupported && !surface->auxiliary && available(*this)) {
+	if (!surface || surface->number != list->mDraws || !available(*this))
+		return;
+	surface->predicate = predicate;
+	if (surface->outputs.empty() && !surface->unsupported && !surface->auxiliary) {
 		surface->skipped = true;
 		if (dx12_sample_rays)
 			record_event(list, {{"type", "skipped_draw"}, {"draw", list->mDraws}});
@@ -3441,13 +3471,66 @@ struct RayProgram {
 	std::set<Field> fields;
 };
 
-static const RayProgram *program_of(ID3D12StateObject *state)
-{
+struct RayState {
 	const RayProgram *program = nullptr;
-	UINT size = sizeof(program);
-	if (state)
-		state->GetPrivateData(state_key, &size, &program);
-	return program;
+	bool tracked_uavs = false;
+};
+
+static RayState ray_state(ID3D12StateObject *state)
+{
+	RayState result;
+	UINT size = sizeof(result);
+	if (!state || FAILED(state->GetPrivateData(state_key, &size, &result)) || size != sizeof(result))
+		return {};
+	return result;
+}
+
+void Dx12RayRecording::RecordRayDispatch(Dx12Device *device)
+{
+	RecordDXR();
+	if (!device->mOpaqueUavWrites.load(std::memory_order_relaxed) && !ray_state(pipeline).tracked_uavs)
+		device->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
+}
+
+// DXIL can supply local roots without an API subobject. Treat libraries with
+// an embedded subobject table or an unknown RDAT layout as opaque.
+static bool external_ray_roots(const D3D12_SHADER_BYTECODE &library)
+{
+	using namespace ShaderContainer;
+	Blob data;
+	UINT32 version, count;
+	if (!find_part({static_cast<const BYTE*>(library.pShaderBytecode), library.BytecodeLength}, "RDAT", &data) ||
+	    !read32(data, 0, &version) || version != 0x10 || !read32(data, 4, &count) || !count || count > (data.size - 8) / 4)
+		return false;
+	constexpr UINT32 subobject_table = 6;
+	for (size_t i = 0; i < count; ++i) {
+		UINT32 offset, type;
+		if (!read32(data, 8 + i * 4, &offset) || !read32(data, offset, &type) || type == subobject_table)
+			return false;
+	}
+	return true;
+}
+
+static bool tracked_ray_uavs(const D3D12_STATE_OBJECT_DESC &desc)
+{
+	// Descriptor heaps and global root UAVs already invalidate their buffers.
+	// A local root UAV can carry a GPU address directly in a shader record.
+	for (const auto &sub : std::span(desc.pSubobjects, desc.NumSubobjects)) {
+		if (sub.Type == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE) {
+			auto *root = static_cast<const D3D12_LOCAL_ROOT_SIGNATURE*>(sub.pDesc)->pLocalRootSignature;
+			const auto *layout = Dx12FindRootSignature(root);
+			if (!layout || std::ranges::contains(layout->parameters, D3D12_ROOT_PARAMETER_TYPE_UAV, &Dx12RootParameter::type))
+				return false;
+		} else if (sub.Type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY) {
+			if (!external_ray_roots(static_cast<const D3D12_DXIL_LIBRARY_DESC*>(sub.pDesc)->DXILLibrary))
+				return false;
+		} else if (sub.Type == D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION) {
+			auto *collection = static_cast<const D3D12_EXISTING_COLLECTION_DESC*>(sub.pDesc)->pExistingCollection;
+			if (!ray_state(collection).tracked_uavs)
+				return false;
+		}
+	}
+	return true;
 }
 
 static std::string identifier(const void *data)
@@ -3471,18 +3554,22 @@ static std::string export_name(LPCWSTR name)
 void Dx12TraceStateObject(Dx12Device *device, const D3D12_STATE_OBJECT_DESC *desc, ID3D12StateObject *parent, void **created)
 {
 	const bool trace = trace_enabled && trace_bytes < trace_limit;
-	if (!ray_materials && !trace)
-		return;
 	ComPtr<ID3D12StateObject> state;
 	if (FAILED(static_cast<IUnknown*>(*created)->QueryInterface(IID_PPV_ARGS(&state))))
 		return;
+	const auto inherited = ray_state(parent);
+	RayState metadata{nullptr, (!parent || inherited.tracked_uavs) && tracked_ray_uavs(*desc)};
+	if (!ray_materials && !trace) {
+		state->SetPrivateData(state_key, sizeof(metadata), &metadata);
+		return;
+	}
 	const GUID lifetime = {0x6fa3fb2d,0x4781,0x462b,{0xa7,0xee,0x1d,0xc5,0x14,0xd1,0x88,0x6c}};
 	auto *program = new RayProgram;
 	if (!Dx12NotifyDestruction(state.Get(), lifetime, [](void *p) { delete static_cast<RayProgram*>(p); }, program)) {
 		delete program;
 		return;
 	}
-	auto *base = program_of(parent);
+	auto *base = inherited.program;
 	program->independent_of_primitive_index = !parent || (base && base->independent_of_primitive_index);
 	program->linear_hits = !parent || (base && base->linear_hits);
 	if (base) {
@@ -3613,7 +3700,7 @@ void Dx12TraceStateObject(Dx12Device *device, const D3D12_STATE_OBJECT_DESC *des
 		} else if (sub.Type == D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION) {
 			auto &collection = *static_cast<const D3D12_EXISTING_COLLECTION_DESC*>(sub.pDesc);
 			exports = {collection.pExports, collection.NumExports};
-			auto *imported = program_of(collection.pExistingCollection);
+			auto *imported = ray_state(collection.pExistingCollection).program;
 			if (trace)
 				item["collection"] = imported ? imported->id : 0;
 			program->independent_of_primitive_index &= imported && imported->independent_of_primitive_index;
@@ -3757,7 +3844,8 @@ void Dx12TraceStateObject(Dx12Device *device, const D3D12_STATE_OBJECT_DESC *des
 				it->second = {};
 		}
 	}
-	if (FAILED(state->SetPrivateData(state_key, sizeof(program), &program)))
+	metadata.program = program;
+	if (FAILED(state->SetPrivateData(state_key, sizeof(metadata), &metadata)))
 		return;
 	if (trace)
 		publish_event(event);
@@ -3853,7 +3941,7 @@ void Dx12RayRecording::Trace(Dx12GraphicsCommandList *list, const D3D12_DISPATCH
 	}
 	auto &rg = desc.RayGenerationShaderRecord;
 	auto &hit = desc.HitGroupTable;
-	auto *program = program_of(pipeline);
+	auto *program = ray_state(pipeline).program;
 	json event = {{"type", "rays"}, {"state", program ? program->id : 0}, {"size", {desc.Width, desc.Height, desc.Depth}},
 		{"raygen", rg.StartAddress}, {"raygen_bytes", rg.SizeInBytes}, {"hit", hit.StartAddress},
 		{"hit_bytes", hit.SizeInBytes}, {"hit_stride", hit.StrideInBytes}, {"miss", desc.MissShaderTable.StartAddress},
@@ -4003,7 +4091,7 @@ bool Dx12RayRecording::Indirect(Dx12GraphicsCommandList *list, const Dx12Indirec
 	const bool complete = (capture || uavs) &&
 		bindings(capture ? &event : nullptr, list, rays || dispatch, capture, dispatch ? &writes : nullptr, uavs.value_or(UINT64_MAX));
 	if (rays && capture) {
-		auto *program = program_of(pipeline);
+		auto *program = ray_state(pipeline).program;
 		event["state"] = program ? program->id : 0;
 		event["sample"] = single ?
 			snapshot(list, Dx12RaySamples::Kind::Arguments, args->GetGPUVirtualAddress() + offset, 1,
@@ -4066,7 +4154,7 @@ bool Dx12RayRecording::Indirect(Dx12GraphicsCommandList *list, const Dx12Indirec
 		}
 	}
 	if (redirect && !ray_call)
-		ray_call = Dx12RayCall::Record(list, program_of(pipeline), args, offset);
+		ray_call = Dx12RayCall::Record(list, ray_state(pipeline).program, args, offset);
 	record_event(list, std::move(event));
 	return (rays && ray_call && ray_call->ordinal == ordinal) || visibility.kind != Visibility::Native;
 }

@@ -381,12 +381,12 @@ int main(int argc, char **argv)
 	bool compact_indices = false;
 	bool placed_position = false, alias_position = false;
 	bool placed_index = false, alias_index = false;
-	bool uav_position = false, publish_position = false;
+	bool uav_position = false, uav_blend = false, publish_input = false;
 	UINT lod_base = 0;
 	bool lod_instance = false, sparse_palette = false, unused_landmarks = false, lod_tail = false;
 	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
 	bool registration = false, short_indices = false, toggle_pose = false, search_hits = false, alias_texture = false, written_deltas = false;
-	bool pause_rays = false, warmup_rays = false;
+	bool pause_rays = false, warmup_rays = false, local_uav = false, masked_pass = false;
 	bool raster_pose = false, raster_guards = false, trace_parts = false, trace_surface = false;
 	UINT delayed_presents = 0;
 	bool visibility_table = false, late_scene = false, indirect_visibility = false;
@@ -410,7 +410,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "alias_index")) placed_index = alias_index = true;
 		else if (!strcmp(argv[a], "alias_position")) placed_position = alias_position = true;
 		else if (!strcmp(argv[a], "uav_position")) placed_position = uav_position = true;
-		else if (!strcmp(argv[a], "publish_position")) placed_position = uav_position = publish_position = true;
+		else if (!strcmp(argv[a], "publish_position")) placed_position = uav_position = publish_input = true;
+		else if (!strcmp(argv[a], "uav_blend")) uav_blend = true;
+		else if (!strcmp(argv[a], "publish_blend")) uav_blend = publish_input = true;
 		else if (!strcmp(argv[a], "change_tangent")) change_tangent = true;
 		else if (!strcmp(argv[a], "compact_indices")) compact_indices = true;
 		else if (!strcmp(argv[a], "repeat_skin")) repeat_skin = true;
@@ -425,6 +427,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "private_rays")) private_rays = true;
 		else if (!strcmp(argv[a], "registration")) private_rays = registration = true;
 		else if (!strcmp(argv[a], "warmup_rays")) warmup_rays = true;
+		else if (!strcmp(argv[a], "local_uav")) local_uav = true;
 		else if (!strcmp(argv[a], "pause_rays")) pause_rays = true;
 		else if (!strcmp(argv[a], "raster_guards")) raster_guards = true;
 		else if (!strcmp(argv[a], "raster_pose")) private_rays = raster_pose = true;
@@ -484,6 +487,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "affine")) affine = true;
 		else if (!strcmp(argv[a], "rootbones")) root_bones = true;
 		else if (!strcmp(argv[a], "twopass")) two_pass = true;
+		else if (!strcmp(argv[a], "masked_pass")) masked_pass = true;
 		else if (!strcmp(argv[a], "uv")) uv = true;
 		else if (!strcmp(argv[a], "sharedweights")) shared_weights = second = true;
 		else if (!strcmp(argv[a], "conflictinguv")) conflicting_uv = uv = true;
@@ -812,6 +816,12 @@ int main(int argc, char **argv)
 	draw_pso_desc.SampleDesc.Count = 1;
 	ID3D12PipelineState *draw_pso;
 	CHECK(device->CreateGraphicsPipelineState(&draw_pso_desc, IID_PPV_ARGS(&draw_pso)));
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> masked_pso;
+	if (masked_pass) {
+		auto masked = draw_pso_desc;
+		masked.SampleMask = ~1u;
+		CHECK(device->CreateGraphicsPipelineState(&masked, IID_PPV_ARGS(&masked_pso)));
+	}
 
 	// The mesh: a square from x -0.8 to -0.2, bone 0 moves it by y -0.0
 	std::vector<Vertex> vertices(GAME_VERTICES);
@@ -926,13 +936,16 @@ int main(int argc, char **argv)
 		}
 	}
 	const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	Microsoft::WRL::ComPtr<ID3D12Heap> position_heap;
+	Microsoft::WRL::ComPtr<ID3D12Heap> position_heap, weight_heap;
 	const auto vertex_bytes = vertices.size() * sizeof(Vertex);
 	ID3D12Resource *vertex_buffer = placed_position
 		? upload_placed(list, &staging, vertices.data(), vertex_bytes, read, position_heap, alias_position, uav_position)
 		: upload(list, &staging, vertices.data(), vertex_bytes, read);
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
-	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
+	const auto weight_bytes = weights.size() * sizeof(Weight);
+	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) :
+		uav_blend ? upload_placed(list, &staging, weights.data(), weight_bytes, read, weight_heap, false, true) :
+		(unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weight_bytes, read);
 	ID3D12Resource *bone_buffer = upload(list, &staging, bones, (affine ? 3 : 2) * sizeof(bones[0]), read);
 	ID3D12Resource *moved_bone = NULL;
 	if (skin_motion) {
@@ -1028,13 +1041,15 @@ int main(int argc, char **argv)
 	uav.Buffer.NumElements = GAME_VERTICES;
 	uav.Buffer.StructureByteStride = sizeof(Vertex);
 	device->CreateUnorderedAccessView(skinned, NULL, &uav, { cpu.ptr + 3 * view_size });
-	if (uav_position) {
+	if (uav_position || uav_blend) {
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> staging_heap;
 		D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
 		CHECK(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&staging_heap)));
 		auto source = staging_heap->GetCPUDescriptorHandleForHeapStart();
-		device->CreateUnorderedAccessView(vertex_buffer, nullptr, &uav, source);
-		if (publish_position)
+		auto input = uav;
+		input.Buffer.StructureByteStride = uav_blend ? sizeof(Weight) : sizeof(Vertex);
+		device->CreateUnorderedAccessView(uav_blend ? weight_buffer : vertex_buffer, nullptr, &input, source);
+		if (publish_input)
 			device->CopyDescriptorsSimple(1, {cpu.ptr + 1023 * view_size}, source, desc.Type);
 	}
 	if (indirect_unused) {
@@ -1295,8 +1310,13 @@ int main(int argc, char **argv)
 					list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 				list->ClearRenderTargetView(target, clear, 0, NULL);
 			}
-			if (two_pass || conflicting_uv)
+			if (two_pass || conflicting_uv) {
+				if (masked_pso)
+					list->SetPipelineState(masked_pso.Get());
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
+				if (masked_pso)
+					list->SetPipelineState(draw_pso);
+			}
 			if (conflicting_uv)
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
 			if (lod_compact || lod_split || mesh_draw) {
@@ -1574,7 +1594,7 @@ int main(int argc, char **argv)
 		cache_frame.present_before_submission = raster_pose && cache_frame.index == 8;
 		if (ray_frame && (rays || private_rays))
 			check_rays(skinned, index_buffer, cache_indices.Get(), captured, palette_rays, texture, toggle_pose,
-				delayed_presents, written_deltas, palette_rays && search_hits, raster_pose ? &cache_frame : nullptr);
+				delayed_presents, written_deltas, palette_rays && search_hits, local_uav, raster_pose ? &cache_frame : nullptr);
 		if (!cache_frame.present_before_recording && !cache_frame.present_before_submission && (!ray_frame || !delayed_presents))
 			CHECK(swap_chain->Present(0, 0));
 		frame_fences[back] = signal();

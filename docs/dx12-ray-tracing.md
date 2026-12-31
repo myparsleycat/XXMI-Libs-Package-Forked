@@ -7,6 +7,12 @@ WWMI can apply mods to supported skinned character draws. ZZMI can use
 modded geometry and materials in supported reflections. Check the main
 view and the reflection separately when reporting a problem.
 
+An outline pass can omit draws from a skinned mesh. The full mesh and
+its materials remain eligible for reflection when every draw in a base
+pass can write color. Each smaller pass must keep a nonempty subset of
+the next larger pass's index ranges in the same order. Conflicting
+ranges, reordered draws or a failed buffer check prevent the replacement.
+
 ## Configuration
 
 Set `dx12_ray_tracing` under `[Rendering]` in the importer's `d3dx.ini`
@@ -15,7 +21,7 @@ graphics settings to enable ray tracing.
 
 | Value | Behavior |
 | --- | --- |
-| `0` | Disable ray-tracing replacements and character registration. Turn off diagnostics as well to skip ray-tracing metadata collection. |
+| `0` | Disable ray-tracing replacements and character registration. Turn off diagnostics as well to stop scene recording. Buffer checks still inspect ray pipelines for potential writes. |
 | `1` | Track from startup. Use this if the first ray-traced frame needs mod data. |
 | `2` | Start tracking after the game submits ray-tracing work. Suspend after 120 consecutive presents without it. |
 
