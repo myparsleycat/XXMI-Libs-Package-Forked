@@ -17,28 +17,6 @@ static uint64_t landmark(uint32_t position, const uint8_t *weights)
 	return (uint64_t(position) << 32) | crc32c_hw(0, weights, 32);
 }
 
-struct VertexWeights {
-	float weights[4];
-	uint32_t indices[4];
-};
-
-static bool collect_bones(const uint8_t *data, LodPalette &palette)
-{
-	VertexWeights vertex;
-	memcpy(&vertex, data, sizeof(vertex));
-	double total = 0;
-	for (int j = 0; j < 4; ++j) {
-		const auto value = vertex.weights[j];
-		const auto index = vertex.indices[j];
-		if (!(value >= 0 && value <= 1) || index >= palette.size())
-			return false;
-		if (value > 0)
-			palette.set(index);
-		total += value;
-	}
-	return Mesh::valid_weight_sum(total);
-}
-
 static std::shared_ptr<CustomResource> weight_buffer(const std::wstring &name, uint32_t bytes, void *data)
 {
 	if (!data)
@@ -46,7 +24,7 @@ static std::shared_ptr<CustomResource> weight_buffer(const std::wstring &name, u
 	auto buffer = std::make_shared<CustomResource>();
 	buffer->name = name;
 	buffer->override_type = CustomResourceType::BUFFER;
-	buffer->override_stride = sizeof(VertexWeights);
+	buffer->override_stride = sizeof(Mesh::VertexWeights);
 	buffer->initial_data_size = bytes;
 	buffer->initial_data = data;
 	return buffer;
@@ -211,8 +189,10 @@ void LodProgram::compile_meshes()
 		std::unordered_set<uint64_t> unique;
 		for (uint32_t i = 0; i < mesh.vertices; ++i) {
 			const auto *weight = w.data + 32 * i;
-			if (!collect_bones(weight, source.palette))
+			const auto row = Mesh::VertexWeights::read(weight);
+			if (!row.valid())
 				return;
+			row.collect(source.palette);
 			unique.insert(landmark(crc32c_hw(0, p.data + mesh.stride * i, 12), weight));
 		}
 		if (unique.size() < 32 || landmarks.size() + unique.size() > 1000000)
@@ -238,9 +218,9 @@ void LodProgram::compile_meshes()
 	position_filter.assign(std::bit_ceil(landmarks.size() * 8), false);
 	for (const auto &[key, point] : landmarks)
 		position_filter[(key >> 32) & (position_filter.size() - 1)] = true;
-	has_indexed_meshes = indexed != 0;
+	indexed_strides = indexed;
 	if (indexed || has_components())
-		common_dx11_slots &= LodSlots{0, 1, 2}.dx11_mask();
+		common_dx11_slots &= Mesh::Slots{0, 1, 2}.dx11_mask();
 	if (indexed)
 		common_slots &= 7;
 	indexed_layouts = indexed;
@@ -248,7 +228,7 @@ void LodProgram::compile_meshes()
 }
 
 LodMeshMatch LodProgram::identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-	uint32_t stride, LodMesh::Layout layout, uint32_t uv_stride)
+	const Mesh::Upload *blend, uint32_t stride, LodMesh::Layout layout, uint32_t uv_stride)
 {
 	const size_t count = weights.size() / 32;
 	if (stride < 12 || count < 32 || count * stride != positions.size() || count * 32 != weights.size())
@@ -259,11 +239,8 @@ LodMeshMatch LodProgram::identify(std::span<const uint8_t> positions, std::span<
 	std::vector<uint32_t> points;
 	uint32_t selected = UINT32_MAX;
 	const auto threshold = (std::max)(size_t(32), (count + 99) / 100);
-	LodPalette active;
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto *weight = weights.data() + i * 32;
-		if (!collect_bones(weight, active))
-			return {};
 		const auto position = crc32c_hw(0, positions.data() + i * stride, 12);
 		if (!position_filter[position & (position_filter.size() - 1)])
 			continue;
@@ -308,7 +285,11 @@ LodMeshMatch LodProgram::identify(std::span<const uint8_t> positions, std::span<
 	const auto bytes = repeated ? count * (narrow ? 2 : 4) : (count + 31) / 32 * 4;
 	if (bytes > (32u << 20) - match_bytes)
 		return {};
-	LodMeshMatch match{correct_weights(source, active), uint32_t(count)};
+	Mesh::Palette readback;
+	const auto *active = blend ? blend->palette() : Mesh::active_bones(weights, readback) ? &readback : nullptr;
+	if (!active)
+		return {};
+	LodMeshMatch match{correct_weights(source, *active), uint32_t(count)};
 	if (!match.mesh)
 		return {};
 	if (!repeated) {
@@ -331,7 +312,7 @@ LodMeshMatch LodProgram::identify(std::span<const uint8_t> positions, std::span<
 	return match;
 }
 
-const LodMesh *LodProgram::correct_weights(MeshSource &source, const LodPalette &active)
+const LodMesh *LodProgram::correct_weights(MeshSource &source, const Mesh::Palette &active)
 {
 	// A lower LOD may leave holes even inside a full-size matrix buffer.
 	const auto missing = source.palette & ~active;
@@ -348,8 +329,8 @@ const LodMesh *LodProgram::correct_weights(MeshSource &source, const LodPalette 
 	if (!mesh.corrected)
 		return nullptr;
 	auto *data = static_cast<uint8_t *>(mesh.corrected->initial_data);
-	for (uint32_t offset = 0; offset < bytes; offset += sizeof(VertexWeights)) {
-		VertexWeights before, after{};
+	for (uint32_t offset = 0; offset < bytes; offset += sizeof(Mesh::VertexWeights)) {
+		Mesh::VertexWeights before, after{};
 		memcpy(&before, source.weights.data() + offset, sizeof(before));
 		unsigned count = 0;
 		float sum = 0;
@@ -444,9 +425,9 @@ uint32_t LodProgram::component_vertex_count(std::span<const uint8_t> indices)
 	return vertices >= 32 && vertices <= indices.size() / 2 + 3 ? vertices : 0;
 }
 
-std::optional<const LodMesh *> LodProgram::component(LodObservation entry, LodBytes data)
+std::optional<const LodMesh *> LodProgram::component(LodObservation entry, Mesh::Buffer data)
 {
-	if (entry.generation != generation || retired.load(std::memory_order_acquire))
+	if (entry.generation != generation || retired.load(std::memory_order_acquire) || conflicted(entry))
 		return nullptr;
 	const auto backend = size_t(entry.backend);
 	auto &cache = component_cache[backend];
@@ -496,7 +477,7 @@ std::optional<const LodMesh *> LodProgram::component(LodObservation entry, LodBy
 
 	LodGeometry geometry;
 	std::span<const uint8_t> positions, uv, weights;
-	if (entry.backend == LodBackend::Vulkan) {
+	if (entry.backend == Mesh::Backend::Vulkan) {
 		if (data.empty())
 			return std::nullopt;
 		if (data.size() != position_size + uv_size + entry.blend_bytes)
@@ -506,7 +487,7 @@ std::optional<const LodMesh *> LodProgram::component(LodObservation entry, LodBy
 		uv = bytes.subspan(position_size, uv_size);
 		weights = bytes.last(entry.blend_bytes);
 	} else {
-		geometry = snapshots->find(entry);
+		geometry = LodGeometry::find(*snapshots, entry);
 		if (!geometry || component_vertex_count(*geometry.indices) != vertices)
 			return nullptr;
 		positions = *geometry.position;
@@ -581,7 +562,7 @@ std::optional<const LodMesh *> LodProgram::cached_component(const LodObservation
 		return std::nullopt;
 	}
 	if (cache.matches.size() >= 4096 || (cache.vertices.empty() && cache.pending.empty()) ||
-	    cache.misses.contains(key, cache.revision))
+	    cache.misses.contains(key ^ (key >> 32), {key, cache.revision}))
 		return nullptr;
 	return std::nullopt;
 }
@@ -615,7 +596,7 @@ static std::unordered_map<uint64_t, uint64_t> component_points(std::span<const u
 	return unique;
 }
 
-void LodProgram::ComponentCache::index(const Pending &input, LodBackend backend)
+void LodProgram::ComponentCache::index(const Pending &input, Mesh::Backend backend)
 {
 	const std::span<const uint8_t> packed(input.packed);
 	const auto position_size = input.vertices * 16;
@@ -708,7 +689,7 @@ const LodMesh *LodProgram::match_component(const LodObservation &entry, Componen
 		revoke();
 		if (saved != cache.matches.end())
 			cache.matches.erase(saved);
-		cache.misses.remember(key, match.revision);
+		cache.misses.remember(key ^ (key >> 32), {key, match.revision});
 		return nullptr;
 	};
 	if (!candidate)
@@ -753,6 +734,8 @@ static uint32_t integer_at(const uint8_t *data, unsigned width)
 
 std::optional<bool> LodProgram::validate_draw(const LodMeshMatch &match, const LodIndex &index, uint32_t bytes)
 {
+	if (snapshots && snapshots->conflicted({index.data_hash}))
+		return false;
 	const auto matches = [&](const DrawResult &result) {
 		return result.generation == generation && result.match == &match && result.index == index &&
 			result.bytes == bytes;
@@ -779,7 +762,7 @@ std::optional<bool> LodProgram::validate_draw(const LodMeshMatch &match, const L
 		if (cached())
 			return result.accepted;
 	}
-	const auto indices = snapshots->indices(index.data_hash, bytes);
+	const auto [indices] = snapshots->find<1>({{{index.data_hash, bytes}}});
 	if (!indices)
 		return std::nullopt;
 	// The producer can feed several ranges. Count each referenced vertex and each
@@ -825,34 +808,49 @@ std::optional<bool> LodProgram::validate_draw(const LodMeshMatch &match, const L
 std::optional<const LodMeshMatch *> LodProgram::match_mesh(LodMesh::Layout layout, uint32_t position, uint32_t weights,
 	uint32_t count, uint32_t stride, uint32_t uv_stride, std::span<const uint8_t> positions, std::span<const uint8_t> blend)
 {
-	const MeshKey key{(uint64_t(position) << 32) | weights, uv_stride};
+	if (snapshots && snapshots->conflicted({position, weights}))
+		return nullptr;
+	const MeshKey key{(uint64_t(position) << 32) | weights, count, stride, uv_stride};
+	const auto hash = MeshHash{}(key);
+	struct Recent {
+		uint64_t generation;
+		MeshKey key;
+		LodMesh::Layout layout;
+		const LodMeshMatch *match;
+	};
+	static thread_local std::array<Recent, 64> recent{};
+	auto &hit = recent[hash % recent.size()];
+	if (hit.generation == generation && hit.key == key && hit.layout == layout)
+		return hit.match;
+	const auto remember = [&](const LodMeshMatch *result) {
+		hit = {generation, key, layout, result};
+		return result;
+	};
 	std::lock_guard lock(mutex);
 	auto &cache = mesh_cache[size_t(layout)];
-	if (auto found = cache.matches.find(key); found != cache.matches.end()) {
-		const auto &hit = found->second;
-		return hit.mesh->stride == stride && hit.vertices == count ? &hit : nullptr;
-	}
-	if (cache.misses.contains(key.streams, uv_stride + 1) || cache.matches.size() >= 4096)
-		return nullptr;
-	LodGeometry geometry;
+	if (auto found = cache.matches.find(key); found != cache.matches.end())
+		return remember(&found->second);
+	if (cache.misses.contains(hash, key) || cache.matches.size() >= 4096)
+		return remember(nullptr);
+	std::array<Mesh::Snapshot, 2> streams;
 	if (positions.empty()) {
-		geometry = snapshots->mesh(position, weights, count, stride);
-		if (!geometry.position || !geometry.blend)
+		streams = snapshots->find<2>({{{position, uint64_t(count) * stride}, {weights, uint64_t(count) * 32}}});
+		if (!streams[0] || !streams[1])
 			return std::nullopt;
-		positions = *geometry.position;
-		blend = *geometry.blend;
+		positions = *streams[0];
+		blend = *streams[1];
 	}
-	auto match = identify(positions, blend, stride, layout, uv_stride);
+	auto match = identify(positions, blend, streams[1].get(), stride, layout, uv_stride);
 	if (!match.mesh) {
-		cache.misses.remember(key.streams, uv_stride + 1);
-		return nullptr;
+		cache.misses.remember(hash, key);
+		return remember(nullptr);
 	}
-	return &cache.matches.emplace(key, std::move(match)).first->second;
+	return remember(&cache.matches.emplace(key, std::move(match)).first->second);
 }
 
 std::optional<const LodMesh *> LodProgram::indexed_mesh(const LodObservation &entry)
 {
-	if (has_components() && snapshots && entry.backend != LodBackend::Vulkan && entry.slots == LodSlots{0, 1, 2} &&
+	if (has_components() && snapshots && entry.backend != Mesh::Backend::Vulkan && entry.slots == Mesh::Slots{0, 1, 2} &&
 	    !entry.index.first && entry.index.width == 2 && entry.index.data_hash && entry.index.count >= 30 &&
 	    entry.index.count <= 1000000 && !(entry.index.count % 3) && entry.position_data && entry.uv_data &&
 	    entry.blend && component_layout(entry.stride, entry.uv_stride, entry.blend_stride)) {
@@ -860,21 +858,37 @@ std::optional<const LodMesh *> LodProgram::indexed_mesh(const LodObservation &en
 		split.output = 0;
 		return component(split).value_or(nullptr);
 	}
+	if (entry.generation != generation || retired.load(std::memory_order_acquire) || conflicted(entry))
+		return nullptr;
+	struct Result {
+		LodObservation input;
+		const LodMesh *mesh;
+	};
+	static thread_local Result last{};
+	if (last.input == entry)
+		return last.mesh;
 	const auto vertices = entry.blend_bytes / 32;
-	if (!has_indexed_meshes || !snapshots || entry.slots != LodSlots{0, 1, 2} || entry.index.first || entry.index.count % 3 ||
-	    !entry.index.data_hash || !entry.position_data || !entry.uv_data || !entry.uv_stride || !entry.blend ||
-	    entry.blend_stride != 32 || entry.blend_bytes % 32 || vertices < 32 || uint64_t(vertices) * entry.uv_stride != entry.uv_bytes ||
+	if (!(indexed_strides & (1u << (entry.stride % 32))) || !snapshots || entry.slots != Mesh::Slots{0, 1, 2} ||
+	    entry.index.first || entry.index.count % 3 || !entry.index.data_hash || !entry.position_data ||
+	    !entry.uv_data || !entry.uv_stride || !entry.blend || entry.blend_stride != 32 || entry.blend_bytes % 32 ||
+	    vertices < 32 || uint64_t(vertices) * entry.uv_stride != entry.uv_bytes ||
 	    G->mTextureOverrideMap.contains(entry.index.hash) || G->mTextureOverrideMap.contains(entry.output) ||
 	    G->mTextureOverrideMap.contains(entry.uv))
 		return nullptr;
-	const auto *match = match_mesh(LodMesh::Layout::Indexed, entry.position_data, entry.blend,
-		vertices, entry.stride, entry.uv_stride).value_or(nullptr);
+	const auto match = match_mesh(LodMesh::Layout::Indexed, entry.position_data, entry.blend,
+		vertices, entry.stride, entry.uv_stride);
 	if (!match)
 		return nullptr;
-	const auto valid = validate_draw(*match, entry.index, entry.index.count * entry.index.width);
-	if (!valid)
-		return std::nullopt;
-	return *valid ? match->mesh : nullptr;
+	const LodMesh *mesh = nullptr;
+	if (*match) {
+		const auto valid = validate_draw(**match, entry.index, entry.index.count * entry.index.width);
+		if (!valid)
+			return std::nullopt;
+		if (*valid)
+			mesh = (*match)->mesh;
+	}
+	last = {entry, mesh};
+	return mesh;
 }
 
 static unsigned integer_width(const CustomResource &resource)
@@ -965,7 +979,7 @@ static bool infer_palette(const LodDeclaration &tag, std::vector<uint32_t> &mapp
 
 static bool direct_weights(const LodDeclaration &tag, const TextureOverride &section, LodDirect &plan)
 {
-	using Vertex = VertexWeights;
+	using Vertex = Mesh::VertexWeights;
 	FileContents original, mod;
 	const auto load = [](FileContents &file, const CustomResource &resource) {
 		return !resource.written_by_command_list && resource.override_type == CustomResourceType::BUFFER &&
@@ -992,9 +1006,8 @@ static bool direct_weights(const LodDeclaration &tag, const TextureOverride &sec
 	if (!mapping.empty() && !prepare_weights(plan, malloc(plan.bytes)))
 		return false;
 	for (size_t offset = 0; offset < original.identity.size; offset += sizeof(Vertex)) {
-		Vertex before, after;
-		memcpy(&before, original.data + offset, sizeof(before));
-		memcpy(&after, mod.data + offset, sizeof(after));
+		const auto before = Vertex::read(original.data + offset);
+		auto after = Vertex::read(mod.data + offset);
 		double sum = 0;
 		for (unsigned i = 0; i < 4; ++i) {
 			if (!mapping.empty()) {
@@ -1018,7 +1031,7 @@ static bool direct_weights(const LodDeclaration &tag, const TextureOverride &sec
 	}
 	if (tag.target_parts.empty() && plan.bytes <= (4u << 20)) {
 		const auto *bytes = plan.translated ? static_cast<const uint8_t *>(plan.translated->initial_data) : mod.data;
-		plan.replacement = std::make_shared<LodBytes>(bytes, bytes + plan.bytes);
+		plan.replacement = std::make_shared<Mesh::Buffer>(bytes, bytes + plan.bytes);
 	}
 	plan.source = crc32c_hw(0, original.data, plan.bytes);
 	return plan.source != 0;
@@ -1144,26 +1157,26 @@ void LodProgram::compile_direct()
 	}
 }
 
-LodSlots LodProgram::slots_for(uint32_t index, uint64_t shader, const DrawCallInfo &call) const
+Mesh::Slots LodProgram::slots_for(uint32_t index, uint64_t shader, const DrawCallInfo &call) const
 {
-	auto it = direct.find(index);
-	if (it != direct.end())
-		return it->second && matches_draw_info(it->second->index, &call) ? it->second->slots : LodSlots{};
 	if (!direct.empty()) {
+		auto it = direct.find(index);
+		if (it != direct.end())
+			return it->second && matches_draw_info(it->second->index, &call) ? it->second->slots : Mesh::Slots{};
 		std::lock_guard lock(mutex);
 		if (auto anchor = anchors.find(shader); anchor != anchors.end())
 			return anchor->second;
 	}
-	return has_indexed_meshes || has_components() ? LodSlots{0, 1, 2} : LodSlots{};
+	return indexed_strides || has_components() ? Mesh::Slots{0, 1, 2} : Mesh::Slots{};
 }
 
 bool LodProgram::check_level(LodLevel &level, const LodObservation &source, const LodObservation &target,
-	const std::shared_ptr<const LodBytes> &replacement, uint32_t frame)
+	const std::shared_ptr<const Mesh::Buffer> &replacement, uint32_t frame)
 {
 	if (frame - level.attempted < level.retry_delay)
 		return false;
-	auto before = snapshots->find(source);
-	auto after = snapshots->find(target);
+	auto before = LodGeometry::find(*snapshots, source);
+	auto after = LodGeometry::find(*snapshots, target);
 	const auto bytes = replacement ? target.blend_bytes : 0;
 	const bool available = before && after;
 	if (available && bytes <= (32u << 20) - variant_bytes)
@@ -1259,7 +1272,7 @@ std::shared_ptr<const LodDirect> LodProgram::variant(const LodObservation &entry
 	auto &group = it->second;
 	auto *level = group.transition.find(entry.index);
 	if (!level || !level->check || group.device != device || entry != level->target ||
-	    frame - group.transition.frame > 600 || G->mTextureOverrideMap.contains(entry.index.hash))
+	    frame - group.transition.frame > 600 || G->mTextureOverrideMap.contains(entry.index.hash) || conflicted(group.source))
 		return nullptr;
 	auto &item = *level;
 	const auto &anchor = *direct.at(group.source.index.hash);
@@ -1316,7 +1329,7 @@ void LodProgram::submit(std::span<const LodObservation> entries, uintptr_t devic
 		}
 	}
 	for (auto entry : entries) {
-		if (entry.generation != generation)
+		if (entry.generation != generation || conflicted(entry))
 			continue;
 		if (entry.submission == LodSubmission::Skin) {
 			DesktopDiagnostics::RecordLod(frame, entry, "skin_submitted");
@@ -1392,7 +1405,7 @@ void LodProgram::submit(std::span<const LodObservation> entries, uintptr_t devic
 
 std::shared_ptr<const LodDirect> LodProgram::direct_blend(const LodObservation &entry, const DrawCallInfo &call, uintptr_t device, uint32_t frame)
 {
-	if (entry.generation != generation)
+	if (entry.generation != generation || conflicted(entry))
 		return nullptr;
 	std::lock_guard lock(mutex);
 	auto &last = history[slot(entry)];
@@ -1422,7 +1435,8 @@ std::shared_ptr<const LodDirect> LodProgram::direct_blend(const LodObservation &
 	if (entry.index == transition.source)
 		return matches_draw_info(plan.index, &call) ? found->second : nullptr;
 	auto *level = transition.find(entry.index);
-	if (!level || !level->verified() || G->mTextureOverrideMap.contains(entry.index.hash)) {
+	if (!level || !level->verified() || G->mTextureOverrideMap.contains(entry.index.hash) ||
+	    (snapshots && snapshots->conflicted({transition.source.data_hash}))) {
 		DesktopDiagnostics::RecordLod(frame, entry, transition.conflict ? "conflict" : "unverified_transition");
 		return nullptr;
 	}
@@ -1450,7 +1464,7 @@ std::shared_ptr<const LodDirect> LodProgram::direct_blend(const LodObservation &
 
 LodPlan LodProgram::resolve(const LodObservation &entry, uint32_t bones)
 {
-	if (entry.generation != generation || !entry.shader || !entry.index.hash || !entry.blend || !entry.uv || !bones)
+	if (entry.generation != generation || !entry.shader || !entry.index.hash || !entry.blend || !entry.uv || !bones || conflicted(entry))
 		return {LodDecision::Incomplete};
 	std::lock_guard lock(mutex);
 	const size_t key = entry.shader ^ (size_t(entry.output) << 32) ^ entry.uv ^ entry.index.hash ^

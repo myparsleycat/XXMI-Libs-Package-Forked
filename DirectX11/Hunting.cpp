@@ -29,7 +29,7 @@
 #include "dx12/Dxc.h"
 #include "FrameCapture.h"
 #include "mesh/Capture.h"
-#include "lod/Geometry.h"
+#include "mesh/Resources.h"
 #include "dx12/PipelineRegistry.h"
 #include "vk/SpirvTools.h"
 #include "vk/VkScope.h"
@@ -1916,11 +1916,13 @@ std::string Mesh::export_token(const BufferInput &input)
 	auto &entry = cache[input.binding_key() % cache.size()];
 	if (entry.input == input)
 		return entry.token;
-	const auto snapshots = LodSnapshots::active();
-	if (snapshots)
-		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::snapshots);
-	const auto data = snapshots ? snapshots->resolve(view.data, view.bytes, view.version) : nullptr;
-	auto features = captured_features(input, data ? Bytes(*data) : Bytes{});
+	const auto snapshots = Mesh::Resources::active();
+	const auto analysis = snapshots ? snapshots->analysis() : nullptr;
+	if (!analysis)
+		return {};
+	Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::snapshots);
+	const auto data = snapshots->resolve(view);
+	auto features = captured_features(*analysis, input, data, false);
 	if (!features && !data)
 		return {};
 	entry = {input, features ? BufferToken{input.slot, input.layout, *features}.text() : std::string()};

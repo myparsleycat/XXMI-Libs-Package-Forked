@@ -2,18 +2,18 @@
 
 #include "Features.h"
 #include "Program.h"
-#include "../lod/Observation.h"
+#include "Inputs.h"
 #include <string>
 
 namespace Mesh {
 struct Format {
-	LodBackend backend;
-	LodSlots slots;
+	Backend backend;
+	Slots slots;
 	uint8_t indices_declared;
 	uint32_t uv_format;
 	Layout layout;
 	uint64_t producer;
-	bool compute() const { return backend == LodBackend::Dx12 && producer; }
+	bool compute() const { return backend == Backend::Dx12 && producer; }
 	bool operator==(const Format &) const = default;
 };
 
@@ -38,7 +38,7 @@ struct Reference {
 struct BufferReference {
 	uint64_t build, producer;
 	uint32_t hash;
-	LodBackend backend;
+	Backend backend;
 	BufferLayout layout;
 	BufferFeatures features;
 	uint32_t slot;

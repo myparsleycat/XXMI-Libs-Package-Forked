@@ -8,7 +8,7 @@ namespace Mesh {
 class BufferIndex {
 	struct Key {
 		uint64_t producer;
-		LodBackend backend;
+		Backend backend;
 		BufferLayout layout;
 		BufferFeatures features;
 		uint32_t slot;

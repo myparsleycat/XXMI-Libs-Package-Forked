@@ -240,8 +240,8 @@ private:
 	std::unordered_map<ID3D11Resource*, DeferredBufferData> mDeferredBufferData;
 	bool mUntrackedDeferredWrites = false;
 	void InvalidateBufferWrite(ID3D11Resource *resource);
-	void InvalidateLodBuffer(ID3D11Resource *resource);
-	void InvalidateLodUavs(UINT count, ID3D11UnorderedAccessView *const *views);
+	void InvalidateMeshBuffer(ID3D11Resource *resource);
+	void InvalidateMeshUavs(UINT count, ID3D11UnorderedAccessView *const *views);
 	void UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box, const void *src, UINT flags);
 	void CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UINT offset, const D3D11_BOX *box, UINT flags);
 	ID3D11Resource *mLastNoOverwriteResource = nullptr;
@@ -374,7 +374,10 @@ private:
 	};
 	std::array<MeshPose, 64> mesh_poses{};
 	void RecordMeshPose(UINT count);
-	void ObserveMesh(DrawCallInfo &call, const Mesh::Program &program);
+	struct IndexedBindings;
+	void ObserveIndexed(DrawContext &data, bool hunting_only, bool skin);
+	bool MeshPosition(const ResourceHandleInfo &info, const Mesh::Input &input) const;
+	void ObserveMesh(DrawCallInfo &call, const Mesh::Program &program, IndexedBindings &bindings);
 	void PrepareMeshStreams(DrawContext &draw);
 	void SkinLod(UINT count);
 	const LodMesh *FindLodSkin(const DrawCallInfo &call);
@@ -394,6 +397,8 @@ private:
 	// in the order it noted them, so that is the one after the last found:
 	mutable unsigned mCheckTextureOverrideResultHint;
 	const DrawCallInfo *mCheckTextureOverrideResultsDraw;
+	bool mMeshInputsBound = false;
+	bool MeshInputsUnchanged(const DrawCallInfo *call) const;
 
 	// Views that command lists created to bind a resource by reference to a
 	// t slot, so that binding the same resource again need not create
@@ -791,6 +796,7 @@ public:
 	}
 	void NoteGameVertexBuffers(UINT first, UINT count, ID3D11Buffer *const *buffers, const UINT *strides, const UINT *offsets)
 	{
+		mMeshInputsBound = false;
 		const bool valid = buffers && strides && offsets && first <= mVertexInputSlots
 			&& count <= mVertexInputSlots - first;
 		for (UINT i = 0; i < count && first + i < GAME_BINDING_SLOTS; i++) {
@@ -804,6 +810,7 @@ public:
 	}
 	void ForgetGameBindings()
 	{
+		mMeshInputsBound = false;
 		memset(mGameSrvsKnown, 0, sizeof(mGameSrvsKnown));
 		mGameVertexBuffersKnown = 0;
 	}
@@ -813,7 +820,7 @@ public:
 	void InvalidateViewWrite(ID3D11View *view, bool discard = false);
 	void ApplyCommandListWrites(ID3D11CommandList *list);
 	bool IsImmediateContext() const { return mImmediateContext; }
-	bool MeshPosition(const ResourceHandleInfo &info, const Mesh::Input &input) const;
+	bool MeshBound(const DrawCallInfo *call, const Mesh::Input &input) const;
 	Mesh::BufferDecision ObserveBuffer(Mesh::BufferCheck &check, UINT slot, const ResourceCopyInfo &binding);
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
 	InitialTexturesSnapshot& GetInitialTexturesSnapshot() { return mInitialTexturesSnapshot; }

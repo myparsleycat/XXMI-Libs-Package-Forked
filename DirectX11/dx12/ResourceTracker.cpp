@@ -12,7 +12,7 @@
 #include <unordered_set>
 
 #include "BufferHash.h"
-#include "../lod/Geometry.h"
+#include "../mesh/Resources.h"
 
 // {5D0C2A8E-93B4-4F0E-9C57-3E1B7A64D2F1}
 static const GUID DestructionNotifierGuid = { 0x5d0c2a8e, 0x93b4, 0x4f0e, { 0x9c, 0x57, 0x3e, 0x1b, 0x7a, 0x64, 0xd2, 0xf1 } };
@@ -194,7 +194,7 @@ static void add_placement(const Dx12ResourceInfo &info)
 			if (spans.empty())
 				index.meshes.erase(heap);
 		}
-		if (info.va && info.heap_type == D3D12_HEAP_TYPE_DEFAULT && LodSnapshots::verifying() && !index.opaque.contains(info.placement) &&
+		if (info.va && info.heap_type == D3D12_HEAP_TYPE_DEFAULT && Mesh::Resources::verifying() && !index.opaque.contains(info.placement) &&
 		    index.unique(info.serial, info.va, info.desc.Width))
 			index.meshes[info.placement].emplace(info.va, PlacementIndex::Span{info.va + info.desc.Width, info.serial});
 	}
@@ -392,7 +392,7 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 	}
 	if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 		info.va = resource->GetGPUVirtualAddress();
-		info.mesh_read_only = info.device && info.heap_type == D3D12_HEAP_TYPE_DEFAULT && LodSnapshots::verifying();
+		info.mesh_read_only = info.device && info.heap_type == D3D12_HEAP_TYPE_DEFAULT && Mesh::Resources::verifying();
 		if (info.mesh_read_only && !track_mesh_writes.load(std::memory_order_relaxed))
 			track_mesh_writes.store(true, std::memory_order_relaxed);
 	}

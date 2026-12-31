@@ -1,9 +1,6 @@
 #include "../globals.h"
 #include "Program.h"
-#include "Runtime.h"
-#include "Capture.h"
-#include "../lod/Geometry.h"
-#include "../lod/Program.h"
+#include "Resources.h"
 #include "../vk/VkDrawPath.h"
 #include "../dx12/Bridge.h"
 #include <algorithm>
@@ -72,7 +69,7 @@ struct Compiler {
 
 	bool analyse(std::span<TextureOverride> sections, Rule &rule, const Commands &pre, const Commands &post)
 	{
-		rule.sections = uint32_t(sections.size());
+		rule.sections = sections;
 		bool skip = false;
 		uint32_t slots = 0;
 		std::unordered_map<CustomResource *, uint32_t> saved;
@@ -295,19 +292,17 @@ ID3D11Buffer *Binding::prepare(ID3D11Device *device, ID3D11DeviceContext *contex
 	return (desc.BindFlags & bind) && desc.ByteWidth == stride * vertices ? buffer : nullptr;
 }
 
-std::shared_ptr<const Program> Program::compile(Mode mode)
+std::shared_ptr<Program> Program::compile(Mode mode, ResourceRequirements &requirements)
 {
 	G->mesh_resources.clear();
-	if (!G->extended_rendering) {
-		if (auto snapshots = LodSnapshots::active())
-			snapshots->prefer({});
+	if (!G->extended_rendering)
 		return {};
-	}
 	auto result = std::make_shared<Program>();
 	static std::atomic<uint64_t> next;
 	result->generation = ++next;
 	result->mode = mode;
 	Compiler compiler;
+	size_t indexed_rules = 0;
 	for (auto &section : G->buffer_overrides)
 		compiler.declare(*result, section);
 	for (auto &[hash, sections] : G->mTextureOverrideMap) {
@@ -331,9 +326,10 @@ std::shared_ptr<const Program> Program::compile(Mode mode)
 			G->mesh_resources.resize(before);
 			continue;
 		}
-		if (rule.indexed())
-			result->by_count.emplace(rule.index_count, hash);
-		else {
+		if (rule.indexed()) {
+			result->draw_counts.insert(rule.index_count);
+			++indexed_rules;
+		} else {
 			const auto &binding = rule.bindings.front();
 			result->buffers.emplace(hash, BufferRule{binding, &sections.front()});
 			if (binding.slot == UINT32_MAX) {
@@ -345,29 +341,24 @@ std::shared_ptr<const Program> Program::compile(Mode mode)
 		}
 		result->rules.emplace(hash, std::move(rule));
 	}
-	if (auto snapshots = LodSnapshots::active()) {
-		std::unordered_set<uint32_t> sizes;
-		for (const auto &[shape, candidates] : result->declared) {
-			if (shape.slot == UINT32_MAX) {
-				sizes.insert(shape.count * 2);
-				sizes.insert(shape.count * 4);
-			} else {
-				sizes.insert(shape.count * shape.layout.stride);
-			}
+	for (const auto &[shape, candidates] : result->declared) {
+		if (shape.slot == UINT32_MAX) {
+			requirements.preferred.insert(shape.count * 2);
+			requirements.preferred.insert(shape.count * 4);
+		} else {
+			requirements.preferred.insert(shape.count * shape.layout.stride);
 		}
-		snapshots->prefer(std::move(sizes));
 	}
 	for (auto &selector : result->selectors)
 		std::ranges::sort(selector.actions, [](const BufferAction &a, const BufferAction &b) {
 			return TextureOverrideLess(*a.section, *b.section);
 		});
-	if (mode == Mode::Disabled && result->selectors.empty() && result->exact_selectors.empty()) {
-		if (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad)
-			LodSnapshots::activate(G->lod_program ? G->lod_program->largest : 0, capture_enabled());
+	if (result->selectors.empty() && result->exact_selectors.empty() && result->rules.empty() &&
+	    result->buffers.empty() && result->skin_hashes.empty())
 		return {};
-	}
+	requirements.verify = true;
 	LogInfo("Mesh fingerprints: generation %llu, %zu indexed rules, %zu stream rules, slots %08x, %zu other hashes\n",
-		result->generation, result->by_count.size(), result->rules.size() - result->by_count.size(),
+		result->generation, indexed_rules, result->rules.size() - indexed_rules,
 		result->watched_slots(), G->mTextureOverrideMap.size() - result->rules.size());
 	if (mode != Mode::Disabled)
 		result->skin = G->dx12_inferred_skin_candidates.skin;
@@ -407,11 +398,6 @@ std::shared_ptr<const Program> Program::compile(Mode mode)
 	if (!result->skin_hashes.empty())
 		LogInfo("Mesh skinning: %zu candidate hashes, %zu producer rules, %zu indexed parts\n",
 			result->skin_hashes.size(), result->skin.rules.size(), result->skin.parts.size());
-	if (!result->selectors.empty() || !result->exact_selectors.empty() || !result->rules.empty() || !result->buffers.empty() || !result->skin_hashes.empty()) {
-		result->runtime = std::make_shared<Runtime>(G->SHADER_CACHE_PATH, LodSnapshots::active());
-		Runtime::start(result);
-	} else if (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad)
-		LodSnapshots::activate(G->lod_program ? G->lod_program->largest : 0, capture_enabled());
 	return result;
 }
 }

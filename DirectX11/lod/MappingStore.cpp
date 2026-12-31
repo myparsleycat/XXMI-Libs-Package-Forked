@@ -63,7 +63,7 @@ void LodComponentStore::save(const Record &record)
 	}
 }
 
-void LodComponentStore::revoke(LodBackend backend, uint32_t index, uint32_t geometry)
+void LodComponentStore::revoke(Mesh::Backend backend, uint32_t index, uint32_t geometry)
 {
 	bool changed = false;
 	for (auto &record : records) {

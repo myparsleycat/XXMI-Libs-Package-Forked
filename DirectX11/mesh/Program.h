@@ -29,7 +29,8 @@ struct Binding {
 
 struct Rule {
 	std::vector<Binding> bindings;
-	uint32_t index_count = 0, first_index = 0, sections = 0;
+	std::span<TextureOverride> sections;
+	uint32_t index_count = 0, first_index = 0;
 	bool indexed() const { return index_count != 0; }
 };
 
@@ -107,14 +108,14 @@ struct Program {
 	}
 	std::unordered_set<uint32_t> skin_hashes;
 	SkinProgram skin;
-	std::unordered_multimap<uint32_t, uint32_t> by_count;
+	std::unordered_set<uint32_t> draw_counts;
 	std::array<std::unordered_set<uint32_t>, 32> binding_sizes;
 	std::unordered_set<uint32_t> index_counts;
 	uint32_t binding_slots = 0;
 	uint32_t watched_slots() const { return binding_slots | declared_slots; }
 	bool watches_index() const { return declared_index || !index_counts.empty(); }
 
-	static std::shared_ptr<const Program> compile(Mode mode);
+	static std::shared_ptr<Program> compile(Mode mode, struct ResourceRequirements &requirements);
 };
 
 struct ResizeIndex {

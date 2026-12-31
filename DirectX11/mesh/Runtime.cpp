@@ -1,12 +1,11 @@
 #include "../globals.h"
 #include "../ShaderCache.h"
-#include "../lod/Geometry.h"
+#include "Analysis.h"
 #include "../desktop/RenderDiagnostics.h"
 #include "../profiling.h"
 #include "Capture.h"
 #include "BufferIndex.h"
 #include <algorithm>
-#include <list>
 #include <mutex>
 #include <unordered_set>
 
@@ -44,86 +43,34 @@ uint32_t target(const Format &format, Role role)
 	}
 }
 
-struct Decoded {
-	Format format;
-	std::array<uint64_t, 3> versions;
-	Vertices vertices;
-};
-
-// Only the serial worker uses decoded data. Snapshot versions are process-wide
-// and never reused, even if a configuration releases its snapshot store.
-std::list<Decoded> decoded;
-size_t retained = 0;
-
-const Vertices *vertices(const Input &input, LodSnapshots &snapshots)
-{
-	const auto &v = input.views;
-	const std::array versions{v[0].version, v[1].version, v[2].version};
-	for (auto it = decoded.begin(); it != decoded.end(); ++it)
-		if (it->versions == versions && it->format == input.format) {
-			decoded.splice(decoded.begin(), decoded, it);
-			return &decoded.front().vertices;
-		}
-	const auto read = [&](const View &view) { return snapshots.resolve(view.data, view.bytes, view.version); };
-	auto p = read(v[0]), uv = read(v[1]), b = read(v[2]);
-	if (!p || !uv || !b)
-		return nullptr;
-	auto points = Vertices::decode(input.format.layout, *p, *uv, *b);
-	if (!points)
-		return nullptr;
-	if (points->bytes() > Vertices::workspace_limit)
-		return nullptr;
-	while (decoded.size() >= 128 || retained + points->bytes() > Vertices::workspace_limit) {
-		retained -= decoded.back().vertices.bytes();
-		decoded.pop_back();
-	}
-	retained += points->bytes();
-	LogInfo("Mesh streams: decoded %u vertices, %zu bytes retained\n", points->streams().vertices, retained);
-	decoded.push_front({input.format, versions, std::move(*points)});
-	return &decoded.front().vertices;
-}
 }
 
-std::optional<BufferFeatures> captured_features(const BufferInput &input, Bytes bytes)
+std::optional<BufferFeatures> captured_features(Analysis &analysis, const BufferInput &input,
+	const Snapshot &bytes, bool keep_rows)
 {
-	// Versions identify immutable bytes across configuration reloads. The same
-	// bytes can be interpreted by different input layouts.
-	struct Entry {
-		uint64_t version;
-		BufferLayout layout;
-		std::optional<BufferFeatures> features;
-	};
-	static std::array<Entry, 8192> entries{};
-	static std::array<std::mutex, 64> locks;
-	const auto version = input.view.version;
-	const auto slot = input.feature_key() % entries.size();
-	std::lock_guard lock(locks[slot % locks.size()]);
-	auto &entry = entries[slot];
-	if (entry.version == version && entry.layout == input.layout) {
-		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::reused);
-		DesktopDiagnostics::RecordBuffer(G->frame_no, Runtime::generation(), input.slot, input.view.hash, "mesh_buffer_reused");
-		return entry.features;
+	const auto result = analysis.buffer(input.view, input.layout, bytes, keep_rows);
+	if (result.reused || bytes) {
+		using namespace Profiling::Spike::BufferFingerprint;
+		count(result.reused ? reused : digests);
+		DesktopDiagnostics::RecordBuffer(G->frame_no, Runtime::generation(), input.slot, input.view.hash,
+			result.reused ? "mesh_buffer_reused" : "mesh_buffer_digest");
 	}
-	if (bytes.empty())
-		return {};
-	Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::digests);
-	DesktopDiagnostics::RecordBuffer(G->frame_no, Runtime::generation(), input.slot, input.view.hash, "mesh_buffer_digest");
-	entry = {version, input.layout, fingerprint(input.layout, bytes)};
-	return entry.features;
+	return result.features;
 }
 
 struct Runtime::Index {
 	struct BufferEntry {
 		std::atomic<State> state{};
 		BufferInput input;
-		std::shared_ptr<const LodBytes> bytes;
+		Snapshot bytes;
 		bool exact;
 		bool recover;
 		const Program::Selectors *candidates = nullptr;
 		const BufferSelector *declared = nullptr;
 		std::atomic<uint64_t> link{};
 	};
-	std::array<BufferEntry, 8192> buffers{};
+	static constexpr uint32_t buffer_limit = 8192;
+	std::vector<BufferEntry> buffers;
 	BufferIndex lookup;
 	std::array<size_t, 256> loaded{};
 
@@ -162,11 +109,17 @@ struct Runtime::Index {
 		size_t offset;
 	};
 	std::unordered_multimap<uint64_t, Location> candidates;
-	std::unordered_multimap<uint64_t, Entry *> dependents;
+	std::unordered_multimap<uint64_t, Dependent> dependents;
 	std::unordered_set<uint64_t> incomplete;
 	bool incomplete_skin = false;
 	std::array<std::atomic<Entry *>, 4096> producers{};
 	std::array<size_t, 256> indexed{};
+
+	explicit Index(const Program &program)
+		: buffers(program.buffers.empty() && program.declared.empty() && program.skin_hashes.empty() &&
+			program.skin.part_hashes.empty() ? 0 : buffer_limit)
+	{
+	}
 
 	Entry *producer(const Producer &key, Entry *insert = nullptr)
 	{
@@ -194,7 +147,13 @@ struct Runtime::Index {
 				if (!program.skin_hashes.contains(record.hash))
 					continue;
 				const auto count = record.streams.vertices;
-				skin_counts[(count >> 6) & 63].fetch_or(1ull << (count & 63), std::memory_order_relaxed);
+				auto &word = skin_counts[(count >> 6) & 63];
+				const auto bit = 1ull << (count & 63);
+				if (!(word.load(std::memory_order_relaxed) & bit)) {
+					std::lock_guard lock(gate);
+					if (generation() == program.generation)
+						word.fetch_or(bit, std::memory_order_relaxed);
+				}
 			} else if (!program.rules.contains(record.hash))
 				continue;
 			for (auto role : {Role::Position, Role::Texcoord, Role::Blend})
@@ -205,8 +164,10 @@ struct Runtime::Index {
 	}
 };
 
-Runtime::Runtime(const wchar_t *directory, std::shared_ptr<LodSnapshots> source)
-	: index(std::make_unique<Index>()), store(directory), buffers(directory), snapshots(std::move(source))
+Runtime::Runtime(const Program &program, const wchar_t *directory, std::shared_ptr<Resources> source)
+	: index(std::make_unique<Index>(program)),
+	  entries(program.rules.empty() && program.skin_hashes.empty() ? 0 : entry_limit),
+	  store(directory), buffers(directory), snapshots(std::move(source)), analysis(snapshots->analysis())
 {
 }
 
@@ -225,7 +186,7 @@ void Runtime::start(const std::shared_ptr<const Program> &program)
 		word.store(0, std::memory_order_relaxed);
 	for (auto &word : skin_counts)
 		word.store(0, std::memory_order_relaxed);
-	for (auto &[count, hash] : program->by_count)
+	for (auto count : program->draw_counts)
 		if (count)
 			counts[(count >> 6) & 63].fetch_or(1ull << (count & 63), std::memory_order_relaxed);
 	for (auto &word : stream_slots)
@@ -327,10 +288,36 @@ uint32_t Runtime::skin_rule(const Producer &producer, uint32_t slot)
 void Runtime::observe(const Program &program, const Input &input, DrawCallInfo &call)
 {
 	call.mesh_complete = true;
-	if (!active.load(std::memory_order_acquire))
+	if (entries.empty() || !active.load(std::memory_order_acquire))
 		return;
+	static thread_local Ticket recent{};
+	const auto select = [&](uint32_t slot, State state, uint32_t snapshot) {
+		auto &entry = entries[slot];
+		if (state == State::Done && program.mode == Mode::Recover) {
+			if (const auto link = entry.link.load(std::memory_order_acquire); link && entry.ready <= snapshot) {
+				call.mesh_generation = program.generation;
+				call.mesh_slot = slot;
+				call.mesh_recovery = uint32_t(link);
+				call.mesh_target = uint32_t(link >> 32);
+				call.mesh_bindings = entry.rules.bindings.mask;
+			}
+		} else if (state == State::Observed) {
+			call.mesh_generation = program.generation;
+			call.mesh_slot = slot;
+			if (entry.source != Role::Unknown) {
+				call.mesh_source = input.views[size_t(entry.source)].hash;
+				call.mesh_target = target(input.format, entry.source);
+				call.mesh_bindings = entry.rules.bindings.mask;
+			}
+		}
+	};
+	// Inputs never change after publication. The worker can publish or revoke the decision at any time.
+	if (recent.generation == program.generation && entries[recent.slot].input == input) {
+		const auto snapshot = visible_results();
+		return select(recent.slot, entries[recent.slot].state.load(std::memory_order_acquire), snapshot);
+	}
 	const auto &layout = input.format.layout;
-	if (input.range.base || layout.uv_stride < (input.format.backend != LodBackend::Vulkan &&
+	if (input.range.base || layout.uv_stride < (input.format.backend != Backend::Vulkan &&
 	    input.format.uv_format == DXGI_FORMAT_R32G32_FLOAT ? 8u : 4u) ||
 	    (input.width != 2 && input.width != 4) || !input.format.slots ||
 	    (uint64_t(input.range.first) + input.range.count) * input.width > input.views[3].bytes)
@@ -346,7 +333,7 @@ void Runtime::observe(const Program &program, const Input &input, DrawCallInfo &
 	// Revocations still take effect immediately through the entry's link.
 	const auto snapshot = visible_results();
 	for (size_t i = 0; i < 16; ++i) {
-		const auto slot = uint32_t((key + i) % entries.size());
+		const auto slot = uint32_t((key + i) % entry_limit);
 		auto &entry = entries[slot];
 		auto state = entry.state.load(std::memory_order_acquire);
 		if (state == State::Free) {
@@ -364,8 +351,8 @@ void Runtime::observe(const Program &program, const Input &input, DrawCallInfo &
 				auto rule = program.rules.find(input.views[j].hash);
 				if (rule == program.rules.end())
 					continue;
-				if (!rule->second.indexed() && input.format.backend != LodBackend::Vulkan &&
-				    j < 3 && (entry.source == Role::Unknown || entry.bindings.mask)) {
+				if (!rule->second.indexed() && input.format.backend != Backend::Vulkan &&
+				    j < 3 && (entry.source == Role::Unknown || entry.rules.bindings.mask)) {
 					const auto &binding = rule->second.bindings.front();
 					if (binding.slot != target(input.format, Role(j)) ||
 					    input.views[j].bytes != binding.vertices * binding.stride ||
@@ -373,8 +360,9 @@ void Runtime::observe(const Program &program, const Input &input, DrawCallInfo &
 						entry.state.store(State::Done, std::memory_order_release);
 						return;
 					}
-					entry.bindings.hashes[j] = rule->first;
-					entry.bindings.mask |= 1u << binding.slot;
+					entry.rules.streams[j] = &rule->second;
+					entry.rules.bindings.hashes[j] = rule->first;
+					entry.rules.bindings.mask |= 1u << binding.slot;
 					if (entry.source == Role::Unknown)
 						entry.source = Role(j);
 					continue;
@@ -385,32 +373,27 @@ void Runtime::observe(const Program &program, const Input &input, DrawCallInfo &
 					return;
 				}
 				entry.source = Role(j);
+				entry.rules.indexed = &rule->second;
 			}
-			entry.state.store(State::Observed, std::memory_order_release);
+			if (!input.format.compute() && (entry.source == Role::Unknown || entry.rules.bindings.mask)) {
+				entry.overrides_conflict = !G->fuzzy_texture_overrides_by_dimension[D3D11_RESOURCE_DIMENSION_BUFFER].empty();
+				for (size_t j = 0; j < input.views.size(); ++j) {
+					if (j < entry.rules.bindings.hashes.size() && entry.rules.bindings.hashes[j])
+						continue;
+					if (G->mTextureOverrideMap.contains(input.views[j].hash)) {
+						entry.overrides_conflict = true;
+						break;
+					}
+				}
+			}
+			state = State::Observed;
+			entry.state.store(state, std::memory_order_release);
 		} else if (state == State::Writing)
 			return;
 		else if (entry.input != input)
 			continue;
-		else if (state == State::Done && program.mode == Mode::Recover) {
-			if (const auto link = entry.link.load(std::memory_order_acquire); link && entry.ready <= uint32_t(snapshot)) {
-				call.mesh_generation = program.generation;
-				call.mesh_slot = slot;
-				call.mesh_recovery = uint32_t(link);
-				call.mesh_target = uint32_t(link >> 32);
-				call.mesh_bindings = entry.bindings.mask;
-			}
-			return;
-		}
-		else if (state != State::Observed)
-			return;
-		call.mesh_generation = program.generation;
-		call.mesh_slot = slot;
-		if (entry.source != Role::Unknown) {
-			call.mesh_source = input.views[size_t(entry.source)].hash;
-			call.mesh_target = target(input.format, entry.source);
-			call.mesh_bindings = entry.bindings.mask;
-		}
-		return;
+		recent = {program.generation, slot};
+		return select(slot, state, snapshot);
 	}
 }
 
@@ -431,11 +414,10 @@ std::optional<StreamPlan> StreamPlan::prepare(DrawCallInfo &call, ID3D11Device *
 {
 	const auto &program = G->mesh_program;
 	if (!program || program->generation != call.mesh_generation || call.mesh_bindings != call.mesh_checked_slots ||
-	    call.hunting_skip || call.skip || (!call.mesh_source && !call.mesh_recovery) ||
-	    !G->fuzzy_texture_overrides_by_dimension[D3D11_RESOURCE_DIMENSION_BUFFER].empty())
+	    call.hunting_skip || call.skip || (!call.mesh_source && !call.mesh_recovery))
 		return {};
 	const auto *input = program->runtime->selected(call);
-	if (!input || G->mTextureOverrideMap.contains(input->views[3].hash))
+	if (!input)
 		return {};
 	const auto slots = input->format.slots;
 	StreamPlan result{input, {{
@@ -443,17 +425,14 @@ std::optional<StreamPlan> StreamPlan::prepare(DrawCallInfo &call, ID3D11Device *
 		{slots.uv, input->format.layout.uv_stride, nullptr},
 		{slots.blend, 32, nullptr}
 	}}};
-	const auto &hashes = program->runtime->bindings(call.mesh_slot).hashes;
+	const auto &rules = program->runtime->rules(call.mesh_slot);
 	for (unsigned i = 0; i < 3; ++i) {
-		if (!(hashes[i] && call.mesh_source) && G->mTextureOverrideMap.contains(input->views[i].hash))
-			return {};
-		if (!hashes[i])
+		const auto *rule = rules.streams[i];
+		if (!rule)
 			continue;
-		TextureOverrideMatches matches;
-		find_texture_override_for_hash(hashes[i], &matches, &call);
-		if (matches.size() != 1)
+		if (!matches_draw_info(&rule->sections.front(), &call))
 			return {};
-		const auto &binding = program->rules.at(hashes[i]).bindings.front();
+		const auto &binding = rule->bindings.front();
 		auto &stream = result.streams[i];
 		if (binding.stride != stream.stride || binding.vertices * binding.stride != input->views[i].bytes)
 			return {};
@@ -467,17 +446,30 @@ std::optional<StreamPlan> StreamPlan::prepare(DrawCallInfo &call, ID3D11Device *
 const Input *Runtime::selected(const DrawCallInfo &call) const
 {
 	const auto &entry = entries[call.mesh_slot];
+	if (entry.overrides_conflict)
+		return nullptr;
 	if (call.mesh_source)
 		return entry.source != Role::Unknown && entry.input.views[size_t(entry.source)].hash == call.mesh_source ? &entry.input : nullptr;
 	const auto expected = (uint64_t(call.mesh_target) << 32) | call.mesh_recovery;
 	return active.load() && entry.link.load(std::memory_order_acquire) == expected ? &entry.input : nullptr;
 }
 
+uint64_t Runtime::buffer_link(Ticket ticket) const
+{
+	const auto slot = ticket.slot - entries.size();
+	return slot < index->buffers.size() && active.load(std::memory_order_acquire) ?
+		index->buffers[slot].link.load(std::memory_order_acquire) : 0;
+}
+
 bool Runtime::valid_buffer(const BufferDecision &decision) const
 {
-	const auto slot = decision.ticket.slot - entries.size();
-	return decision.hash && slot < index->buffers.size() && active.load(std::memory_order_acquire) &&
-		uint32_t(index->buffers[slot].link.load(std::memory_order_acquire)) == decision.hash;
+	return decision.hash && uint32_t(buffer_link(decision.ticket)) == decision.hash;
+}
+
+bool Runtime::visible_buffer(const BufferDecision &decision)
+{
+	const auto link = buffer_link(decision.ticket);
+	return link && uint32_t(link) == decision.hash && uint32_t(link >> 32) <= visible_results();
 }
 
 bool Runtime::valid(Ticket ticket, uint32_t hash)
@@ -523,48 +515,49 @@ void Runtime::submit(Ticket ticket)
 	if (buffer) {
 		const auto &v = buffer->input.view;
 		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::snapshots);
-		buffer->bytes = runtime.snapshots->resolve(v.data, v.bytes, v.version);
+		buffer->bytes = runtime.snapshots->resolve(v);
 	}
 	state.store(State::Queued);
 }
 
-void Runtime::match(const Program &program, Entry &entry)
+void Runtime::match(const Program &program, const Dependent &dependent)
 {
-	const auto &result = entry.result;
+	auto &entry = dependent.entry;
+	const auto &format = entry.input.format;
+	const auto &range = entry.input.range;
 	uint64_t selected = 0;
-	BindingSet bindings{};
-	bool blocked = result.format.compute() ? index->incomplete_skin : index->incomplete.contains(family(result.range)) ||
-		(result.format.backend != LodBackend::Vulkan && index->incomplete.contains(0));
-	const auto [begin, end] = index->candidates.equal_range(prefix(result.surface.corners));
+	DrawRules rules;
+	bool blocked = format.compute() ? index->incomplete_skin : index->incomplete.contains(family(range)) ||
+		(format.backend != Backend::Vulkan && index->incomplete.contains(0));
+	const auto [begin, end] = index->candidates.equal_range(prefix(dependent.surface.corners));
 	for (auto it = begin; !blocked && it != end; ++it) {
 		const auto location = it->second;
 		const auto &stored = store.records(location.hash)[location.offset];
-		if (stored.format != result.format || stored.range != result.range || stored.surface != result.surface)
+		if (stored.format != format || stored.range != range || stored.surface != dependent.surface)
 			continue;
-		if (result.format.compute()) {
+		if (format.compute()) {
 			const auto &a = stored.streams;
-			const auto &b = result.streams;
+			const auto &b = dependent.streams;
 			if (a.vertices != b.vertices || a.positions != b.positions || a.uv != b.uv || a.influences != b.influences)
 				continue;
-			const auto link = (uint64_t(target(result.format, stored.role)) << 32) | stored.hash;
+			const auto link = (uint64_t(target(format, stored.role)) << 32) | stored.hash;
 			if ((stored.role != Role::Blend && stored.role != Role::Position) || stored.bindings.mask ||
 			    (selected && selected != link))
 				blocked = true;
 			selected = link;
 			continue;
 		}
-		if (stored.streams != result.streams)
+		if (stored.streams != dependent.streams)
 			continue;
 		const auto &rule = program.rules.at(stored.hash);
-		if (rule.indexed() && (rule.index_count != result.range.count || rule.first_index != result.range.first))
+		if (rule.indexed() && (rule.index_count != range.count || rule.first_index != range.first))
 			continue;
-		const auto &format = result.format;
 		const auto compatible = [&](const Binding &binding) {
 			if (format.producer && binding.slot != format.slots.blend)
 				return false;
 			const auto stride = binding.slot == format.slots.position ? format.layout.position_stride :
 				binding.slot == format.slots.uv ? format.layout.uv_stride : binding.slot == format.slots.blend ? 32u : 0u;
-			return binding.stride == stride && binding.vertices == result.streams.vertices;
+			return binding.stride == stride && binding.vertices == dependent.streams.vertices;
 		};
 		if (stored.bindings.mask) {
 			for (unsigned i = 0; i < 3; ++i) {
@@ -575,29 +568,32 @@ void Runtime::match(const Program &program, Entry &entry)
 				    found->second.bindings.front().slot != target(format, Role(i)) ||
 				    !compatible(found->second.bindings.front()))
 					blocked = true;
+				else
+					rules.streams[i] = &found->second;
 			}
 		} else if (!rule.indexed() || !std::ranges::all_of(rule.bindings, compatible)) {
 			blocked = true;
-		}
+		} else
+			rules.indexed = &rule;
 		const auto link = (uint64_t(target(format, stored.role)) << 32) | stored.hash;
-		if (selected && (selected != link || bindings != stored.bindings))
+		if (selected && (selected != link || rules.bindings != stored.bindings))
 			blocked = true;
-		bindings = stored.bindings;
+		rules.bindings = stored.bindings;
 		selected = link;
 	}
 	if (!active.load())
 		return;
 	// References only accumulate in one generation. A published set can be revoked, never edited.
-	if (result.format.compute()) {
+	if (format.compute()) {
 		LogInfo("Mesh skin candidate: %s, reference=%08x, observed=%08x, range=%u+%u\n",
 			blocked ? "blocked" : selected ? "unique" : "miss", uint32_t(selected),
-			entry.input.views[2].hash, result.range.first, result.range.count);
+			entry.input.views[2].hash, range.first, range.count);
 		if (program.mode != Mode::Recover)
 			return;
 		if (selected && !blocked) {
 			const auto rule = program.skin.rules.find(uint32_t(selected));
-			blocked = rule == program.skin.rules.end() || rule->second.stride != result.format.layout.position_stride ||
-				rule->second.uv_stride != result.format.layout.uv_stride;
+			blocked = rule == program.skin.rules.end() || rule->second.stride != format.layout.position_stride ||
+				rule->second.uv_stride != format.layout.uv_stride;
 		}
 		if (selected || blocked) {
 			auto *first = index->producer(entry.input.producer(), &entry);
@@ -612,12 +608,12 @@ void Runtime::match(const Program &program, Entry &entry)
 		}
 	}
 	if (!blocked && selected && !entry.link.load(std::memory_order_relaxed)) {
-		entry.bindings = bindings;
+		entry.rules = rules;
 		entry.ready = completed.load(std::memory_order_relaxed) + 1;
 	}
 	entry.link.store(blocked ? 0 : selected, std::memory_order_release);
 	LogInfo("Mesh decision: %s, source=%08x, range=%u+%u\n",
-		blocked ? "blocked" : selected ? "unique" : "miss", uint32_t(selected), result.range.first, result.range.count);
+		blocked ? "blocked" : selected ? "unique" : "miss", uint32_t(selected), range.first, range.count);
 }
 
 void Runtime::update(const Program &program, const Reference &record)
@@ -636,11 +632,13 @@ void Runtime::update(const Program &program, const Reference &record)
 		for (auto &[hash, rule] : program.rules)
 			if ((hash >> 24) == shard)
 				index->incomplete.insert(family({rule.first_index, rule.index_count, 0}));
-		for (auto &[key, entry] : index->dependents)
-			if ((entry->input.format.compute() && index->incomplete_skin) ||
-			    index->incomplete.contains(family(entry->input.range)) ||
-			    (entry->input.format.backend != LodBackend::Vulkan && index->incomplete.contains(0)))
-				entry->link.store(0, std::memory_order_release);
+		for (const auto &[key, dependent] : index->dependents) {
+			auto &entry = dependent.entry;
+			if ((entry.input.format.compute() && index->incomplete_skin) ||
+			    index->incomplete.contains(family(entry.input.range)) ||
+			    (entry.input.format.backend != Backend::Vulkan && index->incomplete.contains(0)))
+				entry.link.store(0, std::memory_order_release);
+		}
 		return;
 	}
 	index->add(program, store, record.hash, completed.load(std::memory_order_relaxed) + 1);
@@ -648,7 +646,7 @@ void Runtime::update(const Program &program, const Reference &record)
 	for (size_t i = before; i < records.size(); ++i) {
 		auto [it, end] = index->dependents.equal_range(prefix(records[i].surface.corners));
 		for (; it != end; ++it)
-			match(program, *it->second);
+			match(program, it->second);
 	}
 }
 
@@ -656,12 +654,12 @@ BufferDecision Runtime::observe_buffer(const Program &program, const BufferInput
 {
 	const auto &v = input.view;
 	const auto &layout = input.layout;
-	if (!active.load(std::memory_order_acquire) || v.version <= 1 || !v.hash || !v.data || !v.bytes)
+	if (index->buffers.empty() || !active.load(std::memory_order_acquire) || v.version <= 1 || !v.hash || !v.data || !v.bytes)
 		return {};
 	const bool index_buffer = layout.role == Role::Index;
 	const auto key = input.binding_key();
 	for (unsigned i = 0; i < 16; ++i) {
-		const auto slot = uint32_t((key + i) % index->buffers.size());
+		const auto slot = uint32_t((key + i) % Index::buffer_limit);
 		auto &entry = index->buffers[slot];
 		auto state = entry.state.load(std::memory_order_acquire);
 		const Ticket ticket{program.generation, uint32_t(entries.size()) + slot};
@@ -732,7 +730,7 @@ BufferDecision Runtime::observe_buffer(const Program &program, const BufferInput
 			if (link && uint32_t(link >> 32) <= visible_results()) {
 				if (entry.declared)
 					Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::hits);
-				return {ticket, uint32_t(link), entry.declared};
+				return {ticket, uint32_t(link), false, entry.declared};
 			}
 			if (!link && entry.candidates && !entry.recover && !program.buffers.contains(v.hash))
 				return {.terminal_miss = true};
@@ -748,7 +746,7 @@ void Runtime::process_buffer(const Program &program, uint32_t slot)
 	const auto &input = entry.input;
 	const auto &v = input.view;
 	auto data = std::move(entry.bytes);
-	auto features = captured_features(input, data ? Bytes(*data) : Bytes{});
+	auto features = captured_features(*analysis, input, data, !program.rules.empty() || !program.skin_hashes.empty());
 	if (!features)
 		DesktopDiagnostics::RecordBuffer(G->frame_no, program.generation, input.slot, v.hash,
 			data ? "mesh_buffer_invalid" : "mesh_buffer_evicted");
@@ -814,22 +812,23 @@ void Runtime::process(const Program &program, uint32_t slot)
 	auto &entry = entries[slot];
 	auto &input = entry.input;
 	const auto &ib = input.views[3];
-	auto bytes = snapshots->resolve(ib.data, ib.bytes, ib.version);
-	auto points = bytes ? vertices(input, *snapshots) : nullptr;
 	const auto &views = input.views;
+	auto points = analysis->mesh(*snapshots, views, input.format.layout, input.width, input.range);
 	const DesktopProtocol::LodDiagnostic diagnostic{program.generation, input.format.producer, ib.hash, 0,
 		views[1].hash, views[2].hash};
 	if (points) {
-		if (auto surface = points->surface(*bytes, input.width, input.range); surface && active.load()) {
-			entry.result = {0, 0, entry.source, input.format, input.range, points->streams(), *surface, entry.bindings};
+		if (points->decoded_bytes)
+			LogInfo("Mesh streams: decoded %u vertices, %zu new bytes\n", points->streams.vertices, points->decoded_bytes);
+		if (auto &surface = points->surface; surface && active.load()) {
 			if (entry.source != Role::Unknown) {
-				entry.result.hash = input.views[size_t(entry.source)].hash;
-				update(program, entry.result);
-				if (input.format.compute() && program.skin.rules.contains(entry.result.hash) &&
+				const auto hash = views[size_t(entry.source)].hash;
+				update(program, {0, hash, entry.source, input.format, input.range, points->streams, *surface, entry.rules.bindings});
+				if (input.format.compute() && program.skin.rules.contains(hash) &&
 				    program.skin.part_hashes.contains(ib.hash)) {
 					const BufferLayout layout{Role::Index, input.width};
-					const auto features = !input.range.first && uint64_t(surface->count) * input.width == ib.bytes ?
-						std::optional{BufferFeatures{surface->indices, surface->count}} : fingerprint(layout, *bytes);
+					const auto features = input.range.covers(ib.bytes, input.width) ?
+						BufferFeatures{surface->indices, surface->count} :
+						analysis->buffer(ib, layout, snapshots->resolve(ib), false).features;
 					if (features && buffers.learn(
 					    {0, input.format.producer, ib.hash, input.format.backend, layout, *features, UINT32_MAX}))
 						index->load(program, buffers, ib.hash, completed.load(std::memory_order_relaxed) + 1);
@@ -837,8 +836,9 @@ void Runtime::process(const Program &program, uint32_t slot)
 				if (input.format.compute())
 					DesktopDiagnostics::RecordMesh(G->frame_no, "mesh_reference_analyzed", diagnostic);
 			} else {
-				index->dependents.emplace(prefix(surface->corners), &entry);
-				match(program, entry);
+				const auto it = index->dependents.emplace(prefix(surface->corners),
+					Dependent{entry, points->streams, *surface});
+				match(program, it->second);
 			}
 		} else if (input.format.compute() && active.load()) {
 			DesktopDiagnostics::RecordMesh(G->frame_no, "mesh_invalid_range", diagnostic);
@@ -846,8 +846,9 @@ void Runtime::process(const Program &program, uint32_t slot)
 				input.range.first, input.range.count, input.views[2].hash);
 		}
 	} else if (input.format.compute()) {
+		const auto bytes = snapshots->resolve(ib);
 		if (DesktopDiagnostics::active.load(std::memory_order_relaxed) & 2) {
-			const auto missing = [&](const View &v) { return !snapshots->resolve(v.data, v.bytes, v.version); };
+			const auto missing = [&](const View &v) { return !snapshots->resolve(v); };
 			DesktopDiagnostics::RecordMesh(G->frame_no, !bytes ? "mesh_index_evicted" :
 				missing(views[0]) ? "mesh_position_evicted" : missing(views[1]) ? "mesh_uv_evicted" :
 				missing(views[2]) ? "mesh_blend_evicted" : "mesh_unsupported_layout", diagnostic);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../mesh/Inputs.h"
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -16,17 +17,7 @@ struct LodIndex {
 	}
 };
 
-enum class LodBackend : uint32_t { Dx11, Dx12, Vulkan };
 enum class LodSubmission : uint32_t { Original, Blend, Skin };
-
-struct LodSlots {
-	uint8_t position, uv, blend;
-	bool operator==(const LodSlots &) const = default;
-	explicit operator bool() const { return position != uv && position != blend && uv != blend; }
-	// D3D11 can bind UVs for identification without declaring them in the shader input layout.
-	uint32_t dx11_mask() const { return (1u << position) | (1u << blend); }
-	uint32_t mask() const { return dx11_mask() | (1u << uv); }
-};
 
 struct LodObservation {
 	uint64_t generation, shader;
@@ -35,10 +26,10 @@ struct LodObservation {
 	uint32_t stride, uv_stride, blend_stride;
 	uint32_t blend_bytes = 0;
 	uint64_t position_serial = 0, pixel_shader = 0;
-	LodBackend backend = LodBackend::Dx11;
+	Mesh::Backend backend = Mesh::Backend::Dx11;
 	LodSubmission submission = LodSubmission::Original;
 	uint32_t position_data = 0, uv_data = 0;
-	LodSlots slots{};
+	Mesh::Slots slots{};
 	uint32_t uv_bytes = 0;
 	bool operator==(const LodObservation &) const = default;
 };
@@ -50,9 +41,17 @@ struct LodBatch {
 
 	void append(std::span<const LodObservation> events)
 	{
-		if (events.size() > limit - entries.size())
-			truncated = true;
-		if (!truncated)
-			entries.insert(entries.end(), events.begin(), events.end());
+		if (truncated)
+			return;
+		for (const auto &event : events) {
+			// One recording is submitted in one frame. A repeated level cannot complete a round trip.
+			if (!entries.empty() && entries.back() == event)
+				continue;
+			if (entries.size() == limit) {
+				truncated = true;
+				return;
+			}
+			entries.push_back(event);
+		}
 	}
 };

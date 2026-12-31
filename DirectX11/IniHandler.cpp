@@ -5056,7 +5056,7 @@ bool LodProgram::accepts(const TextureOverride &section, SkinRole role) const
 		(it->second.role == SkinRole::NONE || it->second.role == role));
 }
 
-static uint32_t lod_vertices(const CustomResource &resource)
+static uint32_t mesh_vertices(const CustomResource &resource)
 {
 	if (!is_skin_file_buffer(&resource) || resource.written_by_command_list ||
 	    resource.override_byte_width > 0 || resource.override_stride <= 0)
@@ -5068,20 +5068,16 @@ static uint32_t lod_vertices(const CustomResource &resource)
 	return uint32_t(file.identity.size / resource.override_stride);
 }
 
-static uint32_t lod_bone_count(const CustomResource &weights, uint32_t vertices)
+static uint32_t mesh_bone_count(const CustomResource &weights, uint32_t vertices)
 {
-	struct Vertex {
-		float weights[4];
-		uint32_t indices[4];
-	};
+	using Vertex = Mesh::VertexWeights;
 	FileContents file;
 	if (weights.override_stride != sizeof(Vertex) || !file.open(weights.filename.c_str()) ||
 	    file.identity.size < uint64_t(vertices) * sizeof(Vertex) || file.identity.size > 32 * 1024 * 1024 || !file.read())
 		return 0;
 	uint32_t highest = 0;
 	for (uint32_t i = 0; i < vertices; ++i) {
-		Vertex vertex;
-		memcpy(&vertex, file.data + i * sizeof(Vertex), sizeof(Vertex));
+		const auto vertex = Vertex::read(file.data + i * sizeof(Vertex));
 		float sum = 0;
 		for (int j = 0; j < 4; ++j) {
 			const float weight = vertex.weights[j];
@@ -5138,7 +5134,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 	const auto vertices_in = [&](const CustomResource *resource) {
 		auto [entry, added] = vertex_counts.try_emplace(resource);
 		if (added)
-			entry->second = lod_vertices(*resource);
+			entry->second = mesh_vertices(*resource);
 		return entry->second;
 	};
 	for (const auto &[hash, overrides] : texture_overrides) {
@@ -5171,7 +5167,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 					    count <= vertices_in(commands.weights) && count <= vertices_in(commands.draw_texcoord)) {
 						auto [bones, added] = bone_counts.try_emplace({commands.weights, count});
 						if (added)
-							bones->second = lod_bone_count(*commands.weights, count);
+							bones->second = mesh_bone_count(*commands.weights, count);
 						if (bones->second)
 							candidates.skin.rules.emplace(hash, Mesh::SkinRule{&override, position, commands.weights,
 								commands.draw_texcoord, count, bones->second, uint32_t(position->override_stride),
@@ -5208,7 +5204,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 					if (!layout.native_weights && available) {
 						auto [entry, added] = bone_counts.try_emplace({commands.weights, available});
 						if (added)
-							entry->second = lod_bone_count(*commands.weights, available);
+							entry->second = mesh_bone_count(*commands.weights, available);
 						lod->skins.emplace(hash, LodSkin{ &override, position, commands.weights, count, owner, 0, entry->second, available });
 						lod->largest = 4u << 20;
 					}
@@ -5719,10 +5715,8 @@ static void ParseTextureOverrideSections()
 			lod->largest = 4u << 20;
 		if (G->lod_program)
 			G->lod_program->retire();
-		auto snapshots = LodSnapshots::activate(lod ? lod->largest : 0, G->mesh_fingerprints != Mesh::Mode::Disabled ||
-			(G->extended_rendering && (pending_includes || has_tokens)) || Mesh::capture_enabled());
-		if (lod && lod->largest)
-			lod->snapshots = std::move(snapshots);
+		Mesh::Resources::configure({lod ? lod->largest : 0, G->mesh_fingerprints != Mesh::Mode::Disabled ||
+			(G->extended_rendering && (pending_includes || has_tokens)) || Mesh::capture_enabled()});
 		G->lod_program = std::move(lod);
 		G->mFuzzyTextureOverrides.swap(fuzzy_overrides);
 		G->fuzzy_texture_overrides_by_dimension.swap(fuzzy_by_dimension);
