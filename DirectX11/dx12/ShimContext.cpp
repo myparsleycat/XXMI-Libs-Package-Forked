@@ -785,13 +785,28 @@ void STDMETHODCALLTYPE ShimContext::OMGetDepthStencilState(ID3D11DepthStencilSta
 		*pStencilRef = mState->stencil_ref;
 }
 
+void STDMETHODCALLTYPE ShimContext::DispatchIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs)
+{
+	if (Dx12InSkinDispatch() && !mState->stages[DX12_STAGE_CS].shader && pBufferForArgs)
+		return Dx12ScopeSkinDispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
+	static bool reported;
+	Dx12ShimNotImplemented("ShimContext::DispatchIndirect", &reported);
+}
+
 void STDMETHODCALLTYPE ShimContext::SOSetTargets(UINT NumBuffers, ID3D11Buffer *const *ppSOTargets, const UINT *pOffsets)
 {
 	static bool reported;
-	UINT i;
-
-	// The engine sets these back to nothing when it restores state
-	for (i = 0; i < NumBuffers && ppSOTargets; i++) {
+	UINT first = 0;
+	if (Dx12InSkinDispatch()) {
+		auto *target = NumBuffers && ppSOTargets ? ppSOTargets[0] : nullptr;
+		if (target && pOffsets && pOffsets[0]) {
+			Dx12ShimNotImplemented("nonzero skin output offset", &reported);
+			target = nullptr;
+		}
+		Dx12SetScopeStreamOutput(target);
+		first = 1;
+	}
+	for (UINT i = first; i < NumBuffers && ppSOTargets; i++) {
 		if (ppSOTargets[i])
 			Dx12ShimNotImplemented("ShimContext::SOSetTargets", &reported);
 	}

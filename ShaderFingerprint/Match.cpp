@@ -13,11 +13,14 @@ namespace {
 static_assert(std::endian::native == std::endian::little);
 constexpr size_t header = 7;
 constexpr uint32_t has_texture_access = 1u << 25;
-constexpr bool valid_operation_count(Stage stage, size_t count)
+constexpr bool valid_operation_count(const Fingerprint &fp, size_t count)
 {
+	if (count == 2)
+		return fp.stage == Stage::Pixel && fp.format == Format::DXBC && fp.access && fp.semantics.outputs &&
+			!fp.portable && !fp.common && !fp.semantic_key;
 	// One complete triple is sufficient when the stage execution contract must also match.
-	return count >= (requires_execution(stage) ? 3u : 5u) &&
-		count <= (stage == Stage::Compute ? MaxComputeInstructions : MaxInstructions);
+	return count >= (requires_execution(fp.stage) ? 3u : 5u) &&
+		count <= (fp.stage == Stage::Compute ? MaxComputeInstructions : MaxInstructions);
 }
 constexpr uint32_t has_access = 1u << 18;
 constexpr uint32_t has_common = 1u << 19;
@@ -449,11 +452,13 @@ std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> req
 
 std::optional<Fingerprint> Summarize(const Features &f)
 {
-	if (f.stage > Stage::Compute || requires_execution(f.stage) != bool(f.execution) || !f.resources_known || f.specialized ||
-		!valid_operation_count(f.stage, f.operations.size()))
+	if (f.stage > Stage::Compute || requires_execution(f.stage) != bool(f.execution) || !f.resources_known || f.specialized)
 		return {};
 	Fingerprint fp{f.format, f.stage};
 	fp.access = f.access;
+	fp.semantics = f.semantics;
+	if (!valid_operation_count(fp, f.operations.size()))
+		return {};
 	fp.textures = f.textures;
 	fp.texel_addresses = f.texel_addresses;
 	auto mix = [](uint64_t &hash, auto value) {
@@ -501,7 +506,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		}
 	}
 	mix(fp.layout, uint32_t(f.resources.size()));
-	bool texture = false, constants = false, native_only = f.execution != 0;
+	bool texture = false, constants = false, native_only = f.execution != 0 || f.operations.size() == 2;
 	std::vector<const Resource *> resources;
 	resources.reserve(f.resources.size());
 	for (auto &r : f.resources)
@@ -575,7 +580,6 @@ std::optional<Fingerprint> Summarize(const Features &f)
 	const bool traced = f.semantics.outputs || (f.discards == 1 && f.semantics.predicates);
 	fp.portable = traced && color_only && !native_only && f.stage == Stage::Pixel &&
 		(colors >= 3 || (colors && f.samples && texture && constants && (fp.clamp || f.semantics.outputs)));
-	fp.semantics = f.semantics;
 	if (!native_only) {
 		fp.common = common_key(f, resources, color_only, fp.clamp, false);
 		fp.semantic_key = common_key(f, resources, color_only, fp.clamp, true);
@@ -685,9 +689,9 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	const size_t color_start = semantic_start + ((words[0] & has_semantics) ? semantic_words : 0);
 	const size_t address_start = color_start + ((words[0] & has_colors) ? 17 : 0);
 	const size_t binding_start = address_start + ((words[0] & has_texel_addresses) ? 2 : 0);
-	if (!valid_operation_count(Stage(words[0] & 255), words[1]) || (words[0] & ~(has_texture_access - 1)) != has_texture_access ||
+	if ((words[0] & ~(has_texture_access - 1)) != has_texture_access ||
 		(words[6] & ~(fields | fields << 8 | 1u << 16)) ||
-		binding_start + words[1] + 1 > words.size() ||
+		binding_start >= words.size() || words[1] >= words.size() - binding_start ||
 		words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)))
 		return {};
 	Fingerprint fp{Format((words[0] >> 8) & 255), Stage(words[0] & 255), bool(words[0] & 65536), bool(words[0] & 131072)};
@@ -742,6 +746,8 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		for (size_t i = 0; i < fp.semantics.colors.size(); ++i)
 			fp.semantics.colors[i] = wide(color_start + 1 + 2 * i);
 	}
+	if (!valid_operation_count(fp, words[1]))
+		return {};
 	const size_t extra = words.size() - binding_start - words[1] - 1;
 	const size_t stride = words[0] & has_roles ? 5 : 3;
 	if (bool(words[0] & has_bindings) != bool(extra) || extra % stride || extra > stride * Binding::limit)
@@ -800,6 +806,12 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 		}
 		if (!native)
 			return {Decision::Common};
+		// A direct copy and return have no instruction triples. Both modes require exact data flow.
+		if (target.triples.empty() || ref.triples.empty()) {
+			if (target.distribution == ref.distribution)
+				return {Decision::Native, 1000, 0};
+			continue;
+		}
 		Result result{Decision::Operations, overlap(target.distribution, ref.distribution), overlap(target.triples, ref.triples)};
 		const bool similar = mode == Mode::Strict ? result.operations == 1000 && result.triples >= 900 :
 			result.operations >= 750 && result.triples >= 625;

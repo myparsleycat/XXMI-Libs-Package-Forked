@@ -25,7 +25,7 @@ constexpr bool requires_execution(Stage stage)
 {
 	return stage != Stage::Vertex && stage != Stage::Pixel;
 }
-enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
+enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned, Mixed };
 // DXBC and DXIL use the same interpolation mode numbers.
 enum class Interpolation : uint8_t {
 	Undefined, Flat, Linear, Centroid, NoPerspective, NoPerspectiveCentroid, Sample, NoPerspectiveSample

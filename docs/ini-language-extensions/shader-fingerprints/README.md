@@ -279,7 +279,17 @@ Commands in other sections are independent and can run when a fix fails.
 | DX12 | DXBC and DXIL | WARP and hardware, pixel shader with a retained graphics pipeline and binary replacement, DXIL pattern callback |
 | Vulkan | SPIR-V | Native graphics pipeline, pixel shader pattern callback, vertex and pixel replacement and reload |
 
-Version 1 accepts VS and PS with 5 to 4096 normalized operations.
+Version 1 normally accepts VS and PS with 5 to 4096 normalized operations.
+For a DXBC PS with only a direct read and return, the runtime requires an
+exact trace from one constant buffer or one 2D sample to a single color
+output. Both modes require the same shader model, resource access, output
+channels and operations. These references cannot match another binary
+format. Earlier captures without the trace remain insufficient.
+
+DXBC texture buffers declared with mixed return types have a distinct
+resource type. They cannot match a float, signed or unsigned typed buffer.
+Recapture these shaders with a DLL that recognizes the mixed type.
+
 HS, DS and GS accept 3 to 4096 operations. CS accepts 3 to 8192 operations.
 These four stages require known resources and stage execution metadata.
 Mesh and amplification shaders are unsupported.

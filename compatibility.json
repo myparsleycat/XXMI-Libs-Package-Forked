@@ -7,7 +7,10 @@
     "vulkan",
     "sampler_slots",
     "desktop_channel",
-    "video_textures"
+    "video_textures",
+    "dx12_skinning_replay",
+    "dxbc_tbuffer_fingerprints",
+    "dxbc_direct_ps_fingerprints"
   ],
   "requires": []
 }

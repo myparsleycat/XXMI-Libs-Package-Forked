@@ -1,6 +1,14 @@
+#ifdef TBUFFER
+tbuffer Transform : register(t0) {
+    float4 rows[32];
+}
+#elif defined(TYPED_BUFFER)
+Buffer<float4> rows : register(t0);
+#else
 cbuffer Transform : register(b0) {
     float4 rows[32];
 }
+#endif
 #ifdef SHIFTED
 Texture2D image : register(t5);
 #else
@@ -175,6 +183,12 @@ float4 cutPS(float2 uv : TEXCOORD0, float4 color : COLOR) : SV_Target {
 
 Texture2D overlay : register(t4);
 #ifdef VARIANT
+float4 copyPS(float2 uv : TEXCOORD0) : SV_Target {
+    return image.Sample(linearSampler, VARIANT ? uv.yx : uv);
+}
+float4 uniformPS() : SV_Target {
+    return VARIANT ? rows[3].bgra : rows[3];
+}
 float4 readsPS(float2 uv : TEXCOORD0) : SV_Target {
     float4 a = image.Sample(linearSampler, uv), b = overlay.Sample(linearSampler, uv);
     return a * b + image.Sample(linearSampler, uv + 0.25)

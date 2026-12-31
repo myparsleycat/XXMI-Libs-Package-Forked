@@ -1913,6 +1913,7 @@ struct Dx12DrawScope {
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
+	std::optional<Microsoft::WRL::ComPtr<ID3D11Buffer>> stream_output;
 	Dx12SkinCapture skin_capture;
 	bool skip_skin_position;
 	bool checked_skin_position;
@@ -2438,6 +2439,11 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 	return buffer;
 }
 
+void Dx12SetScopeStreamOutput(ID3D11Buffer *buffer)
+{
+	scope->stream_output.emplace(buffer);
+}
+
 // The buffer a D3D11 renderer would have streamed the skinned vertices out to.
 // A mod copies it after its own draw to bind what that skinned to a draw of
 // another mesh, which the game's buffer is not bound for.
@@ -2449,6 +2455,8 @@ ID3D11Buffer* Dx12ScopeStreamOutput()
 
 	if (!skin)
 		return NULL;
+	if (scope->stream_output)
+		return scope->stream_output->Get();
 	// As large as what the mod had skinned, which is what a draw that goes
 	// by the size of its vertex buffer is to count
 	skinned = skin_output_bytes(skin->output_va);
@@ -2813,20 +2821,40 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
-static std::unordered_multimap<UINT, Microsoft::WRL::ComPtr<ID3D11Buffer>> bone_buffers;
+static const char bone_matrices_hlsl[] = R"(
+Buffer<float4> rows : register(t0);
+RWStructuredBuffer<float4x4> bones : register(u0);
 
-static ID3D11Buffer *bone_buffer(UINT count)
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint count;
+	rows.GetDimensions(count);
+	uint i = id.x + id.y * (65535u * 64u);
+	if (i < count / 3)
+		bones[i] = float4x4(rows[3*i], rows[3*i + 1], rows[3*i + 2], float4(0, 0, 0, 1));
+}
+)";
+
+static std::unordered_multimap<UINT, Microsoft::WRL::ComPtr<ID3D11Buffer>> bone_buffers;
+static Microsoft::WRL::ComPtr<ID3D12CommandSignature> skin_dispatch_signature;
+
+static ID3D11Buffer *bone_buffer(UINT count, bool matrices)
 {
 	// A saved ref can outlive the dispatch. Only reuse a wrapper held solely by the pool.
 	// Game lists pin the underlying D3D12 resource, which a full overwrite can rename.
 	auto [first, last] = bone_buffers.equal_range(count);
 	for (; first != last; ++first) {
 		auto *buffer = static_cast<ShimBuffer*>(first->second.Get());
-		if (buffer->mRef == 1)
+		if (buffer->mRef == 1 && bool(buffer->mDesc.StructureByteStride) == matrices)
 			return buffer;
 	}
 	D3D11_BUFFER_DESC desc = {};
-	desc.ByteWidth = count * 48;
+	desc.ByteWidth = count * (matrices ? 64 : 48);
+	if (matrices) {
+		desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		desc.StructureByteStride = 64;
+	}
 	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 	Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
 	if (FAILED(dx12_shim->shim_device->CreateBuffer(&desc, nullptr, &buffer)))
@@ -2834,8 +2862,9 @@ static ID3D11Buffer *bone_buffer(UINT count)
 	return bone_buffers.emplace(count, std::move(buffer))->second.Get();
 }
 
-static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> convert_bones()
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> convert_bones(ID3D11ShaderResourceView *rows = nullptr)
 {
+	const bool matrices = rows != nullptr;
 	if (!scope->signature || scope->list->mInRenderPass || scope->list->mOrig->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
 		static bool reported;
 		log_once(&reported, "Skinning vs-t0 requires a known root signature and a direct list outside a render pass.");
@@ -2858,24 +2887,37 @@ static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> convert_bones()
 		return {};
 	}
 
-	static const auto shader = skin_shader(bone_rows_hlsl, "SkinBoneRows");
-	auto *source = game_shader_resource(DX12_STAGE_CS, 2);
+	auto *source = matrices ? rows : game_shader_resource(DX12_STAGE_CS, 2);
+	ID3D11ComputeShader *shader;
+	UINT count = view.size;
+	if (matrices) {
+		const auto &desc = ShimViewOf(rows)->desc12.srv;
+		if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || desc.Format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+		    !desc.Buffer.NumElements || desc.Buffer.NumElements % 3 || ShimViewOf(rows)->incomplete())
+			return {};
+		count = desc.Buffer.NumElements / 3;
+		static const auto to_matrices = skin_shader(bone_matrices_hlsl, "SkinBoneMatrices");
+		shader = to_matrices.Get();
+	} else {
+		static const auto to_rows = skin_shader(bone_rows_hlsl, "SkinBoneRows");
+		shader = to_rows.Get();
+	}
 	if (!shader || !source)
 		return {};
 
 	D3D11_SHADER_RESOURCE_VIEW_DESC read = {};
 	read.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-	read.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-	read.Buffer.NumElements = view.size * 3;
+	read.Format = matrices ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32G32B32A32_FLOAT;
+	read.Buffer.NumElements = matrices ? count : count * 3;
 	D3D11_UNORDERED_ACCESS_VIEW_DESC write = {};
 	write.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
 	write.Format = read.Format;
 	write.Buffer.NumElements = read.Buffer.NumElements;
-	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rows;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> result;
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output;
 	auto *device = dx12_shim->shim_device;
-	auto *buffer = bone_buffer(view.size);
-	if (!buffer || FAILED(device->CreateShaderResourceView(buffer, &read, &rows)) ||
+	auto *buffer = bone_buffer(count, matrices);
+	if (!buffer || FAILED(device->CreateShaderResourceView(buffer, &read, &result)) ||
 	    FAILED(device->CreateUnorderedAccessView(buffer, &write, &output))) {
 		static bool reported;
 		log_once(&reported, "Unable to allocate the skinning vs-t0 buffer or its views.");
@@ -2884,12 +2926,12 @@ static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> convert_bones()
 
 	ShimState state = {};
 	auto &cs = state.stages[DX12_STAGE_CS];
-	cs.shader = shader.Get();
+	cs.shader = shader;
 	cs.srvs[0] = source;
 	cs.srv_mask[0] = 1;
 	state.cs_uavs[0] = output.Get();
 	state.cs_uav_mask = 1;
-	const UINT groups = (view.size + 63) / 64;
+	const UINT groups = (count + 63) / 64;
 	constexpr UINT limit = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 	if (!ShimContext::DispatchOnList(&state, scope->list, min(groups, limit), (groups + limit - 1) / limit, 1,
 			ShimViewOf(output.Get()))) {
@@ -2898,7 +2940,10 @@ static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> convert_bones()
 		Dx12ScopeGameListFailed();
 		return {};
 	}
-	return rows;
+	// A pooled copy may move each frame. Parts sharing one allocation use distinct palette ranges.
+	if (!matrices)
+		static_cast<ShimBuffer*>(buffer)->game_identity = {info.serial, view.offset * input.stride};
+	return result;
 }
 
 ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT slot)
@@ -6831,10 +6876,9 @@ static bool skin_bind_mod_buffer(UINT reg, UINT slot, UINT stride, UINT vertices
 	return skin_bind_buffer(reg, false, resource, (offset + start) / stride, min(vertices, (size - start) / stride), stride);
 }
 
-static bool skin_bind_mod_bones()
+static bool skin_bind_mod_bones(ID3D11ShaderResourceView *replacement)
 {
-	const auto &stage = dx12_shim->shim_context->mState->stages[DX12_STAGE_CS];
-	const auto *view = ShimViewOf(stage.srvs[2]);
+	const auto *view = ShimViewOf(replacement);
 	if (!view || view->resource->foreign)
 		return true;
 	const auto &desc = view->desc12.srv;
@@ -6959,7 +7003,7 @@ static bool skin_output_buffer(SkinOutput *output, UINT64 bytes, UINT stride)
 
 // A draw of a mod in the scope of a dispatch that skins: skins that many
 // vertices of what the mod has bound
-static void skin_draw(UINT vertices)
+static void skin_draw(UINT vertices, ID3D12Resource *arguments = nullptr, UINT64 argument_offset = 0)
 {
 	static bool no_buffer;
 	static std::unordered_set<std::string> reported;
@@ -6970,17 +7014,28 @@ static void skin_draw(UINT vertices)
 	const SkinDispatch *skin = scope->skin;
 	ID3D12GraphicsCommandList *list = scope->list->mOrig;
 	D3D12_RESOURCE_BARRIER barrier = {};
-	if (scope->lod_match && scope->skin_draw_override == scope->lod_match->mesh->weights)
+	UINT64 target = skin->output_va;
+	if (scope->stream_output) {
+		auto *buffer = static_cast<ShimBuffer*>(scope->stream_output->Get());
+		if (!buffer || !buffer->r.game_va)
+			return;
+		target = buffer->r.game_va;
+		ID3D12Resource *resource;
+		UINT64 offset;
+		Dx12ResourceInfo info;
+		if (!Dx12FindBuffer(target, &resource, &offset) || !Dx12GetResourceInfo(resource, &info) ||
+		    buffer->game_identity.serial != info.serial || buffer->game_identity.offset != offset)
+			return;
+	}
+	const bool replay = target != skin->output_va;
+	if (!replay && scope->lod_match && scope->skin_draw_override == scope->lod_match->mesh->weights)
 		vertices = scope->lod_match->mesh->vertices;
-	UINT64 bytes = (UINT64)vertices * skin->stride;
-	SkinOutput *output;
-
-	if (!vertices)
+	if (arguments ? !replay : !vertices)
 		return;
 
 	if (const auto *rule = scope->mesh_skin) {
 		const auto &mod = *dx12_shim->shim_context->mState;
-		if (scope->skin_draw_override != rule->section || vertices != rule->vertices || scope->pending_skin ||
+		if (replay || scope->skin_draw_override != rule->section || vertices != rule->vertices || scope->pending_skin ||
 		    !mod.vbs[0] || mod.vbs[0] != rule->position->resource || mod.vb_offsets[0] || mod.vb_strides[0] != skin->stride ||
 		    !mod.vbs[SKIN_BLEND_SLOT] || mod.vbs[SKIN_BLEND_SLOT] != rule->weights->resource ||
 		    mod.vb_offsets[SKIN_BLEND_SLOT] || mod.vb_strides[SKIN_BLEND_SLOT] != 32 || mod.stages[DX12_STAGE_CS].srvs[2])
@@ -6988,7 +7043,15 @@ static void skin_draw(UINT vertices)
 		scope->pending_skin = ++next_skin;
 	}
 
-	output = &skin_outputs[skin->output_va];
+	SkinOutput *output = replay ? find_skin_output(target) : &skin_outputs[target];
+	if (replay) {
+		// Re-skin an earlier part in place without adopting the current part's identity or draw selectors.
+		if (!output || !output->vertices || output->written_frame != G->frame_no || output->stride != skin->stride ||
+		    output->weights_stride != skin->weight_stride || scope->pending_skin || (!arguments && output->vertices != vertices))
+			return;
+		vertices = output->vertices;
+	}
+	UINT64 bytes = (UINT64)vertices * skin->stride;
 	if (output->written_frame != G->frame_no) {
 		std::swap(output->buffer, output->spare);
 		std::swap(output->bytes, output->spare_bytes);
@@ -6999,22 +7062,34 @@ static void skin_draw(UINT vertices)
 	// shader cannot be given fails that way every frame, and a buffer made
 	// to skin to would be let go of again every time
 	restore_overrides();
+	const auto &stages = dx12_shim->shim_context->mState->stages;
+	auto *bones = stages[DX12_STAGE_CS].srvs[2];
+	auto *rows = stages[DX12_STAGE_VS].srvs[0];
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> matrices;
+	const bool replace_rows = !bones && rows && (!scope->bone_rows || rows != scope->bone_rows->Get());
+	if (replace_rows && scope->game_list != Dx12DrawScope::GameList::Failed) {
+		matrices = convert_bones(rows);
+		bones = matrices.Get();
+	}
 	if (scope->game_list == Dx12DrawScope::GameList::Failed) {
 		failed = "the result of a failed mod command";
 		reason = "game_list_failed";
+	} else if (replace_rows && !bones) {
+		failed = "the mod's affine bone rows";
+		reason = "bone_rows";
 	} else if (!skin_bind_mod_buffer(0, 0, skin->stride, vertices)) {
 		failed = "the mod's vertices";
 		reason = "vertices";
 	} else if (!skin_bind_mod_buffer(1, SKIN_BLEND_SLOT, skin->weight_stride, vertices)) {
 		failed = "the mod's bone weights";
 		reason = "weights";
-	} else if (!skin_bind_mod_bones()) {
+	} else if (!skin_bind_mod_bones(bones)) {
 		failed = "the mod's bone matrices";
 		reason = "bone_matrices";
 	} else if (!skin_bind_count(skin, vertices)) {
 		failed = "the number of vertices";
 		reason = "vertex_count";
-	} else if (!skin_output_buffer(output, (std::max)(bytes, UINT64(scope->skin_capacity)), skin->stride)) {
+	} else if (!replay && !skin_output_buffer(output, (std::max)(bytes, UINT64(scope->skin_capacity)), skin->stride)) {
 		log_once(&no_buffer, "Unable to create a buffer for the vertices of a mod to be skinned to. Not skinned.");
 		reason = "output_allocation";
 	} else if (!skin_bind_buffer(0, true, output->buffer, 0, vertices, skin->stride)) {
@@ -7036,7 +7111,8 @@ static void skin_draw(UINT vertices)
 		restore_overrides();
 		if (skin->constants_parameter >= 0)
 			list->SetComputeRoot32BitConstant(skin->constants_parameter, skin->count, 0);
-		forget_skin_output(skin->output_va);
+		if (!replay)
+			forget_skin_output(target);
 		return;
 	}
 	bind_changed_tables();
@@ -7052,7 +7128,10 @@ static void skin_draw(UINT vertices)
 		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 		list->ResourceBarrier(1, &barrier);
 	}
-	list->Dispatch((vertices + SKIN_GROUP_VERTICES - 1) / SKIN_GROUP_VERTICES, 1, 1);
+	if (arguments)
+		list->ExecuteIndirect(skin_dispatch_signature.Get(), 1, arguments, argument_offset, nullptr, 0);
+	else
+		list->Dispatch((vertices + SKIN_GROUP_VERTICES - 1) / SKIN_GROUP_VERTICES, 1, 1);
 	barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	barrier.Transition.StateAfter = read_state;
 	list->ResourceBarrier(1, &barrier);
@@ -7062,6 +7141,15 @@ static void skin_draw(UINT vertices)
 		list->SetComputeRoot32BitConstant(skin->constants_parameter, skin->count, 0);
 
 	Dx12ShimPin(scope->list, output->buffer);
+	output->list = scope->list;
+	output->list_resets = scope->list->mResets;
+	output->ray_skin = scope->list->mRays.TracksScene() ?
+		scope->list->mRays.Skin(scope->list, target, output->buffer, vertices, output->stride) : 0;
+	stats.mod_draws++;
+	stats.skin_replaced++;
+	if (replay)
+		return;
+
 	output->vertices = vertices;
 	output->texcoord_mesh = scope->skin_texcoord && scope->texcoord_override == scope->skin_draw_override
 		? scope->skin_mesh : std::nullopt;
@@ -7099,15 +7187,9 @@ static void skin_draw(UINT vertices)
 	output->written_frame = G->frame_no;
 	output->game = skin->output;
 	output->stamp = Dx12FindBufferStamp(skin->output_va);
-	output->list = scope->list;
-	output->list_resets = scope->list->mResets;
-	output->ray_skin = scope->list->mRays.TracksScene() ?
-		scope->list->mRays.Skin(scope->list, skin->output_va, output->buffer, vertices, output->stride) : 0;
 
 	InterlockedOr64(&skin_va_filter[skin_filter_bit(skin->output_va) >> 6], 1ll << (skin_filter_bit(skin->output_va) & 63));
 	InterlockedExchange(&skin_outputs_live, (LONG)skin_outputs.size());
-	stats.mod_draws++;
-	stats.skin_replaced++;
 	note_skin_inputs();
 	if (!scope->mesh_skin)
 		note_direct_skin_override(skin);
@@ -9148,6 +9230,28 @@ static void begin_material_callbacks(MaterialDrawCallbacks &callbacks, DrawCallI
 		DxilBeginMaterialCallbacks(shader, materials, callbacks, info);
 }
 
+void Dx12ScopeSkinDispatchIndirect(ID3D11Buffer *arguments, UINT offset)
+{
+	// A prior output fixes the mesh and its vertex count. Only the group count is GPU-selected.
+	if (!scope->stream_output || !*scope->stream_output || offset % sizeof(UINT))
+		return;
+	ID3D12Resource *buffer;
+	UINT64 start;
+	UINT bytes;
+	if (!Dx12ShimGameBufferView(arguments, scope->list, sizeof(UINT), &buffer, &start, &bytes) ||
+	    offset > bytes || bytes - offset < sizeof(D3D12_DISPATCH_ARGUMENTS))
+		return;
+	if (!skin_dispatch_signature) {
+		D3D12_INDIRECT_ARGUMENT_DESC action = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+		D3D12_COMMAND_SIGNATURE_DESC desc = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &action};
+		if (FAILED(dx12_shim->device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&skin_dispatch_signature))))
+			return;
+	}
+	Dx12ShimPin(scope->list, skin_dispatch_signature.Get());
+	ShaderStats::mod_batches.add();
+	skin_draw(0, buffer, start + offset);
+}
+
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
 {
 	const ShimState *mod = dx12_shim->shim_context->mState;
@@ -9348,6 +9452,7 @@ static void close_scope()
 {
 	restore_list();
 	scope->bone_rows.reset();
+	scope->stream_output.reset();
 	dx12_skin_variable_tracking = false;
 	scope->inferred_skin_variables.clear();
 	scope->targets.reset();
@@ -11117,6 +11222,7 @@ void Dx12DrawPathConfigReloaded()
 	forget_unpacked_buffers();
 	forget_rigid_weights_copies();
 	bone_buffers.clear();
+	skin_dispatch_signature.Reset();
 	// What the mods wrote before is not what the ones there now would
 	// write, if they write at all. The lists that use it have it pinned.
 	for (auto &entry : published)

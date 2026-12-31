@@ -373,6 +373,18 @@ void Graph::finish(Features &f)
 		for (auto &u : f.uses)
 			if (u.kind == Kind::Texture && u.slot < roles.size())
 				u.outputs = roles[u.slot];
+	if (f.format == Format::DXBC && f.stage == Stage::Pixel && f.operations.size() == 2 &&
+		exact && linear && !f.discards && f.outputs.size() == 1 && f.outputs.front().semantic == "sv_target") {
+		const bool uniform = f.resources.size() == 1 && f.resources.front().kind == Kind::Constants;
+		const bool copy = f.samples == 1 && f.resources.size() == 2 &&
+			std::ranges::any_of(f.resources, [](const auto &r) { return r.kind == Kind::Sampler; }) &&
+			std::ranges::any_of(f.resources, [](const auto &r) { return r.kind == Kind::Texture && r.dimension == Dimension::D2; });
+		if ((uniform || copy) && std::ranges::all_of(outputs, [&](const auto &lane) {
+				return nodes[lane.second].op == (uniform ? Op::Buffer : Op::Sample);
+			}))
+			sem.outputs = key;
+		return;
+	}
 	const bool ui = f.samples >= 1 && f.resources.size() == 3 &&
 		std::ranges::count(f.resources, Kind::Constants, &Resource::kind) == 1;
 	const bool layers = f.samples >= 2 && f.resources.size() == f.samples + 1;

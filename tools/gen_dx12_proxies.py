@@ -112,7 +112,7 @@ SHIMS = {
     'ShimContext': ('ID3D11DeviceContext1', [
         'GetDevice', 'GetPrivateData', 'SetPrivateData', 'SetPrivateDataInterface',
         'GetType', 'GetContextFlags', 'ClearState', 'Flush',
-        'Draw', 'DrawIndexed', 'DrawInstanced', 'DrawIndexedInstanced', 'Dispatch',
+        'Draw', 'DrawIndexed', 'DrawInstanced', 'DrawIndexedInstanced', 'Dispatch', 'DispatchIndirect',
         'Map', 'Unmap', 'UpdateSubresource', 'UpdateSubresource1',
         'CopyResource', 'CopySubresourceRegion', 'CopySubresourceRegion1',
         'IASetInputLayout', 'IAGetInputLayout', 'IASetVertexBuffers', 'IAGetVertexBuffers',

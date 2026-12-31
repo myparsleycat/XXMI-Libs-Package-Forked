@@ -373,7 +373,7 @@ int main(int argc, char **argv)
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	UINT second_shader_at = 0;
 	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
-	bool skin_motion = false, merged = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
+	bool skin_motion = false, merged = false, affine = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
 	bool shared_weights = false, conflicting_uv = false, split_skin = false, skin_queue = false, rotate = false, previous_uv = false;
 	bool unused_uv = false, discard_uv = false, submit_uv = false, partial_uv = false;
 	bool lod_parts = false, lod_compact = false, lod_split = false;
@@ -481,6 +481,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
 		else if (!strcmp(argv[a], "skinmotion")) skin_motion = place_vector = true;
 		else if (!strcmp(argv[a], "merged")) merged = skin_motion = true;
+		else if (!strcmp(argv[a], "affine")) affine = true;
 		else if (!strcmp(argv[a], "rootbones")) root_bones = true;
 		else if (!strcmp(argv[a], "twopass")) two_pass = true;
 		else if (!strcmp(argv[a], "uv")) uv = true;
@@ -705,7 +706,7 @@ int main(int argc, char **argv)
 	skin_signature_desc.NumParameters = root_bones ? 3 : 2;
 	skin_signature_desc.pParameters = skin_parameters;
 	ID3D12RootSignature *skin_signature = root_signature(&skin_signature_desc);
-	std::vector<char> skin_cs = read_file(merged ? "skin_merged_cs.cso" : rigid ? "skin_rigid_cs.cso" : "skin_cs.cso");
+	std::vector<char> skin_cs = read_file(merged || affine ? "skin_merged_cs.cso" : rigid ? "skin_rigid_cs.cso" : "skin_cs.cso");
 	D3D12_COMPUTE_PIPELINE_STATE_DESC skin_pso_desc = {};
 	skin_pso_desc.pRootSignature = skin_signature;
 	skin_pso_desc.CS = { skin_cs.data(), skin_cs.size() };
@@ -839,7 +840,10 @@ int main(int argc, char **argv)
 		}
 	}
 	float bones[3][16] = {};
-	if (merged) {
+	if (affine) {
+		for (auto &bone : bones)
+			bone[0] = bone[5] = bone[10] = bone[15] = 1;
+	} else if (merged) {
 		bones[0][0] = bones[0][5] = bones[0][10] = bones[0][15] = 1;
 		bones[1][1] = 1;
 		bones[1][4] = -1;
@@ -929,7 +933,7 @@ int main(int argc, char **argv)
 		: upload(list, &staging, vertices.data(), vertex_bytes, read);
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
 	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
-	ID3D12Resource *bone_buffer = upload(list, &staging, bones, 2 * sizeof(bones[0]), read);
+	ID3D12Resource *bone_buffer = upload(list, &staging, bones, (affine ? 3 : 2) * sizeof(bones[0]), read);
 	ID3D12Resource *moved_bone = NULL;
 	if (skin_motion) {
 		if (merged) {
@@ -1010,7 +1014,7 @@ int main(int argc, char **argv)
 		device->CreateShaderResourceView(palette_rays ? nullptr : texture.detail.Get(), &texture.view, {cpu.ptr + 6 * view_size});
 	}
 	ID3D12Resource *srv_buffers[3] = { vertex_buffer, weight_buffer, bone_buffer };
-	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid || merged || sparse_palette ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
+	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid || merged || affine || sparse_palette ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
 	for (i = 0; i < 3; i++) {
 		D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
 		srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -1046,6 +1050,7 @@ int main(int argc, char **argv)
 			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			srv.Buffer.NumElements = srv_counts[i];
 			srv.Buffer.StructureByteStride = srv_strides[i];
+			srv.Buffer.FirstElement = affine && i == 2 ? 1 : 0;
 			device->CreateShaderResourceView(buffers2[i], &srv, { cpu.ptr + (4 * (m + 1) + i) * view_size });
 		}
 		device->CreateUnorderedAccessView(skinned2[m], NULL, &uav, { cpu.ptr + (4 * (m + 1) + 3) * view_size });

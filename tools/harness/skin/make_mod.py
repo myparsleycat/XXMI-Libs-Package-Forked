@@ -56,6 +56,7 @@
 # Mode 86 restricts the skip to the original vertex count at dispatch.
 # Modes 92–97 share a skinning list across LODs. Only 92 has the current weights hash.
 # Modes 106 and 107 select the same skinning draw by Blend and Position respectively.
+# Modes 108-111 apply affine rows during skinning and direct or GPU-selected replay.
 # 94 changes a caller's guard and 95 lacks the last 40 input vertices.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
@@ -545,7 +546,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ''' % V
 bone_commands = ''
-if bone_mode == 76:
+if mode == 108:
+    bone_commands = '\tvs-t0 = ResourceRows\n'
+elif mode in (109, 110, 111):
+    bone_commands = '''    ResourceFirstOutput = ref so0
+    $stable = !@ResourceFirstPalette || @ResourceFirstPalette == @vs-t0
+    ResourceFirstPalette = ref vs-t0
+'''
+elif bone_mode == 76:
     matrices = [0.0] * 64
     matrices[2 * 16 + 3] = 0.4
     with open(os.path.join(out, 'bones.buf'), 'wb') as f:
@@ -604,9 +612,49 @@ filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
-      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else animate,
+      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26, 108, 109, 110, 111) else animate,
       bone_commands, '' if mode == 80 else f'\tdraw = {V}, 0', '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
       binding, draws, animation_inputs, animation_groups, 16 if split_draws else 32))
+
+if mode in (108, 109, 110, 111):
+    with open(os.path.join(out, 'skin.ini'), 'a') as f:
+        f.write('''
+[ResourceRows]
+type = Buffer
+format = R32G32B32A32_FLOAT
+data = R32G32B32A32_FLOAT 1 0 0 0.4 0 1 0 0 0 0 1 0 1 0 0 0 0 1 0 0 0 0 1 0
+''')
+        if mode != 108:
+            replay = f'draw = {V}, 0'
+            if mode in (110, 111):
+                replay = 'DispatchIndirect = ResourceReplay, 0'
+                f.write(f'''
+[ResourceReplay]
+type = Buffer
+format = R32_UINT
+data = R32_UINT {(V + 63) // 64 if mode == 110 else 0} 1 1
+''')
+            f.write(f'''
+[Constants]
+global $stable
+[ResourceFirstPalette]
+[ResourceFirstOutput]
+[ResourceSecondOutput]
+
+[TextureOverrideSecondPart]
+hash = f05b10dd
+if DRAW_TYPE == 1 && @ResourceFirstOutput && $stable && @vs-t0 != @ResourceFirstPalette
+    ResourceSecondOutput = ref so0
+    so0 = ref ResourceFirstOutput
+    vb0 = ResourceSkinPosition
+    vb2 = ResourceSkinBlend
+    vs-t0 = ResourceRows
+    if @so0 == @ResourceFirstOutput
+        {replay}
+    endif
+    so0 = ref ResourceSecondOutput
+endif
+''')
 
 if bone_mode:
     with open(os.path.join(out, 'skin.ini'), 'a') as f:

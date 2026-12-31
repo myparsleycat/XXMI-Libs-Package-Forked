@@ -208,6 +208,21 @@ int wmain(int argc, wchar_t **argv) try
 		const auto original = analyze(root / ("music" + suffix), Stage::Pixel, "musicPS");
 		const auto music = fingerprint(original);
 		if (suffix == ".dxbc") {
+			const auto tbuffer = fingerprint(analyze(root / "tbuffer.dxbc", Stage::Vertex, "propVS"));
+			const auto typed = fingerprint(analyze(root / "typed-buffer.dxbc", Stage::Vertex, "propVS"));
+			if (Compare(tbuffer, {&typed, 1}, Mode::Family).accepted())
+				incompatible += " mixed and typed buffer loads";
+			for (const std::string name : {"copy", "uniform"}) {
+				const auto direct = fingerprint(analyze(root / (name + "-0.dxbc"), Stage::Pixel, name + "PS"));
+				const auto swapped = fingerprint(analyze(root / (name + "-1.dxbc"), Stage::Pixel, name + "PS"));
+				if (Compare(direct, {&swapped, 1}, Mode::Family).accepted())
+					incompatible += " swapped " + name;
+				if (name == "copy") {
+					const auto sm4 = fingerprint(analyze(root / "copy-sm4.dxbc", Stage::Pixel, "copyPS"));
+					if (Compare(direct, {&sm4, 1}, Mode::Strict).accepted())
+						incompatible += " direct copies from different shader models";
+				}
+			}
 			auto swapped = original;
 			auto second = original.resources.front();
 			second.slot = 1;

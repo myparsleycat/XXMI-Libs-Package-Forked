@@ -215,6 +215,8 @@ std::optional<ID3D12Resource*> Dx12SkinTexture(Dx12GraphicsCommandList *list, UI
 bool Dx12CanRestoreCompute(Dx12GraphicsCommandList *list);
 void Dx12RestoreCompute(Dx12GraphicsCommandList *list, ID3D12PipelineState *graphics_override = nullptr);
 ID3D11Buffer* Dx12ScopeStreamOutput();
+void Dx12SetScopeStreamOutput(ID3D11Buffer *buffer);
+void Dx12ScopeSkinDispatchIndirect(ID3D11Buffer *arguments, UINT offset);
 ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format);
 struct TextureOverride;
 class ResourceCopyOperation;

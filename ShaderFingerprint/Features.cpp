@@ -110,9 +110,12 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 			if (operations.texture_reads[i])
 				features.uses.push_back({Kind::Texture, 0, i, i, operations.texture_reads[i]});
 			const auto type = operations.return_types[i];
+			// FXC declares tbuffer loads as mixed even when every field is float.
 			texture(features, dimension(resource.dimension), 0, i,
 				type == D3D_RETURN_TYPE_FLOAT ? Scalar::Float : type == D3D_RETURN_TYPE_UINT ? Scalar::Unsigned :
-				type == D3D_RETURN_TYPE_SINT ? Scalar::Signed : Scalar::Unknown, operations.sample_counts[i]);
+				type == D3D_RETURN_TYPE_SINT ? Scalar::Signed :
+				type == D3D_RETURN_TYPE_MIXED && resource.dimension == D3D_SRV_DIMENSION_BUFFER ? Scalar::Mixed : Scalar::Unknown,
+				operations.sample_counts[i]);
 		} else {
 			const auto kind = resource.type == ShaderResourceType::STRUCTURED ? Kind::Structured : Kind::Raw;
 			features.resources.push_back({kind, Dimension::Buffer, 0, i, resource.stride});
@@ -274,6 +277,9 @@ std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code)
 	}
 	if (!(modern ? dxil({part.data, part.size}, features) : dxbc(code, features)) || features.operations.empty())
 		return {};
+	// Direct copies in different shader models can normalize to the same single resource read.
+	if (!modern && features.operations.size() == 2 && features.semantics.outputs && features.access)
+		features.access = fnv_64_buf(&version, sizeof(version), features.access);
 	if (features.stage == Stage::Hull || features.stage == Stage::Domain || features.stage == Stage::Geometry) {
 		// Patch constants and GS output streams aren't represented by the rasterized signature.
 		const auto kind = features.stage == Stage::Geometry ? SignatureKind::AllStreams : SignatureKind::Patch;

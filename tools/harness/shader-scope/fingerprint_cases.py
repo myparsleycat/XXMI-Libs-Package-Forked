@@ -46,6 +46,11 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         for name in ("gather", "slice", "lod", "offset", "offsetOrder", "reads"):
             cases.extend((f"{name}-{i}", name + "PS", f"VARIANT={i}", name, "compatibility") for i in (0, 1))
         if fmt == "dxbc":
+            cases.append(("tbuffer", "propVS", "TBUFFER", "tbuffer", "compatibility"))
+            cases.append(("typed-buffer", "propVS", "TYPED_BUFFER", "typed-buffer", "compatibility"))
+            for name in ("copy", "uniform"):
+                cases.extend((f"{name}-{i}", name + "PS", f"VARIANT={i}", name, "compatibility") for i in (0, 1))
+            cases.append(("copy-sm4", "copyPS", "VARIANT=0", "copy", "compatibility"))
             cases.extend((f"precision-{i}", "precisionPS", f"INTERMEDIATE={typ}", "precision", "compatibility")
                          for i, typ in enumerate(("float4", "min16float4")))
         if fmt == "dxil":
@@ -102,6 +107,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
             profile = stage + ("_5_0" if fmt == "dxbc" else "_6_0")
             if name == "mixed66":
                 profile = "cs_6_6"
+            elif name == "copy-sm4":
+                profile = "ps_4_0"
             args = [fxc if fmt == "dxbc" else dxc, "-nologo", "-O3", "-T", profile, "-E", entry]
             if define:
                 args += ["-D", define]

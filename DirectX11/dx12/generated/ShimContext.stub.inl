@@ -51,13 +51,6 @@ void STDMETHODCALLTYPE ShimContext::DrawInstancedIndirect(ID3D11Buffer *pBufferF
 	Dx12ShimNotImplemented("ShimContext::DrawInstancedIndirect", &reported);
 }
 
-void STDMETHODCALLTYPE ShimContext::DispatchIndirect(ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs)
-{
-	static bool reported;
-
-	Dx12ShimNotImplemented("ShimContext::DispatchIndirect", &reported);
-}
-
 void STDMETHODCALLTYPE ShimContext::CopyStructureCount(ID3D11Buffer *pDstBuffer, UINT DstAlignedByteOffset, ID3D11UnorderedAccessView *pSrcView)
 {
 	static bool reported;

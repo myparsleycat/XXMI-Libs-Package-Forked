@@ -195,7 +195,9 @@ std::optional<Record> Decode(std::string_view text)
 		for (const auto &resource : f.resources)
 			if (resource.kind > Kind::Storage || resource.dimension > Dimension::CubeArray ||
 				resource.sampler_mode > ShaderSamplers::Mono ||
-				resource.texture_type > Scalar::Unsigned ||
+				resource.texture_type > Scalar::Mixed ||
+				(resource.texture_type == Scalar::Mixed && (f.format != Format::DXBC ||
+					resource.kind != Kind::Texture || resource.dimension != Dimension::Buffer)) ||
 				(resource.sample_count && (f.format == Format::SPIRV || resource.kind != Kind::Texture || !resource.multisampled())) ||
 				((resource.has_counter || resource.globally_coherent || resource.rasterizer_ordered) &&
 					(f.format == Format::SPIRV || resource.kind != Kind::Storage)) ||

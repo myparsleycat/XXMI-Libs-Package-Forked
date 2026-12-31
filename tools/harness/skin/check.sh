@@ -87,6 +87,10 @@ cases="0||bar low
 79||square||2
 80|merged|moved||3
 80|merged|moved-second-bone||4
+108|affine|moved||3
+109|affine second|moved second||4
+110|affine second|moved second||4
+111|affine second|bar low second||4
 81|uv|square||1
 81|uv splitskin sharedweights|low second||8
 81|uv rotate|low||3
