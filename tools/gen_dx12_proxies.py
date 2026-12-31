@@ -62,6 +62,7 @@ CLASSES = {
         'DrawInstanced', 'DrawIndexedInstanced', 'Dispatch', 'ExecuteIndirect',
         'DispatchMesh', 'DispatchRays', 'ExecuteBundle', 'BuildRaytracingAccelerationStructure',
         'CopyRaytracingAccelerationStructure', 'SetPredication',
+        'EmitRaytracingAccelerationStructurePostbuildInfo', 'WriteBufferImmediate', 'SOSetTargets', 'ResolveQueryData',
         'SetDescriptorHeaps', 'OMSetRenderTargets', 'BeginRenderPass', 'EndRenderPass',
         'SetPipelineState', 'SetPipelineState1', 'SetProgram',
         'SetGraphicsRootSignature', 'SetComputeRootSignature',

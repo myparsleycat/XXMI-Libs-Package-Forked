@@ -1,6 +1,7 @@
 #include "FrameDump.h"
 #include "../desktop/Analysis.h"
 #include "../FrameCapture.h"
+#include "../mesh/Capture.h"
 #include <bit>
 #include <DirectXTex.h>
 #include <atomic>
@@ -564,6 +565,13 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 			fprintf(session.log, " virtual_position_hash=%08x", skin->position);
 		if (skin->original_position && skin->original_position != skin->position)
 			fprintf(session.log, " original_position_hash=%08x", skin->original_position);
+		if (G->analyse_fingerprints && (session.options & Options::DUMP_VB)) {
+			for (UINT slot : {0u, 2u}) {
+				const auto token = Mesh::export_token(Mesh::dx12_buffer(slot));
+				if (!token.empty())
+					fprintf(session.log, " fingerprint=%s", token.c_str());
+			}
+		}
 		fputc('\n', session.log);
 	}
 	auto *batch = DesktopAnalysis::Bindings();

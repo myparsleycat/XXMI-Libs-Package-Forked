@@ -32,7 +32,7 @@ static_assert(sizeof(Header) == 64);
 static const wchar_t *const folders[] = {
 	L"Patched\\DX11", L"Patched\\DX12", L"Patched\\Vulkan",
 	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV", L"Pipeline\\DX12", L"Pipeline\\Vulkan",
-	nullptr, L"Observations\\LOD"
+	nullptr, L"Observations\\LOD", L"Observations\\Mesh", L"Observations\\Buffers"
 };
 
 std::wstring filename_for(const Key &key)
@@ -283,9 +283,10 @@ File::File(const wchar_t *directory, Kind kind, Key input) : kind(kind), key(inp
 	}
 	static constexpr uint64_t revisions[] = {
 		Compatibility::DX11, Compatibility::DX12, Compatibility::Vulkan,
-		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1, 1, 0, 1
+		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1, 1, 0, 1, 1, 1
 	};
-	key.environment ^= revisions[size_t(kind)] ^ strict_build.load();
+	static_assert(std::size(revisions) == std::size(folders) && std::size(folders) == std::size(background));
+	key.environment ^= revisions[size_t(kind)] ^ ((kind == Kind::Mesh || kind == Kind::Buffer) ? 0 : strict_build.load());
 	path = long_path_for_open(std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key));
 }
 
@@ -306,6 +307,7 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 		&& ReadFile(file, &header, sizeof(header), &read, nullptr) && read == sizeof(header)
 		&& header.magic == 'CHSX' && header.version == 2 && header.kind == kind && header.key == key
 		&& (kind != Kind::Lod || header.bytes <= 1024)
+		&& ((kind != Kind::Mesh && kind != Kind::Buffer) || header.bytes <= (64u << 10) - sizeof(Header))
 		&& header.groups <= candidates
 		&& uint64_t(size.QuadPart) == sizeof(Header) + uint64_t(header.groups) * sizeof(uint32_t) + header.bytes;
 	if (valid) {

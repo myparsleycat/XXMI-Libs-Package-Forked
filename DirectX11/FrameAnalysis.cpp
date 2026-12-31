@@ -7,6 +7,7 @@
 #include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "FrameCapture.h"
+#include "mesh/Capture.h"
 #include "desktop/Analysis.h"
 #include "desktop/Commands.h"
 #include "Globals.h"
@@ -2526,6 +2527,11 @@ void FrameAnalysisContext::DumpVBs(DrawCallInfo *call_info, ID3D11Buffer *staged
 		// Skip this vertex buffer if it is not used in the IA layout:
 		if (!vb_slot_in_layout(i, layout))
 			goto continue_release;
+		if (G->analyse_fingerprints) {
+			const auto token = Mesh::export_token(Mesh::dx11_buffer(i, {buffers[i], nullptr, strides[i], offsets[i]}, layout));
+			if (!token.empty())
+				FrameAnalysisLog("vb%u fingerprint=%s\n", i, token.c_str());
+		}
 		if (batch) {
 			D3D11_BUFFER_DESC desc{};
 			buffers[i]->GetDesc(&desc);
@@ -2572,6 +2578,11 @@ void FrameAnalysisContext::DumpIB(DrawCallInfo *call_info, ID3D11Buffer **staged
 	GetPassThroughOrigContext1()->IAGetIndexBuffer(&buffer, format, offset);
 	if (!buffer)
 		return;
+	if (G->analyse_fingerprints) {
+		const auto token = Mesh::export_token(Mesh::dx11_buffer(UINT_MAX, {buffer, nullptr, 0, *offset, *format}, nullptr));
+		if (!token.empty())
+			FrameAnalysisLog("ib fingerprint=%s\n", token.c_str());
+	}
 	GetPassThroughOrigContext1()->IAGetPrimitiveTopology(&topology);
 	if (auto *batch = DesktopAnalysis::Bindings()) {
 		D3D11_BUFFER_DESC desc{};

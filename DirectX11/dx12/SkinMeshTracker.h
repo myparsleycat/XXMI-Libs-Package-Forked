@@ -2,6 +2,7 @@
 
 #include <d3d12.h>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -51,15 +52,29 @@ struct SkinDraw {
 	bool position, checked;
 };
 
+struct SkinSelection {
+	UINT64 dispatch;
+	const UINT64 *inputs = nullptr;
+};
+
 struct SkinObservation {
 	UINT64 generation, output_va, output_serial;
 	UINT64 bytes;
 	UINT stride;
 	// A write without a mesh or skip invalidates overlapping producers.
-	std::variant<std::optional<SkinMesh>, SkinTexcoord, SkinCacheSection, SkinDraw> binding;
+	std::variant<std::optional<SkinMesh>, SkinTexcoord, SkinCacheSection, SkinDraw, SkinSelection> binding;
 	bool skip = false;
 	UINT64 pending_skin = 0;
 	UINT64 *replacement = nullptr;
+	struct Fingerprint {
+		UINT64 generation = 0, shader = 0;
+		UINT64 versions[2]{};
+		UINT position = 0, position_data = 0, blend = 0, applied = 0;
+		UINT uv_format = 0;
+		UINT index_slot = 0, index_hash = 0;
+		bool diagnostic_only = false;
+		UINT64 previous_va = 0, previous_serial = 0, previous_skin = 0;
+	} fingerprint;
 };
 
 class SkinMeshTracker {
@@ -94,10 +109,19 @@ class SkinMeshTracker {
 	UINT64 generation = 0;
 	bool Hidden(const SkinObservation &fetch, const SkinDraw &draw, ID3D12CommandQueue *queue, UINT frame) const;
 public:
+	struct Evidence {
+		UINT64 linked = 0, unresolved = 0, conflicts = 0, incomplete = 0;
+	};
+private:
+	Evidence evidence;
+public:
+	Evidence TakeEvidence();
 	static constexpr size_t limit = 4096;
 	static constexpr UINT idle_frames = 60;
 	void Reset(UINT64 config);
-	void Submit(std::span<const SkinObservation> observations, ID3D12CommandQueue *queue, UINT64 order, UINT frame);
+	using Observe = std::function<void(const SkinObservation &, const SkinObservation &)>;
+	void Submit(std::span<const SkinObservation> observations, ID3D12CommandQueue *queue, UINT64 order, UINT frame,
+		bool measure = false, const Observe &observe = {});
 	void Expire(UINT frame);
 	std::optional<SkinTexcoord> Lookup(const SkinMesh &mesh, UINT frame, bool *unknown = nullptr);
 	std::optional<SkinTexcoord> PendingView(UINT64 output, UINT64 pending);

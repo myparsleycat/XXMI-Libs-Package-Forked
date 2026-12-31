@@ -165,6 +165,18 @@
       <ObjectFileName>$(IntDir)LodRuntime.obj</ObjectFileName>
     </ClCompile>
     <ClCompile Include="lod\MappingStore.cpp" />
+    <ClCompile Include="mesh\ReferenceStore.cpp">
+      <ObjectFileName>$(IntDir)MeshReferenceStore.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="mesh\Runtime.cpp">
+      <ObjectFileName>$(IntDir)MeshRuntime.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="mesh\Program.cpp">
+      <ObjectFileName>$(IntDir)MeshProgram.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="mesh\Features.cpp">
+      <ObjectFileName>$(IntDir)MeshFeatures.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="lod\Geometry.cpp">
       <ObjectFileName>$(IntDir)LodGeometry.obj</ObjectFileName>
     </ClCompile>
@@ -305,6 +317,14 @@
     <ClInclude Include="lod\Discovery.h" />
     <ClInclude Include="lod\MappingStore.h" />
     <ClInclude Include="lod\Geometry.h" />
+    <ClInclude Include="mesh\Features.h" />
+    <ClInclude Include="mesh\BufferIndex.h" />
+    <ClInclude Include="mesh\Weights.h" />
+    <ClInclude Include="mesh\ReferenceStore.h" />
+    <ClInclude Include="mesh\Runtime.h" />
+    <ClInclude Include="mesh\Capture.h" />
+    <ClInclude Include="mesh\Declaration.h" />
+    <ClInclude Include="mesh\Program.h" />
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />

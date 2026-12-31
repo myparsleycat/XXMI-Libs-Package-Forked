@@ -12,6 +12,7 @@
 #include <mutex>
 #include "desktop/Channel.h"
 #include "desktop/Commands.h"
+#include "desktop/RenderDiagnostics.h"
 #include "webui/Config.h"
 
 #include "ResourceLoading.h"
@@ -1344,6 +1345,10 @@ void optimise_command_lists(HackerDevice *device)
 				ignore_cto_post = ignore_cto_post && to.post_command_list.noop();
 			}
 		}
+		for (auto &to : G->buffer_overrides) {
+			ignore_cto_pre = ignore_cto_pre && to.command_list.noop() && to.post_command_list.noop();
+			ignore_cto_post = ignore_cto_post && to.post_command_list.noop();
+		}
 		for (auto &tof : G->mFuzzyTextureOverrides) {
 			ignore_cto_pre = ignore_cto_pre && tof->texture_override->command_list.noop();
 			ignore_cto_post = ignore_cto_post && tof->texture_override->post_command_list.noop();
@@ -1418,6 +1423,7 @@ void optimise_command_lists(HackerDevice *device)
 
 	if (G->lod_program)
 		G->lod_program->link();
+	G->mesh_program = Mesh::Program::compile(G->mesh_fingerprints);
 	WebUI::FinalizeActions();
 	Profiling::update_cto_warning(!ignore_cto_post);
 
@@ -2402,6 +2408,9 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 
 static bool can_infer_skin_blend(const CommandListState *state, UINT slot = UINT_MAX)
 {
+	if (G->mesh_program && state->call_info && state->mHackerContext->IsDx12ShimContext() &&
+	    Dx12ChecksMeshSkin(slot))
+		return true;
 	if (state->post || !state->call_info || state->call_info->skip)
 		return false;
 	const auto type = state->call_info->type;
@@ -2461,6 +2470,12 @@ static const SkinBlendOverride *skin_blend_override(const CommandListState *stat
 static void match_skin_blend(CommandListState *state, TextureOverrideMatches &matches, UINT slot)
 {
 	const bool shim = state->mHackerContext->IsDx12ShimContext();
+	const bool mesh = shim && G->mesh_program && Dx12ChecksMeshSkin(slot);
+	if (mesh && (state->post || state->call_info->skip || slot == 0)) {
+		if (auto hash = Dx12MeshSkinHash(slot, state->call_info, state->post))
+			find_texture_override_for_hash(hash, &matches, state->call_info);
+		return;
+	}
 	if (slot == 2 && !G->skin_blend_by_texcoord.empty() && !(shim && Dx12InSkinDispatch())) {
 		if (const auto *match = skin_blend_override(state); match && !match->palette_only)
 			find_texture_override_for_hash(match->blend, &matches, state->call_info);
@@ -2479,6 +2494,9 @@ static void match_skin_blend(CommandListState *state, TextureOverrideMatches &ma
 		if (hash)
 			find_texture_override_for_hash(hash, &matches, state->call_info);
 	}
+	if (matches.empty() && mesh)
+		if (auto hash = Dx12MeshSkinHash(slot, state->call_info, false))
+			find_texture_override_for_hash(hash, &matches, state->call_info);
 }
 
 bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
@@ -2616,6 +2634,238 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 	return true;
 }
 
+static bool recovery_target(const ResourceCopyTarget &target, const DrawCallInfo *call)
+{
+	if (call && call->mesh_bindings)
+		return call->mesh_recovery && !target.slot_expression && target.type == ResourceCopyTargetType::VERTEX_BUFFER &&
+			target.slot < 32 && (call->mesh_bindings & (1u << target.slot));
+	return call && call->mesh_recovery && !target.slot_expression &&
+		(target.type == ResourceCopyTargetType::INDEX_BUFFER ? call->mesh_target == UINT_MAX :
+		 target.type == ResourceCopyTargetType::VERTEX_BUFFER && target.slot == call->mesh_target);
+}
+
+static bool prepare_mesh(CommandListState &state, const Mesh::Input &input, const Mesh::Rule &rule)
+{
+	const bool shim = dx12_shim && state.mOrigContext1 == dx12_shim->shim_context;
+	const auto slots = input.format.slots;
+	const UINT streams[]{slots.position, slots.uv, slots.blend};
+	const UINT strides[]{input.format.layout.position_stride, input.format.layout.uv_stride, 32};
+	if (!G->fuzzy_texture_overrides_by_dimension[D3D11_RESOURCE_DIMENSION_BUFFER].empty())
+		return false;
+	for (unsigned i = 0; i < 4; ++i) {
+		const auto &view = input.views[i];
+		if (G->mTextureOverrideMap.contains(view.hash))
+			return false;
+		if (shim) {
+			const auto &bound = *dx12_shim->shim_context->mState;
+			if (i == 3 ? bound.ib || bound.ib_unbound : bound.vbs[streams[i]] != nullptr)
+				return false;
+		} else {
+			Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+			UINT offset;
+			if (i == 3) {
+				DXGI_FORMAT format;
+				state.mOrigContext1->IAGetIndexBuffer(&buffer, &format, &offset);
+				if (format != (input.width == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT))
+					return false;
+			} else {
+				UINT stride;
+				state.mOrigContext1->IAGetVertexBuffers(streams[i], 1, &buffer, &stride, &offset);
+				if (stride != strides[i])
+					return false;
+			}
+			const auto *info = buffer ? GetResourceHandleInfo(buffer.Get()) : nullptr;
+			if (!info || offset || (!i && input.format.producer ?
+			    !state.mHackerContext->MeshPosition(*info, input) : info->mesh_version != view.version))
+				return false;
+		}
+	}
+	for (const auto &binding : rule.bindings)
+		if (!binding.prepare(state.mOrigDevice1, state.mOrigContext1))
+			return false;
+	return !shim || VkInDrawScope() || Dx12PrepareMeshDraw();
+}
+
+static bool run_mesh(CheckTextureOverrideCommand &command, CommandListState &state)
+{
+	auto &call = *state.call_info;
+	const auto &program = G->mesh_program;
+	if (!program || call.mesh_generation != program->generation || state.binding_scope ||
+	    (state.post ? call.mesh_applied != &command : call.mesh_applied || call.skip || call.hunting_skip ||
+	     state.texture_override || !state.input_layout_overrides.empty()))
+		return false;
+	const auto &rule = program->rules.at(call.mesh_recovery);
+	TextureOverrideMatches matches;
+	find_texture_override_for_hash(call.mesh_recovery, &matches, &call);
+	if (matches.size() != rule.sections)
+		return false;
+	if (!state.post) {
+		const auto *input = program->runtime->selected(call);
+		if (!input || !prepare_mesh(state, *input, rule))
+			return false;
+		call.mesh_applied = &command;
+	}
+	command.RunMatches(&state, matches);
+	return true;
+}
+
+static bool buffer_check(const ResourceCopyTarget &target, const CommandListState &state)
+{
+	const auto &program = G->mesh_program;
+	if (!program || !program->runtime || (state.post && !state.mHackerContext->HasBufferMatches()) ||
+	    !state.call_info || state.call_info->mesh_recovery ||
+	    state.binding_scope || state.pixel_slots || target.slot_expression ||
+	    !state.input_layout_overrides.empty())
+		return false;
+	if (state.texture_override && (!state.this_target || state.this_target->type != ResourceCopyTargetType::VERTEX_BUFFER ||
+	    target.type != ResourceCopyTargetType::INDEX_BUFFER || !program->declared_index))
+		return false;
+	const auto &call = *state.call_info;
+	if (target.type == ResourceCopyTargetType::INDEX_BUFFER)
+		return call.IndexCount && program->watches_index() &&
+			(!G->track_region_hashes || VkInDrawScope() || program->declared_index);
+	return target.type == ResourceCopyTargetType::VERTEX_BUFFER && target.slot < 32 &&
+		(program->watched_slots() & (1u << target.slot)) &&
+		(program->declares(target.slot) || (!call.mesh_complete && (!G->track_region_hashes || VkInDrawScope()))) &&
+		(call.VertexCount || call.IndexCount);
+}
+
+Mesh::BufferDecision Mesh::BufferCheck::observe(const BufferInput &input, BufferDecision *cached)
+{
+	const auto &program = *G->mesh_program;
+	if (exact && (exact != input.view.hash || program.buffers.empty()))
+		return {};
+	if (!exact && !cached && (input.slot == UINT_MAX ? !Runtime::interested_index(input.view.bytes, input.layout.stride) :
+	    !Runtime::interested_stream(input.slot, input.view.bytes)))
+		return {};
+	const bool regions = G->track_region_hashes && input.backend != LodBackend::Vulkan;
+	if (regions) {
+		const auto &call = *state.call_info;
+		const bool index = input.slot == UINT_MAX;
+		if (exact || (index ? call.FirstIndex : call.FirstVertex) ||
+		    uint64_t(index ? call.IndexCount : call.VertexCount) * input.layout.stride != input.view.bytes)
+			return {};
+	}
+	// D3D12 supplies a cache entry after checking its address and write stamps.
+	// D3D11 and Vulkan already identify the immutable upload at this point.
+	struct Memo {
+		uint64_t generation;
+		BufferInput input;
+		BufferDecision decision;
+	};
+	Memo *target = nullptr;
+	if (!exact && !cached && program.declares(input.slot)) {
+		static thread_local std::array<Memo, 128> entries{};
+		const auto key = input.binding_key();
+		target = &entries[key % entries.size()];
+		for (unsigned i = 0; i < 4; ++i) {
+			auto &memo = entries[(key + i) % entries.size()];
+			if (memo.generation != program.generation) {
+				target = &memo;
+				break;
+			}
+			if (memo.input != input)
+				continue;
+			if (memo.decision.terminal_miss) {
+				Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::misses);
+				return {};
+			}
+			cached = &memo.decision;
+			break;
+		}
+	}
+	BufferDecision decision;
+	if (cached && cached->declared && !exact) {
+		decision = *cached;
+		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::hits);
+		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::cached_hits);
+	} else {
+		decision = program.runtime->observe_buffer(program, input, exact != 0);
+		if (decision.declared || decision.terminal_miss) {
+			if (cached)
+				*cached = decision;
+			else if (target)
+				*target = {program.generation, input, decision};
+		}
+	}
+	if (!decision.hash)
+		return decision;
+	if (!decision.declared && (explicit_only || regions || (input.slot != UINT_MAX && state.call_info->mesh_complete)))
+		return {};
+	const auto select = [&](TextureOverride *section, const Binding *binding) {
+		if (!matches_draw_info(section, state.call_info))
+			return true;
+		if (binding && !binding->prepare(state.mOrigDevice1, state.mOrigContext1))
+			return false;
+		pending.push_back(section);
+		if (binding)
+			replacement = binding;
+		return true;
+	};
+	bool prepared;
+	if (decision.declared) {
+		prepared = std::ranges::all_of(decision.declared->actions, [&](const BufferAction &action) {
+			return select(action.section, action.replacement ? &*action.replacement : nullptr);
+		});
+	} else {
+		const auto &rule = program.buffers.at(decision.hash);
+		prepared = select(rule.section, &rule);
+	}
+	const char *failure = !prepared ? "mesh_buffer_prepare" : pending.empty() ? "mesh_buffer_filter" :
+		!program.runtime->valid_buffer(decision) ? "mesh_buffer_stale" : nullptr;
+	if (failure) {
+		DesktopDiagnostics::RecordBuffer(G->frame_no, program.generation, input.slot, input.view.hash, failure);
+		return {};
+	}
+	return decision;
+}
+
+static void match_buffer(CommandListState &state, UINT slot, const ResourceCopyInfo &binding,
+	TextureOverrideMatches &matches, bool infer_blend)
+{
+	const auto &program = *G->mesh_program;
+	// Frame Analysis disables direct shim commands but keeps the native draw scope.
+	const bool shim = dx12_shim && state.mOrigContext1 == dx12_shim->shim_context;
+	const bool vulkan = VkInDrawScope();
+	if (state.post) {
+		if (!matches.empty())
+			return;
+		const auto *pre = state.mHackerContext->PostBufferMatch(slot, state.call_info, binding);
+		if (pre && pre->ticket.generation == program.generation && program.runtime->valid_buffer(*pre))
+			for (const auto &action : pre->declared->actions)
+				if (matches_draw_info(action.section, state.call_info))
+					matches.push_back(action.section);
+		return;
+	}
+	if (infer_blend && (!matches.empty() || !program.declares(slot) || state.mHackerContext->LodBlend(state.call_info) ||
+	    (shim && !vulkan && Dx12InSkinDispatch() && state.call_info->skip)))
+		return;
+	const auto exact = matches.size() == 1 ? (*matches.begin())->desktop_hash.value_or(0) : 0;
+	if (!exact && (!matches.empty() || (program.mode != Mesh::Mode::Recover && !program.declares(slot))))
+		return;
+	if (exact && !vulkan && (program.buffers.empty() || (*matches.begin())->buffer_tokens))
+		return;
+	if (shim) {
+		if (!vulkan && Dx12InSkinDispatch() && (exact || !program.declares(slot)))
+			return;
+		const auto &bound = *dx12_shim->shim_context->mState;
+		if (slot == UINT_MAX ? bound.ib || bound.ib_unbound : bound.vbs[slot] != nullptr)
+			return;
+	}
+	TextureOverrideMatches pending;
+	Mesh::BufferCheck check{state, exact, infer_blend, pending};
+	const auto decision = vulkan ? Mesh::observe_vulkan_buffer(check, slot) :
+		shim ? Mesh::observe_dx12_buffer(check, slot) :
+		state.mHackerContext->ObserveBuffer(check, slot, binding);
+	if (decision.hash) {
+		if (decision.declared)
+			state.mHackerContext->NoteBufferMatch(slot, state.call_info, binding, decision);
+		for (auto *section : pending)
+			matches.push_back(section);
+	} else if (decision.ticket.generation && !shim && !vulkan)
+		Mesh::Runtime::submit(decision.ticket);
+}
+
 void CheckTextureOverrideCommand::run(CommandListState *state)
 {
 	Profiling::Spike::Scope override_timing(Profiling::Spike::OVERRIDE_CHECK);
@@ -2653,19 +2903,21 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	const bool infer_blend = vertex_slot != UINT_MAX && can_infer_skin_blend(state, vertex_slot);
 	const auto *mesh = (vertex || target.type == ResourceCopyTargetType::INDEX_BUFFER) && !state->binding_scope ?
 		state->mHackerContext->ReplacementMesh(state->call_info) : nullptr;
-	const bool memoise = static_slot && !mesh && !infer_blend && !state->binding_scope && !native_weights.Active() &&
+	const bool recovery = recovery_target(target, state->call_info);
+	if (recovery && !state->call_info->mesh_bindings && state->post && run_mesh(*this, *state))
+		return;
+	const bool independent = !mesh && buffer_check(*checked, *state);
+	const bool memoise = static_slot && !mesh && !recovery && (!independent || state->post) && !infer_blend && !state->binding_scope && !native_weights.Active() &&
 		(!state->pixel_slots || srv_stage_index < 0 || target.ResolveSlot(state) == target.slot);
 
 	if (!memoise || !RecallMatches(state, TextureCheckSlot(target), &matches)) {
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
-		if (memoise && can_use_game_bindings() && game_binding_known_miss(state->mHackerContext, target.type, srv_stage_index, target.slot)) {
+		if (memoise && !independent && can_use_game_bindings() && game_binding_known_miss(state->mHackerContext, target.type, srv_stage_index, target.slot)) {
 			state->mHackerContext->NoteCheckTextureOverrideResult(TextureCheckSlot(target), state->call_info, matches);
 			return;
 		}
 		if (srv_stage_index >= 0) {
-			// As FindTextureOverrides() for a texture slot, less
-			// asking the view for a resource known to match nothing:
 			ID3D11ShaderResourceView *view = NULL;
 			ID3D11Resource *resource = NULL;
 
@@ -2683,17 +2935,32 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 		} else {
 			if (mesh && state->post && state->mHackerContext->RunLodMeshCheck(*this, state, *checked))
 				return;
-			bool bound = false;
-			checked->FindTextureOverrides(state, &bound, &matches);
+			ResolvedResourceRead resolved_binding(*checked, state);
+			const bool bound = resolved_binding->info.resource != nullptr;
+			if (bound)
+				checked->MatchTextureOverrides(state, resolved_binding->info, &matches);
+			if (bound && matches.empty() && state->shim && !state->post && state->call_info &&
+			    checked->type == ResourceCopyTargetType::INDEX_BUFFER && !VkInDrawScope())
+				if (const auto part = Dx12MeshPartHash())
+					find_texture_override_for_hash(part, &matches, state->call_info);
 			if (mesh && !state->post && bound && matches.empty() &&
 			    state->mHackerContext->RunLodMeshCheck(*this, state, *checked))
 				return;
 			if (infer_blend && bound && matches.empty())
 				match_skin_blend(state, matches, vertex_slot);
+			if (independent && bound)
+				match_buffer(*state, vertex_slot, resolved_binding->info, matches, infer_blend);
+			if (recovery && !state->post && bound && matches.empty()) {
+				if (state->call_info->mesh_bindings) {
+					if (!state->binding_scope && !state->texture_override && !state->pixel_slots)
+						state->call_info->mesh_checked_slots |= 1u << target.slot;
+				} else if (run_mesh(*this, *state))
+					return;
+			}
 		}
 
 		// Before running the matches, see RecallMatches():
-		if (memoise)
+		if (memoise || (independent && static_slot && !run_pre_and_post_together && (!infer_blend || !matches.empty())))
 			state->mHackerContext->NoteCheckTextureOverrideResult(TextureCheckSlot(target), state->call_info, matches);
 	}
 
@@ -2739,7 +3006,11 @@ void CheckTextureOverrideCommand::RunRange(CommandListState *state)
 		const bool shim_vertex = range_target.type == ResourceCopyTargetType::VERTEX_BUFFER
 			&& dx12_shim && state->mOrigContext1 == dx12_shim->shim_context;
 		Dx12NativeSkinWeightCheck native_weights(shim_vertex ? range_target.slot : UINT_MAX);
-		range_target.FindTextureOverrides(state, NULL, &matches);
+		{
+			ResolvedResourceRead resolved(range_target, state);
+			if (resolved->info.resource)
+				range_target.MatchTextureOverrides(state, resolved->info, &matches);
+		}
 
 		if (!matches.empty())
 			RunMatches(state, matches, &range_target);
@@ -2834,6 +3105,27 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 	auto *saved_textures = state->lod_textures;
 	LodTextureBindings textures;
 	const bool index = checked_target->type == ResourceCopyTargetType::INDEX_BUFFER;
+	if (auto *call = state->call_info; call && call->mesh_bindings && call->mesh_source && !state->post &&
+	    !state->binding_scope && !state->texture_override && !state->pixel_slots && !checked_target->slot_expression &&
+	    checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER && checked_target->slot < 32 && matches.size() == 1 &&
+	    G->mesh_program && call->mesh_generation == G->mesh_program->generation) {
+		const auto &runtime = *G->mesh_program->runtime;
+		const auto *input = runtime.selected(*call);
+		if (input) {
+			const auto slots = input->format.slots;
+			const UINT stream[]{slots.position, slots.uv, slots.blend};
+			for (unsigned i = 0; i < 3; ++i)
+				if (checked_target->slot == stream[i] && matches[0]->desktop_hash == runtime.bindings(call->mesh_slot).hashes[i])
+					call->mesh_checked_slots |= 1u << stream[i];
+		}
+	}
+	if (auto *call = state->call_info; call && !call->mesh_bindings && call->mesh_source && !state->post && !checked_target->slot_expression &&
+	    (index ? call->mesh_target == UINT_MAX : checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER &&
+	     checked_target->slot == call->mesh_target) && G->mesh_program && call->mesh_generation == G->mesh_program->generation) {
+		const auto rule = G->mesh_program->rules.find(call->mesh_source);
+		call->mesh_checked = rule != G->mesh_program->rules.end() && matches.size() == rule->second.sections &&
+			std::ranges::all_of(matches, [&](const auto *match) { return match->desktop_hash == call->mesh_source; });
+	}
 	const auto *saved_slots = state->pixel_slots;
 	const auto *saved_bindings = state->binding_scope;
 	state->binding_scope = nullptr;
@@ -3273,6 +3565,14 @@ static bool prepare_draw(const DrawCommand &draw, CommandListState *state)
 	return true;
 }
 
+static void record_mesh_draw(CommandListState *state, UINT count, UINT first, INT base)
+{
+	if (auto *call = state->call_info; call && call->mesh_checked && !state->post &&
+	    state->texture_override && state->texture_override->desktop_hash == call->mesh_source &&
+	    count == call->IndexCount && first == call->FirstIndex && !base)
+		call->mesh_draw = true;
+}
+
 void DrawCommand::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_DRAW);
@@ -3311,6 +3611,7 @@ void DrawCommand::run(CommandListState *state)
 			eval_args(3, eargs, state);
 			COMMAND_LIST_LOG(state, "[%S] DrawIndexed(%u, %u, %i)\n", ini_section.c_str(), eargs[0], eargs[1], (INT)eargs[2]);
 			mOrigContext1->DrawIndexed(eargs[0], eargs[1], (INT)eargs[2]);
+			record_mesh_draw(state, eargs[0], eargs[1], eargs[2]);
 			break;
 		case DrawCommandType::DRAW_INDEXED_INSTANCED:
 			eval_args(5, eargs, state);
@@ -14798,17 +15099,6 @@ static bool find_native_output_filter_overrides(ResourceCopyTarget &target, Comm
 	return bound;
 }
 
-void ResourceCopyTarget::FindTextureOverrides(CommandListState *state, bool *resource_found, TextureOverrideMatches *matches)
-{
-	ResolvedResourceRead resolved(*this, state);
-
-	if (resource_found)
-		*resource_found = !!resolved->info.resource;
-
-	if (resolved->info.resource)
-		MatchTextureOverrides(state, resolved->info, matches);
-}
-
 // What `o0 == 1234` compares, and what CheckTextureOverride runs:
 // the [TextureOverride] sections matching a resource that has already been resolved.
 void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches)
@@ -18500,6 +18790,8 @@ void CommandProgram::draw(const Instruction &instruction, CommandListState *stat
 		return;
 	}
 	const auto args = arguments(instruction, state);
+	if (draw.type == DrawCommandType::DRAW_INDEXED)
+		record_mesh_draw(state, args.count, args.start, args.base_vertex);
 	if (!vulkan)
 		Dx12ScopeDraw(indexed_draw(draw.type), args.count, args.instances, args.start, args.base_vertex, args.start_instance);
 	else if (VkInDrawScope())
@@ -20465,6 +20757,7 @@ struct CheckTextureOverrideBatchBindings {
 	const std::vector<CheckTextureOverrideBatch::Fetch> &fetches;
 	CheckTextureOverrideBatchBindings *parent = nullptr;
 	uint32_t fetched = 0;
+	uint32_t remaining_vertex_slots = 0;
 	// Only fetched ranges are read or released.
 	ID3D11ShaderResourceView *views[CheckTextureOverrideBatch::MAX_BINDINGS];
 	ID3D11Buffer *buffers[CheckTextureOverrideBatch::MAX_BINDINGS];
@@ -20496,6 +20789,11 @@ struct CheckTextureOverrideBatchBindings {
 			Release(fetched);
 			return;
 		}
+
+		// A replacement of a consumed VB need not discard the other slots in the same IA read.
+		if (command->bound_type == ResourceCopyTargetType::VERTEX_BUFFER && command->bound_slot_count == 1 &&
+		    command->bound_first_slot < 32 && !(remaining_vertex_slots & (1u << command->bound_first_slot)))
+			return;
 
 		uint32_t slots = 0, remaining = fetched;
 		for (unsigned f = 0; remaining; ++f, remaining >>= 1) {
@@ -20564,13 +20862,16 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	// Material remapping and native skin weights can change which binding a check reads.
 	size_t first_check = 0;
 	const auto *mesh = context->ReplacementMesh(state->call_info);
-	if (!mesh && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
+	const bool buffers = !mesh && G->mesh_program && (!state->post || context->HasBufferMatches()) && state->call_info &&
+		((vertex_slots & G->mesh_program->watched_slots()) || (checks_index && G->mesh_program->watches_index()));
+	if (!mesh && !(state->call_info && state->call_info->mesh_recovery) && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
+			&& !buffers
 			&& !state->pixel_slots && !state->binding_scope && (!shim || !Dx12InSkinDispatch()) && !can_infer_skin_blend(state))
 		first_check = context->CountCachedTextureMisses(checks, state->call_info);
 	if (first_check == checks.size())
 		return;
 	CheckTextureOverrideBatchBindings bindings(fetches);
-	const bool track_regions = G->track_region_hashes;
+	const bool track_regions = G->track_region_hashes || buffers;
 	bool matched = false;
 	// With an empty cache, only repeated slots or nested commands can have a result.
 	const bool none_noted = context->CheckTextureOverrideResultCount() == 0;
@@ -20579,17 +20880,18 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	// context, and frame analysis logs each lookup:
 	const bool use_game_bindings = can_use_game_bindings();
 
-	auto run_matches = [&](CheckTextureOverrideCommand *command, TextureOverrideMatches &matches) {
+	auto run_matches = [&](const Check &check, TextureOverrideMatches &matches) {
 		if (bindings.fetched) {
 			if (shim || VkInDrawScope()) {
 				bindings.Release(bindings.fetched);
 			} else {
+				bindings.remaining_vertex_slots = check.remaining_vertex_slots;
 				bindings.parent = state->active_check_texture_bindings;
 				state->active_check_texture_bindings = &bindings;
 			}
 		}
 
-		command->RunMatches(state, matches);
+		check.command->RunMatches(state, matches);
 		if (state->active_check_texture_bindings == &bindings)
 			state->active_check_texture_bindings = bindings.parent;
 		matched = true;
@@ -20607,7 +20909,9 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 			? state->resolve_srv_range(fetch.shader_type, fetch.first_slot, fetch.count) : fetch.first_slot;
 		if (shim && state->call_info && !state->post && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && !command->target.slot)
 			Dx12CheckSkinPosition();
-		if ((mesh && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE) || state->binding_scope || base == UINT_MAX ||
+		if (recovery_target(command->target, state->call_info) ||
+		    (shim && fetch.type == ResourceCopyTargetType::INDEX_BUFFER && Dx12MeshPartHash()) ||
+		    (mesh && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE) || state->binding_scope || base == UINT_MAX ||
 		    (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
 			bindings.Release(bindings.fetched);
 			command->run(state);
@@ -20621,15 +20925,24 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		TextureOverrideMatches matches;
 
 		const bool infer_blend = fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && can_infer_skin_blend(state, command->target.slot);
-		const bool memoise = base == fetch.first_slot && !infer_blend;
+		const bool independent = buffers && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE &&
+			buffer_check(command->target, *state);
+		const bool memoise = base == fetch.first_slot && !infer_blend && (!independent || state->post);
 		if (memoise && (!none_noted || matched || check.repeated) && command->RecallMatches(state, check.slot, &matches)) {
 			if (!matches.empty())
-				run_matches(command, matches);
+				run_matches(check, matches);
 			continue;
 		}
 
 		COMMAND_LIST_LOG(state, "%S\n", command->ini_line.c_str());
-		if (use_game_bindings && !infer_blend && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
+		if (buffers && !shim && fetch.type == ResourceCopyTargetType::INDEX_BUFFER &&
+		    !state->call_info->IndexCount && G->mTextureOverrideMap.empty() && G->mFuzzyTextureOverrides.empty() &&
+		    !G->analyse_frame && !VkInDrawScope())
+			continue;
+		if (use_game_bindings && !infer_blend && independent && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER &&
+		    (context->mGameVertexBuffersKnown & (1u << command->target.slot)) && !context->mGameVertexBuffers[command->target.slot])
+			continue;
+		if (use_game_bindings && !infer_blend && !independent && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
 			context->NoteCheckTextureOverrideResult(check.slot, state->call_info, matches);
 			continue;
 		}
@@ -20688,19 +21001,23 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		}
 
 		if (resource) {
-			command->target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr, stride, offset, format), &matches);
+			const ResourceCopyInfo binding(resource, nullptr, stride, offset, format);
+			command->target.MatchTextureOverrides(state, binding, &matches);
 			if (infer_blend && matches.empty())
 				match_skin_blend(state, matches, command->target.slot);
+			if (independent)
+				match_buffer(*state, fetch.type == ResourceCopyTargetType::INDEX_BUFFER ? UINT_MAX : command->target.slot,
+					binding, matches, infer_blend);
 			if (fetch.type == ResourceCopyTargetType::SHADER_RESOURCE) {
 				NoteTextureOverrideViewResource(bindings.views[b], resource);
 				resource->Release();
 			}
 		}
 
-		if (memoise)
+		if (memoise || (independent && !command->run_pre_and_post_together && (!infer_blend || !matches.empty())))
 			context->NoteCheckTextureOverrideResult(check.slot, state->call_info, matches);
 		if (!matches.empty())
-			run_matches(command, matches);
+			run_matches(check, matches);
 	}
 	bindings.Release(bindings.fetched);
 }
@@ -20731,6 +21048,10 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 		// Only t slots belong to a stage, and there is just the one ib:
 		wchar_t shader_type = is_srv ? target.shader_type : L'\0';
 		unsigned slot = (target.type == ResourceCopyTargetType::INDEX_BUFFER) ? 0 : target.slot;
+		if (target.type == ResourceCopyTargetType::VERTEX_BUFFER && slot < 32)
+			batch->vertex_slots |= 1u << slot;
+		else if (target.type == ResourceCopyTargetType::INDEX_BUFFER)
+			batch->checks_index = true;
 		size_t f;
 
 		for (f = 0; f < batch->fetches.size(); f++) {
@@ -20771,10 +21092,14 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 		last_remaining[f] = fetch.first_binding;
 	}
 
+	uint32_t remaining_vertex_slots = 0;
 	// After a match the next fetch only needs slots from that check onward.
 	for (auto check = batch->checks.rbegin(); check != batch->checks.rend(); ++check) {
 		unsigned f = check->fetch;
 		const auto &fetch = batch->fetches[f];
+		check->remaining_vertex_slots = remaining_vertex_slots;
+		if (fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && check->binding < 32)
+			remaining_vertex_slots |= 1u << check->binding;
 		check->binding = fetch.first_binding + (check->binding - fetch.first_slot);
 		first_remaining[f] = min(first_remaining[f], check->binding);
 		last_remaining[f] = max(last_remaining[f], check->binding);

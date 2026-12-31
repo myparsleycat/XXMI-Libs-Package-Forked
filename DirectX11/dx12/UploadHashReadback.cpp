@@ -35,6 +35,7 @@ struct PendingUpload {
 	Dx12BufferUpload buffer_upload;
 	Dx12ReadbackRing *ring;
 	UINT64 at;
+	UINT64 snapshot_at;
 	UINT64 fence;
 };
 
@@ -201,16 +202,16 @@ static bool hash_copy(PendingUpload *p, LONG64 deadline, UINT64 *done)
 	}
 	if (p->buffer) {
 		Dx12BufferUpload &upload = p->buffer_upload;
-		const bool whole = !upload.hashed;
 		UINT64 bytes = 0;
 		bool complete = Dx12HashUploadBytes(data, upload.bytes - upload.hashed, &bytes, &upload.crc, false, false, deadline);
 		upload.hashed += bytes;
 		p->at += bytes;
 		*done += bytes;
-		if (complete && whole)
-			LodSnapshots::capture(upload.crc, data, upload.bytes);
-		if (complete)
-			Dx12BufferHashDone(&upload, &upload.crc);
+		if (complete) {
+			const auto version = p->snapshot_at == UINT64_MAX ? 0 :
+				LodSnapshots::capture(upload.crc, p->ring->data + p->snapshot_at, upload.bytes);
+			Dx12BufferHashDone(&upload, &upload.crc, version);
+		}
 		return complete;
 	}
 
@@ -404,9 +405,16 @@ static bool copy_upload(QueueHashes *q, PendingUpload *p)
 			pipeline = q->gpu.ready(q->device);
 	}
 	p->gpu_bytes = pipeline ? bytes : 0;
-	p->ring = ring_alloc(q, pipeline ? Dx12UploadHashPipeline::readback_size(bytes) : span, &p->at);
+	// Include the prehashed prefix only if it fits without growing or draining the ring.
+	const UINT64 prefix = p->buffer ? p->buffer_upload.hashed : 0;
+	p->ring = prefix && !pipeline && p->buffer_upload.bytes <= (4u << 20) && LodSnapshots::verifying() ?
+		existing_ring_alloc(q, p->buffer_upload.bytes, &p->at) : nullptr;
+	const UINT64 copied_prefix = p->ring ? prefix : 0;
+	if (!p->ring)
+		p->ring = ring_alloc(q, pipeline ? Dx12UploadHashPipeline::readback_size(bytes) : span, &p->at);
 	if (!p->ring)
 		return false;
+	p->snapshot_at = p->buffer && !pipeline && copied_prefix == prefix ? p->at : UINT64_MAX;
 	if (pipeline) {
 		if (!q->tables_submitted && !q->tables_recorded) {
 			pipeline->upload_tables(q->list);
@@ -414,7 +422,8 @@ static bool copy_upload(QueueHashes *q, PendingUpload *p)
 		}
 		pipeline->record(q->list, source, start + column, bytes, p->ring->resource, p->at);
 	} else {
-		q->list->CopyBufferRegion(p->ring->resource, p->at, source, start, span);
+		q->list->CopyBufferRegion(p->ring->resource, p->at, source, start - copied_prefix, span + copied_prefix);
+		p->at += copied_prefix;
 	}
 	p->fence = q->signalled + 1;
 	q->pending.push_back(*p);

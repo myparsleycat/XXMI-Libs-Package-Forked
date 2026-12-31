@@ -175,6 +175,7 @@ bool Dx12FilterOnlyChecks(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_o
 // For the shim context. All but the first are only for while a scope is open,
 // and what they return is not referenced.
 bool Dx12InDrawScope();
+bool Dx12PrepareMeshDraw();
 Dx12GraphicsCommandList *Dx12ScopeCommandList();
 bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 
@@ -220,6 +221,9 @@ class ResourceCopyOperation;
 void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding);
 const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
 bool Dx12InSkinDispatch();
+bool Dx12ChecksMeshSkin(UINT slot);
+uint32_t Dx12MeshSkinHash(UINT slot, DrawCallInfo *call, bool post);
+uint32_t Dx12MeshPartHash();
 bool Dx12MatchesSkinOutput(uint32_t output, uint32_t blend);
 uint32_t Dx12LodBlend(uint32_t checked_uv);
 void Dx12SkipSkinPosition(const TextureOverride *override);

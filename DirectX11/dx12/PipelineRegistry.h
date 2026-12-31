@@ -1,4 +1,5 @@
 #pragma once
+#include "../mesh/Declaration.h"
 
 #include <array>
 #include <condition_variable>
@@ -335,6 +336,7 @@ struct Dx12PipelineInfo {
 	// or where the description could not be read to its end.
 	bool shaders_known = true;
 	std::vector<Dx12InputElement> input_layout;
+	Mesh::Declaration mesh_inputs;
 	// Bit per vertex buffer slot the input layout reads
 	UINT vb_slots = 0;
 	UINT instance_slots = 0;
@@ -342,6 +344,7 @@ struct Dx12PipelineInfo {
 	UINT vb_read_slots = 0;
 	bool vb_reads_known = false;
 	bool reads_skin_texcoord = false;
+	DXGI_FORMAT skin_uv_format = DXGI_FORMAT_UNKNOWN;
 	mutable Dx12DrawFilter filter = {};
 
 	// What a graphics pipeline was created from, for creating it again

@@ -60,8 +60,13 @@ int main()
 		return 1;
 	DesktopDiagnostics::Record(frame, {"queue", "wait_failed"});
 	RecordLod(45, {7, 8, {9}, 10, 11, 12}, "ambiguous", 2);
-	if (Request({DIAG_QUERY, 2, 0, 0, 0, 1}, page, 1) || page.failures || page.dependencies != 1 ||
-	    page.events.size() != 1 || page.events.front().lod.blend != 12 || page.events.front().lod.candidates != 2 ||
-	    Request({DIAG_QUERY, 2, 0, 0, 0, 1, true}, queues, 1) || !queues.events.empty() || queues.next_after != 1)
+	RecordMesh(frame, "mesh_matched_views", {3, 4, 5, 6, 7, 8});
+	if (Request({DIAG_QUERY, 2, 0, 0, 0, 2}, page, 1) || page.failures || page.dependencies != 2 ||
+	    page.events.size() != 2 || page.events.front().lod.blend != 12 || page.events.front().lod.candidates != 2 ||
+	    page.events.back().stage != "lod" || page.events.back().lod.blend != 8 ||
+	    Request({DIAG_QUERY, 2, 0, 0, 0, 1, true}, queues, 1) || !queues.events.empty() || queues.next_after != 2)
 		return 1;
+	for (const auto &reason : page.reasons)
+		if (reason.stage != "lod")
+			return 1;
 }

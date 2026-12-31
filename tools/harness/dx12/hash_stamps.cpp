@@ -72,16 +72,23 @@ static void Dx12ForgetBufferHashes(TestResource *resource)
 	resource->hashes_forgotten++;
 }
 
+class Dx12Device {};
+struct LodSnapshots {
+	static constexpr bool verifying() { return true; }
+};
+
 #define ID3D12Resource TestResource
 #include "tracker.inc"
 #include "buffer.inc"
 #include "dred.inc"
 #undef ID3D12Resource
 
-static void track(TestResource *resource, LONG state = D3D12_RESOURCE_STATE_COMMON)
+static void track(TestResource *resource, LONG state = D3D12_RESOURCE_STATE_COMMON, ID3D12Heap *heap = nullptr)
 {
+	static Dx12Device device;
 	void *object = resource;
-	Dx12TrackResource(__uuidof(TestResource), &object, state);
+	Dx12TrackResource(__uuidof(TestResource), &object, state,
+		heap ? Dx12DHashTracking::placed : Dx12DHashTracking::committed, &device, heap);
 }
 
 static TestResource* find_buffer(UINT64 va, UINT64 expected_offset)
@@ -174,6 +181,23 @@ static void test_va_stamps()
 	assert(!Dx12GetResourceInfo(&readback, &info));
 	assert(Dx12FindBufferStamp(start) == first_stamp);
 	assert(readback.hashes_forgotten == 1);
+
+	TestResource placed(start, 4 * page), alias(start + 3 * page, page);
+	auto *heap = reinterpret_cast<ID3D12Heap *>(&placed);
+	track(&placed, D3D12_RESOURCE_STATE_COMMON, heap);
+	first_stamp = Dx12FindBufferStamp(start);
+	track(&alias, D3D12_RESOURCE_STATE_COMMON, heap);
+	assert(Dx12FindBufferStamp(start) != first_stamp);
+	alias.Release();
+	assert(Dx12GetResourceInfo(&placed, &info) && !Dx12UnaliasedMeshBuffer(info));
+	placed.Release();
+
+	TestResource writable(start, page);
+	track(&writable);
+	first_stamp = Dx12FindBufferStamp(start);
+	Dx12InvalidateMeshInput(&writable);
+	assert(Dx12FindBufferStamp(start) != first_stamp);
+	writable.Release();
 }
 
 static char fault_note[512];

@@ -17,6 +17,7 @@ This reference compares the fork with [SpectrumQT/XXMI-Libs-Package at `eee4e2af
 * [Explicit materials](materials/README.md) bind textures and apply cutout, emission and color adjustments to a draw.
 * [Sampler states](resources/sampler-states.md) bind a sampler to a slot such as `ps-s0` on D3D11 or an additional graphics sampler register on D3D12.
 * [RGBA texture fingerprints](filters/fingerprints.md) match channel values and spatial layout using `match_fingerprint` and `match_distance`.
+* [Buffer fingerprints](../mesh-fingerprints.md#direct-ini-declarations) select a Position, Blend, Texcoord or index buffer with `fingerprint` in a TextureOverride section.
 * [Resource queries](resources/resource-metadata.md#fork-extensions) measure fingerprint distance or read game constant buffers with `Uint` and `Float`.
 * [D3D12 skinning](resources/README.md#direct3d-12-skinning) associates mesh overrides with `dx12_skin_group` and `dx12_skin_role`.
 

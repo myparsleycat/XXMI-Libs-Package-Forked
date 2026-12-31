@@ -31,6 +31,7 @@ struct Dx12ResourceInfo {
 	bool dhash_output;
 	// Whether Map can be expected to work
 	bool cpu_accessible;
+	bool mesh_read_only;
 	// Buffers only
 	UINT64 va;
 
@@ -72,6 +73,12 @@ struct Dx12ResourceInfo {
 	// Tells the resource from one created at its address after it was
 	// destroyed. Never 0.
 	UINT64 serial;
+
+	bool static_mesh_buffer() const
+	{
+		return mesh_read_only && !placed &&
+			!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	}
 };
 
 // Calls back once when D3D12 destroys the object. One callback per object.
@@ -96,6 +103,9 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 	Dx12Device *device = nullptr, ID3D12Heap *placement = nullptr);
 
 bool Dx12UniquePlacement(const Dx12ResourceInfo &buffer, UINT64 address, UINT64 bytes);
+bool Dx12UnaliasedMeshBuffer(const Dx12ResourceInfo &buffer);
+void Dx12InvalidateMeshInput(ID3D12Resource *resource);
+void Dx12InvalidateMeshInput(UINT64 address);
 
 UINT64 Dx12ResourceSerial(ID3D12Resource *resource);
 bool Dx12GetResourceInfo(ID3D12Resource *resource, Dx12ResourceInfo *info);

@@ -23,6 +23,7 @@ struct Dx12BufferHash {
 	uint32_t data_hash;
 	// dx12_frame when the copy was recorded
 	UINT frame;
+	UINT64 mesh_version;
 };
 
 // What a copy into a buffer of the GPU's memory writes, kept by the list it is
@@ -58,6 +59,7 @@ struct Dx12BufferWrite {
 		bool valid;
 		bool pending;
 		UINT64 check;
+		UINT64 mesh_version;
 	};
 	ID3D12Resource *dst;
 	UINT64 dst_offset, bytes;
@@ -88,6 +90,8 @@ struct Dx12BufferWrite {
 	UINT64 version;
 	bool placed_hashed;
 	bool sample;
+	bool static_source;
+	UINT64 mesh_version;
 };
 
 // The writes of a list. What the ranges of all resources have is as of the
@@ -141,7 +145,7 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *writes, ID3D12CommandQueue *
 void Dx12HashBufferUploadNow(const Dx12BufferUpload *upload);
 // Sets the hash a deferred upload came to, data_hash NULL for none, and the
 // same for what copies from the GPU's memory took of it meanwhile
-void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_hash);
+void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_hash, UINT64 mesh_version = 0);
 // For a list reset or released without having been executed
 void Dx12AbandonBufferWrites(Dx12ListBufferWrites *writes);
 

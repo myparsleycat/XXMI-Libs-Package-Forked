@@ -26,11 +26,6 @@ D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE Dx12GraphicsCommandList::GetType()
 	return mOrig->GetType();
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SOSetTargets(UINT StartSlot, UINT NumViews, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *pViews)
-{
-	mOrig->SOSetTargets(StartSlot, NumViews, pViews);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginQuery(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index)
 {
 	mOrig->BeginQuery(pQueryHeap, Type, Index);
@@ -39,11 +34,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginQuery(ID3D12QueryHeap *pQue
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::EndQuery(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index)
 {
 	mOrig->EndQuery(pQueryHeap, Type, Index);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex, UINT NumQueries, ID3D12Resource *pDestinationBuffer, UINT64 AlignedDestinationBufferOffset)
-{
-	mOrig->ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetMarker(UINT Metadata, const void *pData, UINT Size)
@@ -86,19 +76,9 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetViewInstanceMask(UINT Mask)
 	mOrig->SetViewInstanceMask(Mask);
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::WriteBufferImmediate(UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes)
-{
-	mOrig->WriteBufferImmediate(Count, pParams, pModes);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession)
 {
 	mOrig->SetProtectedResourceSession(pProtectedResourceSession);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures, const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData)
-{
-	mOrig->EmitRaytracingAccelerationStructurePostbuildInfo(pDesc, NumSourceAccelerationStructures, pSourceAccelerationStructureData);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::RSSetShadingRate(D3D12_SHADING_RATE baseShadingRate, const D3D12_SHADING_RATE_COMBINER *combiners)

@@ -29,6 +29,334 @@ if mode in ('remap', 'missing') or poses:
     table = struct.pack('<3H', 0, 0, 1)
     (folder / 'bones.buf').write_bytes(table[:4] if mode == 'missing' else table)
 indices = struct.pack('<6H', 0, 1, 2, 0, 2, 3)
+if mode == 'mesh':
+    variant = sys.argv[4]
+    if variant not in ('original', 'updated', 'rival', 'retargeted', 'competing', 'multiple',
+                       'filter', 'short', 'partial', 'descriptor', 'unchecked', 'missing-binding', 'rebound'):
+        raise ValueError(variant)
+    anchor = sys.argv[5] if len(sys.argv) > 5 else 'ib'
+    selector = sys.argv[6] if len(sys.argv) > 6 else None
+    original_positions = b''.join(struct.pack('<3fI', *p, 0) for p in struct.iter_unpack('<3f', positions))
+    original_weights = weights
+    if variant == 'original':
+        positions = original_positions
+    else:
+        positions = b''.join(struct.pack('<3fI', *p, 1) for p in struct.iter_unpack('<3f', positions))
+        if anchor == 'vb2' and variant != 'descriptor':
+            weights = bytearray(weights)
+            struct.pack_into('<I', weights, 28, 5)
+    if variant == 'rival':
+        weights = bytearray(weights)
+        struct.pack_into('<I', weights, 32 + 16, 3)
+    current = indices if variant == 'original' else struct.pack('<6I', *struct.unpack('<6H', indices))
+    anchors = {
+        'ib': buffer_hash(current if variant == 'retargeted' else indices, 2),
+        'vb0': buffer_hash(positions if variant == 'retargeted' else original_positions),
+        'vb2': buffer_hash(weights if variant == 'retargeted' else original_weights),
+    }
+    (folder / 'streams.buf').write_bytes(positions + uv + weights + current)
+    (folder / 'replacement.buf').write_bytes(replacement[:-32] if variant == 'short' else replacement)
+    if selector:
+        log = next(folder.parent.glob('FrameAnalysis/FrameAnalysis-*/log.txt'))
+        tokens = {}
+        for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+            fields = line.split()
+            if not fields or fields[0] == 'skinning':
+                continue
+            for field in fields:
+                if not field.startswith('fingerprint=bf1:'):
+                    continue
+                token = field.partition('=')[2]
+                _, role, slot, *_ = token.split(':')
+                key = 'ib' if role == 'ib' else 'vb' + slot
+                previous = tokens.setdefault(key, token)
+                assert previous == token
+        required = {'vb0', 'vb1', 'vb2', 'ib'} if anchor == 'independent' else {'ib'}
+        assert required <= tokens.keys(), f'Missing original buffer fingerprints: {required - tokens.keys()}'
+
+    def identify(slot, source):
+        exact = f"hash = {buffer_hash(source, 2 if slot == 'ib' else 1)}"
+        if not selector:
+            return exact
+        token = tokens[slot]
+        if selector == 'dual':
+            return f"{exact}\nfingerprint = {token[:-64]}{'f' * 64}\nfingerprint = {token}"
+        if selector == 'invalid-dual':
+            return f'{exact}\nfingerprint = {token[:-1]}'
+        if selector == 'invalid-exact':
+            return f'hash = {buffer_hash(current, 2)}\nfingerprint = {token[:-1]}'
+        if selector in ('exact-first', 'exact-last'):
+            hashes = [buffer_hash(current, 2), buffer_hash(indices, 2)]
+            if selector == 'exact-last':
+                hashes.reverse()
+            return f'''hash = {hashes[0]}
+fingerprint = {token}
+match_index_count = 6
+ib = ResourceIndices
+
+[TextureOverrideOther]
+hash = {hashes[1]}
+fingerprint = {token}'''
+        if selector == 'malformed':
+            token = token[:-1]
+        if selector == 'filtered':
+            return f'fingerprint = {token}\nmatch_instance_count = 7'
+        return f'fingerprint = {token}'
+
+    check = 'pre checktextureoverride = vb2' if anchor == 'vb2' else f'checktextureoverride = {anchor}'
+    if anchor != 'ib':
+        check += '\nchecktextureoverride = ib'
+    def override(key):
+        condition = 'match_instance_count = 7' if variant == 'filter' else ''
+        return f'''[TextureOverrideMesh{key}]
+hash = {anchors[key]}
+match_index_count = 6
+{condition}
+handling = skip
+ResourceSaved = ref vb2
+vb2 = ResourceReplacement
+drawindexed = 6, 0, 0
+post vb2 = ref ResourceSaved
+'''
+    if anchor == 'index':
+        check = 'checktextureoverride = ib'
+        (folder / 'index.buf').write_bytes(bytes(12))
+        action = 'handling = skip' if selector in ('skip', 'parts') else 'ib = ResourceIndices'
+        declarations = f'''[TextureOverrideIndices]
+{identify('ib', indices) if selector else 'hash = ' + anchors['ib']}
+match_index_count = {3 if selector == 'range' else 6}
+{action}
+
+[ResourceIndices]
+type = Buffer
+format = R16_UINT
+filename = index.buf
+'''
+        if selector in ('post', 'post-rebound'):
+            (folder / 'index.buf').write_bytes(current)
+            declarations = f'''[Constants]
+global $seen = 0
+
+[TextureOverrideIndices]
+{identify('ib', indices)}
+match_index_count = 6
+if $seen
+  handling = skip
+endif
+draw = 0, 0
+{'ib = ResourceIndices' if selector == 'post-rebound' else ''}
+post $seen = 1
+
+[ResourceIndices]
+type = Buffer
+format = R32_UINT
+filename = index.buf
+'''
+        if selector == 'parts':
+            check = 'checktextureoverride = vb1'
+            (folder / 'index.buf').write_bytes(indices * 2)
+            declarations += f'''
+[TextureOverrideStream]
+{identify('vb1', uv)}
+checktextureoverride = ib
+
+[TextureOverridePart]
+{identify('ib', indices)}
+match_first_index = 0
+handling = skip
+if index_count == 6
+  run = CommandListPart
+endif
+
+[CommandListPart]
+ib = ResourceIndices
+vb2 = ResourceReplacement
+drawindexed = 6, 6, 0
+'''
+        if variant == 'rebound':
+            check = 'ib = ResourceOther\n' + check
+            (folder / 'other.buf').write_bytes(current)
+            declarations += '''
+[ResourceOther]
+type = Buffer
+format = R32_UINT
+filename = other.buf
+'''
+    elif anchor == 'independent':
+        checks, resources = [], []
+        for slot, source, dest, spec in (
+            ('vb0', original_positions, struct.pack('<4f', .125, 0, 0, 0) * 4, 'stride = 16'),
+            ('vb1', uv, struct.pack('<4f', *([.375] * 4)), 'stride = 4'),
+            ('vb2', original_weights, replacement, 'stride = 32'),
+            ('ib', indices, struct.pack('<6H', 2, 1, 0, 2, 0, 3), 'format = R16_UINT'),
+        ):
+            checks.append(f'checktextureoverride = {slot}')
+            (folder / f'{slot}.buf').write_bytes(dest)
+            resources.append(f'''[TextureOverride{slot}]
+{identify(slot, source)}
+{slot} = Resource{slot}
+
+[Resource{slot}]
+type = Buffer
+{spec}
+filename = {slot}.buf
+''')
+        declarations = '\n'.join(resources)
+        if selector == 'dynamic':
+            checks[1] = 'checktextureoverride = vb[$slot]'
+            declarations = '[Constants]\nglobal $slot = 1\n\n' + declarations
+        check = '\n'.join(checks)
+        if selector in ('run', 'short-run', 'short-pre-run'):
+            if selector != 'run':
+                (folder / 'vb0.buf').write_bytes(struct.pack('<4f', .125, 0, 0, 0) * 3)
+            declarations = f'''[TextureOverridePosition]
+{identify('vb0', original_positions)}
+{'pre run' if selector == 'short-pre-run' else 'run'} = CommandListPosition
+
+[CommandListPosition]
+vb0 = ResourcePosition
+
+[ResourcePosition]
+type = Buffer
+stride = 16
+filename = vb0.buf
+'''
+        if selector in ('skin-resize', 'skin-shared'):
+            (folder / 'vb0.buf').write_bytes(struct.pack('<4f', .125, 0, 0, 0) * 10)
+            (folder / 'vb2.buf').write_bytes(replacement[:32] * 10)
+            declarations = f'''[TextureOverrideCapacity]
+{identify('vb2', original_weights)}
+override_byte_stride = 16
+override_vertex_count = 10
+
+[TextureOverrideSkin]
+{identify('vb2', original_weights)}
+handling = skip
+vb0 = Resourcevb0
+vb2 = Resourcevb2
+draw = 10, 0
+
+[Resourcevb0]
+type = Buffer
+stride = 16
+filename = vb0.buf
+
+[Resourcevb2]
+type = Buffer
+stride = 32
+filename = vb2.buf
+'''
+            if selector == 'skin-shared':
+                descriptor = struct.pack('<6I', len(original_positions), 0, 1 | 8 | 16, 0, 0, 0)
+                declarations += f'''
+[TextureOverrideOtherOutput]
+hash = {crc32c(descriptor):08x}
+override_byte_stride = 16
+override_vertex_count = 6
+'''
+        if selector == 'resize':
+            declarations = resources[0] + f'''
+[TextureOverrideCapacity]
+{identify('vb0', original_positions)}
+override_byte_stride = 16
+override_vertex_count = 8
+'''
+        if selector in ('conflict', 'priority', 'filtered-hash', 'group'):
+            other = 'fingerprint = ' + tokens['ib'] if selector in ('conflict', 'group') else 'hash = ' + buffer_hash(current, 2)
+            if selector == 'group':
+                other += '\nmatch_priority = 2\nmatch_first_index = 0'
+            if selector == 'filtered-hash':
+                other += '\nmatch_instance_count = 7'
+            (folder / 'other.buf').write_bytes(struct.pack('<6H', 1, 0, 2, 1, 2, 3))
+            declarations += f'''
+[TextureOverrideAnother]
+{other}
+ib = ResourceOther
+
+[ResourceOther]
+type = Buffer
+format = R16_UINT
+filename = other.buf
+'''
+    elif anchor == 'position':
+        check = 'checktextureoverride = vb0'
+        declarations = f'''[TextureOverridePosition]
+hash = {anchors['vb0']}
+vb0 = ResourcePosition
+
+[ResourcePosition]
+type = Buffer
+stride = 16
+filename = position.buf
+'''
+        (folder / 'position.buf').write_bytes(b''.join(
+            struct.pack('<4f', x + .5, y, z, 0) for x, y, z, _ in struct.iter_unpack('<4f', original_positions)))
+    elif anchor in ('bindings', 'binding'):
+        check = 'checktextureoverride = vb2'
+        declarations = f'''[TextureOverrideBlend]
+hash = {anchors['vb2']}
+vb2 = ResourceReplacement
+'''
+        if anchor == 'bindings':
+            if variant != 'unchecked':
+                check = 'checktextureoverride = vb0\n' + check
+            if variant != 'missing-binding':
+                declarations += f'''
+[TextureOverridePosition]
+hash = {anchors['vb0']}
+vb0 = ResourcePosition
+
+[ResourcePosition]
+type = Buffer
+stride = 16
+filename = position.buf
+'''
+                (folder / 'position.buf').write_bytes(struct.pack('<4f', .125, 0, 0, 0) * 4)
+    else:
+        declarations = override(anchor)
+    if variant == 'competing':
+        declarations += '\n' + override('ib')
+    elif variant == 'multiple':
+        check = 'checktextureoverride = vb0\nchecktextureoverride = ib'
+        declarations = f'''[TextureOverrideMeshSave]
+hash = {anchors['ib']}
+match_priority = 0
+match_index_count = 6
+ResourceSaved = ref vb2
+post vb2 = ref ResourceSaved
+
+[TextureOverrideMeshDraw]
+hash = {anchors['ib']}
+match_priority = 1
+match_index_count = 6
+handling = skip
+vb2 = ResourceReplacement
+drawindexed = 6, 0, 0
+'''
+    elif variant == 'partial':
+        check = 'checktextureoverride = vb0\nchecktextureoverride = ib'
+        declarations += f'''
+[TextureOverrideExact]
+hash = {buffer_hash(positions)}
+match_index_count = 6
+ResourceExact = ref vb0
+
+[ResourceExact]
+'''
+    (folder / 'test.ini').write_text(f'''[ShaderRegexInputs]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+{check}
+
+{declarations}
+
+[ResourceSaved]
+
+[ResourceReplacement]
+type = Buffer
+stride = 32
+filename = replacement.buf
+''')
+    sys.exit(0)
 if 'padded' in sys.argv[4:]:
     positions += positions[:12] * 2
     uv += bytes(8)

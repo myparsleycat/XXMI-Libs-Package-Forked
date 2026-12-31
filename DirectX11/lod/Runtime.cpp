@@ -26,7 +26,7 @@ static bool collect_bones(const uint8_t *data, LodPalette &palette)
 {
 	VertexWeights vertex;
 	memcpy(&vertex, data, sizeof(vertex));
-	float total = 0;
+	double total = 0;
 	for (int j = 0; j < 4; ++j) {
 		const auto value = vertex.weights[j];
 		const auto index = vertex.indices[j];
@@ -36,7 +36,7 @@ static bool collect_bones(const uint8_t *data, LodPalette &palette)
 			palette.set(index);
 		total += value;
 	}
-	return total >= 0.99f && total <= 1.01f;
+	return Mesh::valid_weight_sum(total);
 }
 
 static std::shared_ptr<CustomResource> weight_buffer(const std::wstring &name, uint32_t bytes, void *data)
@@ -995,7 +995,7 @@ static bool direct_weights(const LodDeclaration &tag, const TextureOverride &sec
 		Vertex before, after;
 		memcpy(&before, original.data + offset, sizeof(before));
 		memcpy(&after, mod.data + offset, sizeof(after));
-		float sum = 0;
+		double sum = 0;
 		for (unsigned i = 0; i < 4; ++i) {
 			if (!mapping.empty()) {
 				if (!after.weights[i])
@@ -1011,7 +1011,7 @@ static bool direct_weights(const LodDeclaration &tag, const TextureOverride &sec
 				return false;
 			sum += after.weights[i];
 		}
-		if (sum < 0.99f || sum > 1.01f)
+		if (!Mesh::valid_weight_sum(sum))
 			return false;
 		if (plan.translated)
 			memcpy(static_cast<uint8_t *>(plan.translated->initial_data) + offset, &after, sizeof(after));

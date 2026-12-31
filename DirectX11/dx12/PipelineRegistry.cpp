@@ -1484,6 +1484,7 @@ static void set_input_layout(Dx12PipelineInfo *info, const D3D12_INPUT_LAYOUT_DE
 		return;
 
 	info->input_layout.resize(layout->NumElements);
+	info->mesh_inputs = Mesh::Declaration::parse(layout->pInputElementDescs, layout->NumElements);
 	for (i = 0; i < layout->NumElements; i++) {
 		const D3D12_INPUT_ELEMENT_DESC *element = &layout->pInputElementDescs[i];
 		Dx12InputElement *out = &info->input_layout[i];
@@ -1512,6 +1513,7 @@ static void set_input_slots_read(Dx12PipelineInfo *info, const D3D12_SHADER_BYTE
 		return;
 	info->vb_reads_known = true;
 	bool position = false, texcoord = false;
+	bool float_position = false;
 	for (const Dx12InputElement &layout : info->input_layout) {
 		if (layout.slot >= 32)
 			continue;
@@ -1520,13 +1522,21 @@ static void set_input_slots_read(Dx12PipelineInfo *info, const D3D12_SHADER_BYTE
 				info->vb_read_slots |= 1u << layout.slot;
 				if (!layout.per_instance) {
 					position |= layout.slot == 0 && !layout.index && !_stricmp(input.name, "POSITION");
-					texcoord |= layout.slot == 1 && !_stricmp(input.name, "TEXCOORD");
+					float_position |= !layout.slot && !layout.index && !layout.offset && !_stricmp(input.name, "POSITION") &&
+						(layout.format == DXGI_FORMAT_R32G32B32_FLOAT || layout.format == DXGI_FORMAT_R32G32B32A32_FLOAT);
+					if (layout.slot == 1 && !_stricmp(input.name, "TEXCOORD")) {
+						texcoord = true;
+						if (!layout.index)
+							info->skin_uv_format = layout.format;
+					}
 				}
 				break;
 			}
 		}
 	}
 	info->reads_skin_texcoord = position && texcoord;
+	if (!float_position)
+		info->skin_uv_format = DXGI_FORMAT_UNKNOWN;
 }
 
 Dx12PipelineInfo::~Dx12PipelineInfo()

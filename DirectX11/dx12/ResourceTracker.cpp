@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "BufferHash.h"
+#include "../lod/Geometry.h"
 
 // {5D0C2A8E-93B4-4F0E-9C57-3E1B7A64D2F1}
 static const GUID DestructionNotifierGuid = { 0x5d0c2a8e, 0x93b4, 0x4f0e, { 0x9c, 0x57, 0x3e, 0x1b, 0x7a, 0x64, 0xd2, 0xf1 } };
@@ -143,6 +144,7 @@ struct BufferRange {
 
 static SRWLOCK buffer_lock = SRWLOCK_INIT;
 static std::map<UINT64, BufferRange> buffers;
+static void stamp_buffer(UINT64 va, UINT64 end);
 
 // The fast VA lookup keeps only one resource at an address. Placement
 // checks also need older aliases, nested ranges and readback buffers.
@@ -150,6 +152,20 @@ struct PlacementIndex {
 	using Start = std::pair<UINT64, UINT64>; // GPU address and resource serial
 	std::map<UINT64, std::map<Start, UINT64>> ranges;
 	std::unordered_map<ID3D12Heap*, size_t> opaque;
+	struct Span { UINT64 end, serial; };
+	std::unordered_map<ID3D12Heap*, std::map<UINT64, Span>> meshes;
+
+	bool unique(UINT64 serial, UINT64 address, UINT64 bytes) const
+	{
+		for (const auto &[width, group] : ranges) {
+			// At or before address - width even the longest buffer ends before the query.
+			UINT64 first = address >= width ? address - width + 1 : 0;
+			for (auto it = group.lower_bound({first, 0}); it != group.end() && it->first.first < address + bytes; ++it)
+				if (it->first.second != serial && it->second > address)
+					return false;
+		}
+		return true;
+	}
 };
 
 static std::shared_mutex placement_lock;
@@ -161,6 +177,27 @@ static void add_placement(const Dx12ResourceInfo &info)
 		return;
 	std::unique_lock lock(placement_lock);
 	auto &index = placements[info.device];
+	// A destroyed alias can leave different bytes behind. Keep only disjoint
+	// buffers that have never shared storage during their lifetime.
+	if (info.placement) {
+		auto heap = index.meshes.find(info.placement);
+		if (heap != index.meshes.end()) {
+			auto &spans = heap->second;
+			auto it = info.va ? spans.lower_bound(info.va) : spans.begin();
+			if (it != spans.begin() && std::prev(it)->second.end > info.va)
+				--it;
+			while (it != spans.end() && (!info.va || it->first < info.va + info.desc.Width)) {
+				// An alias disqualifies every view of the original resource.
+				stamp_buffer(it->first, it->second.end);
+				it = spans.erase(it);
+			}
+			if (spans.empty())
+				index.meshes.erase(heap);
+		}
+		if (info.va && info.heap_type == D3D12_HEAP_TYPE_DEFAULT && LodSnapshots::verifying() && !index.opaque.contains(info.placement) &&
+		    index.unique(info.serial, info.va, info.desc.Width))
+			index.meshes[info.placement].emplace(info.va, PlacementIndex::Span{info.va + info.desc.Width, info.serial});
+	}
 	if (info.va) {
 		auto &ranges = index.ranges[std::bit_ceil(info.desc.Width)];
 		ranges.emplace(PlacementIndex::Start{info.va, info.serial}, info.va + info.desc.Width);
@@ -176,6 +213,11 @@ static void remove_placement(const Dx12ResourceInfo &info)
 	auto device = placements.find(info.device);
 	auto &index = device->second;
 	if (info.va) {
+		if (info.placement) {
+			auto heap = index.meshes.find(info.placement);
+			if (heap != index.meshes.end() && heap->second.erase(info.va) && heap->second.empty())
+				index.meshes.erase(heap);
+		}
 		auto group = index.ranges.find(std::bit_ceil(info.desc.Width));
 		group->second.erase({info.va, info.serial});
 		if (group->second.empty())
@@ -215,7 +257,6 @@ static volatile LONG64* va_coarse_stamp(UINT64 granule)
 	return &va_coarse_stamps[(granule * 0x9e3779b97f4a7c15ull) >> 52];
 }
 
-// With buffer_lock held
 static void stamp_buffer(UINT64 va, UINT64 end)
 {
 	UINT64 last_byte = end > va ? end - 1 : va;
@@ -320,6 +361,9 @@ static bool decays(const Dx12ResourceInfo &info)
 		 || (info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
 }
 
+// Once enabled, existing inputs still need invalidation across configuration reloads.
+static std::atomic<bool> track_mesh_writes;
+
 void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking,
 	Dx12Device *device, ID3D12Heap *placement)
 {
@@ -346,8 +390,12 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 			|| heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD
 			|| (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
 	}
-	if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+	if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 		info.va = resource->GetGPUVirtualAddress();
+		info.mesh_read_only = info.device && info.heap_type == D3D12_HEAP_TYPE_DEFAULT && LodSnapshots::verifying();
+		if (info.mesh_read_only && !track_mesh_writes.load(std::memory_order_relaxed))
+			track_mesh_writes.store(true, std::memory_order_relaxed);
+	}
 	if (initial_state != DX12_STATE_UNKNOWN && decays(info) && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 		initial_state = D3D12_RESOURCE_STATE_COMMON;
 	info.state = info.top_state = initial_state;
@@ -410,14 +458,20 @@ bool Dx12UniquePlacement(const Dx12ResourceInfo &buffer, UINT64 address, UINT64 
 	auto device = placements.find(buffer.device);
 	if (device == placements.end() || device->second.opaque.contains(buffer.placement))
 		return false;
-	for (const auto &[width, ranges] : device->second.ranges) {
-		// At or before address - width even the longest buffer ends before the query.
-		UINT64 first = address >= width ? address - width + 1 : 0;
-		for (auto it = ranges.lower_bound({first, 0}); it != ranges.end() && it->first.first < address + bytes; ++it)
-			if (it->first.second != buffer.serial && it->second > address)
-				return false;
-	}
-	return true;
+	return device->second.unique(buffer.serial, address, bytes);
+}
+
+bool Dx12UnaliasedMeshBuffer(const Dx12ResourceInfo &buffer)
+{
+	std::shared_lock lock(placement_lock);
+	auto device = placements.find(buffer.device);
+	if (device == placements.end())
+		return false;
+	auto heap = device->second.meshes.find(buffer.placement);
+	if (heap == device->second.meshes.end())
+		return false;
+	auto it = heap->second.find(buffer.va);
+	return it != heap->second.end() && it->second.serial == buffer.serial;
 }
 
 static UINT64 lookup_resource(ID3D12Resource *resource, Dx12ResourceInfo *info)
@@ -445,6 +499,29 @@ UINT64 Dx12ResourceSerial(ID3D12Resource *resource)
 bool Dx12GetResourceInfo(ID3D12Resource *resource, Dx12ResourceInfo *info)
 {
 	return lookup_resource(resource, info) != 0;
+}
+
+void Dx12InvalidateMeshInput(ID3D12Resource *resource)
+{
+	if (!resource || !track_mesh_writes.load(std::memory_order_relaxed))
+		return;
+	auto *shard = shard_of(resource);
+	AcquireSRWLockExclusive(&shard->lock);
+	auto it = shard->resources.find(resource);
+	if (it != shard->resources.end() && it->second.mesh_read_only) {
+		auto &info = it->second;
+		info.mesh_read_only = false;
+		stamp_buffer(info.va, info.va + info.desc.Width);
+	}
+	ReleaseSRWLockExclusive(&shard->lock);
+}
+
+void Dx12InvalidateMeshInput(UINT64 address)
+{
+	ID3D12Resource *resource;
+	UINT64 offset;
+	if (address && track_mesh_writes.load(std::memory_order_relaxed) && Dx12FindBuffer(address, &resource, &offset))
+		Dx12InvalidateMeshInput(resource);
 }
 
 bool Dx12FindReadbackBuffer(UINT64 va, ID3D12Resource **resource, Dx12ResourceInfo *info)

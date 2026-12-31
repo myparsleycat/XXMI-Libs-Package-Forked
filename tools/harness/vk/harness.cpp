@@ -89,7 +89,7 @@ extern "C" __declspec(dllexport) DWORD RTSSHooksCompatibility = 0;
 	X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
 	X(CmdBindDescriptorSets) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) X(CreateImage) X(DestroyImage) \
 	X(GetImageMemoryRequirements) X(BindImageMemory) X(CmdCopyBufferToImage) X(CreateSampler) X(DestroySampler) \
-	X(CmdFillBuffer) X(CmdCopyImage)
+	X(CmdFillBuffer) X(CmdUpdateBuffer) X(CmdCopyImage)
 
 static struct {
 #define X(name) PFN_vk##name name;
@@ -201,6 +201,9 @@ int main(int argc, char **argv)
 	static const uint16_t indices[6] = { 0, 1, 2, 0, 2, 3 };
 	bool instance_path = false, load_dll = true, pool_path = false, share = true, profile = false;
 	bool lod = false, transition = false, lod_parts = false, lod_once = false;
+	bool mesh_draw = false, mesh32 = false, mesh_range = false, mesh_bones = false;
+	bool mesh_mapped = false, mesh_recycle = false;
+	bool mesh_overwrite = false;
 	bool lod_packed = false, lod_uniform = false, lod_split = false;
 	bool lod_compact = false, lod_mismatch = false, lod_chain = false, lod_reversed = false, lod_automatic = false;
 	unsigned lod_base = 0;
@@ -366,6 +369,19 @@ int main(int argc, char **argv)
 			map2 = true;
 		else if (!strcmp(argv[i], "--lod"))
 			lod = true;
+		else if (!strcmp(argv[i], "--mesh-range"))
+			mesh_range = true;
+		else if (!strcmp(argv[i], "--mesh-bones"))
+			mesh_bones = true;
+		else if (!strcmp(argv[i], "--mesh-recycle"))
+			mesh_recycle = true;
+		else if (!strcmp(argv[i], "--mesh-overwrite"))
+			mesh_overwrite = true;
+		else if (!strcmp(argv[i], "--mesh") || !strcmp(argv[i], "--mesh32") || !strcmp(argv[i], "--mesh-mapped")) {
+			mesh_draw = lod = pool_path = true;
+			mesh_mapped = !strcmp(argv[i], "--mesh-mapped");
+			mesh32 = !strcmp(argv[i], "--mesh32");
+		}
 		else if (!strcmp(argv[i], "--lod-automatic"))
 			lod_automatic = lod = true;
 		else if (!strcmp(argv[i], "--lod-packed"))
@@ -1091,7 +1107,7 @@ int main(int argc, char **argv)
 		{ 0, lod ? 12u : unsigned(sizeof(Vertex)), VK_VERTEX_INPUT_RATE_VERTEX },
 		{ 1, 4, VK_VERTEX_INPUT_RATE_VERTEX }, { 2, 32, VK_VERTEX_INPUT_RATE_VERTEX }
 	};
-	VkVertexInputAttributeDescription attributes[3] = {
+	VkVertexInputAttributeDescription attributes[4] = {
 		{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
 		{ 1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 12 },
 		{ 2, 0, VK_FORMAT_R8G8B8A8_UINT, 28 },
@@ -1109,6 +1125,8 @@ int main(int argc, char **argv)
 	VkPipeline pipeline;
 	if (lod) {
 		attributes[1] = {1, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+		if (mesh_draw)
+			bindings[0].stride = 16;
 		if (lod_packed) {
 			bindings[0].stride = 16;
 			bindings[1].stride = lod_uniform ? 8 : 12;
@@ -1116,6 +1134,7 @@ int main(int argc, char **argv)
 			attributes[1].format = VK_FORMAT_R32G32_SFLOAT;
 		}
 		attributes[2] = {2, 1, VK_FORMAT_R8G8B8A8_UINT, 0};
+		attributes[3] = {3, 2, VK_FORMAT_R32G32B32A32_UINT, 16};
 		for (auto &binding : bindings)
 			binding.binding += lod_base;
 		for (auto &attribute : attributes)
@@ -1123,7 +1142,7 @@ int main(int argc, char **argv)
 	}
 	input.vertexBindingDescriptionCount = lod ? 3 : 1;
 	input.pVertexBindingDescriptions = bindings;
-	input.vertexAttributeDescriptionCount = 3;
+	input.vertexAttributeDescriptionCount = mesh_draw && mesh_bones ? 4 : 3;
 	input.pVertexAttributeDescriptions = attributes;
 	assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	viewport_state.viewportCount = 1;
@@ -1158,6 +1177,11 @@ int main(int argc, char **argv)
 	pipeline_info.renderPass = pass;
 	if (compatible_pass)
 		CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &pipeline_info.renderPass));
+	if (mesh_draw && mesh_recycle) {
+		CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
+		vk.DestroyPipeline(device, pipeline, NULL);
+		bindings[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+	}
 	CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
 	VkPipeline lower_pipeline = VK_NULL_HANDLE;
 	if (lod_packed) {
@@ -1202,19 +1226,28 @@ int main(int argc, char **argv)
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &staging_memory);
 	VkBuffer vb = make_buffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &vb_memory);
-	VkBuffer ib = make_buffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	VkBuffer ib = make_buffer(mesh_range ? 24 : sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ib_memory);
 	void *mapped;
 	bool late = !strcmp(upload, "late"), staging_mapped = true;
 	VkBuffer lod_streams[6]{};
 	VkDeviceMemory lod_memory[6]{};
 	const unsigned stream_count = lod_split ? 4 : lod_packed ? 2 : lod_compact ? 6 : 3;
-	const auto upload_lod = [&]<unsigned Count>(const LodInputs<Count> &inputs) {
+	uint8_t mesh_indices[24];
+	std::vector<uint8_t> mesh_streams[3];
+	const auto upload_lod = [&]<unsigned Count, unsigned Width, class Index>(const LodInputs<Count, Width, Index> &inputs) {
+		if (mesh_draw)
+			memcpy(mesh_indices, inputs.indices, sizeof(inputs.indices));
 		const void *data[]{inputs.positions, inputs.uv, inputs.weights};
 		const size_t sizes[]{sizeof(inputs.positions), sizeof(inputs.uv), sizeof(inputs.weights)};
 		for (unsigned i = 0; i < stream_count; ++i) {
 			const auto stride = sizes[i % 3] / Count;
-			lod_streams[i] = make_buffer(stride * (i < 3 ? Count : 3), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+			if (mesh_draw && i < 3) {
+				const auto *start = static_cast<const uint8_t *>(data[i]);
+				mesh_streams[i].assign(start, start + sizes[i]);
+			}
+			lod_streams[i] = make_buffer(stride * (i < 3 ? Count : 3), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+				(mesh_draw ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
 				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &lod_memory[i]);
 			CHECK(vk.MapMemory(device, lod_memory[i], 0, VK_WHOLE_SIZE, 0, &mapped));
 			if (i < 3)
@@ -1251,7 +1284,11 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-	} else if (lod_automatic)
+	} else if (mesh32)
+		upload_lod(LodInputs<4, 4, uint32_t>{});
+	else if (mesh_draw)
+		upload_lod(LodInputs<4, 4>{});
+	else if (lod_automatic)
 		upload_lod(LodInputs<40>{});
 	else if (lod)
 		upload_lod(LodInputs<>{});
@@ -1332,10 +1369,10 @@ int main(int argc, char **argv)
 	// Zero handle types require no external memory.
 	VkExternalMemoryBufferCreateInfo local_memory = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (transfer ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (mesh_draw ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : transfer ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_no_transfer ? &local_memory : nullptr);
-	VkDeviceSize pool_ib = lod_chain ? 240 : 256, pool_vb = 272;
+	VkDeviceSize pool_ib = lod_chain || mesh32 ? 240 : 256, pool_vb = 272;
 	void *pool_mapped;
 	// A white texture of two by two, so that a draw is the colour it was
 	// before there was one
@@ -1563,7 +1600,9 @@ int main(int argc, char **argv)
 
 	CHECK(vk.MapMemory(device, pool_memory, 0, VK_WHOLE_SIZE, 0, &pool_mapped));
 	memset(pool_mapped, 0xcd, 65536);
-	if (lod_chain) {
+	if (mesh_draw)
+		memcpy((char*)pool_mapped + pool_ib, mesh_indices, mesh32 ? 24 : 12);
+	else if (lod_chain) {
 		static const uint16_t chain_indices[]{0, 1, 2, 0, 2, 1, 0, 2, 3};
 		memcpy((char*)pool_mapped + pool_ib, chain_indices, sizeof(chain_indices));
 	} else
@@ -2081,6 +2120,27 @@ int main(int argc, char **argv)
 			VkCommandBuffer part_cmd = frame_cmds[submission];
 			bool first_part = submission == 0, last_part = submission == submits - 1;
 			CHECK(vk.BeginCommandBuffer(part_cmd, &begin));
+			if (mesh_draw && !mesh_mapped) {
+				VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+				barrier.srcAccessMask = VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+				barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+					0, 1, &barrier, 0, nullptr, 0, nullptr);
+				for (unsigned i = 0; i < 3; ++i)
+					vk.CmdUpdateBuffer(part_cmd, lod_streams[i], 0, mesh_streams[i].size(), mesh_streams[i].data());
+				vk.CmdUpdateBuffer(part_cmd, mesh_range ? ib : pool_buffer, mesh_range ? 0 : pool_ib, mesh32 ? 24 : 12, mesh_indices);
+				if (mesh_overwrite && last) {
+					VkMemoryBarrier write{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+					write.srcAccessMask = write.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+						0, 1, &write, 0, nullptr, 0, nullptr);
+					const uint32_t pad = 2;
+					vk.CmdUpdateBuffer(part_cmd, lod_streams[0], 12, 4, &pad);
+				}
+				std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
+				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+					0, 1, &barrier, 0, nullptr, 0, nullptr);
+			}
 			if (compute) {
 				vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
 				vk.CmdDispatch(part_cmd, 1, 1, 1);
@@ -2152,21 +2212,28 @@ int main(int argc, char **argv)
 				bind_vertex_buffers2(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset, &vb_size, NULL);
 			else
 				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset);
-			if (lod_packed)
+			if (mesh_range)
+				vk.CmdBindIndexBuffer(part_cmd, ib, 0, VK_INDEX_TYPE_UINT32);
+			else if (lod_packed)
 				vk.CmdBindIndexBuffer(part_cmd, lod_streams[lower], lower || lod_uniform ? 1440 : 1600, VK_INDEX_TYPE_UINT16);
 			else if (lod_reversed && reduced)
 				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset - 6, VK_INDEX_TYPE_UINT16);
 			else if (bind2)
 				bind_index_buffer2(part_cmd, mesh_ib, mesh_ib_offset, sizeof(indices), VK_INDEX_TYPE_UINT16);
 			else
-				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset, VK_INDEX_TYPE_UINT16);
+				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset, mesh32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 			unsigned saved_control;
 			if (round_up_last) {
 				saved_control = _mm_getcsr();
 				_mm_setcsr((saved_control & ~_MM_ROUND_MASK) | (last ? _MM_ROUND_UP : _MM_ROUND_NEAREST));
 			}
-			for (int n = 0; n < draws; n++)
-				vk.CmdDrawIndexed(part_cmd, lod_packed ? 42 : lod_chain ? 9 - 3 * level : lod_parts || reduced ? 3 : 6, 1, 0, 0, 0);
+			if (mesh_range) {
+				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);
+				vk.CmdDrawIndexed(part_cmd, 3, 1, 3, 0, 0);
+			} else {
+				for (int n = 0; n < draws; n++)
+					vk.CmdDrawIndexed(part_cmd, lod_packed ? 42 : lod_chain ? 9 - 3 * level : lod_parts || reduced ? 3 : 6, 1, 0, 0, 0);
+			}
 			if (lod_parts) {
 				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset + 6, VK_INDEX_TYPE_UINT16);
 				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);

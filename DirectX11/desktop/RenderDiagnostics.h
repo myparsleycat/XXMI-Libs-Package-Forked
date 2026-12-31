@@ -33,6 +33,23 @@ inline void RecordLod(unsigned frame, const LodObservation &entry, const char *r
 	}
 }
 
+inline void RecordMesh(const std::atomic<unsigned> &frame, const char *reason, const DesktopProtocol::LodDiagnostic &mesh)
+{
+	const auto token = active.load(std::memory_order_relaxed);
+	if (token & 2) {
+		Event event{"lod", reason};
+		event.lod = mesh;
+		Append(token, frame.load(std::memory_order_relaxed), event, true);
+	}
+}
+
+inline void RecordBuffer(const std::atomic<unsigned> &frame, uint64_t generation, uint32_t slot, uint32_t hash,
+	const char *reason)
+{
+	if (active.load(std::memory_order_relaxed) & 2)
+		RecordMesh(frame, reason, {generation, 0, slot == UINT32_MAX ? hash : 0, slot == UINT32_MAX ? 0 : hash});
+}
+
 const char *Request(const DesktopProtocol::RenderDiagnostics &request, DesktopProtocol::RenderDiagnosticState &reply,
 	uint32_t connection);
 void Advance();

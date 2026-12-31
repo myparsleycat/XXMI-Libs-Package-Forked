@@ -179,6 +179,11 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mResets++;
 	mSkinObservations.clear();
 	mLod.entries.clear();
+	if (mMeshCount) {
+		mBufferProofMasks.fill(0);
+		mMeshCount = 0;
+	}
+	mSkinProgram.reset();
 	mLod.truncated = false;
 	mLodProgram.reset();
 	mSkinChecks.clear();
@@ -335,6 +340,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 	if (FAILED(pCommandSignature->GetPrivateData(Dx12IndirectSignature::key, &size, &info)) || size != sizeof(info))
 		info = {};
 	const bool dispatch = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	if (MaxCommandCount && (!info.arguments || info.writes_uav || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS))
+		mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	const Dx12IndirectCommand command{info, pCommandSignature, MaxCommandCount, pArgumentBuffer,
 		ArgumentBufferOffset, pCountBuffer, CountBufferOffset};
 	const bool handled = dispatch && MaxCommandCount && Dx12DrawWanted(this) && Dx12Dispatch(this, 0, 0, 0, &command);
@@ -389,8 +396,40 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPredication(ID3D12Resource *b
 	mOrig->SetPredication(buffer, offset, operation);
 }
 
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::EmitRaytracingAccelerationStructurePostbuildInfo(
+	const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc, UINT count, const UINT64 *sources)
+{
+	Dx12InvalidateMeshInput(desc->DestBuffer);
+	mOrig->EmitRaytracingAccelerationStructurePostbuildInfo(desc, count, sources);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::WriteBufferImmediate(UINT count,
+	const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *writes, const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes)
+{
+	for (UINT i = 0; i < count; ++i)
+		Dx12InvalidateMeshInput(writes[i].Dest);
+	mOrig->WriteBufferImmediate(count, writes, modes);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SOSetTargets(UINT first, UINT count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *views)
+{
+	for (UINT i = 0; views && i < count; ++i) {
+		Dx12InvalidateMeshInput(views[i].BufferLocation);
+		Dx12InvalidateMeshInput(views[i].BufferFilledSizeLocation);
+	}
+	mOrig->SOSetTargets(first, count, views);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type,
+	UINT first, UINT count, ID3D12Resource *destination, UINT64 offset)
+{
+	Dx12InvalidateMeshInput(destination);
+	mOrig->ResolveQueryData(heap, type, first, count, destination, offset);
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyRaytracingAccelerationStructure(UINT64 dst, UINT64 src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
 {
+	Dx12InvalidateMeshInput(dst);
 	if (mRays.Active())
 		mRays.CopyAS(this, dst, src, mode);
 	mOrig->CopyRaytracingAccelerationStructure(dst, src, mode);
@@ -398,6 +437,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyRaytracingAccelerationStruct
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc)
 {
+	mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	mDispatches++;
 	mRays.RecordDXR();
 	InterlockedIncrement64(&dx12_stats.dispatch_rays);
@@ -408,6 +448,12 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchRays(const D3D12_DISPATC
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs)
 {
+	if (pDesc) {
+		Dx12InvalidateMeshInput(pDesc->DestAccelerationStructureData);
+		Dx12InvalidateMeshInput(pDesc->ScratchAccelerationStructureData);
+	}
+	for (UINT i = 0; i < NumPostbuildInfoDescs; ++i)
+		Dx12InvalidateMeshInput(pPostbuildInfoDescs[i].DestBuffer);
 	mRays.RecordDXR();
 	InterlockedIncrement64(&dx12_stats.blas_builds);
 	if (mRays.Active() && pDesc)
@@ -746,6 +792,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootShaderResourceVie
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootUnorderedAccessView(UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
+	Dx12InvalidateMeshInput(BufferLocation);
 	set_root_argument(&mState.graphics, RootParameterIndex, BufferLocation);
 	mOrig->SetGraphicsRootUnorderedAccessView(RootParameterIndex, BufferLocation);
 }
@@ -791,6 +838,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootShaderResourceView
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootUnorderedAccessView(UINT RootParameterIndex, D3D12_GPU_VIRTUAL_ADDRESS BufferLocation)
 {
+	Dx12InvalidateMeshInput(BufferLocation);
 	set_root_argument(&mState.compute, RootParameterIndex, BufferLocation);
 	mOrig->SetComputeRootUnorderedAccessView(RootParameterIndex, BufferLocation);
 }
@@ -1093,6 +1141,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTextureRegion(const D3D12_TE
 			if (loc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
 				mTransitions.push_back({loc->pResource, loc->SubresourceIndex, DX12_STATE_COPY_ACCESS});
 	}
+	if (pDst && pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+		Dx12InvalidateMeshInput(pDst->pResource);
 	Dx12CopyTextureRegion(&mTextureUploads, pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
 	if (mRays.TracksCommands() && pDst && pSrc)
 		mRays.Copy(this, pDst->pResource, pSrc->pResource);
@@ -1142,6 +1192,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTiles(ID3D12Resource *resour
 		for (UINT mask = Dx12DHashTileMips(mDevice->mOrig, resource, *start, *size); mask; mask &= mask - 1)
 			RecordTextureOutput(resource, std::countr_zero(mask), false);
 	}
+	if (flags & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER)
+		Dx12InvalidateMeshInput(buffer);
 	mOrig->CopyTiles(resource, start, size, buffer, offset, flags);
 }
 
@@ -1161,18 +1213,21 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresourceRegion(ID3D12R
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::InitializeMetaCommand(ID3D12MetaCommand *command, const void *data, SIZE_T size)
 {
+	mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	mDepthCopy.source = nullptr;
 	mOrig->InitializeMetaCommand(command, data, size);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteMetaCommand(ID3D12MetaCommand *command, const void *data, SIZE_T size)
 {
+	mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	mDepthCopy.source = nullptr;
 	mOrig->ExecuteMetaCommand(command, data, size);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *desc)
 {
+	mDevice->mOpaqueUavWrites.store(true, std::memory_order_relaxed);
 	mDepthCopy.source = nullptr;
 	mOrig->DispatchGraph(desc);
 }

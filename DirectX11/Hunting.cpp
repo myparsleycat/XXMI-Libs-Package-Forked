@@ -28,6 +28,8 @@
 #include "dx12/DrawPath.h"
 #include "dx12/Dxc.h"
 #include "FrameCapture.h"
+#include "mesh/Capture.h"
+#include "lod/Geometry.h"
 #include "dx12/PipelineRegistry.h"
 #include "vk/SpirvTools.h"
 #include "vk/VkScope.h"
@@ -1896,6 +1898,74 @@ static void HashToClipboard(const char *type, HashType hash)
 		"> error copying %s hash %s to clipboard\n", type, value);
 }
 
+bool Mesh::capture_enabled()
+{
+	return G->extended_rendering && (G->analyse_fingerprints || (G->marking_actions & MarkingAction::FINGERPRINT));
+}
+
+std::string Mesh::export_token(const BufferInput &input)
+{
+	const auto &view = input.view;
+	if (view.version <= 1 || !view.data || !view.hash || !input.layout.valid())
+		return {};
+	struct Entry {
+		BufferInput input;
+		std::string token;
+	};
+	static thread_local std::array<Entry, 256> cache{};
+	auto &entry = cache[input.binding_key() % cache.size()];
+	if (entry.input == input)
+		return entry.token;
+	const auto snapshots = LodSnapshots::active();
+	if (snapshots)
+		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::snapshots);
+	const auto data = snapshots ? snapshots->resolve(view.data, view.bytes, view.version) : nullptr;
+	auto features = captured_features(input, data ? Bytes(*data) : Bytes{});
+	if (!features && !data)
+		return {};
+	entry = {input, features ? BufferToken{input.slot, input.layout, *features}.text() : std::string()};
+	return entry.token;
+}
+
+namespace {
+struct SelectedBuffer {
+	UINT hash, frame;
+	int filter;
+	Mesh::BufferInput input;
+	bool ambiguous;
+};
+SelectedBuffer selected_vertex{}, selected_index{};
+}
+
+void Mesh::note_selection(uint32_t hash, uint32_t slot, const BufferInput &input)
+{
+	const bool index = slot == UINT_MAX;
+	auto &selected = index ? selected_index : selected_vertex;
+	const int filter = index ? -1 : G->gSelectedVertexBufferSlotId;
+	const auto frame = G->frame_no.load(std::memory_order_relaxed);
+	if (selected.hash != hash || selected.filter != filter || selected.frame != frame)
+		selected = {hash, frame, filter, input};
+	else if (selected.input != input)
+		selected.ambiguous = true;
+}
+
+static void MarkBuffer(const char *type, UINT hash, int filter, const SelectedBuffer &selected)
+{
+	if (G->marking_actions & MarkingAction::FINGERPRINT) {
+		const auto token = selected.hash == hash && selected.filter == filter && !selected.ambiguous &&
+			G->frame_no.load(std::memory_order_relaxed) - selected.frame <= 1 ?
+			Mesh::export_token(selected.input) : std::string();
+		if (token.empty())
+			LogOverlay(LOG_INFO, "> %s fingerprint unavailable or ambiguous\n", type);
+		else {
+			LogInfo("%s %08x fingerprint = %s\n", type, hash, token.c_str());
+			LogOverlay(LOG_INFO, CopyMark(token) ? "> %s fingerprint copied to clipboard\n" :
+				"> error copying %s fingerprint\n", type);
+		}
+	} else if (G->marking_actions & MarkingAction::CLIPBOARD)
+		HashToClipboard(type, hash);
+}
+
 static void MarkVertexBuffer(HackerDevice *device, void *private_data)
 {
 	if (G->hunting != HUNTING_MODE_ENABLED)
@@ -1903,8 +1973,7 @@ static void MarkVertexBuffer(HackerDevice *device, void *private_data)
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
-	if (G->marking_actions & MarkingAction::CLIPBOARD)
-		HashToClipboard("vertex buffer", G->mSelectedVertexBuffer);
+	MarkBuffer("vertex buffer", G->mSelectedVertexBuffer, G->gSelectedVertexBufferSlotId, selected_vertex);
 
 	MarkingScreenShots(device, G->mSelectedVertexBuffer, "vb");
 
@@ -1927,8 +1996,7 @@ static void MarkIndexBuffer(HackerDevice *device, void *private_data)
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
-	if (G->marking_actions & MarkingAction::CLIPBOARD)
-		HashToClipboard("index buffer", G->mSelectedIndexBuffer);
+	MarkBuffer("index buffer", G->mSelectedIndexBuffer, -1, selected_index);
 
 	MarkingScreenShots(device, G->mSelectedIndexBuffer, "ib");
 
