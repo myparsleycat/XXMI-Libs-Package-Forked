@@ -14,7 +14,7 @@
 #include "lock.h"
 
 #include "HackerDevice.h"
-#include "lod/Geometry.h"
+#include "mesh/Resources.h"
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
@@ -2313,7 +2313,7 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 		uint64_t version = 0;
 		if (data_hash && (pNewDesc->Usage == D3D11_USAGE_IMMUTABLE || pNewDesc->Usage == D3D11_USAGE_DEFAULT) &&
 		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
-			version = LodSnapshots::capture(data_hash, pInitialData->pSysMem, pDesc->ByteWidth);
+			version = Mesh::Resources::capture(data_hash, pInitialData->pSysMem, pDesc->ByteWidth, G->frame_no);
 		EnterCriticalSectionPretty(&G->mResourcesLock);
 			ResourceHandleInfo *handle_info = &G->mResources[*ppBuffer];
 			ForgetTextureOverrideMiss(*ppBuffer);
@@ -2334,7 +2334,7 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			if (data_hash && pNewDesc->Usage == D3D11_USAGE_DEFAULT &&
 			    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) &&
 			    !(pNewDesc->BindFlags & D3D11_BIND_RENDER_TARGET) && pDesc->ByteWidth == pNewDesc->ByteWidth)
-				handle_info->lod_buffer_epoch = LodSnapshots::buffer_epoch();
+				handle_info->mesh_buffer_epoch = Mesh::Resources::buffer_epoch();
 			if ((pNewDesc->Usage == D3D11_USAGE_IMMUTABLE || (pNewDesc->BindFlags & D3D11_BIND_STREAM_OUTPUT)) &&
 			    (pNewDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER)) {
 				static std::atomic_uint64_t next_buffer;

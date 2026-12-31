@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -50,6 +51,7 @@ struct Layout {
 struct Range {
 	uint32_t first, count;
 	int32_t base;
+	bool covers(uint32_t bytes, uint32_t width) const { return !first && uint64_t(count) * width == bytes; }
 	bool operator==(const Range &) const = default;
 };
 
@@ -66,28 +68,23 @@ struct Surface {
 };
 
 class Vertices {
+	friend class Analysis;
 	friend std::optional<BufferFeatures> fingerprint(BufferLayout, Bytes);
-	struct Influence {
-		uint32_t bone;
-		float weight;
-	};
-	struct Vertex {
-		float xyz[3];
-		std::array<Influence, 4> influences;
-	};
-	std::vector<Vertex> rows;
-	std::vector<uint8_t> texcoords;
-	Streams features{};
-	Vertices() = default;
+	std::array<std::shared_ptr<const uint8_t[]>, 3> data;
+	Streams features;
+	size_t decoded_bytes = 0;
 
-	static bool positions(Layout layout, Bytes data, Digest &digest, Vertex *output);
-	static bool influences(Bytes data, Digest &digest, Vertex *output);
+	Vertices() = default;
+	static std::optional<BufferFeatures> analyze(BufferLayout layout, Bytes data, uint8_t *rows,
+		bool validated, const BufferFeatures *known);
+	static std::optional<Digest> raw_digest(Bytes data);
+	static bool supported(Layout layout, size_t positions, size_t uv, size_t blend);
+	std::optional<Digest> corners(Bytes indices, uint32_t width, Range range) const;
 
 public:
 	static constexpr size_t workspace_limit = 16u << 20;
-	static std::optional<Vertices> decode(Layout layout, Bytes positions, Bytes uv, Bytes blend);
 	const Streams &streams() const { return features; }
-	size_t bytes() const { return rows.capacity() * sizeof(Vertex) + texcoords.capacity(); }
-	std::optional<Surface> surface(Bytes indices, uint32_t width, Range range) const;
+	size_t bytes() const { return size_t(features.vertices) * (44 + features.uv_stride); }
+	std::optional<Surface> surface(Bytes indices, uint32_t width, Range range, const Digest *known_order = nullptr) const;
 };
 }

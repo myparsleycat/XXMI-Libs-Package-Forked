@@ -1,13 +1,13 @@
 #pragma once
 
-#include "../lod/Observation.h"
+#include "Inputs.h"
 #include "Features.h"
 #include "../../DxgiFormatSize.h"
 #include <cstring>
 
 namespace Mesh {
 struct Declaration {
-	LodSlots slots{};
+	Slots slots{};
 	uint8_t indices_declared = 0;
 	uint32_t uv_format = 0;
 	uint32_t offset = 0, uv_offset = 0, position_extent = 0, uv_extent = 0;

@@ -21,10 +21,10 @@ constexpr size_t capacity = (65536 - 64 - sizeof(Header)) / sizeof(Record);
 
 bool valid(const BufferReference &r, uint32_t shard)
 {
-	return r.build && r.hash && (r.hash >> 24) == shard && r.backend <= LodBackend::Vulkan &&
+	return r.build && r.hash && (r.hash >> 24) == shard && r.backend <= Backend::Vulkan &&
 		r.layout.valid() && r.features.count && r.features.count <= Vertices::workspace_limit / r.layout.stride &&
 		(r.layout.role == Role::Index ? r.slot == UINT32_MAX : r.slot < 32) &&
-		(!r.producer || r.backend == LodBackend::Dx12);
+		(!r.producer || r.backend == Backend::Dx12);
 }
 
 template<class Record>
@@ -43,11 +43,11 @@ bool valid(const Reference &r, uint32_t shard)
 	for (unsigned i = 0; i < 3; ++i)
 		if (r.bindings.hashes[i])
 			mask |= 1u << slots[i];
-	if (mask != r.bindings.mask || (mask && (f.backend == LodBackend::Vulkan || r.role >= Role::Index ||
+	if (mask != r.bindings.mask || (mask && (f.backend == Backend::Vulkan || r.role >= Role::Index ||
 	    r.bindings.hashes[size_t(r.role)] != r.hash)))
 		return false;
 	return r.build && r.hash && (r.hash >> 24) == shard && r.role <= Role::Index &&
-		f.backend <= LodBackend::Vulkan && f.indices_declared <= 1 && f.uv_format &&
+		f.backend <= Backend::Vulkan && f.indices_declared <= 1 && f.uv_format &&
 		f.layout.position_stride >= 12 && f.layout.position_stride <= 256 &&
 		f.layout.position_offset <= f.layout.position_stride - 12 &&
 		f.layout.uv_stride && f.layout.uv_stride <= 256 && f.layout.uv_stride == r.streams.uv_stride &&

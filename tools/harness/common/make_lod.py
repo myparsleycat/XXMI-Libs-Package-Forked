@@ -351,6 +351,12 @@ handling = skip
 vb2 = ResourceReplacement
 drawindexed = 6, 0, 0
 '''
+    elif variant == 'rebound' and anchor == 'ib':
+        check = '''ResourcePreviousUV = ref vb1
+vb1 = null
+checktextureoverride = ib
+post vb1 = ref ResourcePreviousUV'''
+        declarations += '\n[ResourcePreviousUV]\n'
     elif variant == 'partial':
         check = 'checktextureoverride = vb0\nchecktextureoverride = ib'
         declarations += f'''

@@ -1,147 +1,24 @@
 #include "Geometry.h"
 #include "../ShaderCache.h"
 #include "../globals.h"
-#include "../dx12/Dx12Common.h"
 #include <algorithm>
 #include <array>
 #include <deque>
 #include <string_view>
 
-std::shared_ptr<LodSnapshots> LodSnapshots::activate(uint32_t largest, bool mesh)
-{
-	auto snapshots = largest || mesh ? current.load() : nullptr;
-	if (!snapshots && (largest || mesh))
-		snapshots = std::make_shared<LodSnapshots>();
-	current.store(snapshots);
-	verify.store(mesh);
-	lod_limit.store(largest);
-	const auto bytes = mesh ? (std::max)(largest, 4u << 20) : largest;
-	if (limit.exchange(bytes) && !bytes)
-		invalidate_buffers();
-	return snapshots;
-}
-
-void LodSnapshots::prefer(std::unordered_set<uint32_t> sizes)
-{
-	std::lock_guard lock(mutex);
-	if (sizes == preferred)
-		return;
-	preferred = std::move(sizes);
-	ages[0].splice(ages[0].end(), ages[1]);
-	for (auto it = ages[0].begin(); it != ages[0].end();) {
-		auto entry = it++;
-		if (preferred.contains(uint32_t(*entry)))
-			ages[1].splice(ages[1].end(), ages[0], entry);
-	}
-}
-
-uint64_t LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
-{
-	const uint64_t key = (uint64_t(hash) << 32) | size;
-	const bool strict = verify.load(std::memory_order_relaxed);
-	{
-		std::unique_lock lock(mutex);
-		if (auto it = contents.find(key); it != contents.end()) {
-			const auto &entry = it->second;
-			if (!entry.bytes || !strict)
-				return entry.bytes ? 1 : 0;
-			const auto version = entry.version;
-			auto saved = entry.bytes;
-			lock.unlock();
-			return memcmp(saved->data(), data, size) == 0 ? version : 0;
-		}
-		const auto now = G->frame_no.load(std::memory_order_relaxed);
-		if (frame != now) {
-			frame = now;
-			copied = 0;
-		}
-		const auto priority = lod_limit.load(std::memory_order_relaxed);
-		if (size > (8u << 20) - copied || (priority && size > priority && copied + size > (4u << 20) &&
-		    !preferred.contains(size))) {
-			++totals.rejected;
-			return false;
-		}
-		// Large scenes upload unrelated buffers between a declared stream and its first draw.
-		// Prefer declared sizes within the same total budget, without pinning them.
-		const auto full = [&] { return contents.size() >= 2048 || retained + size > (32u << 20); };
-		for (auto &queue : ages) {
-			for (auto oldest = queue.begin(); oldest != queue.end() && full();) {
-				auto victim = contents.find(*oldest++);
-				if (victim->second.bytes.use_count() != 1)
-					continue;
-				retained -= uint32_t(victim->second.bytes->size());
-				queue.erase(victim->second.age);
-				contents.erase(victim);
-			}
-		}
-		if (full()) {
-			++totals.rejected;
-			return false;
-		}
-		copied += size;
-		static std::atomic<uint64_t> next{2};
-		auto &queue = history(size);
-		contents.emplace(key, Block{nullptr, queue.insert(queue.end(), key), next.fetch_add(1)});
-		retained += size;
-		totals.copied += size;
-		totals.peak_retained = (std::max)(totals.peak_retained, retained);
-		totals.peak_frame_copy = (std::max)(totals.peak_frame_copy, copied);
-	}
-	const auto *bytes = static_cast<const uint8_t *>(data);
-	auto block = std::make_shared<LodBytes>(size);
-	Dx12CopyWriteCombined(block->data(), bytes, size);
-	std::lock_guard lock(mutex);
-	auto &entry = contents.at(key);
-	entry.bytes = std::move(block);
-	return strict ? entry.version : 1;
-}
-
-std::shared_ptr<const LodBytes> LodSnapshots::resolve(uint32_t hash, uint32_t size, uint64_t version)
-{
-	std::lock_guard lock(mutex);
-	auto it = contents.find((uint64_t(hash) << 32) | size);
-	if (it == contents.end() || it->second.version != version)
-		return {};
-	auto &queue = history(size);
-	queue.splice(queue.end(), queue, it->second.age);
-	return it->second.bytes;
-}
-
-std::shared_ptr<const LodBytes> LodSnapshots::block(uint32_t hash, uint64_t size)
-{
-	if (size > UINT32_MAX)
-		return {};
-	auto it = contents.find((uint64_t(hash) << 32) | size);
-	if (it == contents.end())
-		return {};
-	auto &queue = history(uint32_t(size));
-	queue.splice(queue.end(), queue, it->second.age);
-	return it->second.bytes;
-}
-
-std::shared_ptr<const LodBytes> LodSnapshots::indices(uint32_t hash, uint32_t size)
-{
-	std::lock_guard lock(mutex);
-	return block(hash, size);
-}
-
-LodGeometry LodSnapshots::mesh(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride)
-{
-	std::lock_guard lock(mutex);
-	return {block(position, uint64_t(count) * stride), {}, block(blend, uint64_t(count) * 32), {}, stride};
-}
-
-LodGeometry LodSnapshots::find(const LodObservation &entry)
+LodGeometry LodGeometry::find(Mesh::Resources &resources, const LodObservation &entry)
 {
 	if (!entry.blend_stride || !entry.blend_bytes || entry.blend_bytes % entry.blend_stride ||
 	    !entry.stride || !entry.uv_stride || entry.index.first ||
 	    !entry.index.count || entry.index.count % 3 || (entry.index.width != 2 && entry.index.width != 4))
 		return {};
 	const auto vertices = entry.blend_bytes / entry.blend_stride;
-	std::lock_guard lock(mutex);
-	return {block(entry.position_data, uint64_t(vertices) * entry.stride),
-		block(entry.uv_data, uint64_t(vertices) * entry.uv_stride), block(entry.blend, entry.blend_bytes),
-		block(entry.index.data_hash, uint64_t(entry.index.count) * entry.index.width),
+	auto [position, uv, blend, indices] = resources.find<4>({{
+		{entry.position_data, uint64_t(vertices) * entry.stride},
+		{entry.uv_data, uint64_t(vertices) * entry.uv_stride},
+		{entry.blend, entry.blend_bytes},
+		{entry.index.data_hash, uint64_t(entry.index.count) * entry.index.width}}});
+	return {std::move(position), std::move(uv), std::move(blend), std::move(indices),
 		entry.stride, entry.uv_stride, entry.index.width,
 		{entry.position_data, entry.uv_data, entry.blend, entry.index.data_hash}};
 }
@@ -187,7 +64,7 @@ struct Row {
 
 Row row(const LodGeometry &geometry, uint32_t index)
 {
-	auto field = [index](const LodBytes &data, size_t stride) {
+	auto field = [index](const Mesh::Upload &data, size_t stride) {
 		return std::string_view(reinterpret_cast<const char *>(data.data() + index * stride), stride);
 	};
 	return {field(*geometry.position, geometry.stride), field(*geometry.uv, geometry.uv_stride),
@@ -196,7 +73,7 @@ Row row(const LodGeometry &geometry, uint32_t index)
 
 struct Job {
 	LodGeometry source, target;
-	std::shared_ptr<const LodBytes> replacement;
+	std::shared_ptr<const Mesh::Buffer> replacement;
 	std::shared_ptr<LodMeshCheck> result;
 
 	bool run() const
@@ -280,7 +157,7 @@ void CALLBACK process_jobs(PTP_CALLBACK_INSTANCE instance, void *module)
 }
 
 std::shared_ptr<LodMeshCheck> LodMeshCheck::start(LodGeometry source, LodGeometry target,
-	std::shared_ptr<const LodBytes> replacement)
+	std::shared_ptr<const Mesh::Buffer> replacement)
 {
 	std::lock_guard lock(jobs_mutex);
 	if (jobs.size() >= 8 || (!running && !ShaderCache::submit_worker(process_jobs)))

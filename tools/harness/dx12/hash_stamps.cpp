@@ -73,9 +73,12 @@ static void Dx12ForgetBufferHashes(TestResource *resource)
 }
 
 class Dx12Device {};
-struct LodSnapshots {
+namespace Mesh {
+struct Resources {
 	static constexpr bool verifying() { return true; }
 };
+}
+using LodSnapshots = Mesh::Resources;
 
 #define ID3D12Resource TestResource
 #include "tracker.inc"

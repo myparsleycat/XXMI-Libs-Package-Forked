@@ -166,6 +166,8 @@
     <ClCompile Include="lod\Runtime.cpp" />
     <ClCompile Include="lod\MappingStore.cpp" />
     <ClCompile Include="lod\Geometry.cpp" />
+    <ClCompile Include="mesh\Analysis.cpp" />
+    <ClCompile Include="mesh\Resources.cpp" />
     <ClCompile Include="mesh\Features.cpp" />
     <ClCompile Include="mesh\ReferenceStore.cpp" />
     <ClCompile Include="mesh\Runtime.cpp" />
@@ -381,6 +383,9 @@
     <ClInclude Include="lod\Discovery.h" />
     <ClInclude Include="lod\MappingStore.h" />
     <ClInclude Include="lod\Geometry.h" />
+    <ClInclude Include="mesh\Inputs.h" />
+    <ClInclude Include="mesh\Analysis.h" />
+    <ClInclude Include="mesh\Resources.h" />
     <ClInclude Include="mesh\Features.h" />
     <ClInclude Include="mesh\BufferIndex.h" />
     <ClInclude Include="mesh\Weights.h" />

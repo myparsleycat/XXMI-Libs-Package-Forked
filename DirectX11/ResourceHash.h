@@ -424,7 +424,7 @@ struct ResourceHandleInfo
 {
 	D3D11_RESOURCE_DIMENSION type = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 	unsigned untracked_generation = 0;
-	uint32_t lod_buffer_epoch = 0;
+	uint32_t mesh_buffer_epoch = 0;
 	uint32_t mesh_uav_elements = 0, original_buffer_bytes = 0;
 	static inline std::atomic<bool> resized_buffers{false};
 	uint64_t mesh_version = 0;

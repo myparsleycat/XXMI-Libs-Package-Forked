@@ -2,18 +2,15 @@
 
 #include "ReferenceStore.h"
 #include <atomic>
+#include <vector>
 
-class LodSnapshots;
 class CommandListState;
 class TextureOverrideMatches;
 struct DrawCallInfo;
 
 namespace Mesh {
-struct View {
-	uint64_t version;
-	uint32_t hash, data, bytes;
-	bool operator==(const View &) const = default;
-};
+class Resources;
+class Analysis;
 
 struct Producer {
 	uint64_t shader;
@@ -40,7 +37,7 @@ struct Ticket {
 struct BufferInput {
 	View view;
 	BufferLayout layout;
-	LodBackend backend;
+	Backend backend;
 	uint32_t slot;
 	uint64_t producer = 0;
 	bool operator==(const BufferInput &) const = default;
@@ -56,8 +53,9 @@ struct BufferInput {
 struct BufferDecision {
 	Ticket ticket{};
 	uint32_t hash = 0;
-	const BufferSelector *declared = nullptr;
 	bool terminal_miss = false;
+	const BufferSelector *declared = nullptr;
+	const BufferRule *learned = nullptr;
 };
 
 struct BufferCheck {
@@ -82,24 +80,37 @@ struct StreamPlan {
 	static std::optional<StreamPlan> prepare(DrawCallInfo &call, ID3D11Device *device, ID3D11DeviceContext *context);
 };
 
+struct DrawRules {
+	BindingSet bindings{};
+	const Rule *indexed = nullptr;
+	std::array<const Rule *, 3> streams{};
+};
+
 class Runtime {
 	enum class State : uint32_t { Free, Writing, Observed, Queued, Done };
 	struct Entry {
 		std::atomic<State> state{};
 		bool producer_blocked = false;
+		bool overrides_conflict = false;
 		Input input;
-		BindingSet bindings;
+		DrawRules rules;
 		Role source;
 		uint32_t ready;
 		std::atomic<uint64_t> link{};
-		Reference result;
+	};
+	struct Dependent {
+		Entry &entry;
+		Streams streams;
+		Surface surface;
 	};
 	struct Index;
+	static constexpr uint32_t entry_limit = 4096;
 	std::unique_ptr<Index> index;
-	std::array<Entry, 4096> entries{};
+	std::vector<Entry> entries;
 	ReferenceStore store;
 	BufferStore buffers;
-	std::shared_ptr<LodSnapshots> snapshots;
+	std::shared_ptr<Resources> snapshots;
+	std::shared_ptr<Analysis> analysis;
 	std::atomic<bool> active{true};
 	std::atomic<uint32_t> completed{};
 	std::atomic<uint64_t> frame_snapshot{};
@@ -117,12 +128,13 @@ class Runtime {
 	bool enqueue(const std::shared_ptr<const Program> &program, uint32_t slot);
 	void process(const Program &program, uint32_t slot);
 	void process_buffer(const Program &program, uint32_t slot);
-	void match(const Program &program, Entry &entry);
+	void match(const Program &program, const Dependent &dependent);
 	void update(const Program &program, const Reference &record);
 	uint32_t visible_results();
+	uint64_t buffer_link(Ticket ticket) const;
 
 public:
-	Runtime(const wchar_t *directory, std::shared_ptr<LodSnapshots> source);
+	Runtime(const Program &program, const wchar_t *directory, std::shared_ptr<Resources> source);
 	~Runtime();
 	static void start(const std::shared_ptr<const Program> &program);
 	void retire();
@@ -152,8 +164,9 @@ public:
 	void observe(const Program &program, const Input &input, DrawCallInfo &call);
 	BufferDecision observe_buffer(const Program &program, const BufferInput &input, bool exact);
 	bool valid_buffer(const BufferDecision &decision) const;
+	bool visible_buffer(const BufferDecision &decision);
 	const Input *selected(const DrawCallInfo &call) const;
-	const BindingSet &bindings(uint32_t slot) const { return entries[slot].bindings; }
+	const DrawRules &rules(uint32_t slot) const { return entries[slot].rules; }
 	static bool valid(Ticket ticket, uint32_t hash);
 	static std::optional<Ticket> observe_skin(const Program &program, const Input &input, uint32_t applied);
 	uint32_t skin_rule(const Producer &producer, uint32_t slot);

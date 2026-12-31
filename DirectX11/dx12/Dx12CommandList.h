@@ -22,7 +22,7 @@ inline Mesh::Input Dx12SkinInput(const Mesh::Producer &producer, const SkinTexco
 	const SkinObservation::Fingerprint &fetch)
 {
 	Mesh::Input input{};
-	input.format = {LodBackend::Dx12, {0, 1, 2}, 1, fetch.uv_format, {producer.stride, 0, uv.stride}, producer.shader};
+	input.format = {Mesh::Backend::Dx12, {0, 1, 2}, 1, fetch.uv_format, {producer.stride, 0, uv.stride}, producer.shader};
 	input.range = {uv.index.first, uv.index.count, 0};
 	input.width = uv.index.width;
 	input.views = {{producer.position, {fetch.versions[0], uv.hash, uv.data_hash, uv.bytes}, producer.blend,

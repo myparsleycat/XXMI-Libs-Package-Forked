@@ -8,6 +8,7 @@
 #include "CommandList.h"
 #include "CommandSimd.h"
 #include "lod/Program.h"
+#include "mesh/Capture.h"
 #include "ModAudio.h"
 #include <mutex>
 #include "desktop/Channel.h"
@@ -1425,7 +1426,18 @@ void optimise_command_lists(HackerDevice *device)
 
 	if (G->lod_program)
 		G->lod_program->link();
-	G->mesh_program = Mesh::Program::compile(G->mesh_fingerprints);
+	const bool pending_includes = !G->gConfigInitialized && G->gSkipEarlyIncludesLoad;
+	Mesh::ResourceRequirements requirements{G->lod_program ? G->lod_program->largest : 0,
+		Mesh::capture_enabled() || (pending_includes && G->extended_rendering)};
+	auto program = Mesh::Program::compile(G->mesh_fingerprints, requirements);
+	auto resources = Mesh::Resources::configure(std::move(requirements));
+	if (G->lod_program && G->lod_program->largest)
+		G->lod_program->snapshots = resources;
+	if (program) {
+		program->runtime = std::make_shared<Mesh::Runtime>(*program, G->SHADER_CACHE_PATH, std::move(resources));
+		Mesh::Runtime::start(program);
+	}
+	G->mesh_program = std::move(program);
 	WebUI::FinalizeActions();
 	Profiling::update_cto_warning(!ignore_cto_post);
 
@@ -2509,7 +2521,7 @@ bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
 		const auto &mod = *dx12_shim->shim_context->mState;
 		if (mod.ib || mod.ib_unbound || mod.vbs[0] || mod.vbs[1] || mod.vbs[2])
 			return false;
-	} else {
+	} else if (!MeshInputsUnchanged(&mLodDraw->call_info)) {
 		ID3D11Buffer *buffers[3];
 		UINT strides[3], offsets[3];
 		mOrigContext1->IAGetVertexBuffers(0, 3, buffers, strides, offsets);
@@ -2649,39 +2661,13 @@ static bool recovery_target(const ResourceCopyTarget &target, const DrawCallInfo
 static bool prepare_mesh(CommandListState &state, const Mesh::Input &input, const Mesh::Rule &rule)
 {
 	const bool shim = dx12_shim && state.mOrigContext1 == dx12_shim->shim_context;
-	const auto slots = input.format.slots;
-	const UINT streams[]{slots.position, slots.uv, slots.blend};
-	const UINT strides[]{input.format.layout.position_stride, input.format.layout.uv_stride, 32};
-	if (!G->fuzzy_texture_overrides_by_dimension[D3D11_RESOURCE_DIMENSION_BUFFER].empty())
-		return false;
-	for (unsigned i = 0; i < 4; ++i) {
-		const auto &view = input.views[i];
-		if (G->mTextureOverrideMap.contains(view.hash))
+	if (shim) {
+		const auto &bound = *dx12_shim->shim_context->mState;
+		const auto slots = input.format.slots;
+		if (bound.ib || bound.ib_unbound || bound.vbs[slots.position] || bound.vbs[slots.uv] || bound.vbs[slots.blend])
 			return false;
-		if (shim) {
-			const auto &bound = *dx12_shim->shim_context->mState;
-			if (i == 3 ? bound.ib || bound.ib_unbound : bound.vbs[streams[i]] != nullptr)
-				return false;
-		} else {
-			Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
-			UINT offset;
-			if (i == 3) {
-				DXGI_FORMAT format;
-				state.mOrigContext1->IAGetIndexBuffer(&buffer, &format, &offset);
-				if (format != (input.width == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT))
-					return false;
-			} else {
-				UINT stride;
-				state.mOrigContext1->IAGetVertexBuffers(streams[i], 1, &buffer, &stride, &offset);
-				if (stride != strides[i])
-					return false;
-			}
-			const auto *info = buffer ? GetResourceHandleInfo(buffer.Get()) : nullptr;
-			if (!info || offset || (!i && input.format.producer ?
-			    !state.mHackerContext->MeshPosition(*info, input) : info->mesh_version != view.version))
-				return false;
-		}
-	}
+	} else if (!state.mHackerContext->MeshBound(state.call_info, input))
+		return false;
 	for (const auto &binding : rule.bindings)
 		if (!binding.prepare(state.mOrigDevice1, state.mOrigContext1))
 			return false;
@@ -2696,14 +2682,18 @@ static bool run_mesh(CheckTextureOverrideCommand &command, CommandListState &sta
 	    (state.post ? call.mesh_applied != &command : call.mesh_applied || call.skip || call.hunting_skip ||
 	     state.texture_override || !state.input_layout_overrides.empty()))
 		return false;
-	const auto &rule = program->rules.at(call.mesh_recovery);
-	TextureOverrideMatches matches;
-	find_texture_override_for_hash(call.mesh_recovery, &matches, &call);
-	if (matches.size() != rule.sections)
+	const auto *rule = program->runtime->rules(call.mesh_slot).indexed;
+	if (!rule)
 		return false;
+	TextureOverrideMatches matches;
+	for (auto &section : rule->sections) {
+		if (!matches_draw_info(&section, &call))
+			return false;
+		matches.push_back(&section);
+	}
 	if (!state.post) {
 		const auto *input = program->runtime->selected(call);
-		if (!input || !prepare_mesh(state, *input, rule))
+		if (!input || !prepare_mesh(state, *input, *rule))
 			return false;
 		call.mesh_applied = &command;
 	}
@@ -2740,7 +2730,7 @@ Mesh::BufferDecision Mesh::BufferCheck::observe(const BufferInput &input, Buffer
 	if (!exact && !cached && (input.slot == UINT_MAX ? !Runtime::interested_index(input.view.bytes, input.layout.stride) :
 	    !Runtime::interested_stream(input.slot, input.view.bytes)))
 		return {};
-	const bool regions = G->track_region_hashes && input.backend != LodBackend::Vulkan;
+	const bool regions = G->track_region_hashes && input.backend != Mesh::Backend::Vulkan;
 	if (regions) {
 		const auto &call = *state.call_info;
 		const bool index = input.slot == UINT_MAX;
@@ -2756,7 +2746,7 @@ Mesh::BufferDecision Mesh::BufferCheck::observe(const BufferInput &input, Buffer
 		BufferDecision decision;
 	};
 	Memo *target = nullptr;
-	if (!exact && !cached && program.declares(input.slot)) {
+	if (!exact && !cached) {
 		static thread_local std::array<Memo, 128> entries{};
 		const auto key = input.binding_key();
 		target = &entries[key % entries.size()];
@@ -2777,13 +2767,18 @@ Mesh::BufferDecision Mesh::BufferCheck::observe(const BufferInput &input, Buffer
 		}
 	}
 	BufferDecision decision;
-	if (cached && cached->declared && !exact) {
+	if (cached && cached->hash && !exact) {
+		if (cached->declared) {
+			Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::hits);
+			Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::cached_hits);
+		} else if (!program.runtime->visible_buffer(*cached))
+			return {};
 		decision = *cached;
-		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::hits);
-		Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::cached_hits);
 	} else {
 		decision = program.runtime->observe_buffer(program, input, exact != 0);
-		if (decision.declared || decision.terminal_miss) {
+		if (decision.hash && !decision.declared)
+			decision.learned = &program.buffers.at(decision.hash);
+		if (decision.hash || decision.terminal_miss) {
 			if (cached)
 				*cached = decision;
 			else if (target)
@@ -2809,10 +2804,8 @@ Mesh::BufferDecision Mesh::BufferCheck::observe(const BufferInput &input, Buffer
 		prepared = std::ranges::all_of(decision.declared->actions, [&](const BufferAction &action) {
 			return select(action.section, action.replacement ? &*action.replacement : nullptr);
 		});
-	} else {
-		const auto &rule = program.buffers.at(decision.hash);
-		prepared = select(rule.section, &rule);
-	}
+	} else
+		prepared = select(decision.learned->section, decision.learned);
 	const char *failure = !prepared ? "mesh_buffer_prepare" : pending.empty() ? "mesh_buffer_filter" :
 		!program.runtime->valid_buffer(decision) ? "mesh_buffer_stale" : nullptr;
 	if (failure) {
@@ -3117,15 +3110,15 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 			const auto slots = input->format.slots;
 			const UINT stream[]{slots.position, slots.uv, slots.blend};
 			for (unsigned i = 0; i < 3; ++i)
-				if (checked_target->slot == stream[i] && matches[0]->desktop_hash == runtime.bindings(call->mesh_slot).hashes[i])
+				if (checked_target->slot == stream[i] && matches[0]->desktop_hash == runtime.rules(call->mesh_slot).bindings.hashes[i])
 					call->mesh_checked_slots |= 1u << stream[i];
 		}
 	}
 	if (auto *call = state->call_info; call && !call->mesh_bindings && call->mesh_source && !state->post && !checked_target->slot_expression &&
 	    (index ? call->mesh_target == UINT_MAX : checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER &&
 	     checked_target->slot == call->mesh_target) && G->mesh_program && call->mesh_generation == G->mesh_program->generation) {
-		const auto rule = G->mesh_program->rules.find(call->mesh_source);
-		call->mesh_checked = rule != G->mesh_program->rules.end() && matches.size() == rule->second.sections &&
+		const auto *rule = G->mesh_program->runtime->rules(call->mesh_slot).indexed;
+		call->mesh_checked = rule && matches.size() == rule->sections.size() &&
 			std::ranges::all_of(matches, [&](const auto *match) { return match->desktop_hash == call->mesh_source; });
 	}
 	const auto *saved_slots = state->pixel_slots;

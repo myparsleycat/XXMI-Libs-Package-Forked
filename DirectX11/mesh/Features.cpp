@@ -52,6 +52,19 @@ public:
 		return true;
 	}
 
+	bool corner(const uint8_t *position, const uint8_t *weights, const uint8_t *uv, uint32_t stride)
+	{
+		const auto size = 44 + stride;
+		if (size > block.size() - used && !flush())
+			return false;
+		auto out = block.data() + used;
+		memcpy(out, position, 12);
+		memcpy(out + 12, weights, 32);
+		memcpy(out + 44, uv, stride);
+		used += size;
+		return true;
+	}
+
 	bool finish(Digest &digest)
 	{
 		return flush() && BCRYPT_SUCCESS(BCryptFinishHash(handle, digest.data(), ULONG(digest.size()), 0));
@@ -127,139 +140,173 @@ std::optional<BufferToken> BufferToken::parse(std::string_view value)
 	return token;
 }
 
-bool Vertices::positions(Layout layout, Bytes data, Digest &digest, Vertex *output)
+namespace {
+struct Influence {
+	uint32_t bone;
+	float weight;
+};
+
+template<class Row, class Decode>
+bool canonical(Bytes data, size_t stride, Digest *digest, uint8_t *output, Decode decode)
 {
-	Hash coordinates;
-	Vertex scratch;
-	for (size_t i = 0, n = data.size() / layout.position_stride; i < n; ++i) {
-		auto &row = output ? output[i] : scratch;
-		memcpy(row.xyz, data.data() + i * layout.position_stride + layout.position_offset, sizeof(row.xyz));
-		for (auto &value : row.xyz) {
-			const uint32_t magnitude = std::bit_cast<uint32_t>(value) & 0x7fffffffu;
-			if (magnitude >= 0x7f800000u)
+	const auto count = data.size() / stride;
+	if (output) {
+		for (size_t i = 0; i < count; ++i) {
+			Row row;
+			if (!decode(data.data() + i * stride, row))
 				return false;
-			if (!magnitude)
-				value = 0;
+			memcpy(output + i * sizeof(Row), &row, sizeof(row));
 		}
-		if (!coordinates.append(row.xyz, sizeof(row.xyz)))
+		return !digest || hash({output, count * sizeof(Row)}, *digest);
+	}
+	Hash stream;
+	for (size_t i = 0; i < count; ++i) {
+		Row row;
+		if (!decode(data.data() + i * stride, row) || !stream.append(&row, sizeof(row)))
 			return false;
 	}
-	return coordinates.finish(digest);
+	return stream.finish(*digest);
 }
 
-bool Vertices::influences(Bytes data, Digest &digest, Vertex *output)
+bool positions(BufferLayout layout, Bytes data, Digest *digest, uint8_t *output)
 {
-	Hash influences;
-	Vertex scratch;
-	for (size_t i = 0; i < data.size() / 32; ++i) {
-		auto &row = output ? output[i] : scratch;
-		const auto *weights = data.data() + i * 32;
-		for (size_t k = 0; k < 4; ++k) {
-			auto &pair = row.influences[k];
-			memcpy(&pair.weight, weights + k * 4, 4);
-			memcpy(&pair.bone, weights + 16 + k * 4, 4);
-			if (!(pair.weight >= 0 && pair.weight <= 1) || pair.bone >= palette_size)
-				return false;
-		}
-		std::sort(row.influences.begin(), row.influences.end(), [](auto a, auto b) {
-			return a.bone != b.bone ? a.bone < b.bone : std::strong_order(a.weight, b.weight) < 0;
+	return canonical<std::array<uint32_t, 3>>(data, layout.stride, digest, output,
+		[&](const uint8_t *source, auto &row) {
+			memcpy(row.data(), source + layout.offset, sizeof(row));
+			for (auto &bits : row) {
+				const auto magnitude = bits & 0x7fffffffu;
+				if (magnitude >= 0x7f800000u)
+					return false;
+				if (!magnitude)
+					bits = 0;
+			}
+			return true;
 		});
-		double sum = 0;
-		for (const auto &pair : row.influences)
-			sum += pair.weight;
-		if (!valid_weight_sum(sum))
-			return false;
-		if (!influences.append(row.influences.data(), sizeof(row.influences)))
-			return false;
-	}
-	return influences.finish(digest);
 }
 
-static uint32_t index_value(const uint8_t *index, uint32_t width)
+bool influences(Bytes data, Digest *digest, uint8_t *output, bool validated)
 {
-	uint32_t value = 0;
-	memcpy(&value, index, width);
-	return value;
+	static_assert(sizeof(Influence) == 8);
+	return canonical<std::array<Influence, 4>>(data, sizeof(VertexWeights), digest, output,
+		[validated](const uint8_t *source, auto &row) {
+			const auto weights = VertexWeights::read(source);
+			if (!validated && !weights.valid())
+				return false;
+			for (unsigned i = 0; i < 4; ++i)
+				row[i] = {weights.indices[i], weights.weights[i]};
+			// A four-input sorting network preserves the signed-zero tie break.
+			const auto sort_pair = [&](size_t i, size_t j) {
+				auto &a = row[i];
+				auto &b = row[j];
+				if (a.bone != b.bone ? a.bone > b.bone : std::strong_order(a.weight, b.weight) > 0)
+					std::swap(a, b);
+			};
+			sort_pair(0, 1);
+			sort_pair(2, 3);
+			sort_pair(0, 2);
+			sort_pair(1, 3);
+			sort_pair(1, 2);
+			return true;
+		});
+}
+
+bool order(Bytes data, uint32_t width, Digest &digest)
+{
+	if (width == 4)
+		return hash(data, digest);
+	Hash stream;
+	for (size_t i = 0; i < data.size(); i += 2) {
+		uint32_t value = 0;
+		memcpy(&value, data.data() + i, 2);
+		if (!stream.append(&value, sizeof(value)))
+			return false;
+	}
+	return stream.finish(digest);
+}
 }
 
 std::optional<BufferFeatures> fingerprint(BufferLayout layout, Bytes data)
 {
 	if (!layout.valid() || data.empty() || data.size() > Vertices::workspace_limit || data.size() % layout.stride)
 		return {};
+	return Vertices::analyze(layout, data, nullptr, false, nullptr);
+}
+
+std::optional<Digest> Vertices::raw_digest(Bytes data)
+{
+	Digest digest;
+	if (!hash(data, digest))
+		return {};
+	return digest;
+}
+
+std::optional<BufferFeatures> Vertices::analyze(BufferLayout layout, Bytes data, uint8_t *rows,
+	bool validated, const BufferFeatures *known)
+{
 	BufferFeatures result{{}, uint32_t(data.size() / layout.stride)};
-	auto &digest = result.digest;
+	auto *digest = known ? nullptr : &result.digest;
 	switch (layout.role) {
 		case Role::Position:
-			if (!Vertices::positions({layout.stride, layout.offset, 0}, data, digest, nullptr))
+			if (!positions(layout, data, digest, rows))
 				return {};
 			break;
 		case Role::Blend:
-			if (!Vertices::influences(data, digest, nullptr))
+			if (!influences(data, digest, rows, validated))
 				return {};
 			break;
 		case Role::Texcoord:
-			if (!hash(data, digest))
+			if (digest && !hash(data, *digest))
 				return {};
 			break;
-		case Role::Index: {
-			Hash order;
-			for (size_t i = 0; i < data.size(); i += layout.stride) {
-				const auto value = index_value(data.data() + i, layout.stride);
-				if (!order.append(&value, sizeof(value)))
-					return {};
-			}
-			if (!order.finish(digest))
+		case Role::Index:
+			if (!order(data, layout.stride, result.digest))
 				return {};
 			break;
-		}
 		default: return {};
 	}
-	return result;
+	return known ? *known : result;
 }
 
-std::optional<Vertices> Vertices::decode(Layout layout, Bytes positions, Bytes uv, Bytes blend)
+bool Vertices::supported(Layout layout, size_t positions, size_t uv, size_t blend)
 {
-	static_assert(sizeof(Vertex) == 44);
-	const size_t count = blend.size() / 32;
-	if (!count || blend.size() % 32 || !layout.uv_stride || layout.uv_stride > 256 ||
-	    count > workspace_limit / (sizeof(Vertex) + layout.uv_stride) ||
-	    layout.position_stride < 12 || layout.position_stride > 256 || layout.position_offset > layout.position_stride - 12 ||
-	    positions.size() != count * layout.position_stride || uv.size() != count * layout.uv_stride)
-		return {};
-
-	Vertices result;
-	result.texcoords.assign(uv.begin(), uv.end());
-	result.rows.resize(count);
-	auto &f = result.features;
-	f.vertices = uint32_t(count);
-	f.uv_stride = layout.uv_stride;
-	if (!Vertices::positions(layout, positions, f.positions, result.rows.data()) ||
-	    !influences(blend, f.influences, result.rows.data()) ||
-	    !hash(uv, f.uv) || !hash(blend, f.blend))
-		return {};
-	return result;
+	const size_t count = blend / sizeof(VertexWeights);
+	return count && !(blend % sizeof(VertexWeights)) && layout.uv_stride && layout.uv_stride <= 256 &&
+		count <= workspace_limit / (44 + layout.uv_stride) &&
+		BufferLayout{Role::Position, layout.position_stride, layout.position_offset}.valid() &&
+		positions == count * layout.position_stride && uv == count * layout.uv_stride;
 }
 
-std::optional<Surface> Vertices::surface(Bytes indices, uint32_t width, Range range) const
+std::optional<Digest> Vertices::corners(Bytes indices, uint32_t width, Range range) const
 {
 	if ((width != 2 && width != 4) || indices.size() % width || !range.count || range.count % 3 ||
 	    uint64_t(range.first) + range.count > indices.size() / width)
 		return {};
-	Hash order, corners;
+	Hash hash;
 	const auto *index = indices.data() + size_t(range.first) * width;
+	const auto *positions = data[0].get(), *uv = data[1].get(), *blend = data[2].get();
 	for (uint32_t i = 0; i < range.count; ++i, index += width) {
-		const auto value = index_value(index, width);
+		uint32_t value = 0;
+		memcpy(&value, index, width);
 		const int64_t vertex = int64_t(value) + range.base;
-		if (vertex < 0 || uint64_t(vertex) >= rows.size())
-			return {};
-		const auto &row = rows[size_t(vertex)];
-		if (!order.append(&value, sizeof(value)) || !corners.append(&row, sizeof(row)) ||
-		    !corners.append(texcoords.data() + size_t(vertex) * features.uv_stride, features.uv_stride))
+		if (vertex < 0 || uint64_t(vertex) >= features.vertices ||
+		    !hash.corner(positions + vertex * 12, blend + vertex * 32, uv + vertex * features.uv_stride, features.uv_stride))
 			return {};
 	}
-	Surface result;
-	result.count = range.count;
-	if (!order.finish(result.indices) || !corners.finish(result.corners))
+	Digest digest;
+	if (!hash.finish(digest))
+		return {};
+	return digest;
+}
+
+std::optional<Surface> Vertices::surface(Bytes indices, uint32_t width, Range range, const Digest *known_order) const
+{
+	const auto digest = corners(indices, width, range);
+	if (!digest)
+		return {};
+	Surface result{{}, *digest, range.count};
+	if (known_order)
+		result.indices = *known_order;
+	else if (!order(indices.subspan(size_t(range.first) * width, size_t(range.count) * width), width, result.indices))
 		return {};
 	return result;
 }

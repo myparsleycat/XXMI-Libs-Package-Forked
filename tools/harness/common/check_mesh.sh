@@ -246,7 +246,7 @@ for api in "$@"; do
                     python make_lod.py "$dir" dx11 mesh updated
                     out=$(cd "$dir" && ./context_state.exe "$(cygpath -aw "$dir")" mesh-passes) || { echo "$out"; exit 1; }
                     [[ $(grep 'mesh weights:' <<< "$out" | tail -n 4 | grep -Fc 'mesh weights: 0.25 0.75') == 4 ]]
-                    for case_name in multiple filter partial short; do
+                    for case_name in multiple filter partial short rebound; do
                         python make_lod.py "$dir" dx11 mesh "$case_name"
                         out=$(cd "$dir" && ./context_state.exe "$(cygpath -aw "$dir")" mesh32)
                         if [[ $case_name == multiple ]]; then

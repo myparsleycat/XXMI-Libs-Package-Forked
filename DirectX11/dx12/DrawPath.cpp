@@ -5393,7 +5393,7 @@ static BufferMemo *verified_buffer(UINT64 address, UINT bytes, UINT slot, Buffer
 			Profiling::Spike::BufferFingerprint::count(Profiling::Spike::BufferFingerprint::changes);
 		const auto access = info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS ? BufferMemo::Access::Uav :
 			info.placed ? BufferMemo::Access::Placed : BufferMemo::Access::Static;
-		*memo = {{view, layout, LodBackend::Dx12, slot}, {address, serial, view.version}, resource, offset, stamp,
+		*memo = {{view, layout, Mesh::Backend::Dx12, slot}, {address, serial, view.version}, resource, offset, stamp,
 			generation, config_generation, access, {}};
 	}
 	if (const auto reason = mesh_resource_rejection(info, size_t(layout.role))) {
@@ -5404,26 +5404,25 @@ static BufferMemo *verified_buffer(UINT64 address, UINT bytes, UINT slot, Buffer
 }
 }
 
-static void observe_mesh(Dx12GraphicsCommandList *list, const Mesh::Declaration &decl, DrawCallInfo &call,
-	Dx12GraphicsCommandList::MeshProof &proof, const Mesh::Program &program)
+static bool observe_mesh(Dx12GraphicsCommandList *list, const Mesh::Declaration &decl, DrawCallInfo &call,
+	Dx12GraphicsCommandList::MeshProof &proof, const Mesh::Program &program, Mesh::Input &input)
 {
 	if (!decl || list->mRays.predicated ||
 	    list->mState.topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
-		return;
+		return false;
 	const auto &ib = list->mState.index_buffer;
 	const auto &vb = list->mState.vertex_buffers;
-	Mesh::Input input{};
-	input.format = {LodBackend::Dx12, decl.slots, decl.indices_declared, decl.uv_format};
+	input.format = {Mesh::Backend::Dx12, decl.slots, decl.indices_declared, decl.uv_format};
 	input.range = {call.FirstIndex, call.IndexCount, int32_t(call.FirstVertex)};
 	input.width = Dx12IndexWidth(ib.Format);
 	const UINT slots[]{decl.slots.position, decl.slots.uv, decl.slots.blend};
-	if (!program.by_count.contains(call.IndexCount) && std::ranges::none_of(slots, [&](UINT slot) {
+	if (!program.draw_counts.contains(call.IndexCount) && std::ranges::none_of(slots, [&](UINT slot) {
 		    return slot < ARRAYSIZE(vb) && program.binding_sizes[slot].contains(vb[slot].SizeInBytes);
 	    }))
-		return;
+		return false;
 	for (unsigned i = 0; i < 4; ++i) {
 		if (i < 3 && slots[i] >= ARRAYSIZE(vb))
-			return;
+			return false;
 		const auto va = i == 3 ? ib.BufferLocation : vb[slots[i]].BufferLocation;
 		const auto bytes = i == 3 ? ib.SizeInBytes : vb[slots[i]].SizeInBytes;
 		const auto slot = i == 3 ? UINT_MAX : slots[i];
@@ -5431,14 +5430,14 @@ static void observe_mesh(Dx12GraphicsCommandList *list, const Mesh::Declaration 
 			i == 2 ? Mesh::BufferLayout{Mesh::Role::Blend, vb[slot].StrideInBytes} : decl.buffer(slot, vb[slot].StrideInBytes);
 		const auto *memo = Mesh::verified_buffer(va, bytes, slot, layout, program.generation);
 		if (!memo || memo->access != Mesh::BufferMemo::Access::Static)
-			return;
+			return false;
 		input.views[i] = memo->input.view;
 		proof.sources[i] = memo->source;
 	}
 	input.format.layout = {vb[decl.slots.position].StrideInBytes, decl.offset, vb[decl.slots.uv].StrideInBytes};
 	program.runtime->observe(program, input, call);
 	if (!call.mesh_generation)
-		return;
+		return true;
 	proof.ticket = {call.mesh_generation, call.mesh_slot};
 	proof.hash = call.mesh_recovery;
 	for (UINT i = 0; i < list->mMeshCount; ++i) {
@@ -5451,6 +5450,7 @@ static void observe_mesh(Dx12GraphicsCommandList *list, const Mesh::Declaration 
 			break;
 		}
 	}
+	return true;
 }
 
 const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override)
@@ -5955,7 +5955,7 @@ static std::optional<SkinObservation> check_skin_texcoord(bool indexed, DrawCont
 		if (rule_it != program.skin.rules.end() && !G->mTextureOverrideMap.contains(observed->index.hash) &&
 		    G->fuzzy_texture_overrides_by_dimension[D3D11_RESOURCE_DIMENSION_BUFFER].empty()) {
 			part = program.runtime->observe_buffer(program,
-				{input.views[3], {Mesh::Role::Index, input.width}, LodBackend::Dx12, UINT_MAX, input.format.producer}, false);
+				{input.views[3], {Mesh::Role::Index, input.width}, Mesh::Backend::Dx12, UINT_MAX, input.format.producer}, false);
 			if (part.ticket.generation && !part.hash)
 				record_buffer_proof(part, Mesh::Role::Index, {observed->index_va, observed->index_serial, capture.versions[1]});
 		}
@@ -6184,7 +6184,7 @@ static const TextureOverride *lod_blend(const SkinDispatch &skin)
 	auto &entry = scope->lod_skin;
 	entry = {skin_config_generation, shader ? shader->hash : 0, uv->index, output, uv->hash,
 		scope->skin_mesh->weights_hash, skin.stride, uv->stride, skin.weight_stride, 0, 0, 0,
-		LodBackend::Dx12, LodSubmission::Skin};
+		Mesh::Backend::Dx12, LodSubmission::Skin};
 	LodPlan plan{LodDecision::Incompatible};
 	if (!mesh) {
 		plan = G->lod_program->resolve(entry, view.size);
@@ -10712,30 +10712,36 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	if (count && instances && !tracked_skin_outputs.empty())
 		observation = check_skin_texcoord(indexed, c);
 	Dx12GraphicsCommandList::MeshProof proof;
-	if (G->mesh_program && G->mesh_program->runtime && indexed && instances == 1 && !start_instance && !observation &&
-	    !G->mesh_program->rules.empty())
-		observe_mesh(list, pipeline->mesh_inputs, c.call_info, proof, *G->mesh_program);
+	Mesh::Input mesh_input;
+	const bool verified = G->mesh_program && indexed && instances == 1 && !start_instance && !observation &&
+		!G->mesh_program->rules.empty() && observe_mesh(list, pipeline->mesh_inputs, c.call_info, proof, *G->mesh_program, mesh_input);
 	if (G->lod_program && (G->lod_program->indexed() || G->lod_program->has_components()) &&
 	    indexed && count && instances == 1 && !base_vertex &&
 	    !start_instance && (pipeline->vb_slots & G->lod_program->common_slots) == G->lod_program->common_slots &&
 	    !list->mRays.predicated && !observation) {
 		const auto &ib = list->mState.index_buffer;
-		const auto input = skin_buffer_view(ib.BufferLocation, ib.SizeInBytes, 0, PUBLISHED_INDEX_BUFFER);
+		const auto view = [&](unsigned i, UINT stride) {
+			const auto &source = proof.sources[i];
+			const auto &buffer = mesh_input.views[i];
+			return SkinTexcoord{source.address, source.serial, buffer.bytes, stride, buffer.hash, buffer.data};
+		};
+		const auto input = verified ? view(3, 0) : skin_buffer_view(ib.BufferLocation, ib.SizeInBytes, 0, PUBLISHED_INDEX_BUFFER);
 		LodIndex index{input.hash, start, count, instances, Dx12IndexWidth(ib.Format)};
 		const auto slots = G->lod_program->slots_for(index.hash, hashes[DX12_STAGE_VS], c.call_info);
 		if (index.covers(input.bytes) && slots && (pipeline->vb_slots & slots.mask()) == slots.mask() &&
 		    !(pipeline->instance_slots & slots.mask())) {
-			const auto stream = [&](UINT slot) {
+			const bool shared = verified && slots == mesh_input.format.slots;
+			const auto stream = [&](unsigned i, UINT slot) {
 				const auto &vb = list->mState.vertex_buffers[slot];
-				return skin_buffer_view(vb.BufferLocation, vb.SizeInBytes, vb.StrideInBytes);
+				return shared ? view(i, vb.StrideInBytes) : skin_buffer_view(vb.BufferLocation, vb.SizeInBytes, vb.StrideInBytes);
 			};
-			const auto position = stream(slots.position), uv = stream(slots.uv), weights = stream(slots.blend);
+			const auto position = stream(0, slots.position), uv = stream(1, slots.uv), weights = stream(2, slots.blend);
 			if (count * index.width == input.bytes && list->mState.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
 				index.data_hash = input.data_hash;
 			if (position.hash && uv.hash && weights.data_hash)
 				c.lod = LodObservation{G->lod_program->generation, hashes[DX12_STAGE_VS], index,
 					position.hash, uv.hash, weights.data_hash, position.stride, uv.stride, weights.stride,
-					weights.bytes, position.serial, hashes[DX12_STAGE_PS], LodBackend::Dx12, LodSubmission::Original,
+					weights.bytes, position.serial, hashes[DX12_STAGE_PS], Mesh::Backend::Dx12, LodSubmission::Original,
 					position.data_hash, uv.data_hash, slots, uv.bytes};
 		}
 	}

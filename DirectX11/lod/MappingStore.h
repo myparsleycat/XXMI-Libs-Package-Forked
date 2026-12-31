@@ -8,7 +8,7 @@ struct LodMappingStore {
 		uint64_t shader, pixel_shader;
 		LodIndex source, target;
 		uint32_t stride, uv_stride, blend_stride;
-		LodBackend backend;
+		Mesh::Backend backend;
 		uint32_t position, uv, blend, bytes;
 
 		bool matches(const LodObservation &entry, const LodIndex &index) const;
@@ -30,7 +30,7 @@ struct LodComponentStore {
 	struct Record {
 		LodComponentSource source;
 		LodIndex target;
-		LodBackend backend;
+		Mesh::Backend backend;
 		uint32_t geometry, blend_stride, bytes;
 		uint32_t source_points, target_points, exclusive, weights;
 		bool eligible() const;
@@ -43,5 +43,5 @@ struct LodComponentStore {
 	std::array<Record, LodLevel::limit> records{};
 	static std::shared_ptr<LodComponentStore> open(const wchar_t *directory, const ShaderCache::Key &key);
 	void save(const Record &record);
-	void revoke(LodBackend backend, uint32_t index, uint32_t geometry);
+	void revoke(Mesh::Backend backend, uint32_t index, uint32_t geometry);
 };

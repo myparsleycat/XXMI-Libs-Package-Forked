@@ -128,7 +128,11 @@ void HackerContext::ForgetGameBindings(ResourceCopyTargetType type, wchar_t shad
 {
 	uint32_t *known;
 	switch (type) {
+		case ResourceCopyTargetType::INDEX_BUFFER:
+			mMeshInputsBound = false;
+			return;
 		case ResourceCopyTargetType::VERTEX_BUFFER:
+			mMeshInputsBound = false;
 			known = &mGameVertexBuffersKnown;
 			break;
 		case ResourceCopyTargetType::SHADER_RESOURCE: {
@@ -1070,69 +1074,122 @@ HRESULT HackerContext::ComputeTextureHashes(std::span<DHash64Gpu::Job> jobs)
 	return mDHasher.Compute(GetPassThroughOrigContext1(), jobs);
 }
 
-static std::optional<LodObservation> observe_indexed_draw(ID3D11DeviceContext *context,
-	const DrawCallInfo &call, uint64_t shader, const HackerInputLayout &layout, const LodProgram &program)
+static bool valid_mesh_input(const ResourceHandleInfo &info)
 {
-	using Microsoft::WRL::ComPtr;
-	if ((layout.VertexSlots() & program.common_dx11_slots) != program.common_dx11_slots)
-		return {};
-	ComPtr<ID3D11Buffer> ib;
-	DXGI_FORMAT format;
-	UINT offset;
-	context->IAGetIndexBuffer(&ib, &format, &offset);
-	if (!ib || offset)
-		return {};
-	const auto *index_info = GetResourceHandleInfo(ib.Get());
-	if (!index_info || index_info->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE)
-		return {};
-	const auto slots = program.slots_for(index_info->hash, shader, call);
-	if (!slots || (slots.mask() & layout.InstanceSlots()) || (layout.VertexSlots() & slots.dx11_mask()) != slots.dx11_mask())
-		return {};
-	LodIndex index{index_info->hash, call.FirstIndex, call.IndexCount, call.InstanceCount,
-		format == DXGI_FORMAT_R16_UINT ? 2u : format == DXGI_FORMAT_R32_UINT ? 4u : 0u};
-	const auto bytes = index_info->buffer_desc.ByteWidth;
-	if (!index.covers(bytes))
-		return {};
+	return info.data_hash && (info.buffer_desc.Usage == D3D11_USAGE_IMMUTABLE ||
+		(info.mesh_buffer_epoch && info.mesh_buffer_epoch == Mesh::Resources::buffer_epoch()));
+}
 
-	ID3D11Buffer *buffers[3];
-	UINT strides[3], offsets[3];
-	if (slots.uv == slots.position + 1 && slots.blend == slots.position + 2) {
-		context->IAGetVertexBuffers(slots.position, 3, buffers, strides, offsets);
-	} else {
-		const UINT inputs[]{slots.position, slots.uv, slots.blend};
-		for (unsigned i = 0; i < 3; ++i)
-			context->IAGetVertexBuffers(inputs[i], 1, buffers + i, strides + i, offsets + i);
+struct HackerContext::IndexedBindings {
+	ID3D11DeviceContext *context;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> index;
+	const ResourceHandleInfo *index_info = nullptr;
+	UINT width = 0;
+	bool index_read = false;
+	Mesh::Slots slots{};
+	std::array<DrawContext::SavedStream, 3> streams;
+	const ResourceHandleInfo *info[3];
+	std::optional<bool> triangle_list;
+
+	bool triangles()
+	{
+		if (!triangle_list) {
+			D3D11_PRIMITIVE_TOPOLOGY topology;
+			context->IAGetPrimitiveTopology(&topology);
+			triangle_list = topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+		}
+		return *triangle_list;
 	}
-	uint32_t hashes[3]{}, raw[3]{}, uv_bytes = 0, blend_bytes = 0;
-	uint64_t serial = 0;
-	for (unsigned i = 0; i < 3; ++i) {
-		if (buffers[i]) {
-			const auto *info = GetResourceHandleInfo(buffers[i]);
-			if (info && !offsets[i] && strides[i] && info->buffer_desc.Usage == D3D11_USAGE_IMMUTABLE && info->data_hash) {
-				hashes[i] = i == 2 ? info->data_hash : info->hash;
-				raw[i] = info->data_hash;
-				if (i == 0)
-					serial = info->resource_generation;
-				if (i == 1)
-					uv_bytes = info->buffer_desc.ByteWidth;
-				if (i == 2)
-					blend_bytes = info->buffer_desc.ByteWidth;
+
+	bool read_index()
+	{
+		if (!index_read) {
+			index_read = true;
+			DXGI_FORMAT format;
+			UINT offset;
+			context->IAGetIndexBuffer(&index, &format, &offset);
+			if (index && !offset) {
+				index_info = GetResourceHandleInfo(index.Get());
+				width = format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
 			}
-			buffers[i]->Release();
+		}
+		return index_info && index_info->buffer_desc.Usage == D3D11_USAGE_IMMUTABLE;
+	}
+
+	void read_streams(Mesh::Slots requested)
+	{
+		if (requested == slots)
+			return;
+		slots = requested;
+		ID3D11Buffer *buffers[3];
+		UINT strides[3], offsets[3];
+		const UINT inputs[]{slots.position, slots.uv, slots.blend};
+		if (slots.uv == slots.position + 1 && slots.blend == slots.position + 2) {
+			context->IAGetVertexBuffers(slots.position, 3, buffers, strides, offsets);
+		} else {
+			for (unsigned i = 0; i < 3; ++i)
+				context->IAGetVertexBuffers(inputs[i], 1, buffers + i, strides + i, offsets + i);
+		}
+		for (unsigned i = 0; i < 3; ++i) {
+			auto &stream = streams[i];
+			stream.buffer.Attach(buffers[i]);
+			info[i] = buffers[i] ? GetResourceHandleInfo(buffers[i]) : nullptr;
+			stream.slot = inputs[i];
+			stream.stride = strides[i];
+			stream.offset = offsets[i];
 		}
 	}
-	if (!hashes[0] || !hashes[1] || !hashes[2])
-		return {};
-	if (program.snapshots && index_info->data_hash && index.count * index.width == bytes) {
-		D3D11_PRIMITIVE_TOPOLOGY topology;
-		context->IAGetPrimitiveTopology(&topology);
-		if (topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
-			index.data_hash = index_info->data_hash;
+
+	bool matches(const HackerContext &owner, const Mesh::Input &input, const Mesh::StreamPlan *exact = nullptr)
+	{
+		read_index();
+		if (!index_info || !valid_mesh_input(*index_info) || index_info->mesh_version != input.views[3].version || width != input.width)
+			return false;
+		read_streams(input.format.slots);
+		const UINT strides[]{input.format.layout.position_stride, input.format.layout.uv_stride, 32};
+		for (unsigned i = 0; i < 3; ++i) {
+			const auto &stream = streams[i];
+			if (stream.offset || stream.stride != strides[i])
+				return false;
+			if (exact && exact->streams[i].replacement) {
+				if (stream.buffer.Get() != exact->streams[i].replacement)
+					return false;
+			} else if (!info[i] || (!i && input.format.producer ? !owner.MeshPosition(*info[i], input) :
+			           info[i]->mesh_version != input.views[i].version)) {
+				return false;
+			}
+		}
+		return true;
 	}
-	return LodObservation{program.generation, shader, index, hashes[0], hashes[1], hashes[2],
-		strides[0], strides[1], strides[2], blend_bytes, serial, 0, LodBackend::Dx11, LodSubmission::Original,
-		raw[0], raw[1], slots, uv_bytes};
-}
+
+	std::optional<LodObservation> observe_lod(const DrawCallInfo &call, uint64_t shader,
+		const HackerInputLayout &layout, const LodProgram &program)
+	{
+		if ((layout.VertexSlots() & program.common_dx11_slots) != program.common_dx11_slots || !read_index())
+			return {};
+		const auto wanted = program.slots_for(index_info->hash, shader, call);
+		if (!wanted || (wanted.mask() & layout.InstanceSlots()) || (layout.VertexSlots() & wanted.dx11_mask()) != wanted.dx11_mask())
+			return {};
+		LodIndex indices{index_info->hash, call.FirstIndex, call.IndexCount, call.InstanceCount, width};
+		const auto bytes = index_info->buffer_desc.ByteWidth;
+		if (!indices.covers(bytes))
+			return {};
+		read_streams(wanted);
+		for (unsigned i = 0; i < 3; ++i)
+			if (!info[i] || streams[i].offset || !streams[i].stride || !info[i]->data_hash ||
+			    info[i]->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE)
+				return {};
+		const auto &position = *info[0], &uv = *info[1], &blend = *info[2];
+		if (!position.hash || !uv.hash)
+			return {};
+		if (program.snapshots && index_info->data_hash && indices.count * width == bytes && triangles())
+			indices.data_hash = index_info->data_hash;
+		return LodObservation{program.generation, shader, indices, position.hash, uv.hash, blend.data_hash,
+			streams[0].stride, streams[1].stride, streams[2].stride, blend.buffer_desc.ByteWidth,
+			position.resource_generation, 0, Mesh::Backend::Dx11, LodSubmission::Original, position.data_hash,
+			uv.data_hash, slots, uv.buffer_desc.ByteWidth};
+	}
+};
 
 void HackerContext::CheckLodSkin(const DrawCallInfo *call, UINT slot)
 {
@@ -1164,7 +1221,7 @@ void HackerContext::FinishLodReadback()
 		const auto *data = static_cast<const uint8_t *>(mapped.pData);
 		if (read.index_hash) {
 			if (crc32c_hw(0, data, read.index_bytes) == read.index_hash)
-				LodSnapshots::capture(read.index_hash, data, read.index_bytes);
+				Mesh::Resources::capture(read.index_hash, data, read.index_bytes, G->frame_no);
 		} else {
 			const auto size = read.stride * read.count;
 			if (crc32c_hw(0, data, size) == read.position && crc32c_hw(0, data + size, read.count * 32) == read.blend)
@@ -1176,14 +1233,10 @@ void HackerContext::FinishLodReadback()
 	read = {};
 }
 
-static const ResourceHandleInfo *lod_input(ID3D11Resource *buffer)
+static const ResourceHandleInfo *mesh_input(ID3D11Resource *buffer)
 {
 	const auto *info = buffer ? GetResourceHandleInfo(buffer) : nullptr;
-	if (!info || !info->data_hash)
-		return nullptr;
-	if (info->buffer_desc.Usage == D3D11_USAGE_IMMUTABLE)
-		return info;
-	return info->lod_buffer_epoch && info->lod_buffer_epoch == LodSnapshots::buffer_epoch() ? info : nullptr;
+	return info && valid_mesh_input(*info) ? info : nullptr;
 }
 
 void HackerContext::SkinLod(UINT count)
@@ -1220,7 +1273,7 @@ void HackerContext::SkinLod(UINT count)
 		return;
 	uint32_t hashes[3]{};
 	for (unsigned i = 0; i <= weight_slot; ++i) {
-		const auto *info = lod_input(original[i]);
+		const auto *info = mesh_input(original[i]);
 		if (!info || offsets[i] || info->buffer_desc.ByteWidth != uint64_t(count) * strides[i] ||
 		    G->mTextureOverrideMap.contains(info->hash))
 			return;
@@ -1307,12 +1360,12 @@ const LodMesh *HackerContext::FindLodSkin(const DrawCallInfo &call)
 			return nullptr;
 	} else {
 		mOrigContext1->IAGetVertexBuffers(2, 1, &blend, &stride, &offset);
-		const auto *weights = lod_input(blend.Get());
+		const auto *weights = mesh_input(blend.Get());
 		if (!weights || offset || stride != 32 || weights->data_hash != output.blend)
 			return nullptr;
 	}
 	mOrigContext1->IAGetVertexBuffers(1, 1, &uv, &stride, &offset);
-	const auto *texture = lod_input(uv.Get());
+	const auto *texture = mesh_input(uv.Get());
 	if (separate_uv && mCurrentInputLayout->UVExtent() > mesh->uv_stride &&
 	    (mCurrentInputLayout->VertexSlots() != 3 || stride != mCurrentInputLayout->UVExtent()))
 		return nullptr;
@@ -1323,7 +1376,7 @@ const LodMesh *HackerContext::FindLodSkin(const DrawCallInfo &call)
 		return nullptr;
 	DXGI_FORMAT format;
 	mOrigContext1->IAGetIndexBuffer(&ib, &format, &offset);
-	const auto *indices = lod_input(ib.Get());
+	const auto *indices = mesh_input(ib.Get());
 	if (!indices || offset)
 		return nullptr;
 	LodIndex index{indices->hash, call.FirstIndex, call.IndexCount, call.InstanceCount,
@@ -1429,94 +1482,85 @@ void HackerContext::RecordMeshPose(UINT count)
 	    uint64_t(stride) * count != out->buffer_desc.ByteWidth)
 		return;
 	const auto &decl = mCurrentInputLayout->MeshInputs();
-	const UINT slots[]{decl.slots.position, decl.slots.uv, decl.slots.blend};
+	IndexedBindings bindings{mOrigContext1};
+	bindings.read_streams(decl.slots);
+	if (bindings.streams[0].stride != stride || bindings.streams[2].stride != 32)
+		return;
 	Mesh::View views[3];
-	UINT strides[3];
 	for (unsigned i = 0; i < 3; ++i) {
-		ComPtr<ID3D11Buffer> source;
-		UINT offset;
-		mOrigContext1->IAGetVertexBuffers(slots[i], 1, &source, &strides[i], &offset);
-		const auto *info = lod_input(source.Get());
-		if (!info || offset || info->mesh_version <= 1 || info->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE ||
-		    info->mesh_bytes() != uint64_t(count) * strides[i])
+		const auto &stream = bindings.streams[i];
+		const auto *info = bindings.info[i];
+		if (!info || stream.offset || !info->data_hash || info->mesh_version <= 1 ||
+		    info->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE || info->mesh_bytes() != uint64_t(count) * stream.stride)
 			return;
 		views[i] = {info->mesh_version, info->hash, info->data_hash, info->mesh_bytes()};
 	}
-	if (strides[0] != stride || strides[2] != 32)
-		return;
 	const auto serial = out->resource_generation;
 	mesh_poses[serial % mesh_poses.size()] = {serial, G->mesh_program->generation, G->frame_no.load(),
-		LodSnapshots::buffer_epoch(), {LodBackend::Dx11, decl.slots, decl.indices_declared, decl.uv_format,
-		{stride, decl.offset, strides[1]}, mCurrentVertexShader}, views[0], views[1].version, views[2].version};
+		Mesh::Resources::buffer_epoch(), {Mesh::Backend::Dx11, decl.slots, decl.indices_declared, decl.uv_format,
+		{stride, decl.offset, bindings.streams[1].stride}, mCurrentVertexShader}, views[0], views[1].version, views[2].version};
 }
 
 bool HackerContext::MeshPosition(const ResourceHandleInfo &info, const Mesh::Input &input) const
 {
 	const auto &pose = mesh_poses[info.resource_generation % mesh_poses.size()];
 	return pose.serial && pose.serial == info.resource_generation && pose.frame == G->frame_no &&
-		pose.epoch == LodSnapshots::buffer_epoch() && pose.generation == G->mesh_program->generation &&
+		pose.epoch == Mesh::Resources::buffer_epoch() && pose.generation == G->mesh_program->generation &&
 		pose.format == input.format && pose.position == input.views[0] && pose.uv == input.views[1].version &&
 		pose.blend == input.views[2].version;
 }
 
-void HackerContext::ObserveMesh(DrawCallInfo &call, const Mesh::Program &program)
+void HackerContext::ObserveMesh(DrawCallInfo &call, const Mesh::Program &program, IndexedBindings &bindings)
 {
-	using Microsoft::WRL::ComPtr;
 	const auto &decl = mCurrentInputLayout->MeshInputs();
-	auto *context = mOrigContext1;
-	const bool indexed = program.by_count.contains(call.IndexCount);
+	const bool indexed = program.draw_counts.contains(call.IndexCount);
 	if (!decl || (!indexed && (!mImmediateContext || !(decl.slots.mask() & program.binding_slots))) ||
 	    (call.type != DrawCall::DrawIndexed && (call.type != DrawCall::DrawIndexedInstanced || call.InstanceCount != 1)) ||
-	    call.FirstInstance)
+	    !bindings.triangles())
 		return;
-	D3D11_PRIMITIVE_TOPOLOGY topology;
-	context->IAGetPrimitiveTopology(&topology);
-	if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
-		return;
-	ComPtr<ID3D11Predicate> predicate;
+	Microsoft::WRL::ComPtr<ID3D11Predicate> predicate;
 	BOOL value;
-	context->GetPredication(&predicate, &value);
+	mOrigContext1->GetPredication(&predicate, &value);
 	if (predicate)
 		return;
+	bindings.read_streams(decl.slots);
+	const auto &streams = bindings.streams;
+	if (streams[2].stride != 32)
+		return;
 	Mesh::Input input{};
-	input.format = {LodBackend::Dx11, decl.slots, decl.indices_declared, decl.uv_format};
+	input.format = {Mesh::Backend::Dx11, decl.slots, decl.indices_declared, decl.uv_format,
+		{streams[0].stride, decl.offset, streams[1].stride}};
 	input.range = {call.FirstIndex, call.IndexCount, int32_t(call.FirstVertex)};
-	const uint32_t slots[]{decl.slots.position, decl.slots.uv, decl.slots.blend};
-	UINT strides[3]{};
 	const ResourceHandleInfo *output = nullptr;
-	for (unsigned i = 0; i < 4; ++i) {
-		ComPtr<ID3D11Buffer> buffer;
-		UINT offset;
-		if (i == 3) {
-			DXGI_FORMAT format;
-			context->IAGetIndexBuffer(&buffer, &format, &offset);
-			input.width = format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
-		} else
-			context->IAGetVertexBuffers(slots[i], 1, &buffer, &strides[i], &offset);
-		const auto *info = lod_input(buffer.Get());
-		if (!i && buffer && !info && !offset && mImmediateContext) {
-			output = GetResourceHandleInfo(buffer.Get());
-			if (!output || !output->resource_generation || !(output->buffer_desc.BindFlags & D3D11_BIND_STREAM_OUTPUT))
-				return;
+	for (unsigned i = 0; i < 3; ++i) {
+		const auto *info = bindings.info[i];
+		if (!info || streams[i].offset)
+			return;
+		if (!i && !valid_mesh_input(*info) && mImmediateContext && info->resource_generation &&
+		    (info->buffer_desc.BindFlags & D3D11_BIND_STREAM_OUTPUT)) {
+			output = info;
 			const auto &pose = mesh_poses[output->resource_generation % mesh_poses.size()];
 			input.views[0] = pose.position;
 			input.format.producer = pose.format.producer;
 			continue;
 		}
-		if (!info || offset || info->mesh_version <= 1 || info->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE)
+		if (info->mesh_version <= 1 || info->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE)
 			return;
 		input.views[i] = {info->mesh_version, info->hash, info->data_hash, info->mesh_bytes()};
 	}
-	if (strides[2] == 32) {
-		input.format.layout = {strides[0], decl.offset, strides[1]};
-		if (output && !MeshPosition(*output, input))
-			return;
-		if (!indexed && !program.binding_sizes[slots[0]].contains(input.views[0].bytes) &&
-		    !program.binding_sizes[slots[1]].contains(input.views[1].bytes) &&
-		    !program.binding_sizes[slots[2]].contains(input.views[2].bytes))
-			return;
-		program.runtime->observe(program, input, call);
-	}
+	if (output && !MeshPosition(*output, input))
+		return;
+	if (!indexed && !program.binding_sizes[decl.slots.position].contains(input.views[0].bytes) &&
+	    !program.binding_sizes[decl.slots.uv].contains(input.views[1].bytes) &&
+	    !program.binding_sizes[decl.slots.blend].contains(input.views[2].bytes))
+		return;
+	if (!bindings.read_index() || bindings.index_info->mesh_version <= 1)
+		return;
+	const auto &ib = *bindings.index_info;
+	input.width = bindings.width;
+	input.views[3] = {ib.mesh_version, ib.hash, ib.data_hash, ib.mesh_bytes()};
+	program.runtime->observe(program, input, call);
+	mMeshInputsBound = call.mesh_recovery && !call.mesh_bindings && !output;
 }
 
 Mesh::BufferInput Mesh::dx11_buffer(uint32_t slot, const ResourceCopyInfo &binding, const HackerInputLayout *inputs)
@@ -1534,7 +1578,7 @@ Mesh::BufferInput Mesh::dx11_buffer(uint32_t slot, const ResourceCopyInfo &bindi
 	}
 	if (!layout.stride)
 		return {};
-	const auto *info = lod_input(binding.resource);
+	const auto *info = mesh_input(binding.resource);
 	if (!info)
 		return {};
 	if (info->buffer_desc.Usage != D3D11_USAGE_IMMUTABLE &&
@@ -1543,7 +1587,7 @@ Mesh::BufferInput Mesh::dx11_buffer(uint32_t slot, const ResourceCopyInfo &bindi
 	                                    D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_TILED))))
 		return {};
 	const Mesh::View view{info->mesh_version, info->hash, info->data_hash, info->mesh_bytes()};
-	return {view, layout, LodBackend::Dx11, slot};
+	return {view, layout, Mesh::Backend::Dx11, slot};
 }
 
 Mesh::BufferDecision HackerContext::ObserveBuffer(Mesh::BufferCheck &check, UINT slot, const ResourceCopyInfo &binding)
@@ -1556,6 +1600,18 @@ Mesh::BufferDecision HackerContext::ObserveBuffer(Mesh::BufferCheck &check, UINT
 	return check.observe(input);
 }
 
+bool HackerContext::MeshInputsUnchanged(const DrawCallInfo *call) const
+{
+	// Immutable IA inputs cannot be unbound by an output hazard. Compiled binding writes
+	// and unknown commands invalidate the observation before another check can consume it.
+	return mMeshInputsBound && InDrawCommandLists(call) && !game_has_unwrapped_context.load(std::memory_order_relaxed);
+}
+
+bool HackerContext::MeshBound(const DrawCallInfo *call, const Mesh::Input &input) const
+{
+	return MeshInputsUnchanged(call) || IndexedBindings{mOrigContext1}.matches(*this, input);
+}
+
 void HackerContext::PrepareMeshStreams(DrawContext &draw)
 {
 	auto &call = draw.call_info;
@@ -1564,43 +1620,74 @@ void HackerContext::PrepareMeshStreams(DrawContext &draw)
 	const auto plan = Mesh::StreamPlan::prepare(call, mOrigDevice1, mOrigContext1);
 	if (!plan)
 		return;
-	const auto *input = plan->input;
-	Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
-	DXGI_FORMAT format;
-	UINT offset;
-	mOrigContext1->IAGetIndexBuffer(&ib, &format, &offset);
-	const auto *index = lod_input(ib.Get());
-	if (!index || offset || index->mesh_version != input->views[3].version ||
-	    format != (input->width == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT))
+	IndexedBindings bindings{mOrigContext1};
+	if (!bindings.matches(*this, *plan->input, call.mesh_source ? &*plan : nullptr))
 		return;
-	std::array<DrawContext::SavedStream, 3> saved;
-	for (unsigned i = 0; i < 3; ++i) {
-		auto &current = saved[i];
-		const auto &stream = plan->streams[i];
-		current.slot = stream.slot;
-		mOrigContext1->IAGetVertexBuffers(current.slot, 1, &current.buffer, &current.stride, &current.offset);
-		if (!current.buffer || current.offset || current.stride != stream.stride)
-			return;
-		if (stream.replacement && call.mesh_source) {
-			if (current.buffer.Get() != stream.replacement)
-				return;
-			continue;
-		}
-		const auto *info = GetResourceHandleInfo(current.buffer.Get());
-		if (!info || (!i && input->format.producer ?
-		    !MeshPosition(*info, *input) : info->mesh_version != input->views[i].version))
-			return;
-	}
 	if (call.mesh_source) {
 		call.mesh_draw = true;
 		return;
 	}
 	if (!G->mesh_program->runtime->selected(call))
 		return;
-	draw.original_streams.emplace(std::move(saved));
+	draw.original_streams.emplace(std::move(bindings.streams));
+	const UINT offset = 0;
 	for (const auto &stream : plan->streams)
 		if (stream.replacement)
 			mOrigContext1->IASetVertexBuffers(stream.slot, 1, &stream.replacement, &stream.stride, &offset);
+}
+
+void HackerContext::ObserveIndexed(DrawContext &data, bool hunting_only, bool skin)
+{
+	const bool shim = IsDx12ShimContext();
+	IndexedBindings bindings{mOrigContext1};
+	if (!shim) {
+		if (!hunting_only && G->mesh_program && !G->mesh_program->rules.empty())
+			ObserveMesh(data.call_info, *G->mesh_program, bindings);
+		if (G->lod_program && !data.call_info.FirstVertex) {
+			if (skin) {
+				data.lod_mesh = FindLodSkin(data.call_info);
+				data.pending_skin = data.lod_mesh != nullptr;
+			}
+			if (!data.lod_mesh && (G->lod_program->indexed() || G->lod_program->has_components()))
+				data.lod = bindings.observe_lod(data.call_info, mCurrentVertexShader, *mCurrentInputLayout.Get(), *G->lod_program);
+		}
+	}
+	if (data.lod && G->lod_program) {
+		if (!shim)
+			data.lod->pixel_shader = mCurrentPixelShader;
+		if (!G->lod_program->direct.empty())
+			data.lod_plan = G->lod_program->direct_blend(*data.lod, data.call_info, uintptr_t(mHackerDevice), G->frame_no);
+		if (!data.lod_plan) {
+			const auto match = G->lod_program->indexed_mesh(*data.lod);
+			data.lod_mesh = match.value_or(nullptr);
+			if (!match && mImmediateContext && bindings.index && !lod_readback.buffer) {
+				const auto &index = data.lod->index;
+				lod_generation = data.lod->generation;
+				ReadLodIndices(bindings.index.Get(), index.data_hash, index.count * index.width);
+			}
+		}
+		if (G->lod_program->direct.empty())
+			data.lod.reset();
+	}
+	if (data.lod_mesh && !shim) {
+		auto &saved = mLodBindings;
+		saved.previous_skin = data.lod_mesh->layout == LodMesh::Layout::SeparateUV && (mCurrentInputLayout->VertexSlots() & 4);
+		saved.split_blend = false;
+		mMeshInputsBound = !data.pending_skin && bindings.slots == Mesh::Slots{0, 1, 2} && bindings.index_info;
+		if (mMeshInputsBound) {
+			for (unsigned i = 0; i < 3; ++i) {
+				saved.streams[i] = bindings.streams[i].buffer.Detach();
+				saved.strides[i] = bindings.streams[i].stride;
+				saved.offsets[i] = bindings.streams[i].offset;
+			}
+			saved.index = bindings.index.Detach();
+			saved.format = bindings.width == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+			saved.index_offset = 0;
+		} else {
+			mOrigContext1->IAGetVertexBuffers(0, 3, saved.streams, saved.strides, saved.offsets);
+			mOrigContext1->IAGetIndexBuffer(&saved.index, &saved.format, &saved.index_offset);
+		}
+	}
 }
 
 void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
@@ -1612,6 +1699,7 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 
 	mCheckTextureOverrideResultCount = 0;
 	mBufferMatchMask = 0;
+	mMeshInputsBound = false;
 	mCheckTextureOverrideResultsDraw = &data.call_info;
 	ForgetDrawOutputViews();
 
@@ -1634,12 +1722,6 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 		b.is_explicit = false;
 	}
 
-	if (G->mesh_program && G->mesh_program->runtime && !IsDx12ShimContext() && !hunting_only &&
-	    data.call_info.IndexCount && mCurrentInputLayout && !G->mesh_program->rules.empty())
-		ObserveMesh(data.call_info, *G->mesh_program);
-	if (lod_target && mImmediateContext && G->mesh_program && G->mesh_program->runtime)
-		if (auto *info = GetResourceHandleInfo(lod_target); info && info->resource_generation)
-			mesh_poses[info->resource_generation % mesh_poses.size()].serial = 0;
 	const bool immediate_lod = mImmediateContext && !IsDx12ShimContext() && G->lod_program;
 	const bool skin = immediate_lod && LodProgram::skin_layouts.load(std::memory_order_relaxed);
 	if ((!lod_outputs.empty() || lod_readback.buffer) && (!immediate_lod || lod_generation != G->lod_program->generation)) {
@@ -1666,35 +1748,12 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 			if (auto it = lod_outputs.find(lod_target); it != lod_outputs.end())
 				it->second.count = 0;
 	}
-	if (G->lod_program && !IsDx12ShimContext() && data.call_info.IndexCount && !data.call_info.FirstVertex &&
-	    !data.call_info.FirstInstance && data.call_info.InstanceCount <= 1 && mCurrentInputLayout) {
-		if (skin) {
-			data.lod_mesh = FindLodSkin(data.call_info);
-			data.pending_skin = data.lod_mesh != nullptr;
-		}
-		if (!data.lod_mesh && (G->lod_program->indexed() || G->lod_program->has_components()))
-			data.lod = observe_indexed_draw(mOrigContext1, data.call_info, mCurrentVertexShader,
-				*mCurrentInputLayout.Get(), *G->lod_program);
-	}
-	if (data.lod && G->lod_program) {
-		if (!IsDx12ShimContext())
-			data.lod->pixel_shader = mCurrentPixelShader;
-		if (!G->lod_program->direct.empty())
-			data.lod_plan = G->lod_program->direct_blend(*data.lod, data.call_info, uintptr_t(mHackerDevice), G->frame_no);
-		if (!data.lod_plan) {
-			const auto match = G->lod_program->indexed_mesh(*data.lod);
-			data.lod_mesh = match.value_or(nullptr);
-			if (!match && immediate_lod && !lod_readback.buffer) {
-				Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
-				mOrigContext1->IAGetIndexBuffer(&ib, nullptr, nullptr);
-				const auto &index = data.lod->index;
-				lod_generation = data.lod->generation;
-				ReadLodIndices(ib.Get(), index.data_hash, index.count * index.width);
-			}
-		}
-		if (G->lod_program->direct.empty())
-			data.lod.reset();
-	}
+	if (data.lod || ((G->mesh_program || G->lod_program) && !IsDx12ShimContext() &&
+	    data.call_info.IndexCount && !data.call_info.FirstInstance && data.call_info.InstanceCount <= 1 && mCurrentInputLayout))
+		ObserveIndexed(data, hunting_only, skin);
+	if (lod_target && mImmediateContext && G->mesh_program && G->mesh_program->runtime)
+		if (auto *info = GetResourceHandleInfo(lod_target); info && info->resource_generation)
+			mesh_poses[info->resource_generation % mesh_poses.size()].serial = 0;
 	const bool producer = skin && lod_target && data.call_info.type == DrawCall::Draw &&
 		data.call_info.VertexCount >= 32 && !data.call_info.FirstVertex && mCurrentInputLayout &&
 		((mCurrentInputLayout->VertexSlots() & 5) == 5 || mCurrentInputLayout->VertexSlots() == 3) &&
@@ -1705,13 +1764,6 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 	if (data.lod_mesh) {
 		lod_checks = {};
 		lod_posts.clear();
-	}
-	if (data.lod_mesh && !IsDx12ShimContext()) {
-		auto &saved = mLodBindings;
-		saved.previous_skin = data.lod_mesh->layout == LodMesh::Layout::SeparateUV && (mCurrentInputLayout->VertexSlots() & 4);
-		saved.split_blend = false;
-		mOrigContext1->IAGetVertexBuffers(0, 3, saved.streams, saved.strides, saved.offsets);
-		mOrigContext1->IAGetIndexBuffer(&saved.index, &saved.format, &saved.index_offset);
 	}
 
 	// If we are not hunting shaders, we should skip all of this shader management for a performance bump.
@@ -2747,7 +2799,7 @@ STDMETHODIMP HackerContext::Map(THIS_
 
 	hr = mOrigContext1->Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
 	if (SUCCEEDED(hr) && (MapType == D3D11_MAP_WRITE || MapType == D3D11_MAP_READ_WRITE))
-		InvalidateLodBuffer(pResource);
+		InvalidateMeshBuffer(pResource);
 
 	if (MapType == D3D11_MAP_WRITE_NO_OVERWRITE && !Subresource && mImmediateContext &&
 			!G->hunting && Profiling::mode != Profiling::Mode::SUMMARY && !Profiling::Spike::threshold) {
@@ -2989,7 +3041,7 @@ STDMETHODIMP_(void) HackerContext::SOSetTargets(THIS_
 	mesh_so_start = lod_target != nullptr;
 	if (ppSOTargets)
 		for (UINT i = 0; i < NumBuffers; ++i)
-			InvalidateLodBuffer(ppSOTargets[i]);
+			InvalidateMeshBuffer(ppSOTargets[i]);
 }
 
 bool HackerContext::BeforeDispatch(DispatchContext *context)
@@ -3203,7 +3255,7 @@ void HackerContext::UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box,
 		InvalidateBufferWrite(dst);
 		return;
 	}
-	InvalidateLodBuffer(dst);
+	InvalidateMeshBuffer(dst);
 	if (G->cache_resource_data == DataCacheBindFlags::INVALID)
 		return;
 	D3D11_RESOURCE_DIMENSION dimension;
@@ -3233,7 +3285,7 @@ void HackerContext::CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UI
 		InvalidateBufferWrite(dst);
 		return;
 	}
-	InvalidateLodBuffer(dst);
+	InvalidateMeshBuffer(dst);
 	if (G->cache_resource_data == DataCacheBindFlags::INVALID)
 		return;
 	D3D11_RESOURCE_DIMENSION dimension;
@@ -3545,7 +3597,7 @@ namespace {
 constexpr GUID deferred_writes_guid = {0x3c68b8ba, 0x137a, 0x489d, {0xa7,0x0e,0xb3,0x48,0x2c,0xe5,0x03,0x77}};
 
 struct DeferredWrites : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
-	bool tracks_lod_buffers = LodSnapshots::buffer_epoch() != 0;
+	bool tracks_mesh_buffers = Mesh::Resources::buffer_epoch() != 0;
 	LodBatch lod;
 	Mesh::Batch mesh;
 	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> buffers;
@@ -3580,9 +3632,9 @@ bool HackerContext::DeferredResourceWritten(ID3D11Resource *resource) const
 	return mUntrackedDeferredWrites || mDeferredWriteSet.contains(resource);
 }
 
-void HackerContext::InvalidateLodBuffer(ID3D11Resource *resource)
+void HackerContext::InvalidateMeshBuffer(ID3D11Resource *resource)
 {
-	if (!resource || !LodSnapshots::buffer_epoch())
+	if (!resource || !Mesh::Resources::buffer_epoch())
 		return;
 	auto *info = GetResourceHandleInfo(resource);
 	if (!info || info->type != D3D11_RESOURCE_DIMENSION_BUFFER ||
@@ -3592,7 +3644,7 @@ void HackerContext::InvalidateLodBuffer(ID3D11Resource *resource)
 		RecordCommandListBufferWrite(resource);
 		return;
 	}
-	info->lod_buffer_epoch = 0;
+	info->mesh_buffer_epoch = 0;
 	if (info->resource_generation && (info->buffer_desc.BindFlags & D3D11_BIND_STREAM_OUTPUT))
 		mesh_poses[info->resource_generation % mesh_poses.size()].serial = 0;
 	if (!lod_outputs.empty())
@@ -3600,16 +3652,16 @@ void HackerContext::InvalidateLodBuffer(ID3D11Resource *resource)
 			it->second.count = 0;
 }
 
-void HackerContext::InvalidateLodUavs(UINT count, ID3D11UnorderedAccessView *const *views)
+void HackerContext::InvalidateMeshUavs(UINT count, ID3D11UnorderedAccessView *const *views)
 {
-	if (!views || count == D3D11_KEEP_UNORDERED_ACCESS_VIEWS || !LodSnapshots::buffer_epoch())
+	if (!views || count == D3D11_KEEP_UNORDERED_ACCESS_VIEWS || !Mesh::Resources::buffer_epoch())
 		return;
 	for (UINT i = 0; i < count; ++i) {
 		if (!views[i])
 			continue;
 		Microsoft::WRL::ComPtr<ID3D11Resource> resource;
 		views[i]->GetResource(&resource);
-		InvalidateLodBuffer(resource.Get());
+		InvalidateMeshBuffer(resource.Get());
 	}
 }
 
@@ -3619,7 +3671,7 @@ void HackerContext::InvalidateBufferWrite(ID3D11Resource *resource)
 		RecordCommandListBufferWrite(resource);
 		return;
 	}
-	InvalidateLodBuffer(resource);
+	InvalidateMeshBuffer(resource);
 	if (!resource || G->cache_resource_data == DataCacheBindFlags::INVALID)
 		return;
 	D3D11_RESOURCE_DIMENSION type;
@@ -3640,8 +3692,8 @@ void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 	Microsoft::WRL::ComPtr<IUnknown> data;
 	UINT size = sizeof(IUnknown*);
 	if (FAILED(list->GetPrivateData(deferred_writes_guid, &size, data.GetAddressOf())) || !data) {
-		if (mImmediateContext && LodSnapshots::buffer_epoch())
-			LodSnapshots::invalidate_buffers();
+		if (mImmediateContext && Mesh::Resources::buffer_epoch())
+			Mesh::Resources::invalidate_buffers();
 		if (!track)
 			return;
 		if (mImmediateContext)
@@ -3653,8 +3705,8 @@ void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 		return;
 	}
 	const auto &writes = *static_cast<DeferredWrites*>(data.Get());
-	if (mImmediateContext && LodSnapshots::buffer_epoch() && !writes.tracks_lod_buffers)
-		LodSnapshots::invalidate_buffers();
+	if (mImmediateContext && Mesh::Resources::buffer_epoch() && !writes.tracks_mesh_buffers)
+		Mesh::Resources::invalidate_buffers();
 	if (mImmediateContext && writes.mesh.count)
 		writes.mesh.submit();
 	if (mImmediateContext && G->lod_program && !writes.lod.truncated && !writes.lod.entries.empty())
@@ -3810,7 +3862,7 @@ STDMETHODIMP_(void) HackerContext::CSSetUnorderedAccessViews(THIS_
 	/* [annotation] */
 	__in_ecount(NumUAVs)  const UINT *pUAVInitialCounts)
 {
-	InvalidateLodUavs(NumUAVs, ppUnorderedAccessViews);
+	InvalidateMeshUavs(NumUAVs, ppUnorderedAccessViews);
 	mOrigContext1->CSSetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
 }
 
@@ -4409,7 +4461,7 @@ STDMETHODIMP HackerContext::FinishCommandList(THIS_
 	if (SUCCEEDED(ret)) {
 		if (ppCommandList && *ppCommandList && !mUntrackedDeferredWrites &&
 			(G->cache_resource_data != DataCacheBindFlags::INVALID || G->track_texture_subresources ||
-			 LodSnapshots::buffer_epoch() || !mDeferredLod.entries.empty())) {
+			 Mesh::Resources::buffer_epoch() || !mDeferredLod.entries.empty())) {
 			auto writes = Microsoft::WRL::Make<DeferredWrites>();
 			if (writes) {
 				writes->lod = std::move(mDeferredLod);
@@ -4681,6 +4733,7 @@ STDMETHODIMP_(void) HackerContext::IASetIndexBuffer(THIS_
 	/* [annotation] */
 	__in  UINT Offset)
 {
+	mMeshInputsBound = false;
 	mOrigContext1->IASetIndexBuffer(pIndexBuffer, Format, Offset);
 
 	// Register hash of index buffer for browsing in Shader Hunting Mode.
@@ -4846,7 +4899,7 @@ STDMETHODIMP_(void) HackerContext::OMSetRenderTargetsAndUnorderedAccessViews(THI
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
-	InvalidateLodUavs(NumUAVs, ppUnorderedAccessViews);
+	InvalidateMeshUavs(NumUAVs, ppUnorderedAccessViews);
 	mOrigContext1->OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, pDepthStencilView,
 		UAVStartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
 	ForgetDrawOutputViews();
@@ -5000,7 +5053,7 @@ void STDMETHODCALLTYPE HackerContext::DiscardResource(
 
 void HackerContext::InvalidateViewWrite(ID3D11View *view, bool discard)
 {
-	if (!view || (G->cache_resource_data == DataCacheBindFlags::INVALID && !LodSnapshots::buffer_epoch() &&
+	if (!view || (G->cache_resource_data == DataCacheBindFlags::INVALID && !Mesh::Resources::buffer_epoch() &&
 	    !(discard && G->track_texture_subresources)))
 		return;
 

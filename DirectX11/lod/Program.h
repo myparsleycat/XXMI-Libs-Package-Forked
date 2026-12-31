@@ -37,13 +37,13 @@ struct LodDirect {
 	const CustomResource *weights;
 	uint32_t position, uv, blend;
 	uint32_t source, bytes;
-	LodSlots slots{};
+	Mesh::Slots slots{};
 	std::shared_ptr<CustomResource> translated;
 	std::shared_ptr<TextureOverride> command;
 	uint64_t required = 0, part = 0;
 	uint32_t index_count = 0, index_width = 0;
 	std::shared_ptr<struct LodMappingStore> store;
-	std::shared_ptr<const LodBytes> replacement;
+	std::shared_ptr<const Mesh::Buffer> replacement;
 	const TextureOverride *section = nullptr;
 };
 
@@ -79,8 +79,6 @@ struct LodMesh {
 		uint32_t uv_step, uint32_t count, uint32_t primary) const;
 };
 
-using LodPalette = std::bitset<Mesh::palette_size>;
-
 struct LodMeshMatch {
 	const LodMesh *mesh = nullptr;
 	uint32_t vertices = 0;
@@ -113,7 +111,11 @@ struct LodProgram {
 	std::unordered_map<uint32_t, LodSkin> skins;
 	std::unordered_multimap<uint32_t, LodStream> streams;
 	std::unordered_map<uint32_t, std::shared_ptr<const LodDirect>> direct;
-	std::shared_ptr<LodSnapshots> snapshots;
+	std::shared_ptr<Mesh::Resources> snapshots;
+	bool conflicted(const LodObservation &entry) const
+	{
+		return snapshots && snapshots->conflicted({entry.position_data, entry.uv_data, entry.blend, entry.index.data_hash});
+	}
 	uint32_t largest = 0;
 	uint32_t common_slots = UINT32_MAX;
 	uint32_t common_dx11_slots = UINT32_MAX;
@@ -128,7 +130,7 @@ struct LodProgram {
 		const auto wanted = observed[shader % observed.size()].load(std::memory_order_relaxed);
 		return wanted == UINT32_MAX || (wanted && (bindings & wanted) == wanted);
 	}
-	LodSlots slots_for(uint32_t index, uint64_t shader, const DrawCallInfo &call) const;
+	Mesh::Slots slots_for(uint32_t index, uint64_t shader, const DrawCallInfo &call) const;
 
 	bool accepts(const TextureOverride &section, SkinRole role) const;
 	void link();
@@ -143,7 +145,7 @@ struct LodProgram {
 	bool has_components() const { return !components.empty(); }
 	void load_components();
 	bool tracks_component(uint32_t hash, uint32_t uv_stride) const;
-	std::optional<const LodMesh *> component(LodObservation entry, LodBytes data = {});
+	std::optional<const LodMesh *> component(LodObservation entry, Mesh::Buffer data = {});
 	std::optional<const LodMesh *> indexed_mesh(const LodObservation &entry);
 	std::optional<const LodMeshMatch *> match_mesh(LodMesh::Layout layout, uint32_t position, uint32_t weights,
 		uint32_t count, uint32_t stride, uint32_t uv_stride,
@@ -154,7 +156,7 @@ struct LodProgram {
 	{
 		return weight_stride == 32 && (skin_layouts.load(std::memory_order_relaxed) & (1u << (stride % 32)));
 	}
-	bool indexed() const { return !direct.empty() || has_indexed_meshes; }
+	bool indexed() const { return !direct.empty() || indexed_strides; }
 	LodPlan resolve(const LodObservation &entry, uint32_t bones);
 	std::unordered_multimap<uint32_t, const LodSkin *> by_owner;
 
@@ -189,26 +191,19 @@ private:
 		bool conflict = false;
 	};
 	std::unordered_map<uint32_t, Component> components;
+	template<class Key>
 	struct MissCache {
 		static constexpr size_t capacity = 4096;
-		struct Miss {
-			uint64_t key;
-			uint32_t revision;
-		};
-		std::vector<Miss> entries;
-		static size_t slot(uint64_t key) { return (key ^ (key >> 32)) % capacity; }
-		bool contains(uint64_t key, uint32_t revision = 1) const
+		std::vector<Key> entries;
+		bool contains(size_t hash, const Key &key) const
 		{
-			if (entries.empty())
-				return false;
-			const auto &miss = entries[slot(key)];
-			return miss.key == key && miss.revision == revision;
+			return !entries.empty() && entries[hash % capacity] == key;
 		}
-		void remember(uint64_t key, uint32_t revision = 1)
+		void remember(size_t hash, const Key &key)
 		{
 			if (entries.empty())
 				entries.resize(capacity);
-			entries[slot(key)] = {key, revision};
+			entries[hash % capacity] = key;
 		}
 	};
 	struct ComponentCache {
@@ -216,8 +211,8 @@ private:
 		struct Pending {
 			Component *source;
 			uint32_t vertices, uv_stride;
-			std::shared_ptr<const LodBytes> position, uv, blend;
-			LodBytes packed;
+			Mesh::Snapshot position, uv, blend;
+			Mesh::Buffer packed;
 		};
 		struct Streams {
 			std::array<uint32_t, 3> hashes;
@@ -232,26 +227,31 @@ private:
 		};
 		std::unordered_multimap<uint64_t, Point> vertices;
 		std::unordered_map<uint64_t, Match> matches;
-		MissCache misses;
+		struct Miss {
+			uint64_t key;
+			uint32_t revision;
+			bool operator==(const Miss &) const = default;
+		};
+		MissCache<Miss> misses;
 		std::atomic_uint32_t revision{1};
 		bool exhausted = false;
-		void index(const Pending &input, LodBackend backend);
+		void index(const Pending &input, Mesh::Backend backend);
 	};
 	std::array<ComponentCache, 3> component_cache;
 	std::optional<const LodMesh *> cached_component(const LodObservation &entry, const ComponentCache &cache) const;
 	const LodMesh *match_component(const LodObservation &entry, ComponentCache &cache,
 		std::span<const uint8_t> positions, std::span<const uint8_t> uv, std::span<const uint8_t> weights);
-	bool has_indexed_meshes = false;
+	uint32_t indexed_strides = 0;
 	struct MeshSource {
 		LodMesh mesh;
 		uint32_t first_point, point_count;
-		LodPalette palette;
-		LodBytes weights;
-		std::unordered_map<LodPalette, LodMesh> corrected;
+		Mesh::Palette palette;
+		Mesh::Buffer weights;
+		std::unordered_map<Mesh::Palette, LodMesh> corrected;
 	};
 	LodMeshMatch identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-		uint32_t stride, LodMesh::Layout layout, uint32_t uv_stride);
-	const LodMesh *correct_weights(MeshSource &source, const LodPalette &active);
+		const Mesh::Upload *blend, uint32_t stride, LodMesh::Layout layout, uint32_t uv_stride);
+	const LodMesh *correct_weights(MeshSource &source, const Mesh::Palette &active);
 	std::vector<MeshSource> meshes;
 	uint32_t corrected_bytes = 0;
 	struct Landmark {
@@ -262,15 +262,18 @@ private:
 	uint32_t match_bytes = 0;
 	struct MeshKey {
 		uint64_t streams;
-		uint32_t uv_stride;
+		uint32_t vertices, stride, uv_stride;
 		bool operator==(const MeshKey &) const = default;
 	};
 	struct MeshHash {
-		size_t operator()(const MeshKey &key) const { return std::hash<uint64_t>{}(key.streams) ^ key.uv_stride; }
+		size_t operator()(const MeshKey &key) const
+		{
+			return (key.streams ^ (key.streams >> 32)) + key.vertices * 31u + key.stride * 17u + key.uv_stride;
+		}
 	};
 	struct MeshCache {
 		std::unordered_map<MeshKey, LodMeshMatch, MeshHash> matches;
-		MissCache misses;
+		MissCache<MeshKey> misses;
 	};
 	std::array<MeshCache, 3> mesh_cache;
 	struct DrawResult {
@@ -298,11 +301,11 @@ private:
 	uint32_t variant_bytes = 0;
 	uint32_t variant_frame = 0;
 	bool check_level(LodLevel &level, const LodObservation &source, const LodObservation &target,
-		const std::shared_ptr<const LodBytes> &replacement, uint32_t frame);
+		const std::shared_ptr<const Mesh::Buffer> &replacement, uint32_t frame);
 	void observe_variant(const LodObservation &entry, uintptr_t device, uintptr_t queue, uint32_t frame);
 	std::shared_ptr<const LodDirect> variant(const LodObservation &entry, const DrawCallInfo &call, uintptr_t device, uint32_t frame);
 	static inline std::array<std::atomic_uint32_t, 256> observed;
-	std::unordered_map<uint64_t, LodSlots> anchors;
+	std::unordered_map<uint64_t, Mesh::Slots> anchors;
 	std::atomic_bool retired{};
 	LodPlan compile(const LodObservation &entry, uint32_t bones) const;
 	struct CachedPlan {
