@@ -26,6 +26,7 @@
 #include "VideoTexture.h"
 #include "WindowInput.h"
 #include "ModAudio.h"
+#include "TypelessFormat.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -3025,7 +3026,6 @@ bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
 void optimise_command_lists(HackerDevice *device);
-DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt);
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);
 

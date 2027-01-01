@@ -27,7 +27,7 @@ root="${XH_RUNS:-$HOME/.xh}/EFMI"
 list() {
 	# hash and index count of every part with a known count, of the mods chosen;
 	# awk stops at PARTS itself: a head would hide its failure
-	local scene="$here/scenes/EFMI.scene"
+	local scene="${XH_SCENES:-$here/scenes}/EFMI.scene"
 	[ -r "$scene" ] || { echo "$scene missing, run xh.sh setup EFMI" >&2; return 1; }
 	awk -v first=${FIRST:-0} -v mods=${MODS:-6} -v parts=${PARTS:-400} '
 		/^object/ { n++; next }

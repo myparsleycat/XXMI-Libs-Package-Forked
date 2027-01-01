@@ -14,6 +14,7 @@
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
+//             [replay=file.json [replay-analysis[=N]] [image-limit=4096]]
 //             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
 //             [preload=file.dll | postload=file.dll] [early-device | concurrent-init]
 // Prints the median frame time of the frames after the first `warmup`.
@@ -93,6 +94,7 @@
 // Exits with 1 when D3D12 fails, an argument is unknown or a part of a scene
 // cannot be given its hash.
 
+#include "../../../ThirdPartyLibs/nlohmann/json.hpp"
 #include "../common/dhash_fixture.h"
 #include <windows.h>
 #include <winioctl.h>
@@ -406,7 +408,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
 	return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
-static ID3D12Resource* create_buffer(UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
+static ID3D12Resource* create_buffer(UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state,
+	D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
 	D3D12_HEAP_PROPERTIES heap = {};
 	D3D12_RESOURCE_DESC desc = {};
@@ -420,6 +423,7 @@ static ID3D12Resource* create_buffer(UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_R
 	desc.MipLevels = 1;
 	desc.SampleDesc.Count = 1;
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	desc.Flags = flags;
 	CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, NULL, IID_PPV_ARGS(&resource)));
 	return resource;
 }
@@ -627,7 +631,7 @@ static ID3DBlob* compile_dxil(const char *source, const char *entry, const char 
 	if (FAILED(status)) {
 		IDxcBlobUtf8 *errors = NULL;
 		result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), NULL);
-		printf("shader: %s\n", errors ? errors->GetStringPointer() : "?");
+		fprintf(stderr, "%s shader %u: %s\n", entry, variant, errors ? errors->GetStringPointer() : "?");
 		ExitProcess(1);
 	}
 	CHECK(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), NULL));
@@ -648,7 +652,7 @@ static ID3DBlob* compile(const char *source, const char *entry, const char *targ
 
 	sprintf_s(value, "%u", variant);
 	if (FAILED(D3DCompile(source, strlen(source), NULL, macros, NULL, entry, target, 0, 0, &code, &errors))) {
-		printf("shader: %s\n", errors ? (const char*)errors->GetBufferPointer() : "?");
+		fprintf(stderr, "%s shader %u: %s\n", entry, variant, errors ? (const char*)errors->GetBufferPointer() : "?");
 		ExitProcess(1);
 	}
 	return code;
@@ -2071,6 +2075,8 @@ static void create_during_config_load(IDXGIFactory4 **factory)
 	CloseHandle(oplock.hEvent);
 }
 
+#include "replay.h"
+
 int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
@@ -2100,8 +2106,52 @@ int main(int argc, char **argv)
 	UINT i, f;
 	Lockstep lockstep;
 	const char *times_path = NULL;
+	const char *replay_path = nullptr;
+	UINT image_limit = 4096;
+	Replay::Scene replay;
+	bool replay_analysis = false, capture_pipelines = false;
+	UINT analysis_frame = 0;
+	int analysis_status = 0;
+	std::future<int> analysis;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strncmp(argv[a], "replay=", 7))
+			replay_path = argv[a] + 7;
+	}
+	for (int a = 1; a < argc; a++) {
+		if (replay_path && !Replay::option(argv[a])) {
+			printf("unsupported replay option: %s\n", argv[a]);
+			return 1;
+		}
+		if (!strncmp(argv[a], "replay=", 7))
+			continue;
+		if (replay_path && !strncmp(argv[a], "image-limit=", 12)) {
+			const char *end = argv[a] + strlen(argv[a]);
+			auto result = std::from_chars(argv[a] + 12, end, image_limit);
+			if (result.ec != std::errc() || result.ptr != end || image_limit < 4 || image_limit > 4096 || image_limit % 4) {
+				puts("image-limit must be a multiple of 4 between 4 and 4096");
+				return 1;
+			}
+			continue;
+		}
+		if (replay_path && !strcmp(argv[a], "capture-pipelines")) {
+			capture_pipelines = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "replay-analysis")) {
+			replay_analysis = true;
+			continue;
+		}
+		if (!strncmp(argv[a], "replay-analysis=", 16)) {
+			const char *end = argv[a] + strlen(argv[a]);
+			auto result = std::from_chars(argv[a] + 16, end, analysis_frame);
+			if (result.ec != std::errc() || result.ptr != end || !analysis_frame) {
+				puts("replay-analysis needs a one-based frame in the scene");
+				return 1;
+			}
+			replay_analysis = true;
+			continue;
+		}
 		if (!strcmp(argv[a], "webui")) {
 			webui = true;
 			continue;
@@ -2380,6 +2430,12 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (replay_analysis) {
+		if (!replay_path || !load_dll || lockstep.on() || profile || times_path || min_ms || dump || !capture_frames.empty()) {
+			puts("replay-analysis requires a replay with the DLL and no timing or screenshot options");
+			return 1;
+		}
+	}
 	// The members of a ring take as many turns, so they need as many timed frames
 	if (lockstep.on() && (min_ms || appear_frames || frame_count <= warmup)) {
 		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
@@ -2670,7 +2726,28 @@ int main(int argc, char **argv)
 
 	if (late_pipelines)
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
-	create_pipelines();
+	if (replay_path) {
+		try {
+			replay.load(replay_path, image_limit);
+		} catch (const std::exception &e) {
+			printf("replay: %s\n", e.what());
+			return 1;
+		}
+		DYNAMIC_UPLOADS = churn = 0;
+		if (replay_analysis) {
+			if (analysis_frame > replay.length()) {
+				puts("replay-analysis frame is outside the scene");
+				return 1;
+			}
+			warmup = max(2u, warmup);
+			warmup += (replay.length() - warmup % replay.length()) % replay.length();
+			if (analysis_frame)
+				warmup += analysis_frame - 1;
+			frame_count = warmup + 1;
+		}
+	} else {
+		create_pipelines();
+	}
 	if (recreate_pipelines) {
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
 		for (auto *pipeline : pipelines)
@@ -2681,7 +2758,8 @@ int main(int argc, char **argv)
 	}
 	if (probe_shader)
 		register_probe_shader();
-	create_scene(mesh_count);
+	if (!replay_path)
+		create_scene(mesh_count);
 	if (rt_fixture)
 		device->CreateRenderTargetView(textures[TEST_TEXTURE_B], nullptr, {rtv.ptr + (BACK_BUFFERS + 1) * rtv_size});
 	if (appear_frames) {
@@ -2820,6 +2898,8 @@ int main(int argc, char **argv)
 		ring_at = test ? 0 : (UINT64)(rng() % 4096) * 256;
 		CHECK(frame->allocators[0]->Reset());
 		CHECK(frame->allocators[1]->Reset());
+		if (replay_path)
+			lists[0] = replay.first_list(f);
 		if (bundle_state) {
 			CHECK(frame->bundle_allocators[0]->Reset());
 			CHECK(frame->bundle_allocators[1]->Reset());
@@ -2841,7 +2921,8 @@ int main(int argc, char **argv)
 				list->ResourceBarrier(1, &restore);
 			}
 			list->SetDescriptorHeaps(1, &gpu_heap);
-			list->SetGraphicsRootSignature(root_signature);
+			if (!replay_path)
+				list->SetGraphicsRootSignature(root_signature);
 			if (material_transfer) {
 				const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 				list->SetGraphicsRoot32BitConstants(2, 16, identity, 0);
@@ -3526,7 +3607,9 @@ int main(int argc, char **argv)
 			}
 		};
 
-		if (sequential_layers) {
+		if (replay_path) {
+			replay.record(f, frame->allocators[0], back_buffers[index]);
+		} else if (sequential_layers) {
 			record_pass(0);
 			CHECK(lists[0]->Close());
 			submit_first();
@@ -3576,7 +3659,7 @@ int main(int argc, char **argv)
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		}
 		for (auto *list : lists) {
-			if (sequential_layers && list == lists[0])
+			if ((sequential_layers || replay_path) && list == lists[0])
 				continue;
 			if (split_fixture && (f + 1 < frame_count || list == lists[0])) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
@@ -3610,6 +3693,8 @@ int main(int argc, char **argv)
 			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		} else if (submit_together) {
 			queue->ExecuteCommandLists(2, (ID3D12CommandList**)lists);
+		} else if (replay_path) {
+			replay.submit(f);
 		} else if (!sequential_layers) {
 			submit_first();
 		}
@@ -3677,6 +3762,13 @@ int main(int argc, char **argv)
 		}
 		if (webui_probe && f == GENERATED_FROM + 1)
 			printf("webui boundary %s\n", webui_probe("state"));
+		if (replay_analysis && f + 1 == warmup) {
+			analysis = Replay::capture_frames(analysis_frame ? 1 : replay.length(), capture_pipelines);
+			if (!analysis.valid()) {
+				fflush(stdout);
+				ExitProcess(1);
+			}
+		}
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
 		if (webui_probe && f == GENERATED_FROM)
 			printf("webui request %s\n", webui_probe(R"({"id":0,"seq":1})"));
@@ -3721,6 +3813,18 @@ int main(int argc, char **argv)
 		previous_end = t2;
 		InterlockedIncrement(&frames_done);
 
+		if (replay_analysis && f + 1 >= warmup) {
+			if (f + 1 == warmup) {
+				start = t2;
+			} else if (analysis.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+				analysis_status = analysis.get();
+			} else if (t2.QuadPart - start.QuadPart > 30 * freq.QuadPart) {
+				puts("replay analysis timed out");
+				ExitProcess(1);
+			} else {
+				++frame_count;
+			}
+		}
 		if (f + 1 == warmup) {
 			if (!lockstep.start())
 				return 1;
@@ -3770,7 +3874,7 @@ int main(int argc, char **argv)
 	if (appear_frames && !appearances.empty()) {
 		report_appearances();
 		print_other_processes_busy(timed_load);
-	} else if (!frame_ms.empty()) {
+	} else if (!replay_analysis && !frame_ms.empty()) {
 		if (times_path && !lockstep.write_times(times_path, record_ms, &present_ms))
 			return 1;
 		double sum = 0;
@@ -3778,8 +3882,12 @@ int main(int argc, char **argv)
 			sum += ms;
 		auto median = [](std::vector<double> &v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
 		double frame_median = median(frame_ms);
-		printf("%u draws a frame, %s: median %.3f ms, best tenth %.3f ms, mean %.3f ms a frame over %zu frames\n",
-			mesh_count * passes, load_dll ? "with d3d11.dll" : "without", frame_median, frame_ms[frame_ms.size() / 10], sum / frame_ms.size(), frame_ms.size());
+		if (replay_path)
+			printf("%u calls per %u-frame cycle, ", replay.count(), replay.length());
+		else
+			printf("%u draws a frame, ", mesh_count * passes);
+		printf("%s: median %.3f ms, best tenth %.3f ms, mean %.3f ms a frame over %zu frames\n",
+			load_dll ? "with d3d11.dll" : "without", frame_median, frame_ms[frame_ms.size() / 10], sum / frame_ms.size(), frame_ms.size());
 		printf("  of that recording and executing %.3f ms, presenting %.3f ms (medians)\n", median(record_ms), median(present_ms));
 		if (lockstep.on())
 			lockstep.print_other_processes_busy();
@@ -3811,5 +3919,5 @@ int main(int argc, char **argv)
 		scene_failures += report_debug_errors();
 	fflush(stdout);
 	// The shim has threads of its own that are not worth shutting down
-	ExitProcess(scene_failures ? 1 : 0);
+	ExitProcess(scene_failures ? 1 : analysis_status);
 }

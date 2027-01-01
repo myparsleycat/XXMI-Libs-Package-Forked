@@ -1,5 +1,6 @@
 #include "FrameDump.h"
 #include "../desktop/Analysis.h"
+#include "../desktop/Pipelines.h"
 #include "../FrameCapture.h"
 #include "../mesh/Capture.h"
 #include <bit>
@@ -380,6 +381,12 @@ static void pass_view(DesktopAnalysis::PassDraw &draw, std::string slot, const D
 void Dx12RecordPass(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool targets_only,
 		const Dx12SkinCapture *skin)
 {
+	if (auto *batch = DesktopAnalysis::Pipelines()) {
+		auto *session = FrameCapture::Current();
+		if (session && session->matched_original)
+			batch->Record(session->frame, session->number, list->mState, *pipeline,
+				Dx12ListRootSignature(list, pipeline->shaders[DX12_STAGE_CS] != nullptr));
+	}
 	auto *passes = DesktopAnalysis::Passes();
 	auto *row = passes ? passes->Current() : nullptr;
 	if (!row)

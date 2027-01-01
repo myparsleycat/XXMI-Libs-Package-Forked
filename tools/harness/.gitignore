@@ -10,3 +10,4 @@ prof*.txt
 __pycache__/
 # Made by xh.sh setup from the mods installed; they name the user's mods
 cpu/scenes/
+profiles/*/*/scenes/

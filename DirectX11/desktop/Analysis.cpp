@@ -1,6 +1,7 @@
 #include "../ShaderRecords.h"
 #include "Analysis.h"
 #include "Commands.h"
+#include "Pipelines.h"
 #include "Channel.h"
 
 #include "../HackerDevice.h"
@@ -19,14 +20,20 @@ using namespace DesktopProtocol;
 
 namespace {
 constexpr uint32_t directory_option = 1u << 27;
-constexpr uint32_t desktop_options = directory_option | command_option | binding_option;
+constexpr uint32_t desktop_options = directory_option | command_option | binding_option | pipeline_option;
 constexpr uint32_t options = desktop_options | 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
 	| (uint32_t)FrameAnalysisOptions::FMT_BUF_TXT | (uint32_t)FrameAnalysisOptions::FMT_2D_DDS;
+
+uint32_t supported_options()
+{
+	return dx12_shim && !ShimNative() ? options : options & ~pipeline_option;
+}
 
 struct Writes {
 	PassBatch passes;
 	std::unique_ptr<BindingBatch> bindings;
 	std::unique_ptr<CommandBatch> commands;
+	std::unique_ptr<PipelineBatch> pipelines;
 	uint64_t bytes = 0;
 	std::vector<std::move_only_function<bool()>> files;
 	std::atomic<bool> cancel{}, done{};
@@ -112,6 +119,11 @@ PassBatch *Passes()
 BindingBatch *Bindings()
 {
 	return Recording() ? job.writes->bindings.get() : nullptr;
+}
+
+PipelineBatch *Pipelines()
+{
+	return Recording() ? job.writes->pipelines.get() : nullptr;
 }
 
 CommandBatch *RecordingCommands()
@@ -219,6 +231,10 @@ void LogClosed(bool success)
 		writes.files.emplace_back([batch = std::move(writes.bindings), path = std::wstring(G->ANALYSIS_PATH)] {
 			return batch->Write(path);
 		});
+	if (writes.pipelines && success && !job.cancelled)
+		writes.files.emplace_back([batch = std::move(writes.pipelines), path = std::wstring(G->ANALYSIS_PATH)] {
+			return batch->Write(path);
+		});
 	if (writes.commands && success && !job.cancelled)
 		writes.files.emplace_back([batch = std::move(writes.commands), path = std::wstring(G->ANALYSIS_PATH)] {
 			return batch->Write(path);
@@ -283,7 +299,7 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		if (Active() || G->analyse_frame || G->gReloadConfigPending || FrameCapture::Current())
 			return "BUSY";
 		if (!cmd.frames || cmd.frames > 60 || !cmd.max_resources || cmd.max_resources > 4096
-				|| !cmd.readback_mb || cmd.readback_mb > 512 || cmd.options & ~options
+				|| !cmd.readback_mb || cmd.readback_mb > 512 || cmd.options & ~supported_options()
 				|| (cmd.last_draw && cmd.first_draw > cmd.last_draw))
 			return "INVALID_ARGUMENT";
 		if (G->hunting != HUNTING_MODE_ENABLED)
@@ -316,6 +332,8 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		job.writes = std::make_unique<Writes>();
 		if (cmd.options & binding_option)
 			job.writes->bindings = std::make_unique<BindingBatch>();
+		if (cmd.options & pipeline_option)
+			job.writes->pipelines = std::make_unique<PipelineBatch>();
 		if (cmd.options & command_option)
 			job.writes->commands = std::make_unique<CommandBatch>();
 		job.current = current;
@@ -344,7 +362,7 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		if (context)
 			context->Release();
 		reply.frame = G->frame_no;
-		reply.options = options;
+		reply.options = supported_options();
 		reply.phase = Active() ? job.state.phase : G->analyse_frame ? ANALYSIS_EXTERNAL : ANALYSIS_IDLE;
 		if (!reply.ready)
 			reply.detail = "restart the game with hunting enabled";

@@ -173,6 +173,7 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 	if (auto *passes = DesktopAnalysis::Passes())
 		passes->Link(session.frame, session.number);
 	const bool matched = DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT);
+	session.matched_original = matched && !mod;
 	if (!matched)
 		session.options = Options::INVALID;
 	else if (DesktopAnalysis::commands)

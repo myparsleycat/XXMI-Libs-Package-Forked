@@ -322,6 +322,7 @@ inline UINT Dx12ColorWriteMask(const auto &blend)
 }
 
 struct Dx12PipelineInfo {
+	UINT64 serial = 0;
 	std::shared_ptr<const Dx12ShaderInfo> sources[DX12_STAGE_COUNT];
 	std::shared_ptr<ShaderRecovery::Queue> recovery;
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];

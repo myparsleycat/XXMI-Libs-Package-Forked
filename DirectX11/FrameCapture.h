@@ -73,6 +73,7 @@ public:
 	FrameAnalysisOptions options{};
 	UINT frame = 0;
 	UINT number = 0;
+	bool matched_original = false;
 	std::wstring Name(const std::wstring &binding, uint32_t hash = 0) const;
 	void Buffer(const std::wstring &name, CapturedBuffer desc, std::shared_ptr<CaptureReadback> data);
 	void Fingerprint(std::shared_ptr<FingerprintReadback> data);

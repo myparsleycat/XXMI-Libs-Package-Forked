@@ -1,9 +1,10 @@
 #!/bin/bash
-# check.sh [test] [outputs] [game-targets] [decay] [buffer-views] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
+# check.sh [test] [replay] [outputs] [game-targets] [decay] [buffer-views] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
 # Checks the D3D12 shim in the run folder setup.sh makes (default: test decay buffer-views refetch draw-batch fold
 # move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
+#   replay  ZZMI capture round trip, including skinning and a replacement draw
 #   startup  render after missing the first device and during DXGI config loading
 #   reshade  verify both layers with ReShade as a DLL, ASI in both orders,
 #          and DXGI proxy. RESHADE_DLL names the ReShade binary.
@@ -1791,6 +1792,8 @@ run = RestoreInitialTextures
 for what in ${@:-test decay buffer-views refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
+	replay) XXMI_DX12_HARNESS="$(cygpath -am run/harness.exe)" XXMI_HARNESS_RELEASE="$(cygpath -am run)" \
+		python -B ../profiles/zzmi/dx12/check.py || ok=0 ;;
 	startup) run_test early-device; run_test concurrent-init ;;
 	reshade)
 		if [ ! -f "$RESHADE_DLL" ]; then

@@ -242,7 +242,53 @@ Then, for `dx12`, `vk` and `skin`, run these steps in the harness folder:
 the settings that harness needs. To change more settings, append
 `Section.key=value` arguments after the folder and the DLL.
 
+### Game and API profiles
+
+Use `bash tools/harness/profile.sh list` in Git Bash to see the available
+profiles. Each profile reads its own scenes from
+`tools/harness/profiles/<importer>/<api>/scenes/`. These generated files stay
+local. The runners, device code and comparison tools are shared by API.
+
+| Importer | D3D11 | D3D12 | Vulkan |
+| --- | --- | --- | --- |
+| GIMI | `gimi/dx11` | | |
+| SRMI | `srmi/dx11` | | |
+| ZZMI | `zzmi/dx11` | [`zzmi/dx12`](profiles/zzmi/dx12/README.md) | |
+| WWMI | `wwmi/dx11` | `wwmi/dx12` | |
+| EFMI | `efmi/dx11` | | `efmi/vulkan` |
+
+All eight run the installed-mod scenes described under [cpu](#cpu). Build
+the relevant API harness and prepare the reference DLL first. For D3D12
+and Vulkan also run that harness's `setup.sh`. Set `XXMI_ROOT` as for
+`cpu/xh.sh`. The profile's `setup` creates its scene index and prepares the
+same API-specific run folders under `XH_RUNS` as the corresponding CPU
+script. For example, to exercise WWMI on D3D12, run
+
+```bash
+bash tools/harness/profile.sh wwmi/dx12 setup
+bash tools/harness/profile.sh wwmi/dx12 run cur frames=120 warmup=20
+bash tools/harness/profile.sh wwmi/dx12 check
+bash tools/harness/profile.sh wwmi/dx12 bench
+```
+
+Direct invocations of the CPU scripts still use `cpu/scenes/` by default.
+Only [ZZMI on D3D12](profiles/zzmi/dx12/README.md) also supports replaying
+Frame Analysis captures. Use `build-scene` once, then `replay` for repeated
+offline runs or `check-scene` to compare a reference DLL with the current
+build on the same saved scene. Add `--installed` to load the importer's mods.
+For an offline test of shader hashes and ShaderRegex, capture `pipelines`
+and `commands`, then pass `--pipelines` to `build-scene`. Add
+`--buffer-capture DIR` for each set of matching mesh inputs to save
+alongside that scene. The saved files contain game data and stay local.
+These commands need no game process, MCP connection or profile setup.
+
 ### dx12
+
+- `check.sh replay` checks two frames of skinned geometry with a conditional
+  replacement draw, a missing SRV, an indirect draw and reused command lists.
+  It captures its own original bytecode and PSOs, saves and reloads the
+  scene and checks a second capture against the first. It uses the DLL
+  in `run/` and generates its own configuration and input files.
 
 - `check.sh test`: `case/test.ini` hides the meshes and textures whose
   hashes it lists. The script compares which ones are hidden with a fixed list.

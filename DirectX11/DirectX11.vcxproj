@@ -69,6 +69,7 @@
     <ClCompile Include="desktop\Channel.cpp" />
     <ClCompile Include="desktop\GpuFault.cpp" />
     <ClCompile Include="desktop\Analysis.cpp" />
+    <ClCompile Include="desktop\Pipelines.cpp" />
     <ClCompile Include="desktop\Bindings.cpp" />
     <ClCompile Include="desktop\Passes.cpp" />
     <ClCompile Include="desktop\Commands.cpp" />
@@ -284,6 +285,8 @@
     <ClInclude Include="dx12\DescriptorShadow.h" />
     <ClInclude Include="dx12\Dx12PipelineLibrary.h" />
     <ClInclude Include="dx12\FrameDump.h" />
+    <ClInclude Include="dx12\PipelineStream.h" />
+    <ClInclude Include="dx12\PipelineStateJson.h" />
     <ClInclude Include="dx12\HashDump.h" />
     <ClInclude Include="dx12\RayTrace.h" />
     <ClInclude Include="dx12\RasterDiagnostics.h" />
@@ -299,6 +302,7 @@
     <ClInclude Include="desktop\Channel.h" />
     <ClInclude Include="desktop\GpuFault.h" />
     <ClInclude Include="desktop\Analysis.h" />
+    <ClInclude Include="desktop\Pipelines.h" />
     <ClInclude Include="desktop\Bindings.h" />
     <ClInclude Include="desktop\Passes.h" />
     <ClInclude Include="desktop\Commands.h" />
@@ -392,6 +396,7 @@
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="TypelessFormat.h" />
     <ClInclude Include="CommandSimd.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="GpuWatch.h" />

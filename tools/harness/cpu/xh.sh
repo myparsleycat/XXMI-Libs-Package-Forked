@@ -31,8 +31,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$here/../../.."
 runs_root="${XH_RUNS:-$HOME/.xh}"
 all="GIMI SRMI ZZMI WWMI EFMI"
+scenes="${XH_SCENES:-$here/scenes}"
 
-scene() { cygpath -m "$here/scenes/$1.scene"; }
+scene() { cygpath -m "$scenes/$1.scene"; }
 
 use_built_dll() {
 	# check, bench, profile and diff test the DLL just built: it goes into the
@@ -91,9 +92,9 @@ cmd=$1
 shift
 case $cmd in
 setup)
-	mkdir -p "$here/scenes"
+	mkdir -p "$scenes" || exit 1
 	for i in ${@:-$all}; do
-		python "$here/scene.py" $i --out "$here/scenes/$i.scene" || exit 1
+		python "$here/scene.py" $i --out "$scenes/$i.scene" || exit 1
 		python "$here/setup.py" $i --name cur || exit 1
 		if [ -f "$here/ref/d3d11.dll" ]; then
 			python "$here/setup.py" $i --name ref --dll "$(cygpath -m "$here/ref/d3d11.dll")" || exit 1

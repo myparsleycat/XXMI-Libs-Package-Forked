@@ -11,6 +11,8 @@
 #                                          (common/lockstep.h)
 #   dx12.sh check [importer...]            the picture of ref against cur
 #   dx12.sh run <importer> <cur|ref> [arguments of the harness, e.g. profile]
+#   XH_REPLAY=field dx12.sh bench ZZMI    profiles/zzmi/dx12/scenes/field.json
+#   XH_IMAGE_LIMIT=256 reduces the image dimensions in each replay process.
 #
 # check and bench copy the DLL of x64/Release into dx12_cur first, and the
 # harness of ../dx12/bin when it differs from a run folder's.
@@ -28,12 +30,23 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$here/../../.."
 dx="$here/../dx12"
 runs="${XH_RUNS:-$HOME/.xh}"
+scenes="${XH_SCENES:-$here/scenes}"
+replay=
+if [ -n "$XH_REPLAY" ]; then
+	if [[ ! $XH_REPLAY =~ ^[a-zA-Z0-9_-]+$ || ( $1 != run && $1 != bench ) || $2 != ZZMI || ( $1 == bench && $# != 2 ) ]]; then
+		echo "XH_REPLAY needs one scene name and run ZZMI or bench ZZMI" >&2
+		exit 1
+	fi
+	replay="${XH_SCENES:-$here/../profiles/zzmi/dx12/scenes}/$XH_REPLAY.json"
+	[ -s "$replay" ] || { echo "missing replay scene: $replay" >&2; exit 1; }
+	replay=$(cygpath -am "$replay") || exit 1
+fi
 
 list() {
 	# hash, first index and index count of every part with a known count, of the
 	# mods chosen; a section that names no first index (-1) is drawn from 0.
 	# awk stops at PARTS itself: a head would hide its failure.
-	local scene="$here/scenes/$1.scene"
+	local scene="$scenes/$1.scene"
 	[ -r "$scene" ] || { echo "$scene missing, run xh.sh setup $1" >&2; return 1; }
 	awk -v first=${FIRST:-0} -v mods=${MODS:-12} -v parts=${PARTS:-300} '
 		/^object/ { n++; next }
@@ -45,9 +58,11 @@ list() {
 # The files of run folder dx12_$2 of importer $1 that a run reads
 prepare() {
 	local dir="$runs/$1/dx12_$2"
-	# Without parts the run draws no mod, and ref and cur would match for nothing
-	list $1 > "$dir/scene_list.txt" || return 1
-	[ -s "$dir/scene_list.txt" ] || { echo "no parts in the scene of $1" >&2; return 1; }
+	if [ -z "$replay" ]; then
+		# Without parts the run draws no mod, and ref and cur would match for nothing
+		list $1 > "$dir/scene_list.txt" || return 1
+		[ -s "$dir/scene_list.txt" ] || { echo "no parts in the scene of $1" >&2; return 1; }
+	fi
 	# No .start: a folder of an older setup.py whose game had no settings file
 	if [ -f "$dir/d3dx_user.ini.start" ]; then
 		cp "$dir/d3dx_user.ini.start" "$dir/d3dx_user.ini"
@@ -60,7 +75,12 @@ prepare() {
 run_exec() {
 	local importer=$1 name=$2 slot=
 	shift 2
-	grep -q "^mesh_slot vb0" "$here/scenes/$importer.scene" && slot=slot=vb0
+	if [ -n "$replay" ]; then
+		[ -z "$XH_IMAGE_LIMIT" ] || set -- "image-limit=$XH_IMAGE_LIMIT" "$@"
+		cd "$runs/$importer/dx12_$name" && exec ./harness.exe "replay=$replay" "$@" 2>&1
+		return 1
+	fi
+	grep -q "^mesh_slot vb0" "$scenes/$importer.scene" && slot=slot=vb0
 	cd "$runs/$importer/dx12_$name" && exec ./harness.exe scene=scene_list.txt $slot meshes=${MESHES:-600} "$@" 2>&1
 }
 
