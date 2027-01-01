@@ -33,7 +33,7 @@ The [INI reference](docs/ini-language-extensions/README.md) separates fork exten
 * [Mouse capture](docs/ini-language-extensions/commands/README.md#capture_mouse) reserves buttons, movement and wheel input for a mod menu.
 * [Asynchronous readback](docs/ini-language-extensions/commands/README.md#store_async) lets scripts collect completed GPU reads on the D3D11 immediate context.
 * [Explicit materials](docs/ini-language-extensions/materials/README.md) control textures, emission, cutout and color per draw. [DX11 shader compatibility](docs/unified-shader.md) translates supported existing patches for D3D12 and Vulkan.
-* [Texture fingerprints](docs/ini-language-extensions/filters/fingerprints.md) compare RGBA values. [Shader fingerprints](docs/ini-language-extensions/shader-fingerprints/README.md) select shaders across updates.
+* [Texture fingerprints](docs/ini-language-extensions/filters/fingerprints.md) compare RGBA values. [Shader fingerprints](docs/ini-language-extensions/shader-fingerprints/README.md) select shaders across updates. [Mesh fingerprints](docs/mesh-fingerprints.md) and [automatic LOD recovery](docs/common-lod.md) match vertex and index buffers across hash and LOD changes.
 * [Video textures](docs/ini-language-extensions/resources/video-textures.md) and [sound effects](docs/ini-language-extensions/sound-effects.md) play local media from a mod.
 * [Sampler states](docs/ini-language-extensions/resources/sampler-states.md) configure sampler slots on D3D11 and additional graphics sampler registers on D3D12.
 
@@ -108,6 +108,8 @@ Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and de
 | --- | --- |
 | [Installation](docs/INSTALLATION.md) | Manual installation with XXMI Launcher, updates, troubleshooting, and rollback |
 | [Extended INI Language](docs/ini-language-extensions/README.md) | Fork extensions, API-specific behavior and shared XXMI syntax |
+| [Mesh Fingerprints](docs/mesh-fingerprints.md) | Match vertex and index buffer overrides across game updates |
+| [Automatic LOD Recovery](docs/common-lod.md) | Recover missing LOD mesh and pixel texture overrides across D3D11, D3D12 and Vulkan |
 | [Hunting and Frame Analysis](docs/frame-analysis.md) | Capture and inspect D3D12 and Vulkan draws |
 | [DirectX 12 Ray Tracing](docs/dx12-ray-tracing.md) | Supported WWMI and ZZMI draws and reflections |
 | [Runtime Dependencies](docs/runtime-dependencies.md) | Sidecar DLL manifest schema, launcher installation rules, and release asset packaging |

@@ -1,7 +1,7 @@
 # Sound effects
 
 > [!NOTE]
-> **[Fork extension](README.md#fork-extensions)** — `[Sound...]` sections and [playback commands](#commands) require a fork build with sound support.
+> **[Fork extension](README.md#fork-extensions)** — `[Sound...]` sections, [playback commands](#commands) and [playback queries](#playback-queries) require a fork build with sound support.
 
 Declare a local MP3 or WAV file in a named `[Sound...]` section. Sound names follow INI namespaces. File paths resolve relative to the declaring INI, with the main INI directory as a fallback.
 
@@ -27,6 +27,7 @@ play_sound = SoundClick
 | `play_sound = SoundClick` | Request playback once. |
 | `play_sound = SoundClick, $gain` | Multiply the sound volume by an expression evaluated at the call site. The multiplier is limited to 0–1. |
 | `play_sound = SoundClick, $gain, $speed` | Multiply the resource gain and playback rate by the supplied expressions. |
+| `play_sound = SoundClick, $gain, $speed, $offset` | Also start playback at the given offset in milliseconds. Negative, non-finite or out-of-range offsets start at `0`. |
 | `stop_sound = SoundClick` | Cancel pending starts and stop all voices using the configured exit fade. |
 | `stop_sound = SoundClick, 150` | Set the exit fade in milliseconds. A shorter duration also shortens a fade already in progress. Use 0 for immediate stop. |
 | `trigger_sound = SoundClick, $active` | Request playback when the expression changes from false to true. |
@@ -78,7 +79,7 @@ The first evaluation after startup or F10 sets the starting value. With `play_on
 | `fade_out_ms` | 0 | Time from current gain to silence on stop or exit from `while_true`. |
 | `smooth_ms` | 0 | Time to interpolate a loop's gain and rate from current values to new targets. |
 | `preload` | 0 | Prepare samples asynchronously at startup or reload. Otherwise the first request waits for decoding in the background. |
-| `loop` | 0 | Repeat the whole file. Embedded loop points are ignored. |
+| `loop` | 0 | Repeat playback. RIFF WAV files with a valid `wsmp` or `smpl` chunk repeat their embedded loop region (`wsmp` takes precedence); other files repeat the whole file. If a start offset begins at or past the end of the embedded loop region, or if Media Foundation decodes the file at a different sample rate, the whole file repeats instead. |
 | `condition` | None | Enable automatic playback with the given expression. |
 | `play_on_load` | 0 | Treat an initially true value as a rising edge. |
 | `once_per_frame` | 1 | Accept one play request per command location per game frame during draws. |
@@ -135,12 +136,40 @@ if $running
 endif
 
 [CommandListImpact]
-play_sound = ResourceHit, 1.2, 0.9
+play_sound = ResourceHit, 1.2, 0.9, 150
 ```
 
-These sections preload automatically and do not occupy GPU resource slots. They share decoded samples with `[Sound...]` sections but keep independent playback state. Set `filename`, `loop` and `fade_ms` here. Pass gain (0–4) and rate to `play_sound`. Use `[Sound...]` for automatic conditions, cooldowns and retrigger settings.
+These sections preload automatically and do not occupy GPU resource slots. They share decoded samples with `[Sound...]` sections but keep independent playback state. Set `filename`, `loop` and `fade_ms` here. Pass gain (0–4), rate and an optional start offset in milliseconds to `play_sound`. Use `[Sound...]` for automatic conditions, cooldowns and retrigger settings.
 
-Each one-shot call can overlap earlier calls, including calls in the same draw frame. The global voice limit drops excess starts. For a loop, a positive gain starts playback. Each call updates the same voice, including calls with zero gain. After more than 250 ms without a call, the target gain drops to zero. A new call during this fade continues from the current gain. The default `fade_ms = 60` changes gain by one unit in 60 ms. Use 0 for immediate changes. An explicit `stop_sound` cancels the loop immediately unless a duration is supplied.
+Each one-shot call can overlap earlier calls, including calls in the same draw frame. The global voice limit drops excess starts. For a loop, a positive gain starts playback and applies the initial start offset. Each subsequent call while active updates the same voice's gain and rate, including calls with zero gain. After more than 250 ms without a call, the target gain drops to zero. A new call during this fade continues from the current gain. The default `fade_ms = 60` changes gain by one unit in 60 ms. Use 0 for immediate changes. An explicit `stop_sound` cancels the loop immediately unless a duration is supplied.
+
+## Playback queries
+
+INI expressions can read live playback state from any `[Sound...]` section or `type = Sound` resource using `<Name>->Property`. Property names are case-insensitive and follow INI namespace resolution.
+
+```ini
+[Present]
+if SoundClick->Status == 3
+    $done = 1
+endif
+if SoundEngine->Playing
+    $elapsed_ms = SoundEngine->Position
+    $total_ms = SoundEngine->Length
+endif
+```
+
+| Property | Value |
+| --- | --- |
+| `Position` | Elapsed playback position in milliseconds. Returns `0` when stopped or failed, and `Length` on natural completion (`Status == 3`). |
+| `Length` | Decoded clip duration in milliseconds, or `0` until decoded. Referencing `Length` requests background preloading of the clip. |
+| `Playing` | `1` while playing (`Status == 2`), `0` otherwise. |
+| `Status` | `0` stopped, `2` playing, `3` finished (natural end of a non-looping clip), `4` failed (decode or voice start error). |
+| `Volume` | Current applied voice volume while playing, or the section's configured base `volume` otherwise. |
+| `Rate` | Current applied playback rate while playing, or the section's configured base `rate` otherwise. |
+
+While playing, `Position` starts from the applied start offset and advances using XAudio2's sample counter, extrapolated up to 10 ms between audio worker updates at the current playback rate. Non-looping clips clamp `Position` to `Length`; looping clips continue advancing past `Length` across iterations.
+
+When overlapping voices are active (`retrigger = overlap` or one-shot sound resources), queries report the newest active voice. An immediate stop (`stop_sound = Name, 0`) resets `Status`, `Playing` and `Position` to `0` and restores the configured base `Volume` and `Rate` immediately, including in the same frame. A faded stop continues reporting the fading voice until it finishes. A subsequent stop or restart clears `Status == 3`. All properties return `0` when audio is disabled or unconfigured.
 
 ## Output and limits
 

@@ -18,6 +18,7 @@ This reference compares the fork with [SpectrumQT/XXMI-Libs-Package at `eee4e2af
 * [Sampler states](resources/sampler-states.md) bind a sampler to a slot such as `ps-s0` on D3D11 or an additional graphics sampler register on D3D12.
 * [RGBA texture fingerprints](filters/fingerprints.md) match channel values and spatial layout using `match_fingerprint` and `match_distance`.
 * [Buffer fingerprints](../mesh-fingerprints.md#direct-ini-declarations) select a Position, Blend, Texcoord or index buffer with `fingerprint` in a TextureOverride section.
+* [Automatic LOD recovery](../common-lod.md) declares `lod_group`, `lod_role` and optional bone or part mappings to recover missing LOD overrides.
 * [Resource queries](resources/resource-metadata.md#fork-extensions) measure fingerprint distance or read game constant buffers with `Uint` and `Float`.
 * [D3D12 skinning](resources/README.md#direct3d-12-skinning) associates mesh overrides with `dx12_skin_group` and `dx12_skin_role`.
 
@@ -31,7 +32,7 @@ This reference compares the fork with [SpectrumQT/XXMI-Libs-Package at `eee4e2af
 ### Media and menus
 
 * [Video textures](resources/video-textures.md) play a video file into a texture with `type = Video`.
-* [Sound effects](sound-effects.md) play local MP3 and WAV files from commands or conditions.
+* [Sound effects](sound-effects.md) play local MP3 and WAV files from commands or conditions and query playback state.
 * [Web menus](../webview2-mod-ui-authoring.md) bind HTML controls to INI variables and command lists using WebView2 (v1 preview).
 
 ## Extended support for existing mods
