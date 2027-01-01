@@ -111,10 +111,7 @@ if (result?.nextRelease) {
     run('python3', '-I', 'scripts/release_compatibility.py', repository, gitTag.slice(1), declaration);
     const compatibility = JSON.parse(await readFile(declaration, 'utf8'));
     const dll = protectedName || compatibility.requires.length ? 'd3d11-nhd.dll' : 'd3d11.dll';
-    const instructions = (dll === 'd3d11.dll' ? '' :
-        'Install d3d11-nhd.dll as d3d11.dll using a compatibility-aware Nahida Desktop build.\n\n') +
-        'Use the original DX11 mod dependencies. Disable legacy NativeMaterials profiles. ' +
-        `[Installation guide](https://github.com/${repository}/blob/${gitTag}/docs/INSTALLATION.md#dx11-mods-on-dx12-and-vulkan)`;
+    const instructions = `[Installation guide](https://github.com/${repository}/blob/${gitTag}/docs/INSTALLATION.md#dx11-mods-on-dx12-and-vulkan)`;
     await writeFile(join(env.RUNNER_TEMP, 'release-notes.md'), `${notes}\n\n${instructions}\n`, 'utf8');
     await appendFile(env.GITHUB_OUTPUT, `tag=${gitTag}\ndll=${dll}\n`, 'utf8');
 }
