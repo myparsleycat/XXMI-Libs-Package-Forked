@@ -530,7 +530,7 @@ struct Decoder {
 				return hr;
 		}
 		InitOnceExecuteOnce(&mf_once, load_media_foundation, nullptr, nullptr);
-		auto hr = mf.loaded ? mf.Startup(MF_VERSION, MFSTARTUP_NOSOCKET) : E_NOTIMPL;
+		auto hr = mf.audio_available ? mf.Startup(MF_VERSION, MFSTARTUP_NOSOCKET) : E_NOTIMPL;
 		if (FAILED(hr))
 			return hr;
 		try {

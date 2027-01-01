@@ -66,6 +66,10 @@ The frame is brought up to date at the first use of the resource in a frame, by 
 
 ## Files
 
+You can rename a mod folder while its videos play. With the default settings, prefix the folder name with `DISABLED ` and reload the configuration (`F10`) to disable the mod. Remove the prefix and reload to enable it again.
+
+The decoder closes the file handle before playback starts. It keeps a private copy of clips up to 16 MiB when memory is available and uses a read-only file mapping otherwise. To update a video, replace the file and reload the configuration. Windows can block truncating a mapped file in place. Replacing a sparse file can also affect unread parts of the old video until you reload.
+
 Any file Media Foundation can read and decode works: MP4 or MKV with H.264, HEVC, VP9 or AV1. H.264 is decoded by the GPU on every system with Media Foundation. HEVC needs the HEVC Video Extensions, and AV1 the AV1 Video Extension and a GPU that decodes AV1. Windows N editions need the Media Feature Pack.
 
 `tools\video\encode.ps1` encodes a folder of numbered frames or another video with ffmpeg:

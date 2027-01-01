@@ -28,8 +28,24 @@ if [ "$argument" = opening ] || [ "$argument" = reload-opening ]; then
 	if [ "$argument" = reload-opening ]; then
 		sed -i 's/^config_initialization_delay = -1/config_initialization_delay = 6/' "$dir/d3dx.ini" || exit 1
 	fi
-fi
-if [ "$argument" = bframes ] || [ "$argument" = retry ] || [ "$argument" = speed ]; then
+elif [ "$argument" = bframes ] || [ "$argument" = retry ] || [ "$argument" = speed ]; then
 	cp "case/$argument.ini" "$dir/d3dx.ini" || exit 1
+else
+	python - "$dir" <<'PY' || exit 1
+from pathlib import Path
+import struct
+import sys
+
+folder = Path(sys.argv[1]) / "VideoMod" / "res"
+folder.mkdir(parents=True)
+frames = Path("case/frames.mp4").read_bytes()
+(folder / "frames.mp4").write_bytes(frames)
+with (folder / "large.mp4").open("wb") as video:
+    video.write(frames)
+    # An MP4 free space box keeps the same frames in a large file.
+    padding = 32 << 20
+    video.write(struct.pack(">I4s", padding, b"free"))
+    video.truncate(len(frames) + padding)
+PY
 fi
 timeout 115 ./bin/harness.exe "$(cygpath -aw "$dir")" "$argument"
