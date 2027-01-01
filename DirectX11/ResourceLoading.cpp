@@ -433,6 +433,20 @@ bool FileContents::read_into(uint8_t *destination, size_t offset, size_t length)
 	return !read.run();
 }
 
+static FileContents::View MapReadOnly(HANDLE file, DWORD *error = nullptr)
+{
+	std::unique_ptr<void, decltype(&CloseHandle)> mapping(CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL), CloseHandle);
+	const auto *view = mapping ? static_cast<const uint8_t*>(MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0)) : nullptr;
+	if (!view && error)
+		*error = GetLastError();
+	return FileContents::View(view, UnmapViewOfFile);
+}
+
+FileContents::View FileContents::map()
+{
+	return MapReadOnly(file, &error);
+}
+
 bool FileContents::read(size_t padded_size)
 {
 	if (file == INVALID_HANDLE_VALUE)
@@ -530,7 +544,7 @@ FileContents::~FileContents()
 
 #pragma endregion FileContents
 
-#pragma region MappedFile
+#pragma region PrefetchVirtualMemory
 
 struct MemoryRangeEntry {
 	PVOID VirtualAddress;
@@ -557,77 +571,7 @@ static SetThreadInformation_t GetSetThreadInformation()
 	return fn;
 }
 
-// Read-only view of a whole file, only there so that prefetch() can ask the
-// OS to read the file into its file cache at the thread's low I/O priority
-// without copying it anywhere. That is a hint: the OS may read only part of
-// the file, or nothing.
-class MappedFile
-{
-public:
-	explicit MappedFile(const wchar_t *path);
-	~MappedFile();
-
-	MappedFile(const MappedFile&) = delete;
-	MappedFile& operator=(const MappedFile&) = delete;
-
-	bool prefetch() const;
-
-	const uint8_t *data = nullptr;
-	size_t size = 0;
-
-private:
-	HANDLE file = INVALID_HANDLE_VALUE;
-	HANDLE mapping = NULL;
-};
-
-MappedFile::MappedFile(const wchar_t *path)
-{
-	LARGE_INTEGER file_size;
-
-	file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-	if (file == INVALID_HANDLE_VALUE)
-		return;
-
-	if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0
-			|| (uint64_t)file_size.QuadPart > (uint64_t)SIZE_MAX)
-		return;
-
-	mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
-	if (!mapping)
-		return;
-
-	data = (const uint8_t*)MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-	if (!data)
-		return;
-
-	size = (size_t)file_size.QuadPart;
-}
-
-MappedFile::~MappedFile()
-{
-	if (data)
-		UnmapViewOfFile(data);
-	if (mapping)
-		CloseHandle(mapping);
-	if (file != INVALID_HANDLE_VALUE)
-		CloseHandle(file);
-}
-
-bool MappedFile::prefetch() const
-{
-	PrefetchVirtualMemory_t fn = GetPrefetchVirtualMemory();
-	MemoryRangeEntry range;
-
-	if (!fn || !data)
-		return false;
-
-	range.VirtualAddress = (PVOID)data;
-	range.NumberOfBytes = size;
-	return fn(GetCurrentProcess(), 1, &range, 0) != FALSE;
-}
-
-#pragma endregion MappedFile
+#pragma endregion PrefetchVirtualMemory
 
 #pragma region SharedFileResources
 
@@ -1086,23 +1030,27 @@ static bool RecordResourceFileUse(const std::wstring &path)
 
 static uint64_t ReadFileIntoCache(const wchar_t *path, std::vector<uint8_t> &scratch)
 {
-	if (GetPrefetchVirtualMemory()) {
-		MappedFile file(path);
-		if (file.prefetch())
-			return file.size;
-	}
 	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
 			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-	DWORD read;
-
 	if (f == INVALID_HANDLE_VALUE)
 		return 0;
+	std::unique_ptr<void, decltype(&CloseHandle)> file(f, CloseHandle);
 
+	if (auto prefetch = GetPrefetchVirtualMemory()) {
+		LARGE_INTEGER size;
+		if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && (uint64_t)size.QuadPart <= SIZE_MAX) {
+			auto view = MapReadOnly(f);
+			MemoryRangeEntry range = { (PVOID)view.get(), (SIZE_T)size.QuadPart };
+			if (view && prefetch(GetCurrentProcess(), 1, &range, 0))
+				return size.QuadPart;
+		}
+	}
+
+	DWORD read;
 	uint64_t bytes = 0;
 	scratch.resize(read_chunk_size);
 	while (!prefetch_stop && ReadFile(f, scratch.data(), (DWORD)scratch.size(), &read, NULL) && read)
 		bytes += read;
-	CloseHandle(f);
 	return bytes;
 }
 

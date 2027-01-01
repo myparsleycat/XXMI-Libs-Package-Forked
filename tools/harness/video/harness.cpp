@@ -690,6 +690,17 @@ int main(int argc, char **argv)
 			tail_wrapped++;
 			tail_wrong += !frame_colour(out[12], (int)(tail_phase * 30));
 		}
+		if (frame == 3) {
+			const std::string folder = argv[1];
+			const std::string mod = folder + "\\VideoMod";
+			const std::string disabled = folder + "\\DISABLED VideoMod";
+			const bool renamed = MoveFileA(mod.c_str(), disabled.c_str()) != FALSE;
+			if (!renamed)
+				printf("MoveFile failed: %lu\n", GetLastError());
+			expect("a mod folder can be disabled while both videos are playing", renamed);
+			const std::string clip = (renamed ? disabled : mod) + "\\res\\frames.mp4";
+			expect("a playing clip can be replaced in place", CopyFileA((folder + "\\stacked.mp4").c_str(), clip.c_str(), FALSE));
+		}
 		if (frame == 6)
 			expect("a video assigned null before first use has no texture", out[17][0] == 0);
 		if (frame == 7)

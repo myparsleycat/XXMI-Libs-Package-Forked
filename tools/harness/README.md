@@ -448,6 +448,8 @@ a Matroska file whose timestamps start at half a second and
 whose frame rate Media Foundation gives as half of it, a resource left unused
 for 20 frames, and two deferred contexts first binding the same video (the
 harness writes the hash of its probe shader into `run/d3dx.ini`).
+It renames a mod folder containing a small clip and a large video during
+playback, overwrites the small clip and checks that both keep looping.
 It also fails when a present takes over a second. The shader also checks that a
 video assigned null before its first use has an empty binding and can later be
 assigned a texture. `make_videos.sh` generates the videos in `case/` with ffmpeg.

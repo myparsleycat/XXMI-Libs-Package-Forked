@@ -7,6 +7,7 @@
 #include "MediaFoundation.h"
 #include <mferror.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -23,6 +25,7 @@
 #include "CommandList.h"
 #include "D3D11Wrapper.h"
 #include "HookedDXGI.h"
+#include "ResourceLoading.h"
 #include "globals.h"
 #include "log.h"
 #include "profiling.h"
@@ -433,6 +436,118 @@ bool advance_target(VideoStream *s, float time, unsigned frame_number)
 	return true;
 }
 
+// An open file blocks renaming its parent directory even with FILE_SHARE_DELETE.
+// Keep only the bytes or the view alive for Media Foundation's asynchronous reads.
+class VideoFile final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+		Microsoft::WRL::ChainInterfaces<IStream, ISequentialStream>> {
+	std::unique_ptr<uint8_t[]> bytes;
+	FileContents::View view{nullptr, UnmapViewOfFile};
+	size_t size = 0;
+	std::mutex mutex;
+	uint64_t position = 0;
+
+	bool copy(void *buffer, ULONG count) const
+	{
+		__try {
+			memcpy(buffer, (bytes ? bytes.get() : view.get()) + position, count);
+			return true;
+		} __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+				? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+			return false;
+		}
+	}
+
+public:
+	HRESULT RuntimeClassInitialize(const wchar_t *path)
+	{
+		FileContents file;
+		if (!file.open(path))
+			return HRESULT_FROM_WIN32(file.error);
+		size = (size_t)file.identity.size;
+		// A private copy lets editors truncate short clips in place. Larger
+		// videos stay demand-paged without committing their full size.
+		constexpr size_t copy_limit = 16 << 20;
+		if (size <= copy_limit) {
+			bytes.reset(new (std::nothrow) uint8_t[size]);
+			if (bytes)
+				return file.read_into(bytes.get(), 0, size) ? S_OK : STG_E_READFAULT;
+		}
+		view = file.map();
+		return view ? S_OK : HRESULT_FROM_WIN32(file.error);
+	}
+
+	HRESULT STDMETHODCALLTYPE Read(void *buffer, ULONG requested, ULONG *read) override
+	{
+		if (!buffer && requested)
+			return STG_E_INVALIDPOINTER;
+		std::lock_guard lock(mutex);
+		const ULONG count = position < size ? (ULONG)std::min<uint64_t>(requested, size - position) : 0;
+		if (count && !copy(buffer, count)) {
+			if (read)
+				*read = 0;
+			return STG_E_READFAULT;
+		}
+		position += count;
+		if (read)
+			*read = count;
+		return count == requested ? S_OK : S_FALSE;
+	}
+
+	HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER offset, DWORD origin, ULARGE_INTEGER *result) override
+	{
+		std::lock_guard lock(mutex);
+		if (origin == STREAM_SEEK_SET) {
+			position = (uint64_t)offset.QuadPart;
+		} else if (origin == STREAM_SEEK_CUR || origin == STREAM_SEEK_END) {
+			const uint64_t base = origin == STREAM_SEEK_CUR ? position : size;
+			const uint64_t next = base + offset.QuadPart;
+			if (offset.QuadPart < 0 ? next > base : next < base)
+				return STG_E_INVALIDFUNCTION;
+			position = next;
+		} else {
+			return STG_E_INVALIDFUNCTION;
+		}
+		if (result)
+			result->QuadPart = position;
+		return S_OK;
+	}
+
+	HRESULT STDMETHODCALLTYPE Stat(STATSTG *stat, DWORD) override
+	{
+		if (!stat)
+			return STG_E_INVALIDPOINTER;
+		*stat = {};
+		stat->type = STGTY_STREAM;
+		stat->cbSize.QuadPart = size;
+		stat->grfMode = STGM_READ;
+		return S_OK;
+	}
+
+	HRESULT STDMETHODCALLTYPE Write(const void *, ULONG, ULONG *) override { return STG_E_ACCESSDENIED; }
+	HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+	HRESULT STDMETHODCALLTYPE CopyTo(IStream *, ULARGE_INTEGER, ULARGE_INTEGER *, ULARGE_INTEGER *) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+	HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+	HRESULT STDMETHODCALLTYPE Clone(IStream **) override { return E_NOTIMPL; }
+};
+
+HRESULT open_video(const wchar_t *path, IMFAttributes *attributes, IMFSourceReader **reader)
+{
+	ComPtr<IStream> file;
+	ComPtr<IMFByteStream> stream;
+	ComPtr<IMFAttributes> info;
+	HRESULT hr = Microsoft::WRL::MakeAndInitialize<VideoFile>(&file, path);
+	if (SUCCEEDED(hr))
+		hr = mf.CreateMFByteStreamOnStream(file.Get(), &stream);
+	if (FAILED(hr))
+		return hr;
+	if (SUCCEEDED(stream.As(&info)))
+		info->SetString(MF_BYTESTREAM_ORIGIN_NAME, path);
+	return mf.CreateSourceReaderFromByteStream(stream.Get(), attributes, reader);
+}
+
 class Decoder {
 public:
 	Decoder(VideoStream *stream) : s(stream), vdev(stream->vdev.get()) {}
@@ -786,7 +901,7 @@ bool Decoder::open()
 	if (SUCCEEDED(hr))
 		hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
 	if (SUCCEEDED(hr))
-		hr = mf.CreateSourceReaderFromURL(s->path.c_str(), attributes.Get(), &reader);
+		hr = open_video(s->path.c_str(), attributes.Get(), &reader);
 	if (FAILED(hr)) {
 		fail("opening the file", hr);
 		return false;
@@ -1301,7 +1416,7 @@ void Decoder::run()
 void run_stream(VideoStream *s)
 {
 	InitOnceExecuteOnce(&mf_once, load_media_foundation, NULL, NULL);
-	if (!mf.loaded || !mf.CreateAttributes || !mf.CreateDXGIDeviceManager) {
+	if (!mf.video_available) {
 		LogOverlay(LOG_WARNING, "Video textures need Media Foundation, which this system does not have\n");
 		return;
 	}

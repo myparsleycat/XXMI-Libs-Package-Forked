@@ -36,6 +36,8 @@ struct FileShaderBuffer
 class FileContents
 {
 public:
+	using View = std::unique_ptr<const uint8_t[], decltype(&UnmapViewOfFile)>;
+
 	FileContents() = default;
 	// open() and read()
 	explicit FileContents(const wchar_t *path);
@@ -49,6 +51,7 @@ public:
 	bool query_usn();
 	bool read(size_t padded_size = 0);
 	bool read_into(uint8_t *destination, size_t offset, size_t length) const;
+	View map();
 	bool equals(const FileContents &other) const;
 	bool reuse();
 	void retain(const D3D11_BUFFER_DESC &desc);

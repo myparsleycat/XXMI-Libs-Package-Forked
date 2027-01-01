@@ -12,8 +12,11 @@ struct MediaFoundation {
 	decltype(&MFCreateAttributes) CreateAttributes;
 	decltype(&MFCreateMediaType) CreateMediaType;
 	decltype(&MFCreateDXGIDeviceManager) CreateDXGIDeviceManager;
+	decltype(&MFCreateMFByteStreamOnStream) CreateMFByteStreamOnStream;
+	decltype(&MFCreateSourceReaderFromByteStream) CreateSourceReaderFromByteStream;
 	decltype(&MFCreateSourceReaderFromURL) CreateSourceReaderFromURL;
-	bool loaded;
+	bool audio_available;
+	bool video_available;
 };
 inline MediaFoundation mf{};
 inline INIT_ONCE mf_once = INIT_ONCE_STATIC_INIT;
@@ -30,8 +33,14 @@ inline BOOL CALLBACK load_media_foundation(PINIT_ONCE, PVOID, PVOID*)
 	mf.CreateAttributes = (decltype(mf.CreateAttributes))GetProcAddress(plat, "MFCreateAttributes");
 	mf.CreateMediaType = (decltype(mf.CreateMediaType))GetProcAddress(plat, "MFCreateMediaType");
 	mf.CreateDXGIDeviceManager = (decltype(mf.CreateDXGIDeviceManager))GetProcAddress(plat, "MFCreateDXGIDeviceManager");
+	mf.CreateMFByteStreamOnStream = (decltype(mf.CreateMFByteStreamOnStream))
+		GetProcAddress(plat, "MFCreateMFByteStreamOnStream");
+	mf.CreateSourceReaderFromByteStream = (decltype(mf.CreateSourceReaderFromByteStream))
+		GetProcAddress(readwrite, "MFCreateSourceReaderFromByteStream");
 	mf.CreateSourceReaderFromURL = (decltype(mf.CreateSourceReaderFromURL))GetProcAddress(readwrite, "MFCreateSourceReaderFromURL");
-	mf.loaded = mf.Startup && mf.Shutdown && mf.CreateMediaType
-		&& mf.CreateSourceReaderFromURL;
+	const bool loaded = mf.Startup && mf.Shutdown && mf.CreateMediaType;
+	mf.audio_available = loaded && mf.CreateSourceReaderFromURL;
+	mf.video_available = loaded && mf.CreateAttributes && mf.CreateDXGIDeviceManager
+		&& mf.CreateMFByteStreamOnStream && mf.CreateSourceReaderFromByteStream;
 	return TRUE;
 }
