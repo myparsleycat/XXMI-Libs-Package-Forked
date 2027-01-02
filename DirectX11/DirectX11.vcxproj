@@ -34,6 +34,7 @@
     <ClCompile Include="engine\Capabilities.cpp" />
     <ClCompile Include="engine\Storage.cpp" />
     <ClCompile Include="engine\Program.cpp" />
+    <ClCompile Include="engine\RenderGraph.cpp" />
     <ClCompile Include="engine\Format.cpp" />
     <ClCompile Include="Material.cpp" />
     <ClCompile Include="..\iid.cpp" />

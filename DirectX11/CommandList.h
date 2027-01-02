@@ -112,11 +112,12 @@ struct PresentInput {
 	std::vector<MouseRegion> regions;
 };
 
-namespace ModEngine { struct Program; struct Storage; class ResourceScope; }
+namespace ModEngine { struct Program; struct Invocation; struct Storage; class ResourceScope; }
 
 class CommandListState {
 public:
 	const ModEngine::Program *active_pass = nullptr;
+	const ModEngine::Invocation *invocation = nullptr;
 	ModEngine::ResourceScope *resource_scope = nullptr;
 	std::vector<ModEngine::Storage*> draw_resources;
 	bool in_redirect = false;

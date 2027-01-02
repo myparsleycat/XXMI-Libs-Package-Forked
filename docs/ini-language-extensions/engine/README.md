@@ -283,3 +283,45 @@ subject to normal scope rules. These declarations manage binding lifetime,
 not arbitrary writes through a GPU view, queue synchronization or GPU
 completion. Use a game draw hook for these passes. They are disabled during
 split frame-boundary and presentation replay.
+
+## Render graphs
+
+```ini
+[RenderGraphCloth]
+passes = PassComposite, PassCapture, PassFinish
+after.PassFinish = PassComposite
+fallback.PassComposite = PassSimple
+
+[PassSimple]
+run = CommandListDrawOriginal
+
+[PassFinish]
+run = CommandListFinish
+```
+
+With the managed resources above, `run = RenderGraphCloth` first runs
+`PassCapture` because it writes an input of `PassComposite`. If capture
+is unavailable, the graph calls `PassSimple`. The final pass runs after
+either path succeeds. Invoke graphs from the usual hooks, including
+`post run`, or from a pass or scope. A graph runs synchronously in the
+calling command list. It cannot move game work between draws or queues.
+
+The compiler accepts 1 to 64 distinct passes. It derives edges from current
+reads, never from `previous`. Inputs without a writer in the graph must
+already be available. An explicit `after.<pass>` list requires all listed
+nodes to succeed on both paths. Ready nodes run in declaration order.
+Cycles, multiple writers, invalid nodes, and pass-local outputs used by a
+sibling disable the graph. An invalid or cyclic engine call also disables
+its direct engine callers so a compatibility file keeps the Legacy target.
+A recursive call through Legacy code cannot re-enter an active graph, pass
+or scope.
+
+A fallback is a pass outside the node list. It must declare the same
+outputs and can have different inputs. It runs when the primary node lacks
+a dependency, fails its match, cannot acquire resources, or cannot bind its
+material. An aborted call or a pass that entered its body and failed to
+publish does not retry that node. Independent nodes continue unless the
+command list was aborted. A successful call means the body ran and declared
+bindings were published. GPU draw completion and the visual result still
+need to be checked with frame analysis. Command capture records a result
+for each attempted graph pass.

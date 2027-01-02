@@ -140,12 +140,14 @@ std::shared_ptr<CommandListEvaluatable> PixelBinding(const std::wstring &name, c
 	return binding;
 }
 
-void Declare(const std::wstring &name, bool is_pass)
+void Declare(const std::wstring &name, Kind kind)
 {
 	auto &program = programs[name];
 	program.id = static_cast<unsigned>(programs.size());
-	program.is_pass = is_pass;
-	program.scoped = !is_pass;
+	program.kind = kind;
+	program.scoped = kind == Kind::Scope;
+	if (kind == Kind::Graph)
+		program.graph = std::make_unique<RenderGraph>();
 }
 
 Program *Find(const std::wstring &name, const std::wstring *ini_namespace)
@@ -236,37 +238,47 @@ bool CompileProgram(Program &program, const IniSection &section)
 	return program.match.parse(&expression, &section.ini_namespace, &globals);
 }
 
-bool Program::Matches(CommandListState *state)
-{
-	return valid && (!match.evaluatable || match.evaluate(state) != 0);
-}
+struct Invocation {
+	const Program *program;
+	const Invocation *parent;
+	CommandListState *state;
+	const Program *pass;
+	~Invocation()
+	{
+		state->active_pass = pass;
+		state->invocation = parent;
+	}
+};
 
-bool Program::Run(CommandListState *state)
+Result Program::Run(CommandListState *state)
 {
-	if (state->aborted || !Matches(state))
-		return false;
+	if (!valid || state->aborted || state->recursion >= MAX_COMMAND_LIST_RECURSION)
+		return Result::Failed;
+	for (auto *outer = state->invocation; outer; outer = outer->parent)
+		if (outer->program == this)
+			return Result::Failed;
+	if (match.evaluatable && match.evaluate(state) == 0)
+		return Result::NoMatch;
+	Invocation active{this, state->invocation, state, state->active_pass};
+	state->invocation = &active;
+	if (graph)
+		return graph->Run(state);
 	ResourceScope scope(state);
 	if (!resources.empty() && !scope.Enter(*this))
-		return false;
-	struct ActivePass {
-		CommandListState *state;
-		const Program *previous;
-		bool post;
-		~ActivePass()
-		{
-			state->active_pass = previous;
-			state->post = post;
-		}
-	} active{state, state->active_pass, state->post};
-	if (is_pass)
+		return Result::MissingResource;
+	if (kind == Kind::Pass)
 		state->active_pass = this;
 	RunExplicitCommandList call;
 	call.command_list_section = &body;
 	call.run_pre_and_post_together = true;
-	if (scoped)
-		return scope.Finish(RunScoped(call, state, material.get()));
-	call.run(state);
-	return scope.Finish(!state->aborted);
+	if (scoped) {
+		if (!RunScoped(call, state, material.get())) {
+			scope.Finish(false);
+			return state->aborted ? Result::Failed : Result::MaterialUnavailable;
+		}
+	} else
+		call.run(state);
+	return scope.Finish(!state->aborted) ? Result::Complete : Result::Failed;
 }
 
 class Invoke final : public CommandListCommand {
@@ -279,7 +291,10 @@ public:
 CommandListCommand *ParseRun(const std::wstring &name, const std::wstring *ini_namespace)
 {
 	auto *program = Find(name, ini_namespace);
-	return program ? new Invoke(*program) : nullptr;
+	if (!program)
+		return nullptr;
+	NoteCall(program);
+	return new Invoke(*program);
 }
 
 }

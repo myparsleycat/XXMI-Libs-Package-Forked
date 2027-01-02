@@ -110,6 +110,7 @@ static Section CommandListSections[] = {
 // and in this list if it is not:
 static Section RegularSections[] = {
 	{L"Bindings", true},
+	{L"RenderGraph", true},
 	{L"Compatibility", true},
 	{L"WebUI", true},
 	{L"TextureLayout", true},
@@ -308,6 +309,7 @@ struct IniSectionScope {
 	static inline thread_local const IniSectionScope *current = nullptr;
 	const IniSectionScope *previous = current;
 	const ModEngine::Program *program = nullptr;
+	std::vector<ModEngine::Program*> *calls = nullptr;
 	const wchar_t *name;
 	IniSection *section;
 
@@ -326,6 +328,12 @@ struct IniSectionScope {
 		return it == ini_sections.end() ? nullptr : &it->second;
 	}
 };
+
+void ModEngine::NoteCall(Program *program)
+{
+	if (auto *scope = IniSectionScope::current; scope && scope->calls)
+		scope->calls->push_back(program);
+}
 
 bool ModEngine::Allows(const CustomResource &resource, bool read)
 {
@@ -3511,7 +3519,7 @@ static void ParseCompatibility(const wstring &id, const IniSection &section)
 	const auto &entry = get_namespaced_section_name(&name, &section.ini_namespace, &qualified) &&
 		ini_sections.contains(qualified) ? qualified : name;
 	const auto definition = ini_sections.find(entry);
-	if (!api || !replacement || definition == ini_sections.end() || definition->second.kv_map.contains(L"match") ||
+	if (!api || !replacement || replacement->graph || definition == ini_sections.end() || definition->second.kv_map.contains(L"match") ||
 		definition->second.kv_map.contains(L"use_material") || definition->second.kv_map.contains(L"reads") ||
 		definition->second.kv_map.contains(L"writes") || definition->second.kv_map.contains(L"previous")) {
 		IniWarningW(L"[%ls] requires a known API and an unconditional pass or scope\n", id.c_str());
@@ -6622,6 +6630,76 @@ static void EnumerateExplicitCommandListSections()
 	_EnumerateExplicitCommandListSections(lower, upper);
 }
 
+static void ParseEnginePrograms()
+{
+	struct Links {
+		const wchar_t *name;
+		std::vector<ModEngine::Program*> calls, callers;
+		size_t remaining;
+	};
+	std::unordered_map<ModEngine::Program*, Links> links;
+	for (const auto prefix : { L"Pass", L"Scope" }) {
+		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
+			IniSectionScope scope(*it);
+			static const wchar_t *const keys[] = { L"match", L"use_material", L"scoped", L"reads", L"writes", L"previous", L"camera", nullptr };
+			auto *program = ModEngine::Find(it->first, nullptr);
+			auto &entry = links[program];
+			entry.name = it->first.c_str();
+			const auto &fields = it->second.kv_map;
+			auto flag = fields.find(L"scoped");
+			program->valid = (flag == fields.end() || (program->kind == ModEngine::Kind::Pass &&
+				ParseBoolValue(it->first.c_str(), L"scoped", flag->second, program->scoped))) &&
+				ModEngine::CompileProgram(*program, it->second);
+			if (program->valid) {
+				scope.program = program;
+				scope.calls = &entry.calls;
+				program->valid = ParseCommandList(it->first.c_str(), &program->body.command_list,
+					&program->body.post_command_list, keys);
+			}
+			if (!program->valid)
+				IniWarningW(L"Invalid %ls\n - [%ls]\n", prefix, it->first.c_str());
+		}
+	}
+
+	for (auto it = ini_sections.lower_bound(L"RenderGraph"), end = prefix_upper_bound(ini_sections, L"RenderGraph"); it != end; ++it) {
+		auto *program = ModEngine::Find(it->first, nullptr);
+		auto &entry = links[program];
+		entry.name = it->first.c_str();
+		if (auto *error = program->graph->Compile(it->second))
+			IniWarningW(L"Invalid render graph, %ls\n - [%ls]\n", error, it->first.c_str());
+		else {
+			program->valid = true;
+			for (auto &node : program->graph->order) {
+				entry.calls.push_back(node.pass);
+				if (node.fallback)
+					entry.calls.push_back(node.fallback);
+			}
+		}
+	}
+
+	// An invalid nested engine call must leave the Legacy redirect target intact.
+	std::vector<ModEngine::Program*> ready;
+	for (auto &[program, entry] : links) {
+		entry.remaining = entry.calls.size();
+		if (program->valid && !entry.remaining)
+			ready.push_back(program);
+		for (auto *called : entry.calls)
+			links.at(called).callers.push_back(program);
+	}
+	while (!ready.empty()) {
+		auto *program = ready.back();
+		ready.pop_back();
+		for (auto *caller : links.at(program).callers)
+			if (caller->valid && !--links.at(caller).remaining)
+				ready.push_back(caller);
+	}
+	for (auto &[program, entry] : links)
+		if (program->valid && entry.remaining) {
+			program->valid = false;
+			IniWarningW(L"Cyclic or invalid engine dependency\n - [%ls]\n", entry.name);
+		}
+}
+
 static void ParseExplicitCommandListSections()
 {
 	ExplicitCommandListSections::iterator i;
@@ -7795,9 +7873,10 @@ void LoadConfigFile(bool parallel_shaders)
 	EnumerateCustomShaderSections();
 	EnumerateExplicitCommandListSections();
 	ModEngine::Reset();
-	for (const auto prefix : { L"Pass", L"Scope" })
+	for (auto [prefix, kind] : { std::pair{L"Pass", ModEngine::Kind::Pass}, {L"Scope", ModEngine::Kind::Scope},
+			{L"RenderGraph", ModEngine::Kind::Graph} })
 		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it)
-			ModEngine::Declare(it->first, std::wstring_view(prefix) == L"Pass");
+			ModEngine::Declare(it->first, kind);
 	for (auto it = ini_sections.lower_bound(L"Compatibility"), end = prefix_upper_bound(ini_sections, L"Compatibility"); it != end; ++it) {
 		IniSectionScope scope(*it);
 		ParseCompatibility(it->first, it->second);
@@ -7843,25 +7922,7 @@ void LoadConfigFile(bool parallel_shaders)
 			IniWarningW(L"Invalid material definition\n - [%ls]\n", it->first.c_str());
 	}
 
-	for (const auto prefix : { L"Pass", L"Scope" }) {
-		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
-			IniSectionScope scope(*it);
-			static const wchar_t *const keys[] = { L"match", L"use_material", L"scoped", L"reads", L"writes", L"previous", L"camera", nullptr };
-			auto *program = ModEngine::Find(it->first, nullptr);
-			const auto &fields = it->second.kv_map;
-			auto flag = fields.find(L"scoped");
-			program->valid = (flag == fields.end() || (program->is_pass &&
-				ParseBoolValue(it->first.c_str(), L"scoped", flag->second, program->scoped))) &&
-				ModEngine::CompileProgram(*program, it->second);
-			if (program->valid) {
-				scope.program = program;
-				program->valid = ParseCommandList(it->first.c_str(), &program->body.command_list,
-					&program->body.post_command_list, keys);
-			}
-			if (!program->valid)
-				IniWarningW(L"Invalid %ls\n - [%ls]\n", prefix, it->first.c_str());
-		}
-	}
+	ParseEnginePrograms();
 
 	// Second pass for the Constants command list:
 	G->constants_command_list.clear();

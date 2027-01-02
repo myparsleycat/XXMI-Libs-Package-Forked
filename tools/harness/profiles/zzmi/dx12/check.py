@@ -286,3 +286,81 @@ endif
     # The second writer has no history. It cannot publish the preceding draw's cached texture.
     assert [(call.mod, call.args[2]) for call in recorded] == [(True, 6), (False, 0), (False, 3)]
     print("managed draw lifetime: OK")
+
+
+def replay_cloth_graph(root: Path, *, cycle: bool):
+    (root / "Mods/cloth.ini").write_text("""namespace = Cloth
+[CommandListSubmit]
+drawindexed = 3, 0, 0
+
+[ShaderRegexCloth]
+shader_model = vs_5_0
+run = CommandListSubmit
+""")
+    dependency = "after.PassCapture = PassFinish" if cycle else ""
+    (root / "Mods/patch.ini").write_text(rf"""namespace = Patch
+[CompatibilityCloth]
+target = CommandList\Cloth\Submit
+api = d3d12
+signature = bb3efe9e629ad107
+replace = ScopeCloth
+
+[ScopeCloth]
+run = RenderGraphCloth
+
+[RenderGraphCloth]
+passes = PassFinish, PassComposite, PassCapture
+after.PassFinish = PassComposite
+{dependency}
+fallback.PassComposite = PassSimple
+
+[BindingsScene]
+color = o0
+depth = od
+
+[ResourceScene]
+lifetime = draw
+type = Texture2D
+bind_flags = shader_resource
+
+[PassCapture]
+match = first_index == 0 && api == d3d12 && available(game_color_copy) && scene.depth->is_depth
+writes = ResourceScene
+ResourceScene = copy scene.color
+
+[ScopeUnbind]
+scene.color = null
+
+[PassComposite]
+reads = ResourceScene
+run = ScopeUnbind
+if scene.color->bound && pass == PassComposite && ResourceScene->channels == 4
+    drawindexed = 3, 6, 0
+endif
+
+[PassSimple]
+run = CommandList\Cloth\Submit
+
+[PassFinish]
+drawindexed = 3, 9, 0
+""")
+    calls = [dict(draw=i + 1, list=0, shaders=dict(vs=1, ps=2), op="DrawIndexedInstanced",
+                  args=[3, 1, 3 * i, 0, 0], ib=0, views=[0, 1]) for i in range(2)]
+    scene = capture.ReplayScene(dict(version=1, frames=[dict(number=0, calls=calls)], shaders=[],
+        resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), dict(width=64, height=64, format=28, target=True),
+                   dict(width=64, height=64, format=45, depth=True)],
+        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2)]))
+    result = capture.run_analysis(root, scene, debug=True)
+    recorded = capture.read_log(result.directory, None, count=1)
+    return [(call.mod, call.args[2]) for call in recorded]
+
+
+with capture.replay_directory(analysis=True) as root:
+    actual = replay_cloth_graph(root, cycle=False)
+    assert actual == [(True, 6), (True, 9), (False, 0), (True, 0), (True, 9), (False, 3)], actual
+
+with capture.replay_directory(analysis=True) as root:
+    actual = replay_cloth_graph(root, cycle=True)
+    assert actual == [(True, 0), (False, 0), (True, 0), (False, 3)], actual
+
+print("render graph fallback: OK")
