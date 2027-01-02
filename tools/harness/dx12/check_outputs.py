@@ -53,6 +53,30 @@ handling = skip
 """
     target.write_text(skip)
     skipped = render(root, "layers", "full-root", meshes=1)
+    for first in ("handling = skip", "o0 = null"):
+        target.write_text(skip + f"""run = CustomShaderFirst
+ib = ResourceIndices
+run = CustomShaderTriangle
+
+[ResourceIndices]
+type = Buffer
+format = R16_UINT
+data = 0 1 2
+
+[CustomShaderFirst]
+{first}
+
+[CustomShaderTriangle]
+vs = game-targets.hlsl
+ps = rejected-output.hlsl
+cull = none
+depth_enable = false
+blend = disable
+drawindexed = 3, 0, 0
+""")
+        # Only the game pipeline supplies the triangle topology.
+        pixels = render(root, "layers", meshes=1)
+        assert pixels == b"\xff\x00\xff\xff" * 640 * 360, (first, "lost inherited game targets")
     (mods / "target.hlsl").write_text("""Texture1D<float4> params : register(t120);
 float4 main() : SV_Target { return float4(1, params[0].x, 1, 1); }
 """)

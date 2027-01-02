@@ -5500,14 +5500,15 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	if (save_viewports)
 		mOrigContext1->RSGetViewports(&num_viewports, saved_viewports);
 	// The D3D12 fallback uses the shim context without enabling direct shim commands.
-	auto *vk_state = save_outputs && VkInDrawScope() && dx12_shim && mOrigContext1 == dx12_shim->shim_context
-		? dx12_shim->shim_context->mState : nullptr;
+	auto *shim = save_outputs && Dx12InDrawScope() && dx12_shim && mOrigContext1 == dx12_shim->shim_context
+		? dx12_shim->shim_context : nullptr;
 	std::optional<UINT> inherited_rtv_limit;
 	if (save_outputs) {
-		if (vk_state && !vk_state->targets_set) {
+		if (shim && !shim->mState->targets_set)
+			inherited_rtv_limit = shim->mState->game_rtv_limit;
+		if (inherited_rtv_limit && VkInDrawScope()) {
 			// OMGetRenderTargets exposes Vulkan framebuffer metadata. Rebinding it
 			// would turn the next offscreen draw into a draw on the game's targets.
-			inherited_rtv_limit = vk_state->game_rtv_limit;
 			om_state = {};
 			om_state.NumUAVs = ARRAYSIZE(om_state.uavs);
 			mOrigContext1->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, om_state.NumUAVs, om_state.uavs);
@@ -5556,8 +5557,12 @@ void RunCustomShaderCommand::run(CommandListState *state)
 		flush_slot_cache(state);
 		restore_om_state(mOrigContext1, &om_state);
 		if (inherited_rtv_limit) {
-			vk_state->targets_set = false;
-			vk_state->game_rtv_limit = *inherited_rtv_limit;
+			// Rebinding resolves DX12 input conflicts, but retaining those views would
+			// route the next custom VS away from the game's pipeline and topology.
+			if (om_state.NumRTVs || om_state.dsv)
+				shim->SetRenderTargets(0, nullptr, nullptr);
+			shim->mState->targets_set = false;
+			shim->mState->game_rtv_limit = *inherited_rtv_limit;
 		}
 		state->mHackerContext->ForgetDrawOutputViews();
 		if (state->slot_cache)
