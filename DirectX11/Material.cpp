@@ -523,10 +523,10 @@ struct Material {
 
 std::unordered_map<std::wstring, Material> materials;
 
-class MaterialCommand final : public CommandListCommand {
+class MaterialCommand final : public ModEngine::MaterialBinding {
 public:
 	MaterialCommand(Material *material, MaterialPart part) : material(material), part(part) {}
-	void run(CommandListState *state) override;
+	bool Bind(CommandListState *state) override;
 private:
 	Material *material;
 	MaterialPart part;
@@ -780,21 +780,21 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 	return true;
 }
 
-void MaterialCommand::run(CommandListState *state)
+bool MaterialCommand::Bind(CommandListState *state)
 {
 	auto *context = state->mHackerContext;
 	if (!context->InDrawCommandLists(state->call_info))
-		return;
+		return false;
 	context->RestoreMaterial(state, part);
 	invalidate_resolved_resources(state);
 	if (!material)
-		return;
+		return false;
 	const auto *bindings = ResolvePixelShaderBindings(state);
 	ResolvedMaterial resolved;
 	state->material_shader = bindings;
 	if (!bindings || !material->resolve(state, *bindings, resolved)) {
 		state->material_shader = nullptr;
-		return;
+		return false;
 	}
 	DirectX::XMFLOAT4 color{}, shift{}, bloom{}, signal{};
 	if (resolved.active[Emission] && material->emission_source) {
@@ -807,7 +807,7 @@ void MaterialCommand::run(CommandListState *state)
 		const float blend = material->blend.evaluatable ? material->blend.evaluate(state) : 0.f;
 		if (blend != 0.f && blend != 1.f && blend != 2.f) {
 			state->material_shader = nullptr;
-			return;
+			return false;
 		}
 		if (material->emission_source) {
 			const double power = static_cast<double>(policy.signal_power) * signal.w * signal.w;
@@ -849,7 +849,7 @@ void MaterialCommand::run(CommandListState *state)
 	    (!std::isfinite(color.y) || !std::isfinite(color.z) || !std::isfinite(color.w) ||
 	     !std::isfinite(bloom.x) || !std::isfinite(bloom.y) || !std::isfinite(bloom.z) || !std::isfinite(bloom.w))) ||
 	    !std::isfinite(shift.x) || !std::isfinite(shift.y) || !std::isfinite(shift.z))
-		return;
+		return false;
 
 	ComPtr<View> replacements[Count];
 	for (auto remaining = resolved.active.to_ulong(); remaining; remaining &= remaining - 1) {
@@ -861,15 +861,16 @@ void MaterialCommand::run(CommandListState *state)
 		if (binding.resource)
 			binding.resource->Release();
 		if (!binding.view)
-			return;
+			return false;
 		replacements[i].Attach(static_cast<View*>(binding.view));
 		D3D11_SHADER_RESOURCE_VIEW_DESC desc;
 		replacements[i]->GetDesc(&desc);
 		if (desc.ViewDimension != D3D_SRV_DIMENSION_TEXTURE2D)
-			return;
+			return false;
 	}
 	auto *device = state->mOrigContext1;
 	auto *shim = shim_context(device);
+	bool applied = false;
 	for (auto [role, slot, sample] : std::span(resolved.destinations, resolved.count)) {
 		if (!replacements[role])
 			continue;
@@ -905,10 +906,12 @@ void MaterialCommand::run(CommandListState *state)
 			get_texture(context, device, slot, saved.previous.GetAddressOf());
 		}
 		set_texture(context, device, slot, saved.replacement.Get(), true);
+		applied = true;
 	}
 	if (resolved.pass && !context->material_slots.empty() && (part == MaterialPart::Textures || part == MaterialPart::All))
 		context->material_selection = {material->layout, bindings, resolved.pass};
 	invalidate_resolved_resources(state);
+	return applied;
 }
 }
 
@@ -1240,6 +1243,15 @@ bool ParseTextureLayout(const std::wstring &id)
 			}
 			if (layout.base_count)
 				return false;
+			if (key.find(L'.') != wstring::npos && !key.starts_with(L"ps-t")) {
+				auto slot = ModEngine::PixelBinding(L"Bindings" + key, &line.ini_namespace);
+				if (!slot)
+					return false;
+				auto expression = std::make_unique<CommandListExpression>();
+				expression->evaluatable = std::move(slot);
+				destinations.push_back({ static_cast<uint8_t>(role), 0, std::move(expression) });
+				continue;
+			}
 			if (!key.starts_with(L"ps-t") ||
 			    !target.ParseTarget(key.c_str(), false, &line.ini_namespace, &scope) ||
 			    target.type != ResourceCopyTargetType::SHADER_RESOURCE ||
@@ -1334,6 +1346,8 @@ bool MaterialRegistration::parse(const std::wstring &id, const IniSectionVector 
 {
 	if (lines.empty())
 		return false;
+	std::wstring group;
+	const std::wstring *group_namespace = nullptr;
 	CommandListScope scope;
 	scope.emplace_front();
 	for (const auto &line : lines) {
@@ -1346,7 +1360,12 @@ bool MaterialRegistration::parse(const std::wstring &id, const IniSectionVector 
 			continue;
 		}
 		if (key == L"layout") {
-			if (material.layout || !(material.layout = FindTextureLayout(value, &line.ini_namespace)))
+			if (material.layout || !group.empty())
+				return false;
+			if (value.starts_with(L"bindings") && value.size() > 8) {
+				group = value;
+				group_namespace = &line.ini_namespace;
+			} else if (!(material.layout = FindTextureLayout(value, &line.ini_namespace)))
 				return false;
 			continue;
 		}
@@ -1420,9 +1439,21 @@ bool MaterialRegistration::parse(const std::wstring &id, const IniSectionVector 
 	}
 	if (material.roles.none())
 		return false;
-	for (unsigned role = 0; role < Cutout; ++role)
-		if (!material.layout && material.textures[role].source && !material.textures[role].slot.evaluatable && policy.slots[role].empty())
+	bool used_group = false;
+	for (unsigned role = 0; role < Cutout; ++role) {
+		auto &texture = material.textures[role];
+		if (material.layout || !texture.source || texture.slot.evaluatable)
+			continue;
+		if (!group.empty()) {
+			texture.slot.evaluatable = ModEngine::PixelBinding(group + L"." + texture_names[role], group_namespace);
+			if (!texture.slot.evaluatable)
+				return false;
+			used_group = true;
+		} else if (policy.slots[role].empty())
 			return false;
+	}
+	if (!group.empty() && !used_group)
+		return false;
 	if (material.textures[Cutout].slot.evaluatable || material.textures[Emission].slot.evaluatable ||
 	    material.textures[ColorMask].slot.evaluatable || (material.textures[ColorMask].source && !material.adjusts_hsv()) ||
 	    (material.threshold.evaluatable && !material.textures[Cutout].source) ||
@@ -1840,6 +1871,25 @@ void RegisterMaterialEffects(uint32_t *hash)
 	}
 }
 
+static Material *find_material(const std::wstring &value, const std::wstring *ini_namespace)
+{
+	std::wstring local;
+	auto found = materials.end();
+	if (get_namespaced_section_name_lower(&value, ini_namespace, &local))
+		found = materials.find(local);
+	if (found == materials.end())
+		found = materials.find(value);
+	return found == materials.end() ? nullptr : &found->second;
+}
+
+std::unique_ptr<ModEngine::MaterialBinding> ModEngine::BindMaterial(const std::wstring &name, const std::wstring &ini_namespace)
+{
+	auto key = name;
+	std::ranges::transform(key, key.begin(), ::towlower);
+	auto *material = find_material(key, &ini_namespace);
+	return material ? std::make_unique<MaterialCommand>(material, MaterialPart::All) : nullptr;
+}
+
 CommandListCommand *ParseMaterialCommand(std::wstring_view key, const std::wstring &value, const std::wstring *ini_namespace)
 {
 	if (key == L"capture_emission" || key == L"clear_emission" || key == L"expire_emission") {
@@ -1852,18 +1902,13 @@ CommandListCommand *ParseMaterialCommand(std::wstring_view key, const std::wstri
 		key == L"material_textures" ? MaterialPart::Textures : MaterialPart::All;
 	if (value == L"null")
 		return new MaterialCommand(nullptr, part);
-	std::wstring local;
-	auto found = materials.end();
-	if (get_namespaced_section_name_lower(&value, ini_namespace, &local))
-		found = materials.find(local);
-	if (found == materials.end())
-		found = materials.find(value);
-	if (found == materials.end())
+	auto *material = find_material(value, ini_namespace);
+	if (!material)
 		return nullptr;
 	for (unsigned i = 0; i < Count; ++i) {
 		const auto owner = i == ColorMask ? MaterialPart::Color : i >= Cutout ? MaterialPart::Effects : MaterialPart::Textures;
-		if (found->second.textures[i].source && part != MaterialPart::All && part != owner)
+		if (material->textures[i].source && part != MaterialPart::All && part != owner)
 			return nullptr;
 	}
-	return new MaterialCommand(&found->second, part);
+	return new MaterialCommand(material, part);
 }

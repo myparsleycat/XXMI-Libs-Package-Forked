@@ -14623,10 +14623,13 @@ public:
 	}
 };
 
-void RunScoped(RunExplicitCommandList &call, CommandListState *state)
+bool RunScoped(RunExplicitCommandList &call, CommandListState *state, MaterialBinding *material)
 {
 	BindingScope bindings(state);
+	if (material && !material->Bind(state))
+		return false;
 	call.run(state);
+	return !state->aborted;
 }
 
 }

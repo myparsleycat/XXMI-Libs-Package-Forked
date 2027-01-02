@@ -24,7 +24,7 @@ struct Binding final : CommandListEvaluatable {
 };
 
 using Bindings = std::map<std::wstring, std::shared_ptr<Binding>, WStringInsensitiveLess>;
-static Bindings bindings;
+static std::map<std::wstring, Bindings, WStringInsensitiveLess> bindings;
 static std::map<std::wstring, Program, WStringInsensitiveLess> programs;
 using Target = std::variant<ExplicitCommandListSection*, CustomShader*>;
 using Redirects = std::map<Api, Program*>;
@@ -50,6 +50,8 @@ static auto lookup(auto &entries, const std::wstring &name, const std::wstring *
 
 bool DefineBindings(const std::wstring &name, const IniSection &section)
 {
+	// An invalid local group must still shadow a global group of the same name.
+	auto &destination = bindings[name];
 	const auto separator = name.find_last_of(L'\\');
 	const auto group_name = std::wstring_view(name).substr(separator == std::wstring::npos ? 8 : separator + 1);
 	if (section.malformed || group_name.empty() || iswdigit(group_name.front()) ||
@@ -66,7 +68,7 @@ bool DefineBindings(const std::wstring &name, const IniSection &section)
 		const auto id = role.substr(0, dot);
 		if (id.empty() || !std::ranges::all_of(id, [](wchar_t c) { return iswalnum(c) || c == L'_'; }))
 			return false;
-		auto &binding = group[name + L"." + id];
+		auto &binding = group[id];
 		if (!binding)
 			binding = std::make_shared<Binding>();
 		auto *target = &binding->base;
@@ -93,27 +95,49 @@ bool DefineBindings(const std::wstring &name, const IniSection &section)
 	}
 	if (group.empty())
 		return false;
-	bindings.merge(group);
+	destination = std::move(group);
 	return true;
+}
+
+static std::shared_ptr<Binding> find_binding(const std::wstring &name, const std::wstring *ini_namespace)
+{
+	const auto separator = name.rfind(L'.');
+	if (separator == std::wstring::npos)
+		return {};
+	const auto group = lookup(bindings, name.substr(0, separator), ini_namespace);
+	if (group == bindings.end())
+		return {};
+	const auto role = group->second.find(name.substr(separator + 1));
+	return role == group->second.end() ? nullptr : role->second;
 }
 
 bool ResolveBinding(std::wstring_view name, const std::wstring *ini_namespace, ResourceCopyTarget &target)
 {
 	if (bindings.empty() || name.find(L'.') == std::wstring_view::npos)
 		return false;
-	auto it = lookup(bindings, L"Bindings" + std::wstring(name), ini_namespace);
-	if (it == bindings.end())
+	auto binding = find_binding(L"Bindings" + std::wstring(name), ini_namespace);
+	if (!binding)
 		return false;
-	auto &binding = *it->second;
-	target.type = binding.base.type;
-	target.shader_type = binding.base.shader_type;
-	target.slot = binding.base.slot;
-	if (binding.varies) {
+	target.type = binding->base.type;
+	target.shader_type = binding->base.shader_type;
+	target.slot = binding->base.slot;
+	if (binding->varies) {
 		target.slot_expression = std::make_unique<CommandListExpression>();
-		target.slot_expression->evaluatable = it->second;
+		target.slot_expression->evaluatable = std::move(binding);
 		target.max_slot = UINT_MAX;
 	}
 	return true;
+}
+
+std::shared_ptr<CommandListEvaluatable> PixelBinding(const std::wstring &name, const std::wstring *ini_namespace)
+{
+	auto binding = find_binding(name, ini_namespace);
+	if (!binding)
+		return {};
+	const auto &base = binding->base;
+	if (base.type != ResourceCopyTargetType::SHADER_RESOURCE || base.shader_type != L'p')
+		return {};
+	return binding;
 }
 
 void Declare(const std::wstring &name, bool is_pass)
@@ -193,10 +217,16 @@ CommandListCommand *ApplyRedirect(CommandListCommand *command)
 	return it == redirects.end() ? command : new Redirect(command, it->second, split);
 }
 
-bool CompileMatch(Program &program, const IniSection &section)
+bool CompileProgram(Program &program, const IniSection &section)
 {
 	if (section.malformed)
 		return false;
+	if (auto material = section.kv_map.find(L"use_material"); material != section.kv_map.end()) {
+		program.material = BindMaterial(material->second, section.ini_namespace);
+		if (!program.material || (!program.scoped && section.kv_map.contains(L"scoped")))
+			return false;
+		program.scoped = true;
+	}
 	auto it = section.kv_map.find(L"match");
 	if (it == section.kv_map.end())
 		return true;
@@ -211,10 +241,10 @@ bool Program::Matches(CommandListState *state)
 	return valid && (!match.evaluatable || match.evaluate(state) != 0);
 }
 
-void Program::Run(CommandListState *state)
+bool Program::Run(CommandListState *state)
 {
 	if (state->aborted || !Matches(state))
-		return;
+		return false;
 	struct ActivePass {
 		CommandListState *state;
 		const Program *previous;
@@ -231,9 +261,9 @@ void Program::Run(CommandListState *state)
 	call.command_list_section = &body;
 	call.run_pre_and_post_together = true;
 	if (scoped)
-		RunScoped(call, state);
-	else
-		call.run(state);
+		return RunScoped(call, state, material.get());
+	call.run(state);
+	return !state->aborted;
 }
 
 class Invoke final : public CommandListCommand {

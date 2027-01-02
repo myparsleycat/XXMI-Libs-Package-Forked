@@ -3497,7 +3497,9 @@ static void ParseCompatibility(const wstring &id, const IniSection &section)
 	wstring qualified;
 	const auto &entry = get_namespaced_section_name(&name, &section.ini_namespace, &qualified) &&
 		ini_sections.contains(qualified) ? qualified : name;
-	if (!api || !replacement || ini_sections.at(entry).kv_map.contains(L"match")) {
+	const auto definition = ini_sections.find(entry);
+	if (!api || !replacement || definition == ini_sections.end() || definition->second.kv_map.contains(L"match") ||
+		definition->second.kv_map.contains(L"use_material")) {
 		IniWarningW(L"[%ls] requires a known API and an unconditional pass or scope\n", id.c_str());
 		return;
 	}
@@ -7830,14 +7832,14 @@ void LoadConfigFile(bool parallel_shaders)
 	for (const auto prefix : { L"Pass", L"Scope" }) {
 		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
 			IniSectionScope scope(*it);
-			static const wchar_t *const pass_keys[] = { L"match", L"scoped", nullptr };
-			static const wchar_t *const scope_keys[] = { L"match", nullptr };
+			static const wchar_t *const pass_keys[] = { L"match", L"use_material", L"scoped", nullptr };
+			static const wchar_t *const scope_keys[] = { L"match", L"use_material", nullptr };
 			auto *program = ModEngine::Find(it->first, nullptr);
 			const auto &fields = it->second.kv_map;
 			auto flag = fields.find(L"scoped");
 			program->valid = (flag == fields.end() || (program->is_pass &&
 				ParseBoolValue(it->first.c_str(), L"scoped", flag->second, program->scoped))) &&
-				ModEngine::CompileMatch(*program, it->second) &&
+				ModEngine::CompileProgram(*program, it->second) &&
 				ParseCommandList(it->first.c_str(), &program->body.command_list, &program->body.post_command_list,
 					program->is_pass ? pass_keys : scope_keys);
 			if (!program->valid)

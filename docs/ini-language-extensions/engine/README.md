@@ -186,3 +186,42 @@ an explicit `post run`. For a plain two-part command list call the replacement
 finishes before the game draw. Do not redirect a list whose logic needs to
 span the original draw. Resource references, shader selectors and command
 list copies keep their existing meaning. The original INI stays unchanged.
+
+## Material roles
+
+```ini
+[BindingsCharacter]
+diffuse = ps-t0
+normal = ps-t2
+diffuse.vulkan = ps-t4
+
+[ResourceFabric]
+filename = fabric.dds
+
+[ResourceNormal]
+filename = normal.dds
+
+[MaterialDress]
+layout = BindingsCharacter
+diffuse = ResourceFabric
+normal = ResourceNormal
+
+[PassDress]
+match = character.diffuse->bound
+use_material = MaterialDress
+drawindexed = auto
+```
+
+A binding group used as a material layout maps each texture role to the
+pixel shader SRV with the same name. A local `<role>_slot` expression takes
+precedence. A group is resolved in one namespace, including its overrides.
+An incomplete local group cannot borrow missing roles from a global one.
+For a layout with several match rules, a [TextureLayout](../materials/README.md)
+can also use named destinations such as `character.diffuse = diffuse`.
+
+`use_material` on a pass or scope enables binding restoration. It validates
+the material on the current draw before running the body. A failed condition,
+missing required texture, conflicting slots, incompatible shader inputs or
+no active texture skips the body. Do not combine it with `scoped = false`
+or use it as the outermost compatibility replacement. Existing `material =`
+commands retain their normal lifetime.
