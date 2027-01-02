@@ -2201,6 +2201,32 @@ static void log_once(bool *reported, const char *message)
 	Dx12DumpNote("*** %s\n", message);
 }
 
+bool Dx12PipelineWritesColor(Dx12GraphicsCommandList *list, UINT targets)
+{
+	const auto *pipeline = Dx12ListPipeline(list);
+	if (!pipeline || !pipeline->sample_mask)
+		return false;
+	const auto &state = list->mState;
+	if (state.has_depth_stencil && state.depth_stencil.resource) {
+		const auto depth = pipeline->DepthStencil();
+		if (Dx12DepthStencilAccess::From(depth).blocks_color || (depth.StencilEnable &&
+				depth.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER &&
+				depth.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER))
+			return false;
+	}
+	for (auto mask = targets & pipeline->color_writes; mask; mask &= mask - 1) {
+		auto *target = state.render_targets[std::countr_zero(mask)].resource;
+		if (!target)
+			continue;
+		if (pipeline->sample_mask & 1)
+			return true;
+		Dx12ResourceInfo info;
+		if (Dx12GetResourceInfo(target, &info) && UINT(std::countr_zero(pipeline->sample_mask)) < info.desc.SampleDesc.Count)
+			return true;
+	}
+	return false;
+}
+
 // What follows also answers for a draw of a Vulkan game (vk/VkDrawPath),
 // which has no scope here: the engine and the shim context do not know the
 // difference.
@@ -8336,7 +8362,7 @@ static const char *apply_bound_resources(const ShimState *mod, std::optional<Dx1
 				const auto *view = ShimViewOf(bound.srvs[slot]);
 				const auto *resource = view->resource;
 				const bool incomplete = view->incomplete();
-				if ((incomplete || (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+				if ((incomplete || (resource->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
 				    && !resource->foreign && scope->shaders[stage] && srv_may_be_declared(scope->shaders[stage], slot)) {
 					if (incomplete)
 						return "input_incomplete";
@@ -8347,7 +8373,8 @@ static const char *apply_bound_resources(const ShimState *mod, std::optional<Dx1
 					const auto state = scope->compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 						: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 					if (!resources->TransitionView(view, state))
-						return "depth_read_transition";
+						return (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+							? "depth_read_transition" : "color_read_transition";
 				}
 				// Patch-only slots must pass the shared-table check before any descriptor is written.
 				if ((scope->patched_stages & (1u << stage)) && (scope->patched_srvs[stage][slot / 64] & (1ull << (slot % 64))))

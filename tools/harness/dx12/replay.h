@@ -86,6 +86,7 @@ struct Resource {
 	ComPtr<ID3D12Resource> object;
 	D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
 	D3D12_CPU_DESCRIPTOR_HANDLE target{};
+	D3D12_CPU_DESCRIPTOR_HANDLE read_only_depth{};
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 	D3D12_INDEX_BUFFER_VIEW index{};
 	D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
@@ -123,6 +124,7 @@ struct Pipeline {
 	std::vector<Slot> slots;
 	std::vector<DXGI_FORMAT> colors;
 	DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
+	bool read_only_depth = false;
 	auto operator<=>(const Pipeline &) const = default;
 };
 
@@ -420,6 +422,12 @@ static void image(Resource &r, const json &desc, D3D12_CPU_DESCRIPTOR_HANDLE &rt
 			dsv.Texture2DArray.FirstArraySlice = layer;
 			dsv.Texture2DArray.ArraySize = 1;
 		}
+		device->CreateDepthStencilView(r.object.Get(), &dsv, ds);
+		ds.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+		r.read_only_depth = ds;
+		dsv.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+		if (r.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || r.format == DXGI_FORMAT_D24_UNORM_S8_UINT)
+			dsv.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
 		device->CreateDepthStencilView(r.object.Get(), &dsv, ds);
 		ds.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
 	} else if (color) {
@@ -751,7 +759,7 @@ static void create_pipeline(const Pipeline &p, State &state, const std::map<UINT
 	if (p.depth) {
 		desc.DSVFormat = p.depth;
 		desc.DepthStencilState.DepthEnable = TRUE;
-		desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		desc.DepthStencilState.DepthWriteMask = p.read_only_depth ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
 		desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 	}
 	CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&state.pso)));
@@ -905,8 +913,9 @@ class Scene {
 					throw std::runtime_error("invalid output view");
 				if (r.depth) {
 					p.depth = r.format;
-					cmd.depth = r.target;
-					state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+					p.read_only_depth = view.value("read_only", false);
+					cmd.depth = p.read_only_depth ? r.read_only_depth : r.target;
+					state = p.read_only_depth ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE;
 				} else {
 					if (slot != p.colors.size() || slot >= 8)
 						throw std::runtime_error("nonconsecutive color targets");
@@ -1114,6 +1123,7 @@ public:
 		D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, UINT(data.size() + 1)};
 		CHECK(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&rtvs)));
 		heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+		heap.NumDescriptors = UINT(2 * data.size() + 1);
 		CHECK(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&dsvs)));
 		auto rt = rtvs->GetCPUDescriptorHandleForHeapStart();
 		auto ds = dsvs->GetCPUDescriptorHandleForHeapStart();

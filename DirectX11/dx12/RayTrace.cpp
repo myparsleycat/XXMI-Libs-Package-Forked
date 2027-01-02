@@ -943,32 +943,6 @@ static Dx12Ray::HitCoordinates raster_overrides(json *event, const Dx12RayRecord
 	return coordinates;
 }
 
-static bool writes_color(Dx12GraphicsCommandList *list, UINT targets)
-{
-	const auto *pipeline = Dx12ListPipeline(list);
-	if (!pipeline || !pipeline->sample_mask)
-		return false;
-	const auto &state = list->mState;
-	if (state.has_depth_stencil && state.depth_stencil.resource) {
-		const auto depth = pipeline->DepthStencil();
-		if (Dx12DepthStencilAccess::From(depth).blocks_color || (depth.StencilEnable &&
-				depth.FrontFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER &&
-				depth.BackFace.StencilFunc == D3D12_COMPARISON_FUNC_NEVER))
-			return false;
-	}
-	for (auto mask = targets & pipeline->color_writes; mask; mask &= mask - 1) {
-		auto *target = state.render_targets[std::countr_zero(mask)].resource;
-		if (!target)
-			continue;
-		if (pipeline->sample_mask & 1)
-			return true;
-		Dx12ResourceInfo info;
-		if (Dx12GetResourceInfo(target, &info) && UINT(std::countr_zero(pipeline->sample_mask)) < info.desc.SampleDesc.Count)
-			return true;
-	}
-	return false;
-}
-
 void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT count, UINT instances, UINT start, INT base,
 		UINT first, ShimBuffer *buffer, const Dx12ShaderInfo *pixel)
 {
@@ -1058,7 +1032,7 @@ void Dx12RayRecording::Draw(Dx12GraphicsCommandList *list, DrawKind kind, UINT c
 				if (skin) {
 					auto packed = pack_draw(*this, draw, buffer);
 					const auto targets = pixel ? pixel->target_mask & ((1u << state.render_target_count) - 1) : 0;
-					surface->writes_color = (surface->outputs.empty() || surface->writes_color) && writes_color(list, targets);
+					surface->writes_color = (surface->outputs.empty() || surface->writes_color) && Dx12PipelineWritesColor(list, targets);
 					if (!capture && !ray_materials) {
 						if (packed)
 							draw.packed = std::move(*packed);

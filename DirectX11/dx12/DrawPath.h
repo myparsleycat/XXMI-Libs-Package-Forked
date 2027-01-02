@@ -53,6 +53,7 @@ extern volatile bool dx12_draw_path_active;
 extern std::atomic<UINT> dx12_draw_generation;
 
 bool Dx12DrawPipelineWanted(Dx12GraphicsCommandList *list);
+bool Dx12PipelineWritesColor(Dx12GraphicsCommandList *list, UINT targets);
 
 // Dx12FindPipeline and Dx12FindRootSignature for what is set on the list.
 // Those take a lock that the threads recording would share for every draw.

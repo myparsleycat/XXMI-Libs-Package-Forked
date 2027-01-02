@@ -177,7 +177,7 @@ endif
 
 [ResourceColor]
 type = Texture2D
-bind_flags = render_target
+bind_flags = render_target shader_resource
 
 [ResourceOther]
 type = Texture2D
@@ -191,13 +191,17 @@ bind_flags = shader_resource depth_stencil
 ps = read.hlsl
 depth_enable = false
 od = null
-if first_index == 9
+if first_index == 9 || first_index == 12
     ResourceOther = copy_desc o0
     o0 = ResourceOther
 else
     o0 = ResourceColor
 endif
-ps-t0 = ResourceDepth
+if first_index == 12
+    ps-t0 = ResourceColor
+else
+    ps-t0 = ResourceDepth
+endif
 drawindexed = 3, 0, 0
 ps-t0 = null
 
@@ -215,14 +219,24 @@ drawindexed = 3, 0, 0
     # A repeated read under another game depth surface breaks the ordering with the last list.
     switched = [calls[0], dict(calls[1], list=0), dict(calls[2], list=0, args=[3, 1, 9, 0, 0]), dict(calls[1], draw=4)]
     frames = [dict(number=0, calls=calls), dict(number=1, calls=calls[:2]), dict(number=2, calls=switched)]
+    # Lighting samples the GBuffer on a second list with the same color and read-only depth.
+    gbuffer = dict(calls[0], views=[3, 4])
+    lighting = dict(calls[1], views=[3, 5, 6])
+    frames.append(dict(number=3, calls=[gbuffer, lighting, dict(lighting, draw=3, args=[3, 1, 12, 0, 0])]))
+    frames.append(dict(number=4, calls=[gbuffer, dict(lighting, views=[7, 5, 6])]))
+    scene_color = dict(width=64, height=64, format=10, target=True)
     scene = capture.ReplayScene(dict(version=1, frames=frames, shaders=[],
-        resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), dict(width=64, height=64, format=28, target=True), depth, depth],
-        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2), dict(role="oD", slot=0, resource=3)]))
+        resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), dict(width=64, height=64, format=28, target=True), depth, depth,
+                   scene_color, dict(depth, format=20), scene_color],
+        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2), dict(role="oD", slot=0, resource=3),
+               dict(role="o", slot=0, resource=4), dict(role="oD", slot=0, resource=5),
+               dict(role="oD", slot=0, resource=5, read_only=True), dict(role="ps-t", slot=0, resource=5),
+               dict(role="o", slot=0, resource=6)]))
     result = capture.run_analysis(root, scene, debug=True)
-    recorded = capture.read_log(result.directory, None, count=3)
+    recorded = capture.read_log(result.directory, None, count=len(frames))
     shared = [True, False, True, True, False]
     # The rejected third list must not poison a newly declared attachment next frame.
-    expected = [shared + [False], shared, shared + [True, False, False]]
+    expected = [shared + [False], shared, shared + [True, False, False], shared + [True, True, False], [True, False, False]]
     for frame, sequence in enumerate(expected, 1):
         actual = [call.mod for call in recorded if call.frame == frame]
         assert actual == sequence, (frame, actual, sequence)
