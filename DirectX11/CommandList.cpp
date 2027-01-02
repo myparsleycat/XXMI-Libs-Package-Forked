@@ -1568,6 +1568,8 @@ static bool ParseCheckTextureOverride(const wchar_t *section,
 
 	// Parse value as consistent with texture filtering and resource copying
 	ret = operation->target.ParseTarget(val->c_str(), true, ini_namespace, pre_command_list->scope, true, true);
+	if (operation->target.ManagedResource())
+		ret = false;
 	if (ret && operation->target.type == ResourceCopyTargetType::POOL && !operation->target.IsRange())
 	{
 		// A whole pool has no resource of its own to check, only its elements do:
@@ -1719,6 +1721,8 @@ static bool ParseClearView(const wchar_t *section,
 		goto bail;
 	if (operation->target.type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
 		CustomResource* cleared = operation->target.GetCustomResource(nullptr);
+		if (cleared && cleared->storage && !ModEngine::Allows(*cleared, false))
+			goto bail;
 		if (cleared)
 			cleared->written_by_command_list = true;
 	}
@@ -4883,6 +4887,16 @@ static bool is_shim_device(ID3D11Device *device)
 	return dx12_shim && device == static_cast<ID3D11Device*>(dx12_shim->shim_device);
 }
 
+bool ModEngine::Ready(const CustomResource &resource, CommandListState *state)
+{
+	if (resource.is_null || !resource.resource || resource.device != state->mOrigDevice1)
+		return false;
+	if (!is_shim_device(resource.device))
+		return true;
+	const auto *shim = ShimResourceOf(resource.resource);
+	return !shim->incomplete_count && !ShimNotReady(shim);
+}
+
 // An if command sits in both the pre and the post list of its parent, and an
 // else if nests one level deeper, so without the visited set each level would
 // double the walk: a menu with 30 options hung the game while loading.
@@ -6279,6 +6293,8 @@ CommandListState::CommandListState() :
 
 CommandListState::~CommandListState()
 {
+	for (auto *storage : draw_resources)
+		storage->busy.clear(std::memory_order_release);
 	if (cursor_info_ex.hbmMask)
 		DeleteObject(cursor_info_ex.hbmMask);
 	if (cursor_info_ex.hbmColor)
@@ -12723,6 +12739,8 @@ bool ResourceCopyTarget::ParseTarget(const wchar_t *target, bool is_source, cons
 
 		// Parse the remainder as a custom resource (e.g. `ResourceFoo`).
 		ret = ParseTargetCustomResource(target, length, ini_namespace, scope);
+		if (ManagedResource() && !ModEngine::Allows(*static_custom_resource, is_source))
+			return false;
 		//LogInfo("ParseTarget: %d at ParseTargetCustomResource\n", ret);
 		if (ret != IniParserResult::TOKEN_NOT_FOUND)
 			return AcceptParsedTarget(ret, allow_range);
@@ -13318,6 +13336,10 @@ static CommandListCommand* parse_resource_copy_operation(
 		else
 			options |= ResourceCopyOptions::COPY;
 	}
+
+	if ((options & ResourceCopyOptions::REFERENCE) && (dst.ManagedResource() ||
+		(src.ManagedResource() && (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE || dst.type == ResourceCopyTargetType::POOL))))
+		return nullptr;
 
 	// FIXME: If custom resources are copied to other custom resources by
 	// reference that are in turn bound to the pipeline we may not
@@ -14249,6 +14271,8 @@ StaticT* ResourceCopyTarget::GetPoolObject(StaticT* static_object, CommandListSt
 
 CustomResource* ResourceCopyTarget::GetCustomResource(CommandListState* state, bool is_assignment)
 {
+	if (state && ManagedResource())
+		return state->resource_scope ? state->resource_scope->Resolve(*static_custom_resource->storage) : nullptr;
 	return GetPoolObject(
 		static_custom_resource,
 		state,

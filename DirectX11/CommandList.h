@@ -112,11 +112,13 @@ struct PresentInput {
 	std::vector<MouseRegion> regions;
 };
 
-namespace ModEngine { struct Program; }
+namespace ModEngine { struct Program; struct Storage; class ResourceScope; }
 
 class CommandListState {
 public:
 	const ModEngine::Program *active_pass = nullptr;
+	ModEngine::ResourceScope *resource_scope = nullptr;
+	std::vector<ModEngine::Storage*> draw_resources;
 	bool in_redirect = false;
 	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
@@ -857,6 +859,7 @@ class CustomResource
 {
 public:
 	wstring name;
+	std::unique_ptr<ModEngine::Storage> storage;
 
 	ID3D11Resource *resource;
 	std::unique_ptr<ResourceHandleInfo> handle_info;
@@ -1667,7 +1670,8 @@ public:
 
 	void SetCustomResource(CustomResource* resource);
 	// The section a target names, not one picked from a pool
-	CustomResource* StaticCustomResource() const { return static_custom_resource; }
+	CustomResource* StaticCustomResource() const { return ManagedResource() ? nullptr : static_custom_resource; }
+	bool ManagedResource() const { return static_custom_resource && static_custom_resource->storage; }
 
 	template<typename StaticT, typename Getter>
 	StaticT* GetPoolObject(StaticT* static_object, CommandListState* state, bool is_assignment, Getter getter);

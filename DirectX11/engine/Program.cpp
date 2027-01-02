@@ -219,7 +219,7 @@ CommandListCommand *ApplyRedirect(CommandListCommand *command)
 
 bool CompileProgram(Program &program, const IniSection &section)
 {
-	if (section.malformed)
+	if (section.malformed || !CompileAccess(program, section))
 		return false;
 	if (auto material = section.kv_map.find(L"use_material"); material != section.kv_map.end()) {
 		program.material = BindMaterial(material->second, section.ini_namespace);
@@ -245,6 +245,9 @@ bool Program::Run(CommandListState *state)
 {
 	if (state->aborted || !Matches(state))
 		return false;
+	ResourceScope scope(state);
+	if (!resources.empty() && !scope.Enter(*this))
+		return false;
 	struct ActivePass {
 		CommandListState *state;
 		const Program *previous;
@@ -261,9 +264,9 @@ bool Program::Run(CommandListState *state)
 	call.command_list_section = &body;
 	call.run_pre_and_post_together = true;
 	if (scoped)
-		return RunScoped(call, state, material.get());
+		return scope.Finish(RunScoped(call, state, material.get()));
 	call.run(state);
-	return !state->aborted;
+	return scope.Finish(!state->aborted);
 }
 
 class Invoke final : public CommandListCommand {

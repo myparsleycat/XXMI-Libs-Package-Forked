@@ -225,3 +225,61 @@ missing required texture, conflicting slots, incompatible shader inputs or
 no active texture skips the body. Do not combine it with `scoped = false`
 or use it as the outermost compatibility replacement. Existing `material =`
 commands retain their normal lifetime.
+
+## Managed resources
+
+```ini
+[ResourceSceneCopy]
+lifetime = draw
+type = Texture2D
+bind_flags = shader_resource
+
+[PassCapture]
+match = available(game_color_copy)
+writes = ResourceSceneCopy
+ResourceSceneCopy = copy o0
+
+[PassComposite]
+reads = ResourceSceneCopy
+scoped = true
+ps-t7 = ResourceSceneCopy
+run = CustomShaderComposite
+
+[CommandListScene]
+run = PassCapture
+run = PassComposite
+```
+
+A resource with a `lifetime` is an engine-managed output. Leave the key out
+for any Legacy resource, including files, initial data, samplers and videos.
+Declare managed bindings on each pass or scope with comma-separated
+`reads`, `writes` and `previous` lists. An output can be used later in its
+own body. Each name may occur once per pass. Use direct resource names in
+the body, including conditions. The entry `match` and `camera` expressions
+run before these bindings are acquired.
+
+| Lifetime | When a published binding can be read |
+| --- | --- |
+| `pass` | Within the writer and its nested calls |
+| `draw` | Within this command list invocation, including nested calls and graphs |
+| `frame` | In the same game frame |
+| `camera` | In the same frame and camera |
+| `history` | In the same camera, current frame with `reads` or immediately preceding frame with `previous` |
+| `persistent` | Until replaced, configuration reload or device change |
+
+Set `camera = $view_id` on every pass accessing a camera or history
+resource. Derive an integer from 0 through 15 from the game's view selection.
+Each camera has separate storage. History retains two versions per camera.
+No previous value exists on the first frame or after a gap. Use separate
+passes to consume the old version and publish the new one.
+
+A missing input, invalid camera or busy resource skips the call. Writes
+start unbound and publish together only if all declared outputs are bound
+at return. Use `copy` for a snapshot. With `copy_desc`, initialize the
+contents yourself before sampling. Storage can reuse its allocation.
+References to or from other resource variables and `checktextureoverride`
+on managed targets are not supported. Bindings to pipeline slots remain
+subject to normal scope rules. These declarations manage binding lifetime,
+not arbitrary writes through a GPU view, queue synchronization or GPU
+completion. Use a game draw hook for these passes. They are disabled during
+split frame-boundary and presentation replay.

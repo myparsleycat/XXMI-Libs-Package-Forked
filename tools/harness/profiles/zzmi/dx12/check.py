@@ -241,3 +241,48 @@ drawindexed = 3, 0, 0
         actual = [call.mod for call in recorded if call.frame == frame]
         assert actual == sequence, (frame, actual, sequence)
     print("split targets: OK")
+
+with capture.replay_directory(analysis=True) as root:
+    (root / "Mods/engine.ini").write_text("""[ShaderRegexEngine]
+shader_model = vs_5_0
+run = PassWrite
+run = PassFail
+run = PassRead
+
+[ResourceTransient]
+lifetime = draw
+type = Texture2D
+bind_flags = shader_resource render_target
+
+[ResourceHistory]
+lifetime = history
+type = Texture2D
+
+[PassWrite]
+match = first_index == 0
+writes = ResourceTransient
+ResourceTransient = copy o0
+
+[PassFail]
+match = first_index == 3
+camera = 1
+writes = ResourceTransient
+previous = ResourceHistory
+ResourceTransient = copy o0
+
+[PassRead]
+reads = ResourceTransient
+if ResourceTransient->bound
+    drawindexed = 3, 6, 0
+endif
+""")
+    calls = [dict(draw=i + 1, list=0, shaders=dict(vs=1, ps=2), op="DrawIndexedInstanced",
+                  args=[3, 1, 3 * i, 0, 0], ib=0, views=[0]) for i in range(2)]
+    scene = capture.ReplayScene(dict(version=1, frames=[dict(number=0, calls=calls)], shaders=[],
+        resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), dict(width=64, height=64, format=28, target=True)],
+        views=[dict(role="o", slot=0, resource=1)]))
+    result = capture.run_analysis(root, scene, debug=True)
+    recorded = capture.read_log(result.directory, None, count=1)
+    # The second writer has no history. It cannot publish the preceding draw's cached texture.
+    assert [(call.mod, call.args[2]) for call in recorded] == [(True, 6), (False, 0), (False, 3)]
+    print("managed draw lifetime: OK")

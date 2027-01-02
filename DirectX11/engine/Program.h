@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../CommandList.h"
+#include "Storage.h"
 #include <span>
 
 struct IniSection;
@@ -19,6 +19,8 @@ struct Program {
 	bool is_pass = false;
 	ExplicitCommandListSection body;
 	CommandListExpression match;
+	CommandListExpression camera;
+	std::vector<Access> resources;
 	std::unique_ptr<MaterialBinding> material;
 	bool valid = false;
 

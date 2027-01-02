@@ -307,6 +307,7 @@ wstring get_namespaced_var_name_lower(const wstring& low_name, const wstring* in
 struct IniSectionScope {
 	static inline thread_local const IniSectionScope *current = nullptr;
 	const IniSectionScope *previous = current;
+	const ModEngine::Program *program = nullptr;
 	const wchar_t *name;
 	IniSection *section;
 
@@ -325,6 +326,14 @@ struct IniSectionScope {
 		return it == ini_sections.end() ? nullptr : &it->second;
 	}
 };
+
+bool ModEngine::Allows(const CustomResource &resource, bool read)
+{
+	const auto *scope = IniSectionScope::current;
+	return scope && scope->program && std::ranges::any_of(scope->program->resources, [&](const Access &access) {
+		return access.resource == &resource && (read || access.mode == AccessMode::Write);
+	});
+}
 
 bool get_section_namespace(const wchar_t *section, wstring *ret)
 {
@@ -2464,8 +2473,12 @@ static void ParseResourceSections(const std::unordered_set<wstring> &included_fi
 		auto type = i->second.kv_map.find(L"type");
 		if (type != i->second.kv_map.end() && !_wcsicmp(type->second.c_str(), L"sound"))
 			sounds.push_back(i);
-		else
-			ParseResourceSection(section_name.c_str(), nullptr, included_files);
+		else {
+			auto *resource = ParseResourceSection(section_name.c_str(), nullptr, included_files);
+			if (auto it = i->second.kv_map.find(L"lifetime"); it != i->second.kv_map.end() &&
+				!ModEngine::DefineStorage(*resource, NormalizeString(it->second)))
+				IniWarningW(L"Invalid managed resource or lifetime\n - [%ls]\n", section_name.c_str());
+		}
 	}
 	ParseSoundSections(audio_settings, included_files, sounds);
 }
@@ -3499,7 +3512,8 @@ static void ParseCompatibility(const wstring &id, const IniSection &section)
 		ini_sections.contains(qualified) ? qualified : name;
 	const auto definition = ini_sections.find(entry);
 	if (!api || !replacement || definition == ini_sections.end() || definition->second.kv_map.contains(L"match") ||
-		definition->second.kv_map.contains(L"use_material")) {
+		definition->second.kv_map.contains(L"use_material") || definition->second.kv_map.contains(L"reads") ||
+		definition->second.kv_map.contains(L"writes") || definition->second.kv_map.contains(L"previous")) {
 		IniWarningW(L"[%ls] requires a known API and an unconditional pass or scope\n", id.c_str());
 		return;
 	}
@@ -7832,16 +7846,18 @@ void LoadConfigFile(bool parallel_shaders)
 	for (const auto prefix : { L"Pass", L"Scope" }) {
 		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
 			IniSectionScope scope(*it);
-			static const wchar_t *const pass_keys[] = { L"match", L"use_material", L"scoped", nullptr };
-			static const wchar_t *const scope_keys[] = { L"match", L"use_material", nullptr };
+			static const wchar_t *const keys[] = { L"match", L"use_material", L"scoped", L"reads", L"writes", L"previous", L"camera", nullptr };
 			auto *program = ModEngine::Find(it->first, nullptr);
 			const auto &fields = it->second.kv_map;
 			auto flag = fields.find(L"scoped");
 			program->valid = (flag == fields.end() || (program->is_pass &&
 				ParseBoolValue(it->first.c_str(), L"scoped", flag->second, program->scoped))) &&
-				ModEngine::CompileProgram(*program, it->second) &&
-				ParseCommandList(it->first.c_str(), &program->body.command_list, &program->body.post_command_list,
-					program->is_pass ? pass_keys : scope_keys);
+				ModEngine::CompileProgram(*program, it->second);
+			if (program->valid) {
+				scope.program = program;
+				program->valid = ParseCommandList(it->first.c_str(), &program->body.command_list,
+					&program->body.post_command_list, keys);
+			}
 			if (!program->valid)
 				IniWarningW(L"Invalid %ls\n - [%ls]\n", prefix, it->first.c_str());
 		}
