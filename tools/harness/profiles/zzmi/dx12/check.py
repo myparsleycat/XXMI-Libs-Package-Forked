@@ -141,3 +141,71 @@ handling = skip
         native = capture.run_analysis(second, capture.ReplayScene.load(saved))
         capture.compare(replay.directory, native.directory, count=2, strict_commands=True, pipelines=True)
     print("capture replay: OK")
+
+with capture.replay_directory(analysis=True) as root:
+    shutil.copyfile(Path(capture.__file__).parent / "case/game-targets.hlsl", root / "Mods/read.hlsl")
+    (root / "Mods/targets.ini").write_text("""[ShaderRegexTarget]
+shader_model = vs_5_0
+if first_index == 0
+    ResourceColor = copy_desc o0
+    ResourceDepth = copy_desc od
+    clear = ResourceDepth 1 0
+else
+    run = CustomShaderRead
+endif
+if first_index != 9
+    run = CustomShaderDepth
+endif
+
+[ResourceColor]
+type = Texture2D
+bind_flags = render_target
+
+[ResourceOther]
+type = Texture2D
+bind_flags = render_target
+
+[ResourceDepth]
+type = Texture2D
+bind_flags = shader_resource depth_stencil
+
+[CustomShaderRead]
+ps = read.hlsl
+depth_enable = false
+od = null
+if first_index == 9
+    ResourceOther = copy_desc o0
+    o0 = ResourceOther
+else
+    o0 = ResourceColor
+endif
+ps-t0 = ResourceDepth
+drawindexed = 3, 0, 0
+ps-t0 = null
+
+[CustomShaderDepth]
+depth_enable = true
+depth_write_mask = all
+o0 = ResourceColor
+od = ResourceDepth
+drawindexed = 3, 0, 0
+""")
+    # Only the first two lists share the game's writable depth surface.
+    calls = [dict(draw=i + 1, list=i, shaders=dict(vs=1, ps=2), op="DrawIndexedInstanced",
+                  args=[3, 1, 3 * i, 0, 0], ib=0, views=[0, 1 if i < 2 else 2]) for i in range(3)]
+    depth = dict(width=64, height=64, format=45, depth=True)
+    # A repeated read under another game depth surface breaks the ordering with the last list.
+    switched = [calls[0], dict(calls[1], list=0), dict(calls[2], list=0, args=[3, 1, 9, 0, 0]), dict(calls[1], draw=4)]
+    frames = [dict(number=0, calls=calls), dict(number=1, calls=calls[:2]), dict(number=2, calls=switched)]
+    scene = capture.ReplayScene(dict(version=1, frames=frames, shaders=[],
+        resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), dict(width=64, height=64, format=28, target=True), depth, depth],
+        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2), dict(role="oD", slot=0, resource=3)]))
+    result = capture.run_analysis(root, scene, debug=True)
+    recorded = capture.read_log(result.directory, None, count=3)
+    shared = [True, False, True, True, False]
+    # The rejected third list must not poison a newly declared attachment next frame.
+    expected = [shared + [False], shared, shared + [True, False, False]]
+    for frame, sequence in enumerate(expected, 1):
+        actual = [call.mod for call in recorded if call.frame == frame]
+        assert actual == sequence, (frame, actual, sequence)
+    print("split targets: OK")

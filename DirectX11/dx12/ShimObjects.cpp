@@ -300,6 +300,7 @@ void ShimResource::set_texture_incomplete(bool failed)
 {
 	if (foreign)
 		return;
+	failed_color_frame = 0;
 	if (!failed) {
 		incomplete_planes.reset();
 		incomplete_count = 0;
@@ -330,6 +331,7 @@ void ShimView::set_incomplete(bool failed, UINT planes) const
 	planes &= range.planes & ~read_only_planes;
 	if (resource->foreign || resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER || !planes || (!failed && !resource->incomplete_count))
 		return;
+	resource->failed_color_frame = 0;
 	const auto &desc = resource->desc;
 	if (!resource->incomplete_planes)
 		resource->incomplete_planes = std::make_unique<BYTE[]>(desc.MipLevels * ShimTextureArraySize(desc));

@@ -221,6 +221,8 @@ struct ShimResource {
 	// One plane mask per D3D11 subresource, allocated on the first failed write.
 	std::unique_ptr<BYTE[]> incomplete_planes;
 	UINT incomplete_count = 0;
+	UINT64 failed_color_frame = 0;
+	UINT64 color_description_frame = 0;
 	void set_texture_incomplete(bool failed);
 
 	// The views made of the resource, for ShimRenameResource to make them

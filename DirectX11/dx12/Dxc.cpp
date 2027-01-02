@@ -670,20 +670,49 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 		entry->why = "the signatures of the shaders could not be read";
 		goto failed;
 	}
-	for (const Dx12SignatureElement &input : inputs) {
-		const Dx12SignatureElement *output = NULL;
+	for (size_t i = 0; i < inputs.size(); ++i) {
+		const auto &input = inputs[i];
 		HlslInputFit fit = { input.name, input.index, 0 };
 
-		for (const Dx12SignatureElement &candidate : outputs) {
-			if (same_semantic(candidate.name, input.name) && candidate.index == input.index)
-				output = &candidate;
+		auto output = std::ranges::find_if(outputs, [&](const auto &candidate) {
+			return same_semantic(candidate.name, input.name) && candidate.index == input.index;
+		});
+		if (output == outputs.end() && input.system_value == D3D_NAME_UNDEFINED) {
+			const auto centroid = fit.name + std::to_string(input.index) + "_centroid";
+			auto alias = std::ranges::find_if(outputs, [&](const auto &candidate) {
+				return !candidate.index && same_semantic(candidate.name, centroid.c_str()) &&
+					candidate.component_type == input.component_type && candidate.mask == input.mask;
+			});
+			if (alias != outputs.end()) {
+				fit.centroid_semantic = alias->name;
+				fit.same_register = alias->reg == input.reg;
+			}
 		}
 		// What the rasterizer makes up is not written upstream
-		if (!output && !_strnicmp(input.name, "SV_", 3) && !same_semantic(input.name, "SV_InstanceID"))
+		if (output == outputs.end() && !_strnicmp(input.name, "SV_", 3) && !same_semantic(input.name, "SV_InstanceID"))
 			continue;
-		if (output && !(input.mask & ~output->mask))
-			continue;
-		if (output) {
+		if (output != outputs.end()) {
+			bool needs_fit = (input.mask & ~output->mask) != 0;
+			// Include an existing float2 at the start of a shortened run. DXC can
+			// otherwise pack the entire array into zw starting on that first row.
+			if (output->mask == 3 && output->component_type == D3D_REGISTER_COMPONENT_FLOAT32 &&
+			    input.component_type == output->component_type && (input.mask == 3 || input.mask == 7 || input.mask == 15)) {
+				for (auto next = output + 1; next != outputs.end() && i + fit.rows < inputs.size(); ++next) {
+					const auto &other = inputs[i + fit.rows];
+					if (!same_semantic(next->name, output->name) || next->index != output->index + fit.rows ||
+					    next->reg != output->reg + fit.rows || next->mask != output->mask ||
+					    next->component_type != output->component_type || !same_semantic(other.name, next->name) ||
+					    other.index != next->index || other.component_type != next->component_type ||
+					    (other.mask != 3 && other.mask != 7 && other.mask != 15))
+						break;
+					needs_fit |= other.mask != next->mask;
+					++fit.rows;
+				}
+			}
+			if (!needs_fit) {
+				i += fit.rows - 1;
+				continue;
+			}
 			// Components from x up, as a declaration gives them
 			if (output->mask & (output->mask + 1)) {
 				entry->why = "the stage before writes components of a semantic the shader reads that no declaration gives";
@@ -692,8 +721,13 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 			for (UINT mask = output->mask; mask; mask >>= 1)
 				fit.components++;
 		}
+		i += fit.rows - 1;
 		fits.push_back(fit);
-		cut += (cut.empty() ? "" : ", ") + fit.name + std::to_string(fit.index) + " to " + std::to_string(fit.components);
+		cut += (cut.empty() ? "" : ", ") + fit.name + std::to_string(fit.index);
+		if (fit.rows > 1)
+			cut += ".." + std::to_string(fit.index + fit.rows - 1);
+		cut += " to " + (fit.centroid_semantic.empty() ? std::to_string(fit.components) :
+			fit.centroid_semantic + (fit.same_register ? "" : " if centroid"));
 	}
 	if (fits.empty()) {
 		entry->result = 0;
@@ -722,8 +756,21 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 		goto failed;
 	}
 	source = std::move(preprocessed);
-	if (!FitHlslInputs(create_instance, &source, narrow(origin.target), fits, &entry->why))
-		goto failed;
+	if (!FitHlslInputs(create_instance, &source, narrow(origin.target), fits, &entry->why)) {
+		// Adjacent rows with different interpolation qualifiers must stay separate.
+		if (std::ranges::none_of(fits, [](const auto &fit) { return fit.rows > 1; }))
+			goto failed;
+		std::vector<HlslInputFit> separate;
+		for (const auto &fit : fits) {
+			for (UINT row = 0; row < fit.rows; ++row) {
+				auto &input = separate.emplace_back(fit);
+				input.index += row;
+				input.rows = 1;
+			}
+		}
+		if (!FitHlslInputs(create_instance, &source, narrow(origin.target), separate, &entry->why))
+			goto failed;
+	}
 
 	{
 		ShaderStats::Timer timer(ShaderStats::signature_fit);

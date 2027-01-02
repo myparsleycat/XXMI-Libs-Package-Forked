@@ -1,7 +1,7 @@
 #!/bin/bash
 # check.sh [test] [replay] [outputs] [game-targets] [decay] [buffer-views] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
 # Checks the D3D12 shim in the run folder setup.sh makes (default: test decay buffer-views refetch draw-batch fold
-# move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
+# move lowmip srv-type filter present shape-keys wic-cache rename rename-uav signature).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
 #   replay  ZZMI capture round trip, including skinning and a replacement draw
@@ -42,6 +42,7 @@
 #          are those of no generated presents. Interleaved presents without
 #          markers are left out: half a frame's draws before each present
 #          cannot be told from a game at twice the frame rate.
+#   signature  fit centroid and UV inputs, and preserve the mod's layout on PSO failure
 #   blend-stream  a custom shader's blend state on game pipelines made from
 #          pipeline state streams (harness.cpp stream) gives the picture it
 #          gives on pipelines made from descriptions
@@ -1137,6 +1138,35 @@ blend_picture() {
 	sed -n 's/^picture checksum //p' run/blend-$1.out
 }
 
+run_signature() {
+	local mod=run/Mods/signature.ini shader=run/Mods/signature-ps.hlsl plain fallback reference fitted structured mixed
+	cp case/signature.ini case/signature.hlsl run/Mods/ || { ok=0; return; }
+	echo 'drawindexed = 6, 0, 0' >> "$mod"
+	plain=$(blend_picture layout dxil frames=20)
+	# The game's COLOR is float, so the integer PS cannot link to it.
+	echo 'float4 main(nointerpolation uint4 c : COLOR) : SV_Target { return c; }' > "$shader"
+	cp case/signature.ini "$mod"
+	printf '\nrun = CustomShaderSignature\n[CustomShaderSignature]\nps = signature-ps.hlsl\ndrawindexed = 6, 0, 0\n' >> "$mod"
+	fallback=$(blend_picture fallback dxil frames=20)
+	echo 'vs = signature.hlsl' >> "$mod"
+	echo 'float4 main() : SV_Target { return float4(1, 0.75, 0.75, 1); }' > "$shader"
+	reference=$(blend_picture reference dxil debug frames=20)
+	cp case/signature.hlsl "$shader"
+	fitted=$(blend_picture fitted dxil debug frames=20)
+	{ echo '#define STRUCT_INPUT'; cat case/signature.hlsl; } > "$shader"
+	structured=$(blend_picture structured dxil debug frames=20)
+	{ echo '#define MIXED_INPUT'; cat case/signature.hlsl; } > "$shader"
+	cp "$shader" run/Mods/signature.hlsl
+	mixed=$(blend_picture mixed dxil debug frames=20)
+	rm -f "$mod" "$shader" run/Mods/signature.hlsl
+	if [[ "$plain" =~ ^[0-9a-f]+$ && "$reference" =~ ^[0-9a-f]+$ && "$reference" != "$plain" &&
+	      "$plain" = "$fallback" && "$reference" = "$fitted" && "$reference" = "$structured" && "$reference" = "$mixed" ]]; then
+		echo "signature: OK"
+	else
+		echo "signature: FAILED (layout $plain, fallback $fallback, reference $reference, fitted $fitted, structured $structured, mixed $mixed)"; ok=0
+	fi
+}
+
 run_blend_stream() {
 	local mod=run/Mods/mod/mod.ini frames=200 plain splain blend sblend red merged smerged explicit
 	cp "$mod" "$mod.blend-backup" || { ok=0; return; }
@@ -1789,7 +1819,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay buffer-views refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
+for what in ${@:-test decay buffer-views refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav signature}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	replay) XXMI_DX12_HARNESS="$(cygpath -am run/harness.exe)" XXMI_HARNESS_RELEASE="$(cygpath -am run)" \
@@ -1820,6 +1850,7 @@ for what in ${@:-test decay buffer-views refetch draw-batch fold move lowmip srv
 	present-fg) run_present_fg $what sum ;;
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;
+	signature) run_signature ;;
 	blend-stream) run_blend_stream ;;
 	game-targets) run_game_targets ;;
 	outputs) python check_outputs.py run || ok=0 ;;

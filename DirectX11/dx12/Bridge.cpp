@@ -140,6 +140,7 @@ struct GameUses {
 	UINT pending;
 	UINT foreign;
 	bool written;
+	UINT64 depth_serial;
 };
 static std::unordered_map<IUnknown*, GameUses> game_uses;
 
@@ -1884,7 +1885,9 @@ void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandLis
 		// executed again by another list, with what it was recorded
 		// with.
 		if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource)))) {
-			game_uses[object].pending++;
+			auto &use = game_uses[object];
+			++use.pending;
+			use.depth_serial = 0;
 			if (bundle->mShimReads.contains(resource))
 				list->mShimReads.insert(resource);
 			resource->Release();
@@ -1923,10 +1926,48 @@ void Dx12ShimFramePresented()
 	trim_spares();
 }
 
-static void pin_game_resource(Dx12GraphicsCommandList *list, ID3D12Resource *resource)
+static UINT64 game_depth_serial(const Dx12GraphicsCommandList *list)
 {
+	const auto &game = list->mState;
+	const auto &depth = game.depth_stencil;
+	if (!game.has_depth_stencil || game.targets_aliased || depth.kind != DX12_VIEW_DSV || !depth.resource ||
+	    depth.size || list->mBundle || list->mInRenderPass || list->mRays.predicated ||
+	    list->mOrig->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+		return 0;
+	Dx12ResourceInfo info;
+	if (!Dx12GetResourceInfo(depth.resource, &info) || info.desc.MipLevels != 1 || info.desc.DepthOrArraySize != 1)
+		return 0;
+	return info.serial;
+}
+
+// Split graphics lists sharing a writable game depth surface must already
+// order their draws. Only attachments explicitly restored to COMMON by
+// every pending use can follow that order instead of requiring a rename.
+static const char *target_conflict(const ShimResource *resource, UINT64 depth_serial)
+{
+	if (!depth_serial)
+		return "pending_write_no_depth";
+	if (resource->game_write_frame != UINT64(G->frame_no.load()) + 1)
+		return "pending_write_prior_frame";
+	auto use = game_uses.find(resource->resource);
+	if (use == game_uses.end() || !use->second.written)
+		return "pending_write";
+	if (use->second.foreign)
+		return "pending_write_foreign";
+	if (!use->second.depth_serial)
+		return "pending_write_mixed_use";
+	return use->second.depth_serial == depth_serial ? nullptr : "pending_write_other_depth";
+}
+
+static void pin_game_resource(Dx12GraphicsCommandList *list, ID3D12Resource *resource, UINT64 depth_serial = 0)
+{
+	auto &use = game_uses[resource];
+	if (!use.pending)
+		use.depth_serial = depth_serial;
+	else if (use.depth_serial != depth_serial)
+		use.depth_serial = 0;
 	if (Dx12ShimPin(list, resource))
-		game_uses[resource].pending++;
+		++use.pending;
 }
 
 static void pin_game_read(Dx12GraphicsCommandList *list, ID3D12Resource *resource)
@@ -1941,7 +1982,13 @@ static void pin_game_read(Dx12GraphicsCommandList *list, ID3D12Resource *resourc
 
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list)
 {
-	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list, shim.queue)
+	if (ShimNative() || !resource->resource || resource->foreign)
+		return false;
+	// Depth textures cannot promote to shader reads. Their explicit read
+	// transitions restore COMMON just like the attachment writes.
+	const bool depth = resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	const UINT64 depth_serial = depth ? game_depth_serial(list) : 0;
+	if ((pending_game_write(resource->resource, list, shim.queue) && target_conflict(resource, depth_serial))
 	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
 	if (auto &batch = list->mDeferredWrites; batch && batch->Contains(resource->resource)) {
@@ -1950,7 +1997,11 @@ bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list
 		++batch->guarded_reads;
 	}
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
-	pin_game_read(list, resource->resource);
+	// A list can switch game depth surfaces between reads of the same texture.
+	if (depth)
+		pin_game_resource(list, resource->resource, depth_serial);
+	else
+		pin_game_read(list, resource->resource);
 	return true;
 }
 
@@ -2071,9 +2122,13 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 	std::vector<Dx12DeferredWrites::Dependency> dependencies;
 	if (resource->foreign)
 		return fail("foreign_write");
+	const bool attachment = (state == D3D12_RESOURCE_STATE_RENDER_TARGET || state == D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		&& !is_buffer(resource);
+	const UINT64 depth_serial = attachment ? game_depth_serial(list) : 0;
+	const char *conflict = attachment && !overwrite ? target_conflict(resource, depth_serial) : "pending_write";
 	if (!overwrite) {
-		if (pending_game_write(resource->resource, list, nullptr, can_guard && is_buffer(resource) ? &dependencies : nullptr))
-			return fail("pending_write");
+		if (conflict && pending_game_write(resource->resource, list, nullptr, can_guard && is_buffer(resource) ? &dependencies : nullptr))
+			return fail(conflict);
 		if (!ShimUploadShadow(resource, 0, UINT64_MAX))
 			return fail("shadow_upload");
 	}
@@ -2088,7 +2143,7 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 	// transition back to COMMON on this list and cannot rely on promotion
 	// for a preserving copy across lists.
 	const bool depth = resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-	if ((!depth && list->mShimReads.contains(old)) || game_list_uses(old, list)) {
+	if ((!depth && list->mShimReads.contains(old)) || (conflict && game_list_uses(old, list))) {
 		UINT64 offset = 0;
 		if (!dependencies.empty() && !batch && !reserve_game_upload(sizeof(UINT64), offset))
 			return fail("predicate_upload");
@@ -2143,7 +2198,7 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 		}
 	}
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
-	pin_game_resource(list, resource->resource);
+	pin_game_resource(list, resource->resource, depth_serial);
 	if (resource->resource != old && !overwrite)
 		game_uses[resource->resource].written = true;
 	writes.push_back(resource);

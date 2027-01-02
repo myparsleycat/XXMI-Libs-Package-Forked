@@ -17447,7 +17447,12 @@ bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, Resour
 	if (native_buffer)
 		cache.custom_resource->SetHashReference(dst_info->resource, 0, dst_info->size);
 	if (options & ResourceCopyOptions::COPY_DESC) {
-		// RecreateCompatibleResource has already done the work
+		if (src.type == ResourceCopyTargetType::RENDER_TARGET && cache.source_dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
+			is_shim_device(state->mOrigDevice1) && !ShimNative() && ShimResourceOf(src_info->resource)->foreign) {
+			auto *target = ShimResourceOf(dst_info->resource);
+			if (target->failed_color_frame)
+				target->color_description_frame = UINT64(G->frame_no.load()) + 1;
+		}
 		COMMAND_LIST_LOG(state, "  copying resource description\n");
 	} else if (options & ResourceCopyOptions::RESOLVE_MSAA) {
 		COMMAND_LIST_LOG(state, "  resolving MSAA\n");

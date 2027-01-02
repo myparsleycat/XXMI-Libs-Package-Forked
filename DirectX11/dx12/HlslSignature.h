@@ -12,6 +12,9 @@ struct HlslInputFit {
 	UINT index;
 	UINT components;
 	bool boolean = false;
+	std::string centroid_semantic;
+	UINT rows = 1;
+	bool same_register = false;
 };
 
 bool FitHlslInputs(DxcCreateInstanceProc create, std::string *source, const std::string &profile,
