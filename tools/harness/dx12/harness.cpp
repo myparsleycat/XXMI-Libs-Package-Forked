@@ -588,6 +588,7 @@ static UINT root_constants;
 static bool root_signature_11;
 static bool root_signature_12;
 static bool root_signature_gap;
+static bool short_table;
 static bool direct_heap;
 static bool bundle_state, bundle_draws, bundle_initial;
 static bool root_uav;
@@ -1151,6 +1152,10 @@ static bool layer_stencil;
 static bool layer_render_pass;
 static bool layer_delay;
 static bool layer_late_wait;
+static bool reverse_layers;
+static bool wait_previous_frame;
+enum class LayerDepth { Bound, Sampled, Unused };
+static LayerDepth layer_light_depth;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
 // Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
@@ -1234,7 +1239,7 @@ static void create_pipelines()
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 	range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-	range.NumDescriptors = TABLE;
+	range.NumDescriptors = short_table ? 64 : TABLE;
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[1].DescriptorTable.NumDescriptorRanges = root_uav ? 2 : 1;
 	parameters[1].DescriptorTable.pDescriptorRanges = ranges;
@@ -1372,7 +1377,11 @@ static void create_pipelines()
 		} else
 			vs = compile(source.c_str(), "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
 		ID3DBlob *ps;
-		if (game_converted_ps) {
+		if (layer_light_depth == LayerDepth::Sampled && i == 1) {
+			ps = compile("Texture2D<float> depth : register(t1);"
+				"float4 ps(float4 p : SV_Position) : SV_Target0 {"
+				"return float4(p.z + depth.Load(int3(p.xy, 0)), 0, 0, 1); }", "ps", "ps_5_0", i);
+		} else if (game_converted_ps) {
 			ID3DBlob *dxbc = NULL;
 			if (converted_ps_file) {
 				FILE *file = fopen(converted_ps_file, "rb");
@@ -1414,7 +1423,7 @@ static void create_pipelines()
 		desc.NumRenderTargets = 1;
 		desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
-		if (layers) {
+		if (layers && (layer_light_depth == LayerDepth::Bound || i != 1)) {
 			desc.DSVFormat = layer_depth;
 			desc.DepthStencilState.DepthEnable = TRUE;
 			desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
@@ -2169,6 +2178,14 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
 		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
+		if (!strcmp(argv[a], "wait-previous-frame")) { wait_previous_frame = true; continue; }
+		if (!strcmp(argv[a], "reverse-layers")) { reverse_layers = true; continue; }
+		if (!strcmp(argv[a], "layers-sampled-depth") || !strcmp(argv[a], "layers-unused-depth")) {
+			layers = layer_delay = layer_late_wait = true;
+			layer_light_depth = !strcmp(argv[a], "layers-sampled-depth") ? LayerDepth::Sampled : LayerDepth::Unused;
+			layer_depth = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+			continue;
+		}
 		if (!strcmp(argv[a], "layers-delay") || !strcmp(argv[a], "layers-late-wait")) {
 			layers = layer_delay = true;
 			layer_late_wait = !strcmp(argv[a], "layers-late-wait");
@@ -2207,6 +2224,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[a], "dhash-uav-mip")) { uav_fixture = uav_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-between-draws")) { bc5_fixture = between_draws_fixture = true; continue; }
 		if (!strcmp(argv[a], "recreate-pipelines")) { recreate_pipelines = true; continue; }
+		if (!strcmp(argv[a], "short-table")) { short_table = true; continue; }
 		if (!strcmp(argv[a], "geometry")) { geometry = true; continue; }
 		if (!strcmp(argv[a], "unset-srv-table")) {
 			no_srv = unset_srv_table = true;
@@ -2441,7 +2459,12 @@ int main(int argc, char **argv)
 		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
 		return 1;
 	}
+	if (reverse_layers && (!layer_delay || passes != 2)) {
+		puts("reverse-layers requires two delayed layer lists");
+		return 1;
+	}
 	if (layer_delay && (threaded || scene_queue_mode || interleave || draw_from || bc5_fixture || bundle_state ||
+	    (layer_light_depth != LayerDepth::Bound && (pipelines.size() < 2 || TABLE < 2 || layer_depth != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)) ||
 	    (layer_late_wait && (!side_test || passes != 2 || !warmup || warmup >= frame_count)) ||
 	    !((passes == 1 && mesh_count == 2) || (passes == 2 && mesh_count == 1)))) {
 		printf("layers-delay requires two consecutive draws on one or two lists\n");
@@ -2629,20 +2652,21 @@ int main(int argc, char **argv)
 		device->CreateRenderTargetView(back_buffers[i], NULL, { rtv.ptr + i * rtv_size });
 	}
 	D3D12_CPU_DESCRIPTOR_HANDLE depth_handle = {};
+	ID3D12Resource *layer_depth_texture = nullptr;
 	if (layers) {
 		ID3D12DescriptorHeap *depth_heap;
 		D3D12_DESCRIPTOR_HEAP_DESC depth_views = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 };
 		CHECK(device->CreateDescriptorHeap(&depth_views, IID_PPV_ARGS(&depth_heap)));
 		depth_handle = depth_heap->GetCPUDescriptorHandleForHeapStart();
 		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
-		desc.Format = layer_depth == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+		desc.Format = layer_depth == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS :
+			layer_depth == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
 		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 		D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
-		ID3D12Resource *depth;
 		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-			nullptr, IID_PPV_ARGS(&depth)));
+			nullptr, IID_PPV_ARGS(&layer_depth_texture)));
 		D3D12_DEPTH_STENCIL_VIEW_DESC view = { layer_depth, D3D12_DSV_DIMENSION_TEXTURE2D };
-		device->CreateDepthStencilView(depth, &view, depth_handle);
+		device->CreateDepthStencilView(layer_depth_texture, &view, depth_handle);
 	}
 	if (side_test || scene_queue_mode || interleave) {
 		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
@@ -2866,7 +2890,7 @@ int main(int argc, char **argv)
 			keybd_event((BYTE)key, 0, KEYEVENTF_KEYUP, 0);
 		}
 
-		wait_for(frame->fence);
+		wait_for(wait_previous_frame ? fence_value : frame->fence);
 		current_frame = f;
 		while (!new_textures.empty() && new_textures.front().first + NEW_TEXTURE_FRAMES <= f) {
 			new_textures.front().second->Release();
@@ -3414,7 +3438,8 @@ int main(int argc, char **argv)
 			size_t next_pipeline = size_t(pass) * draws_per_pass;
 			UINT m;
 
-			list->OMSetRenderTargets(1, &target, FALSE, layers ? &depth_handle : nullptr);
+			const bool depth_srv = layer_light_depth != LayerDepth::Bound && pass == 1 && !unrelated;
+			list->OMSetRenderTargets(1, &target, FALSE, layers && !depth_srv ? &depth_handle : nullptr);
 			if (layer_stencil)
 				list->OMSetStencilRef(0x42);
 			for (m = draw_from; m < mesh_count; m++) {
@@ -3538,6 +3563,14 @@ int main(int argc, char **argv)
 				}
 
 				state->IASetVertexBuffers(0, 3, views);
+				if (depth_srv) {
+					D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+					view.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+					view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+					view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					view.Texture2D.MipLevels = 1;
+					device->CreateShaderResourceView(layer_depth_texture, &view, { dest.ptr + view_size });
+				}
 				auto indices = mesh->index_view;
 				if (ib_views)
 					indices.SizeInBytes = (INDICES + f % VIEW_COUNT) * sizeof(UINT16);
@@ -3553,11 +3586,15 @@ int main(int argc, char **argv)
 				}
 				if (layer_delay) {
 					const UINT phase = unrelated ? 4 : pass * draws_per_pass + m - draw_from + 1;
-					if (phase == 2)
+					if (phase == 2 && !depth_srv)
 						list->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+					if (depth_srv)
+						transition(list, layer_depth_texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, phase);
 					if (phase == 2)
 						list->DrawIndexedInstanced(6, 1, 18, 0, 3);
+					if (depth_srv)
+						transition(list, layer_depth_texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
 				} else if (layer_render_pass) {
 					ID3D12GraphicsCommandList4 *pass_list;
 					CHECK(list->QueryInterface(IID_PPV_ARGS(&pass_list)));
@@ -3610,6 +3647,8 @@ int main(int argc, char **argv)
 		if (replay_path) {
 			replay.record(f, frame->allocators[0], back_buffers[index]);
 		} else if (sequential_layers) {
+			if (reverse_layers)
+				record_pass(1);
 			record_pass(0);
 			CHECK(lists[0]->Close());
 			submit_first();
@@ -3621,7 +3660,8 @@ int main(int argc, char **argv)
 				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 				CHECK(side_queue->Signal(side_fence, side_start + 2));
 			}
-			record_pass(1);
+			if (!reverse_layers)
+				record_pass(1);
 			if (side) {
 				CHECK(queue->Wait(side_fence, side_start + (layer_late_wait ? 1 : 2)));
 				CHECK(side_cpu_fence->Signal(f));

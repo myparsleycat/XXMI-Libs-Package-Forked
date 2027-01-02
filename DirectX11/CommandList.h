@@ -825,15 +825,15 @@ extern ResourceFilters resourceFilters;
 // the description size of each resource type is unique - and it would be
 // highly unusual (though not forbidden) to mix different resource types in a
 // single pool anyway.
-typedef unordered_map<uint32_t, pair<ID3D11Resource*, ID3D11Device*>> ResourcePoolCache;
 class ResourcePool
 {
 public:
-	ResourcePoolCache cache;
-
-	~ResourcePool();
-
-	void emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device);
+	struct Entry {
+		Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+		ID3D11Device *device = nullptr;
+		std::optional<unsigned> cleared_frame;
+	};
+	unordered_map<uint32_t, Entry> cache;
 };
 
 class CustomResourcePool;
@@ -865,6 +865,7 @@ class CustomResource
 public:
 	wstring name;
 	std::unique_ptr<ModEngine::Storage> storage;
+	std::optional<std::array<float, 4>> initial_clear;
 
 	ID3D11Resource *resource;
 	std::unique_ptr<ResourceHandleInfo> handle_info;

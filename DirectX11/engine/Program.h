@@ -33,6 +33,8 @@ struct Program {
 	unsigned id;
 	Kind kind;
 	bool scoped = false;
+	bool order_by_game_targets = false;
+	std::shared_ptr<CommandListEvaluatable> order_depth;
 	std::unique_ptr<RenderGraph> graph;
 	ExplicitCommandListSection body;
 	CommandListExpression match;

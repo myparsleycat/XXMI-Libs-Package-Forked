@@ -2447,6 +2447,38 @@ static void ParseSoundSections(ModAudio::Settings settings, const std::unordered
 	Configure(settings, std::move(sounds));
 }
 
+static bool ParseInitialClear(CustomResource &resource, const wstring &setting)
+{
+	if (resource.override_type != CustomResourceType::TEXTURE2D || !resource.filename.empty() ||
+			resource.initial_data || (resource.storage && resource.storage->lifetime != ModEngine::Lifetime::Frame))
+		return false;
+
+	const auto flags = UINT(resource.override_bind_flags);
+	const bool depth = (flags & D3D11_BIND_DEPTH_STENCIL) != 0;
+	const auto target = depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
+	if (flags && (!(flags & target) || (flags & ~(target | D3D11_BIND_SHADER_RESOURCE))))
+		return false;
+
+	std::array<float, 4> values{};
+	std::wistringstream stream(setting);
+	size_t count = 0;
+	for (wstring word; stream >> word; ++count)
+		if (count == values.size() || !TryParseFloatLiteral(word, values[count]) || !std::isfinite(values[count]))
+			return false;
+	if (depth) {
+		if (!count || count > 2 || values[0] < 0 || values[0] > 1 ||
+				values[1] < 0 || values[1] > 255 || std::floor(values[1]) != values[1])
+			return false;
+	} else if (count == 1)
+		values.fill(values.front());
+	else if (count != 4)
+		return false;
+	if (!resource.AddFlags(target, D3D11_RESOURCE_MISC_FLAG{}, false))
+		return false;
+	resource.initial_clear = values;
+	return true;
+}
+
 static void ParseResourceSections(const std::unordered_set<wstring> &included_files, ModAudio::Settings audio_settings)
 {
 	// Edges point at entries of the maps cleared below:
@@ -2486,6 +2518,11 @@ static void ParseResourceSections(const std::unordered_set<wstring> &included_fi
 			if (auto it = i->second.kv_map.find(L"lifetime"); it != i->second.kv_map.end() &&
 				!ModEngine::DefineStorage(*resource, NormalizeString(it->second)))
 				IniWarningW(L"Invalid managed resource or lifetime\n - [%ls]\n", section_name.c_str());
+			if (auto it = i->second.kv_map.find(L"initial_clear"); it != i->second.kv_map.end() &&
+				!ParseInitialClear(*resource, it->second)) {
+				resource->storage = std::make_unique<ModEngine::Storage>();
+				IniWarningW(L"Invalid initial_clear for a frame texture\n - [%ls]\n", section_name.c_str());
+			}
 		}
 	}
 	ParseSoundSections(audio_settings, included_files, sounds);
@@ -6647,7 +6684,7 @@ static void ParseEnginePrograms()
 		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
 			IniSectionScope scope(*it);
 			static const wchar_t *const keys[] = { L"match", L"use_material", L"scoped", L"reads", L"writes",
-				L"previous", L"camera", L"submit", L"fallback_submit", L"requires_shader", nullptr };
+				L"previous", L"camera", L"submit", L"fallback_submit", L"requires_shader", L"order", L"order_depth", nullptr };
 			auto *program = ModEngine::Find(it->first, nullptr);
 			auto &entry = links[program];
 			entry.name = it->first.c_str();

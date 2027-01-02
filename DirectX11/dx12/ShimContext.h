@@ -28,6 +28,7 @@ public:
 	static bool DispatchOnList(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z,
 		const ShimView *overwrite = nullptr);
 	static void CopyTextureOnShimList(ShimResource *dst, ShimResource *src);
+	static bool ClearFrameAttachment(ShimView *view, const float values[4]);
 	static void CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *source, UINT64 src_offset, UINT64 size);
 
 	ShimContext();

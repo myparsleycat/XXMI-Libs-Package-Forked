@@ -1054,6 +1054,32 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 	mRecordedDispatches += prepared;
 }
 
+bool ShimContext::ClearFrameAttachment(ShimView *view, const float values[4])
+{
+	if (!view || !covers_texture(view) || view->read_only_planes)
+		return false;
+	const bool depth = view->kind == ShimView::DSV;
+	if (ShimNative())
+		return depth ? VkShimClearDepth(view, view->range.planes, values[0], UINT8(values[1]))
+		             : VkShimClearColor(view, values, false);
+
+	auto *game = Dx12ScopeCommandList();
+	if (game && (game->mBundle || game->mInRenderPass || game->mRays.predicated))
+		return false;
+	// The first recording list can be submitted last. All game lists using the
+	// attachment depend on the shim submission through their existing pins.
+	auto *resource = view->resource;
+	const auto state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+	if (!Dx12ShimTransition(resource, state, true))
+		return false;
+	if (depth)
+		Dx12ShimList()->ClearDepthStencilView(view->handle, D3D12_CLEAR_FLAGS(view->range.planes), values[0], UINT8(values[1]), 0, nullptr);
+	else
+		Dx12ShimList()->ClearRenderTargetView(view->handle, values, 0, nullptr);
+	view->set_incomplete(false, view->range.planes);
+	return true;
+}
+
 static void clear_output(ShimView *view, UINT planes, auto clear)
 {
 	auto *resource = view->resource;
@@ -1069,7 +1095,7 @@ static void clear_output(ShimView *view, UINT planes, auto clear)
 		clear(game->mOrig);
 		resources.CommitWrites();
 	} else {
-		if (!Dx12ShimTransitionView(view, state, planes))
+		if (!(whole ? Dx12ShimTransition(resource, state, true) : Dx12ShimTransitionView(view, state, planes)))
 			return view->set_incomplete(true, planes);
 		clear(Dx12ShimList());
 	}
@@ -1078,8 +1104,10 @@ static void clear_output(ShimView *view, UINT planes, auto clear)
 
 void STDMETHODCALLTYPE ShimContext::ClearRenderTargetView(ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4])
 {
-	if (ShimNative())
-		return VkShimClearColor(ShimViewOf(pRenderTargetView), ColorRGBA, false);
+	if (ShimNative()) {
+		VkShimClearColor(ShimViewOf(pRenderTargetView), ColorRGBA, false);
+		return;
+	}
 	ShimView *view = ShimViewOf(pRenderTargetView);
 	if (!view)
 		return;
@@ -1090,8 +1118,10 @@ void STDMETHODCALLTYPE ShimContext::ClearRenderTargetView(ID3D11RenderTargetView
 
 void STDMETHODCALLTYPE ShimContext::ClearDepthStencilView(ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
 {
-	if (ShimNative())
-		return VkShimClearDepth(ShimViewOf(pDepthStencilView), ClearFlags, Depth, Stencil);
+	if (ShimNative()) {
+		VkShimClearDepth(ShimViewOf(pDepthStencilView), ClearFlags, Depth, Stencil);
+		return;
+	}
 	ShimView *view = ShimViewOf(pDepthStencilView);
 	if (!view)
 		return;
@@ -1166,8 +1196,10 @@ static void clear_uav(ShimView *view, const T *values, const D3D12_UNORDERED_ACC
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4])
 {
-	if (ShimNative())
-		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, true);
+	if (ShimNative()) {
+		VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, true);
+		return;
+	}
 	ShimView *view = ShimViewOf(pUnorderedAccessView);
 	D3D12_UNORDERED_ACCESS_VIEW_DESC words = {};
 	UINT stride;
@@ -1191,8 +1223,10 @@ void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11Unordered
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4])
 {
-	if (ShimNative())
-		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, false);
+	if (ShimNative()) {
+		VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, false);
+		return;
+	}
 	clear_uav(ShimViewOf(pUnorderedAccessView), Values);
 }
 
@@ -1635,8 +1669,10 @@ void STDMETHODCALLTYPE ShimContext::CopySubresourceRegion(ID3D11Resource *pDstRe
 			Dx12ScopeGameListFailed();
 		return;
 	}
-	if (ShimNative())
-		return VkShimCopyImage(dst, DstSubresource, DstX, DstY, DstZ, src, SrcSubresource, pSrcBox);
+	if (ShimNative()) {
+		VkShimCopyImage(dst, DstSubresource, DstX, DstY, DstZ, src, SrcSubresource, pSrcBox);
+		return;
+	}
 	dst_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	src_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	if (!src->resource || !dst->resource)

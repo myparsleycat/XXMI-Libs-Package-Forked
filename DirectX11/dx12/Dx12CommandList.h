@@ -59,6 +59,10 @@ public:
 	bool mBundle;
 	bool mCopyList;
 	bool mInRenderPass = false;
+	struct GameTargetOrder {
+		bool enabled = false;
+		UINT depth_slot = UINT_MAX;
+	} mGameTargetOrder;
 	volatile LONG mRef;
 
 	// Since the last Reset. A list is recorded by one thread at a time.

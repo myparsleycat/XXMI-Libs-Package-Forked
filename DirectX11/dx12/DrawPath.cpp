@@ -3947,6 +3947,31 @@ static bool table_room(UINT size, UINT parameter, D3D12_CPU_DESCRIPTOR_HANDLE *c
 	return true;
 }
 
+// A volatile table can end at the last register the game reads. Only a
+// single known reader can supply the descriptor types for a longer copy.
+static const Dx12ShaderInfo *extra_table_srvs(const Dx12RootParameter &table, UINT available, UINT size)
+{
+	if (scope->compute || !scope->pipeline->shaders_known || table.ranges.size() != 1)
+		return nullptr;
+	const auto &range = table.ranges.front();
+	if (range.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || range.space || range.offset ||
+	    !(range.flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE) ||
+	    range.base >= SHIM_SRV_SLOTS || size > SHIM_SRV_SLOTS - range.base)
+		return nullptr;
+	for (auto stage : graphics_stages) {
+		if (table.visibility != visibilities[stage] || !((scope->custom_stages | scope->patched_stages) & (1u << stage)))
+			continue;
+		const auto *original = scope->pipeline->shaders[stage];
+		if (original && (!original->reflected || original->unmasked || original->unbounded_srv ||
+		                 declared_in_range(&range, &original, 1) > available))
+			return nullptr;
+		const auto *shader = scope->shaders[stage];
+		if (shader && shader->reflected && !shader->unmasked && !shader->unbounded_srv)
+			return shader;
+	}
+	return nullptr;
+}
+
 // Where to write a descriptor for the register so that the next draw reads
 // it: in a copy of the table the game set, made the first time the table is
 // asked about. NULL if there is no such place.
@@ -3983,9 +4008,15 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 	// The game need not have a whole table's worth of descriptors where
 	// it pointed the table, if its shaders do not read that far
 	first = (base - heap->mGpuStart) / heap->mIncrement;
-	if (location->offset >= size || first + location->offset >= heap->mCount || static_end > heap->mCount - first)
+	if (first >= heap->mCount || static_end > heap->mCount - first)
 		return NULL;
-	size = (UINT)min((UINT64)size, heap->mCount - first);
+	const UINT copied = min(size, heap->mCount - (UINT)first);
+	const auto &layout = scope->signature->parameters[location->parameter];
+	const auto *extra = copied < size ? extra_table_srvs(layout, copied, size) : nullptr;
+	if (!extra)
+		size = copied;
+	if (location->offset >= size)
+		return NULL;
 
 	if (!table_room(size, location->parameter, &changed.cpu, &changed.gpu))
 		return NULL;
@@ -3995,7 +4026,6 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 	if (!scope->compute && scope->variant && scope->pixel_patch_only && !scope->heaps_changed &&
 			!rays.vertex_fetches.empty() && rays.vertex_fetches.back().ordinal == rays.ordinal &&
 			!rays.vertex_fetches.back().requests.empty()) {
-		const auto &layout = scope->signature->parameters[location->parameter];
 		if (layout.visibility == D3D12_SHADER_VISIBILITY_PIXEL && layout.ranges.size() == 1 &&
 				layout.ranges.front().count <= 256 && !layout.ranges.front().offset &&
 				layout.ranges.front().type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
@@ -4005,7 +4035,13 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 		}
 	}
 	auto destination = changed.shadow ? changed.shadow->GetCPUDescriptorHandleForHeapStart() : changed.cpu;
-	dx12_shim->device->CopyDescriptorsSimple(size, destination, heap->MirrorCpuHandle(base), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	dx12_shim->device->CopyDescriptorsSimple(copied, destination, heap->MirrorCpuHandle(base), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	for (UINT i = copied; i < size; ++i) {
+		const UINT slot = layout.ranges.front().base + i;
+		D3D12_CPU_DESCRIPTOR_HANDLE handle{ destination.ptr + SIZE_T(i) * heap->mIncrement };
+		if (!Dx12ShimNullSrv(extra->srv_dimension[slot], extra->srv_buffer[slot], handle))
+			return NULL;
+	}
 
 	changed.parameter = location->parameter;
 	changed.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -9014,6 +9050,15 @@ static const char *draw_with_game_pipeline(const ShimState &mod, bool indexed, c
 			restart_colors |= 1u << i;
 		}
 		targets.colors.RTFormats[targets.colors.NumRenderTargets++] = view->format;
+	}
+	// A masked trailing attachment needs neither a write transition nor
+	// ownership of a texture still in use on another queue.
+	auto &colors = targets.colors;
+	if (colors.NumRenderTargets > 1) {
+		const UINT mask = mod.blend ? Dx12ColorWriteMask(draw_blend_state(*static_cast<ShimBlendState*>(mod.blend)))
+			: scope->pipeline->color_writes;
+		while (colors.NumRenderTargets > 1 && !(mask & (1u << (colors.NumRenderTargets - 1))))
+			colors.RTFormats[--colors.NumRenderTargets] = DXGI_FORMAT_UNKNOWN;
 	}
 	if (depth) {
 		if (depth->incomplete(draw_depth_stencil_access(mod, true).tests))

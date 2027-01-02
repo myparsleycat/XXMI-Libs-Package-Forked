@@ -237,29 +237,29 @@ void VkShimCopyTexture(ShimResource *dst, ShimResource *src)
 	});
 }
 
-void VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box)
+bool VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box)
 {
 	if (!dst->vk || !src->vk || dst->vk->aspects != src->vk->aspects)
-		return;
+		return false;
 	if ((src->vk->present_only && !(src->vk->swapchain_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
 			(dst->vk->present_only && !(dst->vk->swapchain_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
-		return;
+		return false;
 	VkImageCopy copy{};
 	copy.srcSubresource = layers(src, first);
 	copy.dstSubresource = layers(dst, index);
 	copy.dstOffset = {(int32_t)x, (int32_t)y, (int32_t)z};
 	if (!region(mip_extent(src, copy.srcSubresource.mipLevel), box, copy.srcOffset, copy.extent))
-		return;
+		return false;
 	auto target = mip_extent(dst, copy.dstSubresource.mipLevel);
 	if (x > target.width || y > target.height || z > target.depth || copy.extent.width > target.width - x ||
 			copy.extent.height > target.height - y || copy.extent.depth > target.depth - z)
-		return;
+		return false;
 	if (!VkShimAccessible(src, false) || !VkShimAccessible(dst, true))
-		return;
+		return false;
 	const bool same = src->vk == dst->vk;
 	const auto src_layout = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	const auto dst_layout = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	VkShimEnqueue({{src->vk, false, src_layout}, {dst->vk, true, dst_layout}},
+	return VkShimEnqueue({{src->vk, false, src_layout}, {dst->vk, true, dst_layout}},
 			[from = src->vk->image, to = dst->vk->image, aspects = src->vk->aspects,
 			src_layout, dst_layout, copy](const VkShimApi &api, VkCommandBuffer cmd) mutable {
 		for (UINT bit = 1; bit <= VK_IMAGE_ASPECT_STENCIL_BIT; bit <<= 1) {
@@ -356,11 +356,11 @@ static bool clear_image(ShimResource *resource, VkImageSubresourceRange range, V
 	});
 }
 
-void VkShimClearColor(ShimView *v, const void *values, bool integer)
+bool VkShimClearColor(ShimView *v, const void *values, bool integer)
 {
 	static bool unsupported;
 	if (!v || !v->vk || !v->resource->vk || v->vk->owner != vkshim)
-		return;
+		return false;
 	auto *s = v->resource->vk;
 	auto format = v->format;
 	VkClearColorValue color;
@@ -369,26 +369,29 @@ void VkShimClearColor(ShimView *v, const void *values, bool integer)
 		if (!(format == DXGI_FORMAT_R32_FLOAT || (integer && (format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT ||
 				format == DXGI_FORMAT_R32_TYPELESS || format == DXGI_FORMAT_UNKNOWN)))) {
 			Dx12ShimNotImplemented("Native buffer clear for this view format", &unsupported);
-			return;
+			return false;
 		}
 		if ((v->vk->offset | v->vk->bytes) & 3 || !VkShimAccessible(v->resource, true))
-			return;
-		VkShimEnqueue({{s, true}}, [buffer = s->buffer, offset = v->vk->offset, bytes = v->vk->bytes, word = color.uint32[0]]
+			return false;
+		return VkShimEnqueue({{s, true}}, [buffer = s->buffer, offset = v->vk->offset, bytes = v->vk->bytes, word = color.uint32[0]]
 				(const VkShimApi &api, VkCommandBuffer cmd) {
 			api.CmdFillBuffer(cmd, buffer, offset, bytes, word);
 		});
-		return;
 	}
 	bool float32 = format == DXGI_FORMAT_R32_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT ||
 		format == DXGI_FORMAT_R32G32B32_FLOAT || format == DXGI_FORMAT_R32G32B32A32_FLOAT;
 	bool integral = integer_format(format);
 	if (v->kind == ShimView::UAV && (integer ? !integral && !float32 : integral)) {
 		Dx12ShimNotImplemented("Native image clear for this view format", &unsupported);
-		return;
+		return false;
 	}
 	if (v->kind == ShimView::RTV && integral) {
-		for (UINT i = 0; i < 4; ++i)
-			color.uint32[i] = (UINT)(INT64)color.float32[i];
+		for (UINT i = 0; i < 4; ++i) {
+			const double value = color.float32[i];
+			if (!(value >= INT32_MIN && value <= UINT32_MAX))
+				return false;
+			color.uint32[i] = UINT(INT64(value));
+		}
 	}
 	auto *dst = v->resource;
 	auto range = v->vk->range;
@@ -397,15 +400,13 @@ void VkShimClearColor(ShimView *v, const void *values, bool integer)
 	if (dst->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
 		first = v->kind == ShimView::UAV ? v->desc12.uav.Texture3D.FirstWSlice : v->desc12.rtv.Texture3D.FirstWSlice;
 		if (first >= size.depth)
-			return;
+			return false;
 		depth = min(size.depth - first, v->kind == ShimView::UAV ? v->desc12.uav.Texture3D.WSize : v->desc12.rtv.Texture3D.WSize);
 	}
 	if (!depth)
-		return;
-	if (depth == size.depth && VkShimFormat(format) == s->format) {
-		clear_image(dst, range, color);
-		return;
-	}
+		return false;
+	if (depth == size.depth && VkShimFormat(format) == s->format)
+		return clear_image(dst, range, color);
 
 	// ClearColorImage takes the format of the image and addresses whole 3D mips.
 	ShimResource temporary{};
@@ -418,30 +419,32 @@ void VkShimClearColor(ShimView *v, const void *values, bool integer)
 	desc.MipLevels = 1;
 	desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 	if (FAILED(VkShimCreateResource(&temporary, desc, 0)))
-		return;
-	if (clear_image(&temporary, temporary.vk->range, color)) {
+		return false;
+	bool success = clear_image(&temporary, temporary.vk->range, color);
+	if (success) {
 		for (UINT i = 0; i < range.layerCount; ++i) {
 			UINT index = (range.baseArrayLayer + i) * dst->desc.MipLevels + range.baseMipLevel;
-			VkShimCopyImage(dst, index, 0, 0, first, &temporary, i, nullptr);
+			success &= VkShimCopyImage(dst, index, 0, 0, first, &temporary, i, nullptr);
 		}
 	}
 	VkShimDestroyResource(&temporary);
+	return success;
 }
 
-void VkShimClearDepth(ShimView *v, UINT flags, float depth, UINT8 stencil)
+bool VkShimClearDepth(ShimView *v, UINT flags, float depth, UINT8 stencil)
 {
 	if (!v || !v->vk)
-		return;
+		return false;
 	flags &= ~v->read_only_planes;
 	if (!flags || !VkShimAccessible(v->resource, true))
-		return;
+		return false;
 	auto range = v->vk->range;
 	range.aspectMask &= ((flags & D3D11_CLEAR_DEPTH) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
 		((flags & D3D11_CLEAR_STENCIL) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
 	if (!range.aspectMask)
-		return;
+		return false;
 	VkClearDepthStencilValue value = {depth, stencil};
-	VkShimEnqueue({{v->resource->vk, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}},
+	return VkShimEnqueue({{v->resource->vk, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}},
 			[image = v->resource->vk->image, value, range](const VkShimApi &api, VkCommandBuffer cmd) {
 		api.CmdClearDepthStencilImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
 	});

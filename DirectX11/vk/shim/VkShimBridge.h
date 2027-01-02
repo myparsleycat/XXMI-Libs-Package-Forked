@@ -154,7 +154,7 @@ VkShimResourceState *VkShimAcquireFileBuffer(VkDevice device, ShimResource *reso
 VkShimResourceState *VkShimAcquireFileImage(VkDevice device, ShimResource *resource, VkFormat format, VkImageView *view);
 void VkShimReleaseResource(VkShimResourceState *state);
 void VkShimCopyTexture(ShimResource *dst, ShimResource *src);
-void VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box);
+bool VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box);
 HRESULT VkShimFetchReadback(ShimResource *r, UINT bytes, bool wait);
 // Into a buffer or image of the game's device that is not the shim's, in
 // submission order with the shim's own commands. The image goes from
@@ -162,5 +162,5 @@ HRESULT VkShimFetchReadback(ShimResource *r, UINT bytes, bool wait);
 bool VkShimCopyOut(ShimResource *src, UINT64 offset, UINT64 bytes, VkBuffer dst, VkDeviceSize at);
 bool VkShimReadPresentImage(ShimResource *resource, BYTE *pixels, size_t bytes);
 bool VkShimCopyImageOut(ShimResource *src, VkImage dst, bool filled);
-void VkShimClearColor(ShimView *v, const void *values, bool integer);
-void VkShimClearDepth(ShimView *v, UINT flags, float depth, UINT8 stencil);
+bool VkShimClearColor(ShimView *v, const void *values, bool integer);
+bool VkShimClearDepth(ShimView *v, UINT flags, float depth, UINT8 stencil);

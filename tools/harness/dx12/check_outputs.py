@@ -27,6 +27,15 @@ with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
         shutil.copyfile(run / name, root / name)
     mods = root / "Mods"
     mods.mkdir()
+    original = render(root, "dxil", meshes=1)
+    patch = mods / "dxil-typed-srvs.ini"
+    shutil.copyfile(here / "case" / patch.name, patch)
+    expected = render(root, "dxil", "table=64", meshes=1)
+    assert expected != original, "the t60..62 patch did not affect the reference draw"
+    # The game sets four descriptors per frame. Only the patch needs the rest of the volatile range.
+    assert render(root, "dxil", "short-table", "heap=32", meshes=1) == expected, "patched SRVs at heap end"
+    patch.unlink()
+    print("SRVs beyond the game's table prefix OK")
     plain = render(root)
     for name in ("rejected-output.ini", "rejected-output.hlsl", "game-targets.hlsl", "layer-quad.hlsl"):
         shutil.copyfile(here / "case" / name, mods / name)
@@ -251,12 +260,170 @@ draw = 3, 0
         print(*args, "OK")
         if args == ("layers",):
             reference = pixels
-    for passes, args in ((1, ()), (2, ("dxil",)), (2, ("dxil", "stream", "side", "warmup=2"))):
+    # layers.ini preserves mip 1. Finish the previous frame before testing
+    # whether the wait between this frame's two submissions is sufficient.
+    side = ("dxil", "stream", "side", "warmup=2", "wait-previous-frame")
+    for passes, args in ((1, ()), (2, ("dxil",)), (2, side)):
         pixels = render(root, "layers-delay", *args, meshes=2 // passes, passes=passes)
         assert pixels == reference, (args, passes, "delayed composite or following game draw changed")
         print("delayed layers", *args, passes, "lists OK")
-    pixels = render(root, "layers-late-wait", "dxil", "stream", "side", "warmup=2", meshes=1, passes=2)
+    pixels = render(root, "layers-late-wait", *side, meshes=1, passes=2)
     for x, rgb in ((160, (127, 0, 255)), (440, (25, 25, 38)), (600, (255, 0, 0))):
         offset = (640 * 180 + x) * 4
         assert all(abs(a-b) <= 1 for a, b in zip(pixels[offset:offset+3][::-1], rgb)), (x, "unproven wait")
     print("delayed layers without a wait at record time OK")
+
+    lighting = """[ShaderRegexAttachment]
+shader_model = vs_5_0
+if first_instance == 1
+    handling = skip
+    ResourceColor = copy_desc o0
+    ResourceDepth = copy_desc oD
+    clear = ResourceColor 0
+    clear = ResourceDepth 0
+    run = CustomShaderCapture
+elif first_instance == 2
+    handling = skip
+    run = PassLight
+endif
+
+[ResourceColor]
+bind_flags = render_target shader_resource
+[ResourceDepth]
+bind_flags = depth_stencil shader_resource
+
+[CustomShaderCapture]
+depth_enable = true
+depth_write_mask = all
+depth_func = greater
+o0 = ResourceColor
+od = ResourceDepth
+drawindexed = 6, {surface}, 0
+
+[BindingsScene]
+depth = ps-t1
+
+[PassLight]
+order = game_targets
+order_depth = Scene.depth
+run = CustomShaderAdd
+run = CustomShaderRead
+
+[CustomShaderAdd]
+depth_enable = true
+depth_write_mask = zero
+depth_func = {comparison}
+blend = add one one
+o0 = ResourceColor
+od = ResourceDepth
+drawindexed = 6, 6, 0
+
+[CustomShaderRead]
+vs = game-targets.hlsl
+ps = game-targets.hlsl
+depth_enable = false
+cull = none
+topology = triangle_list
+od = null
+ps-t0 = ResourceColor
+draw = 3, 0
+ps-t0 = null
+"""
+    # The game waits for the other queue after recording the lighting pass.
+    (mods / "layers.ini").write_text(lighting.format(surface=6, comparison="equal"))
+    baseline = render(root, "layers-delay", meshes=2)
+    assert baseline[2] in (127, 128), ("additive lighting", baseline[:4])
+    delayed = render(root, "layers-late-wait", "side", "warmup=2", meshes=1, passes=2)
+    assert delayed == baseline, ("ordered lighting", delayed[:4], baseline[:4])
+    # Full-screen ambient light at 0.25 covers a surface at 0.75 in reverse Z.
+    (mods / "layers.ini").write_text(lighting.format(surface=0, comparison="less"))
+    ambient = render(root, "layers-delay", meshes=2)
+    assert ambient[2] == 255, ("ambient lighting", ambient[:4])
+    unused = render(root, "layers-unused-depth", "side", "warmup=2", meshes=1, passes=2)
+    assert unused[2] in (25, 26), ("unused depth descriptor must not imply ordering", unused[:4])
+    sampled = render(root, "layers-sampled-depth", "side", "warmup=2", meshes=1, passes=2)
+    assert sampled == ambient, ("lighting with sampled scene depth", sampled[:4], ambient[:4])
+    print("lighting with game target ordering OK")
+
+    # Copying game depth first activates the game list. The color and depth
+    # clear must still precede both draws, even when the border records first.
+    (mods / "layers.ini").write_text("""[ShaderRegexFrameLayer]
+shader_model = vs_5_0
+if first_instance == 1 || first_instance == 2
+    handling = skip
+    run = PassCollect
+elif first_instance == 3
+    handling = skip
+    run = PassComposite
+endif
+
+[ResourceGameCopy]
+bind_flags = depth_stencil shader_resource
+
+[ResourceLayer]
+type = Texture2D
+lifetime = frame
+initial_clear = 0 0.125 0 0
+
+[ResourceLayerDepth]
+type = Texture2D
+bind_flags = depth_stencil shader_resource
+initial_clear = 0
+
+[ResourceDepthBinding]
+
+[PassCollect]
+scoped = true
+order = game_targets
+writes = ResourceLayer
+ResourceGameCopy = copy od
+ResourceLayer = copy_desc o0
+ResourceLayerDepth = copy_desc od
+ResourceDepthBinding = ref ResourceLayerDepth
+o0 = ResourceLayer
+od = ResourceDepthBinding
+if first_instance == 1
+    run = CustomShaderBody
+else
+    run = CustomShaderBorder
+endif
+
+[CustomShaderBody]
+depth_enable = true
+depth_write_mask = all
+depth_func = greater
+blend = add one one
+drawindexed = 6, 0, 0
+
+[CustomShaderBorder]
+depth_enable = true
+depth_write_mask = zero
+depth_func = less
+blend = add one one
+drawindexed = 6, 12, 0
+
+[PassComposite]
+scoped = true
+order = game_targets
+reads = ResourceLayer
+ps-t0 = ResourceLayer
+run = CustomShaderRead
+
+[CustomShaderRead]
+vs = game-targets.hlsl
+ps = game-targets.hlsl
+depth_enable = false
+cull = none
+topology = triangle_list
+od = null
+draw = 3, 0
+""")
+    args = ("layers-late-wait", "side", "warmup=2")
+    collected = render(root, *args, meshes=1, passes=2)
+    for x, rgb in ((160, (255, 32, 255)), (440, (191, 32, 0))):
+        offset = (640 * 180 + x) * 4
+        actual = collected[offset:offset+3][::-1]
+        assert all(abs(a-b) <= 1 for a, b in zip(actual, rgb)), ("frame clear", x, actual)
+    reverse = render(root, *args, "reverse-layers", meshes=1, passes=2)
+    assert reverse == collected, "recording the border first changed the shared layer"
+    print("frame clear with reversed recording order OK")

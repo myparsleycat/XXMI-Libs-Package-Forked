@@ -1,9 +1,11 @@
 #include "../lock.h"
 #include "../IniSections.h"
+#include "../dx12/DrawPath.h"
 #include "Program.h"
 
 #include <algorithm>
 #include <ranges>
+#include <utility>
 #include <variant>
 
 namespace ModEngine {
@@ -223,6 +225,16 @@ bool CompileProgram(Program &program, const IniSection &section)
 {
 	if (section.malformed || !CompileAccess(program, section))
 		return false;
+	if (auto order = section.kv_map.find(L"order"); order != section.kv_map.end()) {
+		if (program.kind != Kind::Pass || _wcsicmp(order->second.c_str(), L"game_targets"))
+			return false;
+		program.order_by_game_targets = true;
+	}
+	if (auto depth = section.kv_map.find(L"order_depth"); depth != section.kv_map.end()) {
+		program.order_depth = PixelBinding(L"Bindings" + depth->second, &section.ini_namespace);
+		if (!program.order_by_game_targets || !program.order_depth)
+			return false;
+	}
 	for (auto [key, target] : {std::pair{L"submit", &program.submit}, {L"fallback_submit", &program.fallback_submit}}) {
 		if (auto it = section.kv_map.find(key); it != section.kv_map.end()) {
 			*target = FindExplicitCommandListSection(it->second.c_str(), &section.ini_namespace);
@@ -264,8 +276,12 @@ struct Invocation {
 	CommandListState *state;
 	const Program *pass;
 	bool submitting = false;
+	Dx12GraphicsCommandList *ordered_list = nullptr;
+	Dx12GraphicsCommandList::GameTargetOrder previous_order;
 	~Invocation()
 	{
+		if (ordered_list)
+			ordered_list->mGameTargetOrder = previous_order;
 		state->active_pass = pass;
 		state->invocation = parent;
 	}
@@ -291,6 +307,13 @@ Result Program::Run(CommandListState *state)
 		return Result::MissingResource;
 	if (kind == Kind::Pass)
 		state->active_pass = this;
+	if (order_by_game_targets) {
+		if (auto *list = Dx12ScopeCommandList()) {
+			active.ordered_list = list;
+			const UINT slot = order_depth ? UINT(order_depth->evaluate(state, nullptr)) : list->mGameTargetOrder.depth_slot;
+			active.previous_order = std::exchange(list->mGameTargetOrder, {true, slot});
+		}
+	}
 	RunExplicitCommandList call;
 	call.command_list_section = &body;
 	call.run_pre_and_post_together = true;
