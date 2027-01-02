@@ -317,6 +317,7 @@ fallback.PassComposite = PassSimple
 [BindingsScene]
 color = o0
 depth = od
+light_depth = ps-t1
 
 [ResourceScene]
 lifetime = draw
@@ -324,7 +325,7 @@ type = Texture2D
 bind_flags = shader_resource
 
 [PassCapture]
-match = first_index == 0 && api == d3d12 && available(game_color_copy) && scene.depth->is_depth
+match = api == d3d12 && available(game_color_copy) && scene.depth->is_depth && scene.light_depth->is_depth
 writes = ResourceScene
 ResourceScene = copy scene.color
 
@@ -344,30 +345,36 @@ run = CommandList\Cloth\Submit
 [PassFinish]
 drawindexed = 3, 9, 0
 """)
+    # The light pass samples R32_FLOAT_X8X24 or R24_UNORM_X8. A color R32_FLOAT must take the fallback.
     calls = [dict(draw=i + 1, list=0, shaders=dict(vs=1, ps=2), op="DrawIndexedInstanced",
-                  args=[3, 1, 3 * i, 0, 0], ib=0, views=[0, 1]) for i in range(2)]
+                  args=[3, 1, 3 * i, 0, 0], ib=0, views=[0, 1, 2 + i]) for i in range(3)]
+    depth = dict(width=64, height=64, format=45, depth=True)
     scene = capture.ReplayScene(dict(version=1, frames=[dict(number=0, calls=calls)], shaders=[],
         resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), dict(width=64, height=64, format=28, target=True),
-                   dict(width=64, height=64, format=45, depth=True)],
-        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2)]))
+                   depth, dict(depth, format=20), depth, dict(width=64, height=64, format=41)],
+        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2),
+               *(dict(role="ps-t", slot=1, resource=i) for i in (3, 4, 5))]))
     result = capture.run_analysis(root, scene, debug=True)
     recorded = capture.read_log(result.directory, None, count=1)
     if cycle:
+        commands = (result.directory / "commands.jsonl").read_text(encoding="utf-8")
+        executions = {row["execution"] for row in map(json.loads, commands.splitlines()) if "execution" in row}
         evidence = (result.directory / "compatibility.jsonl").read_text(encoding="utf-8")
-        calls = [json.loads(row) for row in evidence.splitlines()]
-        assert {row["execution"] for row in calls} == {1, 2}
+        legacy = list(map(json.loads, evidence.splitlines()))
+        assert legacy and {row["execution"] for row in legacy} == executions
         assert all(row["target"] == r"commandlist\cloth\submit" and not row["split"]
-                   and row["signature"] == "bb3efe9e629ad107" for row in calls), calls
+                   and row["signature"] == "bb3efe9e629ad107" for row in legacy), legacy
     return [(call.mod, call.args[2]) for call in recorded]
 
 
 with capture.replay_directory(analysis=True) as root:
     actual = replay_cloth_graph(root, cycle=False)
-    assert actual == [(True, 6), (True, 9), (False, 0), (True, 0), (True, 9), (False, 3)], actual
+    assert actual == [(True, 6), (True, 9), (False, 0), (True, 6), (True, 9), (False, 3),
+                      (True, 0), (True, 9), (False, 6)], actual
 
 with capture.replay_directory(analysis=True) as root:
     actual = replay_cloth_graph(root, cycle=True)
-    assert actual == [(True, 0), (False, 0), (True, 0), (False, 3)], actual
+    assert actual == [(True, 0), (False, 0), (True, 0), (False, 3), (True, 0), (False, 6)], actual
 
 print("render graph fallback: OK")
 
