@@ -11,6 +11,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <pcre2.h>
@@ -25,6 +26,7 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 		std::vector<struct ShaderObservation> *observations = nullptr);
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash);
 struct Dx12ShaderInfo;
+void trace_shader_regex_cb_mismatches(const Dx12ShaderInfo &shader);
 struct ShaderRegexLinks {
 	bool linked = false;
 	bool classified = false;
@@ -352,6 +354,7 @@ public:
 	bool infers_samples() const { return inference == SelectTexture || inference == UpdateSample || inference == SelectSamples; }
 	bool inference_matches(const std::string &header, ShaderRegexScratch &scratch) const;
 	bool has_callbacks();
+	bool matches_stage(std::string_view stage) const;
 	bool dx12_matches(const Dx12ShaderInfo *shader) const;
 
 	ShaderRegexGroup() :

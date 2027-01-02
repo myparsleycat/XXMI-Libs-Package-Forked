@@ -125,12 +125,30 @@ drawindexed = 3, 0, 0
 [TextureOverrideCoords]
 fingerprint = bf1:texcoord:1:8:4:34:4:642085842618763c6e6c08ea45faf4d6c4d7717f0274d3e192b0bf20efd30e7e
 handling = skip
+
+[ShaderRegexOldLayout]
+shader_model = ps_5_0
+dx12_match_registers = b2 t0
+dx12_match_cb2_size = 16
+handling = skip
+
+[ShaderRegexOtherLayout]
+shader_model = ps_5_0
+dx12_match_registers = b2 t3
+dx12_match_cb2_size = 16
+handling = skip
 """, encoding="utf-8")
 
     scene = capture.build_scene(source, 2, 2, shader_info=shader_info)
     capture.attach_buffers(scene, [source])
     replay = capture.run_analysis(root, scene, capture_pipelines=True)
     capture.compare(source, replay.directory, frame=2, count=2, strict_mods=True, shader_info=shader_info)
+    calls = capture.read_log(replay.directory, None, count=2)
+    executions = capture.read_executions(replay.directory, calls)
+    draw = next(call for call in calls if not call.mod and "ps" in call.shaders and not call.skipped)
+    misses = [event for event in executions[draw.key].events if event.result == "cb_size_mismatch"]
+    assert len(misses) == 1 and misses[0].section.endswith("OldLayout"), misses
+    assert misses[0].text == f"ps {draw.shaders['ps']} dx12_match_cb2_size expected 16, actual 20", misses
     pipelines = capture.PipelineCapture.load(replay.directory)
     original = capture.build_scene(replay.directory, count=2, pipelines=pipelines)
     capture.attach_buffers(original, [source])

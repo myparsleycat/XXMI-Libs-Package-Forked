@@ -1,5 +1,6 @@
 #include "FrameDump.h"
 #include "../desktop/Analysis.h"
+#include "../desktop/Commands.h"
 #include "../desktop/Pipelines.h"
 #include "../FrameCapture.h"
 #include "../mesh/Capture.h"
@@ -554,6 +555,10 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 		if (pipeline->shaders[stage])
 			hashes[stage] = pipeline->shaders[stage]->hash;
 	auto &session = FrameCapture::Begin("D3D12", list, call, hashes);
+	if (session.matched_original && DesktopAnalysis::commands)
+		for (const auto *shader : pipeline->shaders)
+			if (shader)
+				trace_shader_regex_cb_mismatches(*shader);
 	if (indirect)
 		indirect->Log(session.log);
 	// The GPU supplies root values from the argument buffer after recording.

@@ -1075,14 +1075,6 @@ static bool renumber_ids(std::string *text, std::string *why)
 	return true;
 }
 
-static bool group_matches_stage(const ShaderRegexGroup *group, const char *stage)
-{
-	size_t length = strlen(stage);
-	return std::any_of(group->shader_models.begin(), group->shader_models.end(), [&](const std::string &model) {
-		return model.compare(0, length, stage) == 0 && model.size() > length && model[length] == '_';
-	});
-}
-
 static bool resolved(DxilPatchOutcome outcome)
 {
 	return outcome == DxilPatchOutcome::NO_MATCH || outcome == DxilPatchOutcome::MATCH || outcome == DxilPatchOutcome::PATCHED;
@@ -3587,7 +3579,7 @@ void DxilCompilePatchRules()
 		if (!group.dxil() && !group.inference)
 			continue;
 		for (int stage = 0; stage < DX12_STAGE_COUNT; ++stage) {
-			if (!group_matches_stage(&group, dx12_stage_names[stage]))
+			if (!group.matches_stage(dx12_stage_names[stage]))
 				continue;
 			stage_rules[stage].push_back(&group);
 			if (!material_slot(group))

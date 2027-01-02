@@ -13,6 +13,7 @@
 #include "dx12/PipelineRegistry.h"
 #include "dx12/DxilPatch.h"
 #include "dx12/HashDump.h"
+#include "desktop/Commands.h"
 #include "ByteCodeReader.h"
 #include <Shlwapi.h>
 
@@ -23,6 +24,7 @@
 #include <string_view>
 #include <condition_variable>
 #include <deque>
+#include <format>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -668,23 +670,55 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	}
 }
 
+bool ShaderRegexGroup::matches_stage(std::string_view stage) const
+{
+	return std::ranges::any_of(shader_models, [&](const std::string &model) {
+		return model.size() > stage.size() && model.starts_with(stage) && model[stage.size()] == '_';
+	});
+}
+
+static bool matches_dx12_layout(const ShaderRegexGroup &group, const Dx12ShaderInfo &shader)
+{
+	return shader.reflected && (shader.srv[0] & group.dx12_srv[0]) == group.dx12_srv[0]
+		&& (shader.srv[1] & group.dx12_srv[1]) == group.dx12_srv[1]
+		&& (shader.cbv & group.dx12_cbv) == group.dx12_cbv && (shader.uav & group.dx12_uav) == group.dx12_uav
+		&& group.dx12_targets.matches_uint(shader.targets);
+}
+
+static UINT first_cb_mismatch(const ShaderRegexGroup &group, const Dx12ShaderInfo &shader, UINT start)
+{
+	static_assert(ARRAYSIZE(group.dx12_cb_bytes) == DX12_CB_SIZES);
+	for (UINT i = start; i < DX12_CB_SIZES; ++i)
+		if (!group.dx12_cb_bytes[i].matches_uint(shader.cb_bytes[i]))
+			return i;
+	return DX12_CB_SIZES;
+}
+
 bool ShaderRegexGroup::dx12_matches(const Dx12ShaderInfo *shader) const
 {
-	UINT i;
+	return matches_dx12_layout(*this, *shader) && first_cb_mismatch(*this, *shader, 0) == DX12_CB_SIZES;
+}
 
-	// Nothing is known about a shader that could not be read
-	if (!shader->reflected)
-		return false;
-	if ((shader->srv[0] & dx12_srv[0]) != dx12_srv[0] || (shader->srv[1] & dx12_srv[1]) != dx12_srv[1]
-	    || (shader->cbv & dx12_cbv) != dx12_cbv || (shader->uav & dx12_uav) != dx12_uav)
-		return false;
-	if (!dx12_targets.matches_uint(shader->targets))
-		return false;
-	for (i = 0; i < ARRAYSIZE(dx12_cb_bytes) && i < DX12_CB_SIZES; i++) {
-		if (!dx12_cb_bytes[i].matches_uint(shader->cb_bytes[i]))
-			return false;
+static std::vector<const ShaderRegexGroup *> dx12_cb_rules[DX12_STAGE_COUNT];
+
+void trace_shader_regex_cb_mismatches(const Dx12ShaderInfo &shader)
+{
+	for (const auto *group : dx12_cb_rules[shader.stage]) {
+		if (!matches_dx12_layout(*group, shader))
+			continue;
+		const UINT slot = first_cb_mismatch(*group, shader, 0);
+		// Zero may also mean the shader's declaration could not be read.
+		if (slot == DX12_CB_SIZES || !shader.cb_bytes[slot])
+			continue;
+		const auto &expected = group->dx12_cb_bytes[slot];
+		if (expected.op != FuzzyMatchOp::EQUAL || expected.rhs_type1 != FuzzyMatchOperandType::VALUE ||
+		    first_cb_mismatch(*group, shader, slot + 1) != DX12_CB_SIZES)
+			continue;
+		auto text = std::format(L"{} {:016x} dx12_match_cb{}_size expected {}, actual {}",
+			from_utf8(dx12_stage_names[shader.stage]), shader.hash, slot, expected.val, shader.cb_bytes[slot]);
+		DesktopAnalysis::CommandBatch::Item item(DesktopAnalysis::commands, text, false, &group->ini_section);
+		DesktopAnalysis::commands->Result("cb_size_mismatch");
 	}
-	return true;
 }
 
 bool ShaderRegexGroup::has_callbacks()
@@ -838,7 +872,6 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 	static std::unordered_set<std::wstring> reported_legacy;
 	static std::mutex reported_mutex;
 	std::string_view stage(shader_type);
-	size_t length = stage.size();
 	ShaderRegexLinks result;
 	std::optional<std::array<std::string, 2>> transfer;
 	ShaderRegexScratch scratch;
@@ -857,8 +890,7 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 			continue;
 		if ((group.spirv() && (!group.fingerprint || shader)) || (group.dxil() && !shader && group.patterns.empty()))
 			continue;
-		if (std::none_of(group.shader_models.begin(), group.shader_models.end(), [&](const std::string &model) {
-			return model.size() > length && model.starts_with(stage) && model[length] == '_'; }))
+		if (!group.matches_stage(stage))
 			continue;
 		if (report_guard.owns_lock() && !group.dxil() && !group.inference && !std::ranges::contains(matches, name) && std::any_of(group.patterns.begin(), group.patterns.end(),
 			    [](const auto &pattern) { return pattern.second.do_replace; }) && reported_legacy.insert(name).second)
@@ -1074,7 +1106,15 @@ static void publish_evidence(std::span<const ShaderObservation> observations)
 void index_shader_regex_groups(uint32_t settings)
 {
 	shader_regex_candidates.clear();
+	for (auto &rules : dx12_cb_rules)
+		rules.clear();
 	for (auto &[name, group] : shader_regex_groups) {
+		if (group.dx12_match && !group.fingerprint && !group.dxil() && !group.spirv() && !group.projection_provider
+		    && group.has_callbacks() && std::ranges::contains(group.dx12_cb_bytes, FuzzyMatchOp::EQUAL, &FuzzyMatch::op)) {
+			for (UINT stage = 0; stage < DX12_STAGE_COUNT; ++stage)
+				if (group.matches_stage(dx12_stage_names[stage]))
+					dx12_cb_rules[stage].push_back(&group);
+		}
 		if (name.starts_with(L"ShaderRegex\\"))
 			LogInfoW(L"ShaderRegex: [%ls] source %ls\n", name.c_str(), GetIniSectionSource(name.c_str()).c_str());
 		group.observation_context = 0;
