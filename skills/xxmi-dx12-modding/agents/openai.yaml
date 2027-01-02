@@ -1,0 +1,4 @@
+interface:
+  display_name: "XXMI D3D12 Modding"
+  short_description: "Compute skinning, shader bindings, render targets and DXR"
+  default_prompt: "Use $xxmi-dx12-modding to match this ZZMI mesh to its skinning dispatch and check its output capacity."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "XXMI Vulkan Modding"
+  short_description: "Vulkan descriptors, material slots and SPIR-V patches"
+  default_prompt: "Use $xxmi-vulkan-modding to identify which physical slot holds the original normal map for this EFMI draw."

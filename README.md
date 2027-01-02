@@ -102,6 +102,10 @@ The first build restores the pinned dependencies. See [Building XXMI DLL](docs/B
 ### Testing
 Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and desktop-channel checks live under `tools/harness/`. See [Test Harnesses](tools/harness/README.md) for prerequisites and usage.
 
+## Mod authoring skills
+
+The [agent skills](skills/) cover [mod INI syntax and resources](skills/xxmi-mod-authoring/SKILL.md), [shader selection and patching](skills/xxmi-shader-patching/SKILL.md), [D3D12](skills/xxmi-dx12-modding/SKILL.md) and [Vulkan](skills/xxmi-vulkan-modding/SKILL.md). Use any combination that fits the mod. Open the relevant `SKILL.md` in the checkout or copy the entire skill directory into your agent's skills directory. When working from a separate mod folder, give the agent the path to the fork checkout that matches the target DLL.
+
 ## Documentation
 
 | Document | Description |

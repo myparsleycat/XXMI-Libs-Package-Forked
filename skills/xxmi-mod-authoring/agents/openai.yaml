@@ -1,0 +1,4 @@
+interface:
+  display_name: "XXMI Modding"
+  short_description: "INI syntax, resources, materials, meshes and controls"
+  default_prompt: "Use $xxmi-mod-authoring to bind an outfit texture only on the intended mesh and passes."
