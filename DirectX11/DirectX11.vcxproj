@@ -32,6 +32,7 @@
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="engine\Capabilities.cpp" />
+    <ClCompile Include="engine\Program.cpp" />
     <ClCompile Include="engine\Format.cpp" />
     <ClCompile Include="Material.cpp" />
     <ClCompile Include="..\iid.cpp" />
@@ -399,6 +400,7 @@
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
     <ClInclude Include="engine\Capabilities.h" />
+    <ClInclude Include="engine\Program.h" />
     <ClInclude Include="engine\Format.h" />
     <ClInclude Include="TypelessFormat.h" />
     <ClInclude Include="CommandSimd.h" />

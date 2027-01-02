@@ -6,6 +6,7 @@
 #include "ShaderRecords.h"
 
 #include "CommandList.h"
+#include "engine/Program.h"
 #include "CommandSimd.h"
 #include "lod/Program.h"
 #include "mesh/Capture.h"
@@ -2295,6 +2296,9 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 
 		if (!wcsncmp(val->c_str(), L"commandlist", 11) || !wcsncmp(val->c_str(), L"builtincommandlist", 18))
 			return ParseRunExplicitCommandList(section, key, val, explicit_command_list, pre_command_list, post_command_list, ini_namespace);
+
+		if (auto *command = ModEngine::ParseRun(*val, ini_namespace))
+			return AddCommandToList(command, explicit_command_list, pre_command_list, nullptr, nullptr, section, key, val);
 	}
 
 	if (!wcscmp(key, L"preset"))
@@ -6672,6 +6676,8 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 			return dx12_shim ? 1.0f : 0.0f;
 		case ParamOverrideType::RENDER_API:
 			return static_cast<float>(ModEngine::CurrentApi());
+		case ParamOverrideType::ACTIVE_PASS:
+			return state && state->active_pass ? float(state->active_pass->id) : 0.f;
 		case ParamOverrideType::SUPPORTS:
 			return ModEngine::Supports(feature);
 		case ParamOverrideType::AVAILABLE:
@@ -7899,8 +7905,8 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 	{
 		size_t len = FindIdentifierTokenEnd(remain, 0, OptionalChars::NONE);
 
-		// Do not match identifiers followed by `->` (e.g. `vb0->stride`).
-		if (len && len + 1 < remain.size() && remain[len] == '-' && remain[len + 1] == '>')
+		// Slot properties and qualified bindings must reach the target parser.
+		if (len && (remain.substr(len).starts_with(L"->") || remain.substr(len).starts_with(L'.')))
 			len = 0;
 
 		if (len)
@@ -9597,6 +9603,13 @@ bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstrin
 	if (*operand == L"d3d11" || *operand == L"d3d12" || *operand == L"vulkan") {
 		val = static_cast<float>(*operand == L"d3d11" ? ModEngine::Api::D3D11 :
 			*operand == L"d3d12" ? ModEngine::Api::D3D12 : ModEngine::Api::Vulkan);
+		type = ParamOverrideType::VALUE;
+	}
+	else if (operand->starts_with(L"pass") && operand->size() > 4) {
+		auto *program = ModEngine::Find(*operand, ini_namespace);
+		if (!program)
+			return false;
+		val = float(program->id);
 		type = ParamOverrideType::VALUE;
 	}
 	else if (auto value = ModEngine::FormatConstant(*operand)) {
@@ -12703,6 +12716,9 @@ bool ResourceCopyTarget::ParseTarget(const wchar_t *target, bool is_source, cons
 		//LogInfo("ParseTarget: %d at ParseTargetMember\n", ret);
 		if (ret == IniParserResult::SYNTAX_ERROR)
 			return false;
+
+		if (ModEngine::ResolveBinding(std::wstring_view(target, length), ini_namespace, *this))
+			return evaluation_mode != ResourceCopyTargetEvaluationMode::POOL_INDEX;
 
 		// Parse the remainder as a custom resource (e.g. `ResourceFoo`).
 		ret = ParseTargetCustomResource(target, length, ini_namespace, scope);

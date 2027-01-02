@@ -78,6 +78,7 @@
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="engine\Capabilities.cpp" />
+    <ClCompile Include="engine\Program.cpp" />
     <ClCompile Include="engine\Format.cpp" />
     <ClCompile Include="CommandList.cpp">
       <Filter>INI Runtime</Filter>
@@ -290,6 +291,7 @@
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="engine\Capabilities.h" />
+    <ClInclude Include="engine\Program.h" />
     <ClInclude Include="engine\Format.h" />
     <ClInclude Include="CommandList.h">
       <Filter>INI Runtime</Filter>

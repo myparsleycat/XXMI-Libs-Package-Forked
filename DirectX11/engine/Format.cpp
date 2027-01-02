@@ -14,12 +14,12 @@ std::optional<float> FormatConstant(std::wstring_view name)
 		{L"color", float(FormatClass::Color)},
 		{L"compressed", float(FormatClass::Compressed)},
 		{L"typeless", float(FormatClass::Typeless)},
-		{L"component_float", DirectX::FORMAT_TYPE_FLOAT},
-		{L"component_unorm", DirectX::FORMAT_TYPE_UNORM},
-		{L"component_snorm", DirectX::FORMAT_TYPE_SNORM},
-		{L"component_uint", DirectX::FORMAT_TYPE_UINT},
-		{L"component_sint", DirectX::FORMAT_TYPE_SINT},
-		{L"component_typeless", DirectX::FORMAT_TYPE_TYPELESS},
+		{L"component_float", float(DirectX::FORMAT_TYPE_FLOAT)},
+		{L"component_unorm", float(DirectX::FORMAT_TYPE_UNORM)},
+		{L"component_snorm", float(DirectX::FORMAT_TYPE_SNORM)},
+		{L"component_uint", float(DirectX::FORMAT_TYPE_UINT)},
+		{L"component_sint", float(DirectX::FORMAT_TYPE_SINT)},
+		{L"component_typeless", float(DirectX::FORMAT_TYPE_TYPELESS)},
 	};
 	for (const auto &[key, value] : values)
 		if (name == key)

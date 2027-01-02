@@ -47,6 +47,7 @@ typedef std::unordered_set<wstring, WStringInsensitiveHash, WStringInsensitiveEq
 struct IniSection {
 	IniSectionMap kv_map;
 	IniSectionVector kv_vec;
+	bool malformed = false;
 
 	// Stores the ini namespace/path that this section came from. ini_path
 	// is only set if a shader overrides it's namespace so we can still

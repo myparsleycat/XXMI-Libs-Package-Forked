@@ -112,8 +112,11 @@ struct PresentInput {
 	std::vector<MouseRegion> regions;
 };
 
+namespace ModEngine { struct Program; }
+
 class CommandListState {
 public:
+	const ModEngine::Program *active_pass = nullptr;
 	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
 	struct LodTextureBindings *lod_textures = nullptr;
@@ -2354,6 +2357,7 @@ enum class ParamOverrideType {
 	RESOURCE_FILTER,
 	SOUND,
 	RENDER_API,
+	ACTIVE_PASS,
 	SUPPORTS,
 	AVAILABLE,
 };
@@ -2402,6 +2406,7 @@ static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] =
 	{L"fps", ParamOverrideType::FPS},
 	{L"dx12", ParamOverrideType::DX12},
 	{L"api", ParamOverrideType::RENDER_API},
+	{L"pass", ParamOverrideType::ACTIVE_PASS},
 	{L"dll_game_targets", ParamOverrideType::DLL_GAME_TARGETS},
 	{L"dll_game_texture_copy", ParamOverrideType::DLL_GAME_TEXTURE_COPY},
 	{L"dll_sampler_slots", ParamOverrideType::DLL_SAMPLER_SLOTS},

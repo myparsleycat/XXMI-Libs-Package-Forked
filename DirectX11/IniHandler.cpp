@@ -4,6 +4,7 @@
 #include "vk/Spirv.h"
 #include "vk/SpirvTools.h"
 #include "IniSections.h"
+#include "engine/Program.h"
 #include "ModAudio.h"
 #include "ShaderStats.h"
 #include "RenderTrace.h"
@@ -82,6 +83,7 @@ struct Section {
 	bool prefix;
 };
 static Section CommandListSections[] = {
+	{L"Pass", true},
 	{L"TextureOverride", true},
 	{L"CommandList", true},
 	{L"Constants", false},
@@ -106,6 +108,7 @@ static Section CommandListSections[] = {
 // list a section in both lists - put it above if it is a command list section,
 // and in this list if it is not:
 static Section RegularSections[] = {
+	{L"Bindings", true},
 	{L"WebUI", true},
 	{L"TextureLayout", true},
 	{L"TexturePolicy", false},
@@ -585,6 +588,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		if (first != wline->npos)
 			val = wline->substr(first);
 		else if (_wcsicmp(key.c_str(), L"fingerprint") || _wcsnicmp(section->c_str(), L"TextureOverride", 15)) {
+			section_entry->malformed = true;
 			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			// Retain explicit empty settings for automatic material selection without overriding valid values.
@@ -604,6 +608,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 			inserted = section_entry->kv_map.emplace(key, val).second;
 
 			if ((warn_duplicates == 1) && !inserted && !whitelisted_duplicate_key(section->c_str(), key.c_str())) {
+				section_entry->malformed = true;
 				IniWarningW(L"Duplicate key found: %ls\n - [%ls] @ [%ls]\n", key.c_str(), section->c_str(), ini_namespace->c_str());
 			}
 		}
@@ -613,6 +618,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		// we will store it in the section vector structure for the
 		// profile parser to process.
 		if (warn_lines_without_equals) {
+			section_entry->malformed = true;
 			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"Malformed line: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			return;
@@ -2597,10 +2603,11 @@ static void WarnBindConflict(BindHazardTracker &tracker, CommandList *command_li
 // list. A list of keys that may be parsed elsewhere can be passed in so that
 // it can warn about unrecognised keys and detect duplicate keys that aren't
 // part of the command list.
-static void ParseCommandList(const wchar_t *id,
+static bool ParseCommandList(const wchar_t *id,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wchar_t *const whitelist[], bool register_command_lists=true)
 {
+	bool valid = true;
 	IniSectionVector *section = NULL;
 	IniSectionVector::iterator entry;
 	wstring *key, *val, *raw_line;
@@ -2659,8 +2666,10 @@ static void ParseCommandList(const wchar_t *id,
 				// whitelisted entries*, so check for
 				// duplicates here:
 				if (!whitelisted_keys.insert(*key).second && !(*key == L"match_fingerprint" && !_wcsnicmp(id, L"Fingerprint", 11)) &&
-				    !(*key == L"fingerprint" && !_wcsnicmp(id, L"TextureOverride", 15)))
+				    !(*key == L"fingerprint" && !_wcsnicmp(id, L"TextureOverride", 15))) {
+					valid = false;
 					IniWarningW(L"Duplicate non-command list key found: %ls\n - [%ls]\n", key->c_str(), id);
+				}
 
 				continue;
 			}
@@ -2698,6 +2707,7 @@ static void ParseCommandList(const wchar_t *id,
 		if (entry->ini_namespace == G->user_config && !G->user_config.empty())
 			continue;
 
+		valid = false;
 		WebUI::InvalidateDeclaration(id);
 		IniWarningW(L"Unrecognised entry: %ls\n - [%ls] @ [%ls]\n", raw_line->c_str(), id, entry->ini_namespace.c_str());
 	}
@@ -2708,12 +2718,14 @@ static void ParseCommandList(const wchar_t *id,
 
 
 	if (std::distance(begin(scope), end(scope)) != 1) {
+		valid = false;
 		IniWarningW(L"Scope unbalanced\n - [%ls]\n", id);
 	}
 
 	pre_command_list->scope = NULL;
 	if (post_command_list)
 		post_command_list->scope = NULL;
+	return valid;
 }
 
 CommandListVariable* RegisterGlobalVariable(wstring& name, float* fval, VariableFlags flags)
@@ -7719,6 +7731,9 @@ void LoadConfigFile(bool parallel_shaders)
 	// parse order to determine if the reference will work or not.
 	EnumerateCustomShaderSections();
 	EnumerateExplicitCommandListSections();
+	ModEngine::Reset();
+	for (auto it = ini_sections.lower_bound(L"Pass"), end = prefix_upper_bound(ini_sections, L"Pass"); it != end; ++it)
+		ModEngine::Declare(it->first);
 	// Splitting enumeration of presets out, because [Constants] could
 	// theoretically use a preset (however unlikely), but needs to be
 	// parsed before presets to allocate any global variables that
@@ -7739,6 +7754,10 @@ void LoadConfigFile(bool parallel_shaders)
 		G->track_texture_subresources = true;
 	ParseResourceSections(included_files, audio_settings);
 
+	for (auto it = ini_sections.lower_bound(L"Bindings"), end = prefix_upper_bound(ini_sections, L"Bindings"); it != end; ++it)
+		if (!ModEngine::DefineBindings(it->first, it->second))
+			IniWarningW(L"Invalid binding group\n - [%ls]\n", it->first.c_str());
+
 	ResetMaterials(ini_sections[L"TexturePolicy"].kv_map);
 	for (auto it = ini_sections.lower_bound(L"TextureLayout"), end = prefix_upper_bound(ini_sections, L"TextureLayout"); it != end; ++it) {
 		IniSectionScope scope(it->first);
@@ -7754,6 +7773,16 @@ void LoadConfigFile(bool parallel_shaders)
 		IniSectionScope scope(it->first);
 		if (!ParseMaterial(it->first))
 			IniWarningW(L"Invalid material definition\n - [%ls]\n", it->first.c_str());
+	}
+
+	for (auto it = ini_sections.lower_bound(L"Pass"), end = prefix_upper_bound(ini_sections, L"Pass"); it != end; ++it) {
+		IniSectionScope scope(*it);
+		static const wchar_t *const keys[] = { L"match", nullptr };
+		auto *program = ModEngine::Find(it->first, nullptr);
+		program->valid = ModEngine::CompileMatch(*program, it->second) &&
+			ParseCommandList(it->first.c_str(), &program->body.command_list, &program->body.post_command_list, keys);
+		if (!program->valid)
+			IniWarningW(L"Invalid pass\n - [%ls]\n", it->first.c_str());
 	}
 
 	// Second pass for the Constants command list:

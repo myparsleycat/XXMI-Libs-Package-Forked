@@ -71,3 +71,43 @@ views. A stencil-only view remains stencil. `R32_FLOAT` and `R16_UNORM` require
 a depth-stencil bind flag to count as depth. A block-compressed sRGB texture
 can satisfy both `is_compressed` and `is_srgb`. An empty slot reports zero for
 all properties in the table except `component_type`.
+
+## Binding groups and passes
+
+```ini
+[BindingsScene]
+depth = ps-t1
+depth.vulkan = ps-t4
+albedo = o3
+mask = ps-t118
+
+[PassCameraLighting]
+match = scene.depth->is_depth && scene.albedo->is_srgb
+scene.mask = ResourceMask
+run = CommandListLighting
+
+[CommandListLighting]
+if pass == PassCameraLighting
+    drawindexed = auto
+endif
+```
+
+Add `run = PassCameraLighting` to an existing game event such as a
+`FingerprintOverride` or a `TextureOverride`. A pass is called only there.
+It evaluates the optional `match` once at entry. If true it runs its pre
+and post commands together, then restores the caller's pass identity.
+`post run = PassCameraLighting` moves the entire call after the original draw.
+`pass` is zero outside a pass. A nested pass temporarily replaces that value.
+Match expressions use global variables and draw properties. A malformed
+match or unrecognized command disables the pass.
+
+A binding group supplies named slots for expressions and both sides of
+resource commands. Use one fixed slot per role and optional `.d3d11`,
+`.d3d12`, `.vulkan` overrides of the same slot type and shader stage.
+The group name follows `Bindings` and cannot start with `Resource`, `Pool`
+or a digit. Use letters, digits and underscores in identifiers. The loader
+rejects a duplicate role or an override with no default. An inherited
+fingerprint mapping still applies to the selected slot. Use the normal
+INI namespace rules, for example `run = Pass\Core\CameraLighting` and
+`\Core\Scene.depth` for a group in the Core namespace. The numbers in this
+example illustrate a game-specific mapping. Profile the actual pass first.
