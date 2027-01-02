@@ -2042,7 +2042,7 @@ bool Dx12GameListResources::ReuseDepthCopy(const ShimTexture2D *source, const Sh
 
 // A saved ref is a weak key. Only a binding or a transition on this recording
 // proves the game still needs the resource and establishes its state here.
-ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *texture, D3D12_RESOURCE_STATES state)
+static ID3D12Resource *game_texture_states(Dx12GraphicsCommandList *list, ID3D11Resource *texture, LONG (&before)[2])
 {
 	auto *resource = ShimResourceOf(texture);
 	if (!resource->foreign || resource->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
@@ -2055,12 +2055,8 @@ ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *tex
 	    !Dx12GetResourceInfo(native, &info) || info.serial != image->dhash_serial))
 		return nullptr;
 
-	for (const auto &access : accesses)
-		if (access.resource == native)
-			return access.state == state && read_only(state) ? native : nullptr;
 	const auto &bindings = list->mState;
 	const UINT planes = ShimPlaneCount(resource);
-	LONG before[2] = {DX12_STATE_UNKNOWN, DX12_STATE_UNKNOWN};
 	if (!planes || planes > ARRAYSIZE(before))
 		return nullptr;
 	const auto &transitions = list->TextureTransitions(native, planes, image->dhash_placed);
@@ -2078,6 +2074,26 @@ ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *tex
 		if (before[plane] < 0)
 			return nullptr;
 	}
+	return native;
+}
+
+bool Dx12CanCopyGameTexture(Dx12GraphicsCommandList *list, ID3D11Resource *texture)
+{
+	LONG before[2] = {DX12_STATE_UNKNOWN, DX12_STATE_UNKNOWN};
+	return list && !ShimResourceOf(texture)->incomplete_count && game_texture_states(list, texture, before);
+}
+
+ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *texture, D3D12_RESOURCE_STATES state)
+{
+	LONG before[2] = {DX12_STATE_UNKNOWN, DX12_STATE_UNKNOWN};
+	auto *native = game_texture_states(list, texture, before);
+	if (!native)
+		return nullptr;
+	for (const auto &access : accesses)
+		if (access.resource == native)
+			return access.state == state && read_only(state) ? native : nullptr;
+	auto *resource = ShimResourceOf(texture);
+	const UINT planes = ShimPlaneCount(resource);
 	if (state == D3D12_RESOURCE_STATE_DEPTH_WRITE)
 		list->mDepthCopy.Invalidate(native);
 	accesses.push_back({native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state});

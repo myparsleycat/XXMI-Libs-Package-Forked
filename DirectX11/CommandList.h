@@ -27,6 +27,7 @@
 #include "WindowInput.h"
 #include "ModAudio.h"
 #include "TypelessFormat.h"
+#include "engine/Capabilities.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -2347,6 +2348,9 @@ enum class ParamOverrideType {
 	DLL_GAME_TEXTURE_COPY,
 	RESOURCE_FILTER,
 	SOUND,
+	RENDER_API,
+	SUPPORTS,
+	AVAILABLE,
 };
 static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] = {
 	{L"rt_width", ParamOverrideType::RT_WIDTH},
@@ -2392,6 +2396,7 @@ static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] =
 	{L"frame_time", ParamOverrideType::FRAME_TIME},
 	{L"fps", ParamOverrideType::FPS},
 	{L"dx12", ParamOverrideType::DX12},
+	{L"api", ParamOverrideType::RENDER_API},
 	{L"dll_game_targets", ParamOverrideType::DLL_GAME_TARGETS},
 	{L"dll_game_texture_copy", ParamOverrideType::DLL_GAME_TEXTURE_COPY},
 	{L"dll_sampler_slots", ParamOverrideType::DLL_SAMPLER_SLOTS},
@@ -2409,6 +2414,7 @@ class CommandListOperand :
 public:
 	// TODO: Break up into separate classes for each operand type
 	ParamOverrideType type;
+	ModEngine::Feature feature{};
 	float val;
 
 	// For INI_PARAM type:

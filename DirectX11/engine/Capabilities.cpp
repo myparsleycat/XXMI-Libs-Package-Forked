@@ -1,0 +1,79 @@
+#include "../lock.h"
+#include "../CommandList.h"
+#include "../dx12/Bridge.h"
+#include "../dx12/DrawPath.h"
+#include "../vk/VkScope.h"
+#include "Capabilities.h"
+
+namespace ModEngine {
+
+Api CurrentApi()
+{
+	if (VkModsHaveDevice())
+		return Api::Vulkan;
+	return dx12_shim ? Api::D3D12 : Api::D3D11;
+}
+
+std::optional<Feature> FindFeature(std::wstring_view name)
+{
+	static constexpr std::pair<std::wstring_view, Feature> names[] = {
+		{L"game_color", Feature::GameColor},
+		{L"game_depth", Feature::GameDepth},
+		{L"game_color_copy", Feature::GameColorCopy},
+		{L"game_depth_copy", Feature::GameDepthCopy},
+		{L"target_switch", Feature::TargetSwitch},
+		{L"sampler_slots", Feature::SamplerSlots},
+	};
+	for (const auto &[key, feature] : names)
+		if (key == name)
+			return feature;
+	return std::nullopt;
+}
+
+bool Supports(Feature feature)
+{
+	switch (feature) {
+	case Feature::GameColor:
+	case Feature::GameDepth:
+		return true;
+	case Feature::GameColorCopy:
+	case Feature::GameDepthCopy:
+	case Feature::TargetSwitch:
+		return CurrentApi() != Api::Vulkan;
+	case Feature::SamplerSlots:
+		return CurrentApi() == Api::D3D11;
+	}
+	return false;
+}
+
+bool Available(Feature feature, CommandListState *state)
+{
+	if (!state || !state->mOrigContext1 || !Supports(feature))
+		return false;
+	const auto api = CurrentApi();
+	if (feature == Feature::SamplerSlots)
+		return true;
+	if (feature == Feature::TargetSwitch)
+		return api == Api::D3D11 || Dx12ScopeCanChangeTargets();
+
+	const bool depth = feature == Feature::GameDepth || feature == Feature::GameDepthCopy;
+	const bool copy = feature == Feature::GameColorCopy || feature == Feature::GameDepthCopy;
+	if (api == Api::D3D11) {
+		Microsoft::WRL::ComPtr<ID3D11RenderTargetView> color;
+		Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+		state->mOrigContext1->OMGetRenderTargets(depth ? 0 : 1, depth ? nullptr : color.GetAddressOf(),
+			depth ? dsv.GetAddressOf() : nullptr);
+		return depth ? !!dsv : !!color;
+	}
+
+	ID3D11View *view = depth ? static_cast<ID3D11View*>(Dx12ScopeDepthStencil()) : Dx12ScopeRenderTarget(0);
+	if (!view || !copy)
+		return view != nullptr;
+	if (!Dx12ScopeCanChangeTargets())
+		return false;
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	view->GetResource(&resource);
+	return resource && Dx12CanCopyGameTexture(Dx12ScopeCommandList(), resource.Get());
+}
+
+}

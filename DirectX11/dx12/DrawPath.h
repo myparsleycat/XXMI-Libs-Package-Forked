@@ -197,6 +197,7 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
 Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource = nullptr);
 Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderStage index);
 bool Dx12ScopeGameListReady();
+bool Dx12ScopeCanChangeTargets();
 void Dx12ScopeGameListFailed();
 void Dx12ScopeFailedUavs(ID3D11UnorderedAccessView *const *uavs, UINT64 used, bool on_game_list);
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);

@@ -293,6 +293,7 @@ void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandLis
 // Makes a resource of ours usable by a game list that is being recorded.
 // A write still pending on another list must complete before it can be read.
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list);
+bool Dx12CanCopyGameTexture(Dx12GraphicsCommandList *list, ID3D11Resource *texture);
 
 // The destination queue is known only at submission. The preserving copy
 // and every operation consuming its result share one decision on each replay.

@@ -6668,6 +6668,12 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 			return 0;
 		case ParamOverrideType::DX12:
 			return dx12_shim ? 1.0f : 0.0f;
+		case ParamOverrideType::RENDER_API:
+			return static_cast<float>(ModEngine::CurrentApi());
+		case ParamOverrideType::SUPPORTS:
+			return ModEngine::Supports(feature);
+		case ParamOverrideType::AVAILABLE:
+			return ModEngine::Available(feature, state);
 		case ParamOverrideType::DLL_GAME_TARGETS:
 			return 1.0f;
 		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
@@ -7899,6 +7905,25 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 		{
 			token.assign(remain.substr(0, len));
 
+			if ((token == L"supports" || token == L"available") && remain.substr(len).starts_with(L'(')) {
+				const bool available = token == L"available";
+				if (available && !scope)
+					throw CommandListSyntaxError(L"available() requires a command list", operand->token_pos);
+				const size_t start = remain.find_first_not_of(L" \t", len + 1);
+				const size_t end = remain.find_first_of(L" \t)", start);
+				const size_t close = remain.find_first_not_of(L" \t", end);
+				if (close == std::wstring_view::npos || remain[close] != L')')
+					throw CommandListSyntaxError(L"Expected one feature name and ')'", operand->token_pos);
+				const auto name = remain.substr(start, end - start);
+				const auto feature = ModEngine::FindFeature(name);
+				if (!feature)
+					throw CommandListSyntaxError(L"Unknown feature: " + wstring(name), operand->token_pos);
+				operand->type = available ? ParamOverrideType::AVAILABLE : ParamOverrideType::SUPPORTS;
+				operand->feature = *feature;
+				token.assign(remain.substr(0, close + 1));
+				return close + 1;
+			}
+
 			// Parse target without hyphen (e.g. `ib`, `vb0`).
 			if (operand->parse_slot(&token, ini_namespace, scope))
 			{
@@ -8169,6 +8194,8 @@ static bool expression_is_stateless(CommandListEvaluatable *evaluatable, Express
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::INI_PARAM:
+			case ParamOverrideType::RENDER_API:
+			case ParamOverrideType::SUPPORTS:
 			case ParamOverrideType::DX12:
 			case ParamOverrideType::DLL_GAME_TARGETS:
 			case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
@@ -8276,6 +8303,8 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 	if (CommandListOperand *operand = evaluatable->as_operand) {
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
+			case ParamOverrideType::RENDER_API:
+			case ParamOverrideType::SUPPORTS:
 			case ParamOverrideType::DX12:
 			case ParamOverrideType::DLL_GAME_TARGETS:
 			case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
@@ -9344,6 +9373,8 @@ static bool operand_allowed_in_context(ParamOverrideType type, CommandListScope 
 		case ParamOverrideType::SLI:
 		case ParamOverrideType::STEREO_ACTIVE:
 		case ParamOverrideType::STEREO_AVAILABLE:
+		case ParamOverrideType::RENDER_API:
+		case ParamOverrideType::SUPPORTS:
 		case ParamOverrideType::DX12:
 		case ParamOverrideType::DLL_GAME_TARGETS:
 		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
@@ -9560,7 +9591,12 @@ bool CommandListOperand::parse_sound(const wstring* operand, const wstring* ini_
 
 bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
 {
-	if (operand->size() >= 14 && !wcsncmp(operand->c_str(), L"dxgi_format_", 12))
+	if (*operand == L"d3d11" || *operand == L"d3d12" || *operand == L"vulkan") {
+		val = static_cast<float>(*operand == L"d3d11" ? ModEngine::Api::D3D11 :
+			*operand == L"d3d12" ? ModEngine::Api::D3D12 : ModEngine::Api::Vulkan);
+		type = ParamOverrideType::VALUE;
+	}
+	else if (operand->size() >= 14 && !wcsncmp(operand->c_str(), L"dxgi_format_", 12))
 	{
 		val = (float)ParseFormatString(operand->c_str(), false);
 

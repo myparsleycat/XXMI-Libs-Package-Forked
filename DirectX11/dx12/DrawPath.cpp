@@ -6650,6 +6650,12 @@ static bool game_list_bindings_fixed()
 	return scope->list->mInRenderPass || scope->list->mBundle;
 }
 
+bool Dx12ScopeCanChangeTargets()
+{
+	return scope && !scope->compute && scope->game_list != Dx12DrawScope::GameList::Failed
+		&& !game_list_bindings_fixed() && !scope->list->mState.targets_aliased;
+}
+
 bool Dx12ScopeGameListReady()
 {
 	if (scope->game_list == Dx12DrawScope::GameList::Failed)

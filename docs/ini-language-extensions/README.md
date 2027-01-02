@@ -6,6 +6,8 @@ This reference compares the fork with [SpectrumQT/XXMI-Libs-Package at `eee4e2af
 
 ## Fork extensions
 
+* [XXMI Mod Engine](engine/README.md) shares INI declarations and runtime checks across D3D11, D3D12 and Vulkan.
+
 ### Commands and runtime parameters
 
 * [`capture_mouse`](commands/README.md#capture_mouse) reserves input regions for mod menus.
