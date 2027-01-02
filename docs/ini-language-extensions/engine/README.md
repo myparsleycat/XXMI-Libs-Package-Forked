@@ -40,3 +40,34 @@ one slice, known plane states and a graphics list outside a render pass or
 bundle. The query leaves the command list usable on failure. A successful
 query cannot guarantee destination compatibility, queue ordering or resource
 allocation. See [game render targets](../../unified-shader.md#game-render-targets).
+
+## Resource properties
+
+```ini
+[CommandListFindLighting]
+if ps-t1->format_class == depth && o3->is_srgb && o3->channels == 4
+    run = CommandListCameraLighting
+endif
+```
+
+Use these properties on a resource or a single slot, including indexed slots.
+The query reads the binding at the time the command runs. No pixels are read
+back. The Legacy `->format` keeps its numeric DXGI semantics.
+
+| Property | Result |
+| --- | --- |
+| `->bound` | 1 when a resource resolves, including an untyped buffer |
+| `->view_format` | DXGI format of a shader, output or UAV slot view, 0 without a typed slot view |
+| `->resource_format` | Format of the backing texture, including typeless formats |
+| `->format_class` | `depth`, `stencil`, `color`, `compressed`, `typeless` or 0 for unknown |
+| `->is_depth`, `->is_srgb`, `->is_compressed` | Boolean checks on the effective format |
+| `->component_type` | `component_float`, `component_unorm`, `component_snorm`, `component_uint`, `component_sint` or `component_typeless`. Negative for unknown or unbound |
+| `->channels` | Number of logical channels for common texture formats, 0 for unsupported formats |
+| `->samples` | Texture sample count, 0 for a buffer or empty slot |
+
+Classification prefers the typed view, then the slot format, then the backing
+texture. Both `R24_UNORM_X8_TYPELESS` and `R32_FLOAT_X8X24_TYPELESS` are depth
+views. A stencil-only view remains stencil. `R32_FLOAT` and `R16_UNORM` require
+a depth-stencil bind flag to count as depth. A block-compressed sRGB texture
+can satisfy both `is_compressed` and `is_srgb`. An empty slot reports zero for
+all properties in the table except `component_type`.

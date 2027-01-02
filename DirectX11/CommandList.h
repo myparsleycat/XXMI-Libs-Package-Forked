@@ -28,6 +28,7 @@
 #include "ModAudio.h"
 #include "TypelessFormat.h"
 #include "engine/Capabilities.h"
+#include "engine/Format.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -1271,7 +1272,8 @@ enum class ResourceCopyTargetEvaluationMode : uint32_t {
 	RESOURCE_HAMMING_DISTANCE = 0b00000000000000010000000000000000,
 	RESOURCE_FLOAT            = 0b00000000000000100000000000000000,
 	RESOURCE_FINGERPRINT_DISTANCE = 1u << 30,
-	RESOURCE_MASK             = 0b01000000000000111111111111111111,
+	RESOURCE_QUERY            = 1u << 31,
+	RESOURCE_MASK             = 0b11000000000000111111111111111111,
 
 	// POOL
 	POOL_IDENTITY             = 0b00000000000001000000000000000000,
@@ -1306,6 +1308,7 @@ static EnumName_t<const wchar_t*, ResourceCopyTargetEvaluationMode> ResourceCopy
 	{L"ResourceRegionHash", ResourceCopyTargetEvaluationMode::RESOURCE_REGION_HASH},
 	{L"ResourceSpatialHash", ResourceCopyTargetEvaluationMode::RESOURCE_SPATIAL_HASH},
 	{L"ResourceFormat", ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT},
+	{L"ResourceQuery", ResourceCopyTargetEvaluationMode::RESOURCE_QUERY},
 	{L"ResourceWidth", ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH},
 	{L"ResourceHeight", ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT},
 	{L"ResourceArray", ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY},
@@ -1621,6 +1624,7 @@ public:
 
 	ResourceCopyTargetType type = ResourceCopyTargetType::INVALID;
 	ResourceCopyTargetEvaluationMode evaluation_mode = ResourceCopyTargetEvaluationMode::RESOURCE;
+	ModEngine::ResourceQuery query{};
 	wchar_t shader_type = L'\0';
 	unsigned slot = 0;
 	uint32_t lod_texture = 0;
@@ -1691,6 +1695,7 @@ public:
 	float GetResourceSpatialHash(CommandListState* state);
 	float GetResourceConstant(CommandListState* state, bool as_float);
 	float GetResourceFormat(CommandListState* state);
+	float QueryResource(CommandListState *state);
 	float GetResourceWidth(CommandListState* state);
 	float GetResourceHeight(CommandListState* state);
 	float GetResourceArray(CommandListState* state);

@@ -5822,6 +5822,8 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT:
 			return texture_filter_target.GetResourceFormat(state);
+		case ResourceCopyTargetEvaluationMode::RESOURCE_QUERY:
+			return texture_filter_target.QueryResource(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH:
 			return texture_filter_target.GetResourceWidth(state);
@@ -8363,6 +8365,7 @@ static bool is_slot_test(CommandListEvaluatable *expression)
 		switch (target.evaluation_mode) {
 		case ResourceCopyTargetEvaluationMode::RESOURCE:
 		case ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_QUERY:
 		case ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH:
 		case ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT:
 		case ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY:
@@ -9594,6 +9597,10 @@ bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstrin
 	if (*operand == L"d3d11" || *operand == L"d3d12" || *operand == L"vulkan") {
 		val = static_cast<float>(*operand == L"d3d11" ? ModEngine::Api::D3D11 :
 			*operand == L"d3d12" ? ModEngine::Api::D3D12 : ModEngine::Api::Vulkan);
+		type = ParamOverrideType::VALUE;
+	}
+	else if (auto value = ModEngine::FormatConstant(*operand)) {
+		val = *value;
 		type = ParamOverrideType::VALUE;
 	}
 	else if (operand->size() >= 14 && !wcsncmp(operand->c_str(), L"dxgi_format_", 12))
@@ -12172,6 +12179,27 @@ IniParserResult ResourceCopyTarget::ParseTargetMember(
 		|| !(evaluation_mode & ResourceCopyTargetEvaluationMode::RESOURCE_MASK)) // Members are supported only for Resources.
 	{
 		return IniParserResult::TOKEN_NOT_FOUND;
+	}
+
+	using Query = ModEngine::ResourceQuery;
+	static constexpr SyntaxTarget::MemberInfo<Query> queries[] = {
+		{ L"->bound", 7, Query::Bound },
+		{ L"->samples", 9, Query::Samples },
+		{ L"->is_srgb", 9, Query::IsSrgb },
+		{ L"->channels", 10, Query::Channels },
+		{ L"->is_depth", 10, Query::IsDepth },
+		{ L"->view_format", 13, Query::ViewFormat },
+		{ L"->format_class", 14, Query::Class },
+		{ L"->is_compressed", 15, Query::IsCompressed },
+		{ L"->component_type", 16, Query::ComponentType },
+		{ L"->resource_format", 17, Query::ResourceFormat },
+	};
+	if (target[length - 1] != L')') {
+		const auto result = SyntaxTarget::ParseTargetMember(queries, target, length, temp_target, query, ini_namespace, scope);
+		if (result == IniParserResult::TOKEN_FOUND)
+			evaluation_mode = ResourceCopyTargetEvaluationMode::RESOURCE_QUERY;
+		if (result != IniParserResult::TOKEN_NOT_FOUND)
+			return result;
 	}
 
 	static constexpr MemberInfo members[] = {
@@ -15630,6 +15658,27 @@ float ResourceCopyTarget::GetResourceFormat(CommandListState* state)
 
 		return format == DXGI_FORMAT_UNKNOWN ? ResourcePropertyResult::UNKNOWN : (float)format;
 	}, custom_resource);
+}
+
+float ResourceCopyTarget::QueryResource(CommandListState *state)
+{
+	using Query = ModEngine::ResourceQuery;
+	ResolvedResourceRead resolved(*this, state);
+	if (!resolved->info.resource)
+		return query == Query::ComponentType ? ResourcePropertyResult::RESOURCE_NOT_FOUND : 0.f;
+	if (query == Query::Bound)
+		return 1.f;
+	const auto &desc = resolved->Description();
+	if (query == Query::Samples)
+		return desc.is_texture() ? float(desc.samples) : 0.f;
+	if (query == Query::ResourceFormat)
+		return float(desc.format);
+	const auto view = GetViewInfo(type, resolved->info.view).format;
+	if (query == Query::ViewFormat)
+		return float(view);
+	const auto format = view != DXGI_FORMAT_UNKNOWN ? view :
+		resolved->info.format != DXGI_FORMAT_UNKNOWN ? resolved->info.format : desc.format;
+	return ModEngine::QueryFormat(query, format, (desc.bind_flags & D3D11_BIND_DEPTH_STENCIL) != 0);
 }
 
 float ResourceCopyTarget::GetResourceWidth(CommandListState* state)
