@@ -119,6 +119,7 @@ static Result execute(Program &pass, CommandListState *state, bool blocked)
 			case Result::NoMatch: trace->Result("pass_no_match"); break;
 			case Result::MissingResource: trace->Result("pass_missing_resource"); break;
 			case Result::MaterialUnavailable: trace->Result("pass_material_unavailable"); break;
+			case Result::ShaderUnavailable: trace->Result("pass_shader_unavailable"); break;
 			case Result::Blocked: trace->Result("pass_dependency_unavailable"); break;
 			case Result::Failed: trace->Result("pass_failed"); break;
 		}

@@ -29,6 +29,8 @@ the current context. An unknown name is a configuration error.
 | --- | --- | --- | --- | --- |
 | `game_color` | Yes | Yes | Limited | Color view at o0 |
 | `game_depth` | Yes | Yes | Limited | Depth view at od |
+| `writable_depth` | Yes | Limited | No | Depth view permits depth writes |
+| `submit` | Yes | Yes | Yes | A caller supplied a draw command list |
 | `game_color_copy` | Yes | Limited | No | Source at o0 |
 | `game_depth_copy` | Yes | Limited | No | Source at od |
 | `target_switch` | Yes | Limited | No | Can change graphics targets |
@@ -318,10 +320,66 @@ or scope.
 
 A fallback is a pass outside the node list. It must declare the same
 outputs and can have different inputs. It runs when the primary node lacks
-a dependency, fails its match, cannot acquire resources, or cannot bind its
-material. An aborted call or a pass that entered its body and failed to
+a dependency, fails its match, cannot acquire resources, cannot bind its
+material or lacks a compiled required shader. An aborted call or a pass that entered its body and failed to
 publish does not retry that node. Independent nodes continue unless the
 command list was aborted. A successful call means the body ran and declared
 bindings were published. GPU draw completion and the visual result still
 need to be checked with frame analysis. Command capture records a result
 for each attempted graph pass.
+
+## Shared transparency library
+
+Put [Transparency.ini](library/Transparency.ini) and
+[Coverage.hlsl](library/Coverage.hlsl) together in a single subfolder of
+`Mods` for all consumers. The library has no game hooks. A mod can select
+an effect in the existing command list where it submits its geometry.
+
+```ini
+[ScopeDress]
+submit = CommandListDrawDress
+fallback_submit = CommandListDrawSimple
+ps-t118 = ResourceCoverage
+run = RenderGraph\XXMIEffects\ReverseZCoverage
+
+[ScopeRibbon]
+submit = CommandListDrawRibbon
+run = RenderGraph\XXMIEffects\Alpha
+```
+
+For example, use `run = ScopeDress` at the selected camera draw. Supply
+the original indexed draw in `CommandListDrawDress`. The optional
+`CommandListDrawSimple` is the safe path for an unsupported camera.
+To keep the original INI intact, put the scope in a
+[compatibility file](#compatibility-files-for-legacy-mods) and use
+qualified resource and command list names. Redirect the enclosing effect
+call only when its signature matches. Do not redirect a draw that still
+needs to run independently elsewhere.
+
+* **Alpha** uses the game's pixel shader and straight source alpha on a
+  single four-channel float or UNORM color target. It keeps the depth test
+  and disables depth writes. Use a material that actually outputs opacity.
+* **ReverseZCoverage** expects a single-sample, writable reverse-Z depth
+  surface, R10G10B10A2_UNORM at o1 and B8G8R8A8_UNORM_SRGB at o3.
+  It needs a camera vertex shader with the interpolator layout in
+  `Coverage.hlsl`, a mask in the red channel at ps-t118 and a sampler at s0.
+  It writes coverage to destination alpha, then draws the same geometry
+  with the game's material at equal depth, blending RGB at o3 and replacing
+  alpha. Choose this effect only when that channel is available for the
+  intermediate value. It approximates transparency within the camera draw.
+  It does not reproduce a separate layered lighting pass. Vulkan takes the
+  fallback because writable depth is not exposed.
+
+### Authoring effects
+
+`submit` and `fallback_submit` on a pass or scope name Legacy command lists.
+Inside the effect, `run = submit` and `run = fallback_submit` execute the
+nearest caller's list immediately, with pre and post together. The latter
+defaults to the former. These bindings last for that invocation, including
+nested custom shaders. A callback cannot re-enter itself. Use
+`available(submit)` to require a caller.
+
+`requires_shader` lists local or qualified CustomShader sections. A missing
+section invalidates the declaration. A failed load, compilation or command
+parse makes the pass unavailable to the graph. Shader linkage, GPU pipeline
+creation and draw success still depend on the active game pipeline.

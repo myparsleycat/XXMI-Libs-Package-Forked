@@ -223,6 +223,26 @@ bool CompileProgram(Program &program, const IniSection &section)
 {
 	if (section.malformed || !CompileAccess(program, section))
 		return false;
+	for (auto [key, target] : {std::pair{L"submit", &program.submit}, {L"fallback_submit", &program.fallback_submit}}) {
+		if (auto it = section.kv_map.find(key); it != section.kv_map.end()) {
+			*target = FindExplicitCommandListSection(it->second.c_str(), &section.ini_namespace);
+			if (!*target)
+				return false;
+		}
+	}
+	if (program.fallback_submit && !program.submit)
+		return false;
+	if (auto it = section.kv_map.find(L"requires_shader"); it != section.kv_map.end()) {
+		std::vector<std::wstring> names;
+		if (!ParseNames(it->second, names))
+			return false;
+		for (const auto &name : names) {
+			auto shader = lookup(customShaders, name, &section.ini_namespace);
+			if (shader == customShaders.end())
+				return false;
+			program.shaders.push_back(&shader->second);
+		}
+	}
 	if (auto material = section.kv_map.find(L"use_material"); material != section.kv_map.end()) {
 		program.material = BindMaterial(material->second, section.ini_namespace);
 		if (!program.material || (!program.scoped && section.kv_map.contains(L"scoped")))
@@ -240,9 +260,10 @@ bool CompileProgram(Program &program, const IniSection &section)
 
 struct Invocation {
 	const Program *program;
-	const Invocation *parent;
+	Invocation *parent;
 	CommandListState *state;
 	const Program *pass;
+	bool submitting = false;
 	~Invocation()
 	{
 		state->active_pass = pass;
@@ -259,6 +280,8 @@ Result Program::Run(CommandListState *state)
 			return Result::Failed;
 	if (match.evaluatable && match.evaluate(state) == 0)
 		return Result::NoMatch;
+	if (std::ranges::any_of(shaders, [](const auto *shader) { return !shader->parsed; }))
+		return Result::ShaderUnavailable;
 	Invocation active{this, state->invocation, state, state->active_pass};
 	state->invocation = &active;
 	if (graph)
@@ -281,6 +304,39 @@ Result Program::Run(CommandListState *state)
 	return scope.Finish(!state->aborted) ? Result::Complete : Result::Failed;
 }
 
+static Invocation *submission(CommandListState *state)
+{
+	for (auto *frame = state->invocation; frame; frame = frame->parent)
+		if (frame->program->submit)
+			return frame->submitting ? nullptr : frame;
+	return nullptr;
+}
+
+bool HasSubmission(CommandListState *state)
+{
+	return submission(state) != nullptr;
+}
+
+class Submit final : public CommandListCommand {
+	bool fallback;
+public:
+	explicit Submit(bool fallback) : fallback(fallback) {}
+
+	void run(CommandListState *state) override
+	{
+		auto *frame = submission(state);
+		if (!frame)
+			return;
+		const auto &program = *frame->program;
+		RunExplicitCommandList call;
+		call.command_list_section = fallback && program.fallback_submit ? program.fallback_submit : program.submit;
+		call.run_pre_and_post_together = true;
+		frame->submitting = true;
+		call.run(state);
+		frame->submitting = false;
+	}
+};
+
 class Invoke final : public CommandListCommand {
 	Program &program;
 public:
@@ -290,6 +346,8 @@ public:
 
 CommandListCommand *ParseRun(const std::wstring &name, const std::wstring *ini_namespace)
 {
+	if (name == L"submit" || name == L"fallback_submit")
+		return new Submit(name == L"fallback_submit");
 	auto *program = Find(name, ini_namespace);
 	if (!program)
 		return nullptr;

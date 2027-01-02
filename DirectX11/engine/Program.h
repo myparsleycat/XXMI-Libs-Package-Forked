@@ -14,7 +14,7 @@ public:
 };
 
 enum class Kind { Pass, Scope, Graph };
-enum class Result { Complete, NoMatch, MissingResource, MaterialUnavailable, Blocked, Failed };
+enum class Result { Complete, NoMatch, MissingResource, MaterialUnavailable, ShaderUnavailable, Blocked, Failed };
 
 struct RenderGraph {
 	struct Node {
@@ -38,6 +38,9 @@ struct Program {
 	CommandListExpression match;
 	CommandListExpression camera;
 	std::vector<Access> resources;
+	std::vector<CustomShader*> shaders;
+	ExplicitCommandListSection *submit = nullptr;
+	ExplicitCommandListSection *fallback_submit = nullptr;
 	std::unique_ptr<MaterialBinding> material;
 	bool valid = false;
 

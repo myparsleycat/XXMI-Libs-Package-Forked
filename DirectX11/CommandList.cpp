@@ -1784,7 +1784,7 @@ bail:
 	return false;
 }
 
-static ExplicitCommandListSection* FindExplicitCommandListSection(const wchar_t* val, const wstring* ini_namespace)
+ExplicitCommandListSection* FindExplicitCommandListSection(const wchar_t* val, const wstring* ini_namespace)
 {
 	ExplicitCommandListSections::iterator it;
 

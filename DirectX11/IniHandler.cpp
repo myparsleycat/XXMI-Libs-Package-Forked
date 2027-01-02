@@ -3521,7 +3521,8 @@ static void ParseCompatibility(const wstring &id, const IniSection &section)
 	const auto definition = ini_sections.find(entry);
 	if (!api || !replacement || replacement->graph || definition == ini_sections.end() || definition->second.kv_map.contains(L"match") ||
 		definition->second.kv_map.contains(L"use_material") || definition->second.kv_map.contains(L"reads") ||
-		definition->second.kv_map.contains(L"writes") || definition->second.kv_map.contains(L"previous")) {
+		definition->second.kv_map.contains(L"writes") || definition->second.kv_map.contains(L"previous") ||
+		definition->second.kv_map.contains(L"requires_shader")) {
 		IniWarningW(L"[%ls] requires a known API and an unconditional pass or scope\n", id.c_str());
 		return;
 	}
@@ -6591,7 +6592,7 @@ static void ParseCustomShaderSections(bool parallel)
 		custom_shader->max_executions_per_frame =
 			GetIniInt(shader_id, L"max_executions_per_frame", 0, NULL);
 
-		ParseCommandList(shader_id, &custom_shader->command_list, &custom_shader->post_command_list, CustomShaderIniKeys);
+		custom_shader->parsed = ParseCommandList(shader_id, &custom_shader->command_list, &custom_shader->post_command_list, CustomShaderIniKeys);
 		custom_shader->find_sampler_slots();
 	}
 	CustomShader::prune_compile_cache();
@@ -6641,7 +6642,8 @@ static void ParseEnginePrograms()
 	for (const auto prefix : { L"Pass", L"Scope" }) {
 		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
 			IniSectionScope scope(*it);
-			static const wchar_t *const keys[] = { L"match", L"use_material", L"scoped", L"reads", L"writes", L"previous", L"camera", nullptr };
+			static const wchar_t *const keys[] = { L"match", L"use_material", L"scoped", L"reads", L"writes",
+				L"previous", L"camera", L"submit", L"fallback_submit", L"requires_shader", nullptr };
 			auto *program = ModEngine::Find(it->first, nullptr);
 			auto &entry = links[program];
 			entry.name = it->first.c_str();

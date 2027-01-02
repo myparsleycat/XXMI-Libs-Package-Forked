@@ -117,7 +117,7 @@ namespace ModEngine { struct Program; struct Invocation; struct Storage; class R
 class CommandListState {
 public:
 	const ModEngine::Program *active_pass = nullptr;
-	const ModEngine::Invocation *invocation = nullptr;
+	ModEngine::Invocation *invocation = nullptr;
 	ModEngine::ResourceScope *resource_scope = nullptr;
 	std::vector<ModEngine::Storage*> draw_resources;
 	bool in_redirect = false;
@@ -456,6 +456,7 @@ public:
 
 typedef std::unordered_map<std::wstring, class ExplicitCommandListSection> ExplicitCommandListSections;
 extern ExplicitCommandListSections explicitCommandListSections;
+ExplicitCommandListSection *FindExplicitCommandListSection(const wchar_t *name, const std::wstring *ini_namespace);
 
 class RunExplicitCommandList : public CommandListCommand {
 public:
@@ -567,6 +568,7 @@ enum class ShimShaderRestore : uint8_t {
 class CustomShader
 {
 public:
+	bool parsed = false;
 	bool vs_override, hs_override, ds_override, gs_override, ps_override, cs_override;
 	D3DCompileFlags compile_flags;
 	ID3D11VertexShader *vs;

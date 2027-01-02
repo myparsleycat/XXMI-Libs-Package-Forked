@@ -364,3 +364,56 @@ with capture.replay_directory(analysis=True) as root:
     assert actual == [(True, 0), (False, 0), (True, 0), (False, 3)], actual
 
 print("render graph fallback: OK")
+
+with capture.replay_directory(analysis=True) as root:
+    library = Path(__file__).resolve().parents[5] / "docs/ini-language-extensions/engine/library"
+    shutil.copytree(library, root / "Mods/Effects")
+    (root / "Mods/fixture.ini").write_text(r"""[ShaderRegexTest]
+shader_model = vs_5_0
+run = ScopeAlpha
+run = ScopeCoverage
+
+[ScopeAlpha]
+submit = CommandListBlend
+fallback_submit = CommandListBase
+run = RenderGraph\XXMIEffects\Alpha
+
+[ScopeCoverage]
+submit = CommandListMasked
+fallback_submit = CommandListBase
+ps-t118 = ResourceMask
+run = RenderGraph\XXMIEffects\ReverseZCoverage
+
+[ResourceMask]
+type = Texture2D
+width = 64
+height = 64
+mips = 1
+msaa = 1
+array = 1
+format = R8G8B8A8_UNORM
+bind_flags = shader_resource
+
+[CommandListBlend]
+drawindexed = 3, 3, 0
+[CommandListMasked]
+drawindexed = 3, 6, 0
+[CommandListBase]
+drawindexed = 3, 9, 0
+""")
+    calls = [dict(draw=i + 1, list=0, shaders=dict(vs=1, ps=2), op="DrawIndexedInstanced",
+                  args=[3, 1, 0, 0, 0], ib=0, views=views)
+             for i, views in enumerate([[0, 1], [0, 1, 2, 3, 4], [0, 5, 2, 3, 4]])]
+    color = dict(width=64, height=64, format=28, target=True)
+    scene = capture.ReplayScene(dict(version=1, frames=[dict(number=0, calls=calls)], shaders=[],
+        resources=[dict(bytes=48, index=2, hash=0xabcd1234, bias=0), color, dict(width=64, height=64, format=45, depth=True),
+                   dict(color, format=24), color, dict(color, format=91)],
+        views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2),
+               dict(role="o", slot=1, resource=3), dict(role="o", slot=2, resource=4), dict(role="o", slot=3, resource=5),
+               dict(role="oD", slot=0, resource=2, read_only=True)]))
+    result = capture.run_analysis(root, scene, debug=True)
+    recorded = capture.read_log(result.directory, None, count=1)
+    # Alpha on the single target, coverage and fabric only on the writable GBuffer.
+    actual = [call.args[2] for call in recorded if call.mod and not call.skipped]
+    assert actual == [3, 9, 9, 6, 6, 9, 9], actual
+    print("transparency library: OK")
