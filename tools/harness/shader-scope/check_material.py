@@ -36,13 +36,13 @@ ib = ref ResourceIB"""
 
 
 REFERENCES = {
-    "original": ("restore", "invalid", "inactive", "opaque", "reset", "zero", "clear", "threshold",
+    "original": ("restore", "engine_restore", "invalid", "inactive", "opaque", "reset", "zero", "clear", "threshold",
                  "overwritten", "unavailable_uv", "unavailable_target", "occupied", "max_zero", "add_zero",
                  "inactive_glow", "bloom_missing", "bloom_masked", "bloom_reset", "profile_inactive",
                  "profile_restore", "profile_invalid", "forward_clear", "profile_role_clear",
                  "profile_collision", "profile_absent", "signal_empty", "signal_clear", "signal_missing",
                  "automatic_disabled", "indirect_output"),
-    "physical": ("automatic", "expression", "conditional", "retained", "discard_map", "resolved_slots",
+    "physical": ("engine_material", "automatic", "expression", "conditional", "retained", "discard_map", "resolved_slots",
                  "slot_copy", "profile_pair", "profile_refresh", "slot_override", "forward", "repeated_helper",
                  "profile_role", "wwmi_pass", "split_pass"),
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect",
@@ -2138,6 +2138,42 @@ ps-t78 = diffuse
                 slot = 1 - slot
             red = f"ps-t{slot} = ref ResourceRed\n"
             draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE" if api == "vk" else "draw = from_caller"
+            if case in ("engine_material", "engine_restore"):
+                backend = {"dx11": "d3d11", "vk": "vulkan"}.get(api, "d3d12")
+                if api != "vk":
+                    trigger += "\nhandling = skip"
+                text(mods / "engine.ini", f"""namespace = Sample
+[BindingsFabric]
+diffuse = ps-t5
+diffuse.d3d11 = ps-t3
+diffuse.d3d12 = ps-t{int(api == "dxbc")}
+diffuse.vulkan = ps-t0
+
+[MaterialDress]
+layout = BindingsFabric
+diffuse = ResourceAlbedo
+
+[RenderGraphDress]
+passes = PassDress
+
+[PassDress]
+match = api == {backend}
+use_material = MaterialDress
+if pass == PassDress && fabric.diffuse->bound
+    {draw}
+endif
+
+[ScopeRestore]
+use_material = MaterialDress
+$selected = fabric.diffuse->bound
+
+[CommandListCheckRestore]
+$selected = 0
+run = ScopeRestore
+if $selected
+    {draw}
+endif
+""")
             raw = red + "ps-u5 = ref Resource\\Raw\\Words\npost ps-u5 = null"
             if case in ("translated_raw_write", "translated_raw_clear", "direct_projected_write"):
                 if api == "dxil":
@@ -2560,6 +2596,8 @@ material_color = MaterialColor""",
                 "header_chain": "ps-t61 = ResourceRed\nps-t62 = ResourceGreen\nx181 = 0.5",
                 "original": "",
                 "physical": f"ps-t{slot} = ref ResourceAlbedo",
+                "engine_material": "run = RenderGraphDress",
+                "engine_restore": "run = CommandListCheckRestore",
                 "profile_pair": "material_textures = MaterialProfilePair",
                 "profile_effect": f"ps-t{slot} = null\nmaterial_textures = MaterialMapped\nmaterial_effects = MaterialMappedMask",
                 "profile_refresh": f"""ps-t{slot} = null
@@ -2974,7 +3012,7 @@ normal_slot = 128
 
 {trigger}
 {commands[case]}
-{draw if api == "vk" and case != "skip" else ""}
+{draw if api == "vk" and case not in ("skip", "engine_material", "engine_restore") else ""}
 """)
             if case == "sample_cache":
                 selection = "namespace = Sample\n[MaterialFirst]\nlayout = TextureLayoutSplit\n"
