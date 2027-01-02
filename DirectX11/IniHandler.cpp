@@ -84,6 +84,7 @@ struct Section {
 };
 static Section CommandListSections[] = {
 	{L"Pass", true},
+	{L"Scope", true},
 	{L"TextureOverride", true},
 	{L"CommandList", true},
 	{L"Constants", false},
@@ -7732,8 +7733,9 @@ void LoadConfigFile(bool parallel_shaders)
 	EnumerateCustomShaderSections();
 	EnumerateExplicitCommandListSections();
 	ModEngine::Reset();
-	for (auto it = ini_sections.lower_bound(L"Pass"), end = prefix_upper_bound(ini_sections, L"Pass"); it != end; ++it)
-		ModEngine::Declare(it->first);
+	for (const auto prefix : { L"Pass", L"Scope" })
+		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it)
+			ModEngine::Declare(it->first, std::wstring_view(prefix) == L"Pass");
 	// Splitting enumeration of presets out, because [Constants] could
 	// theoretically use a preset (however unlikely), but needs to be
 	// parsed before presets to allocate any global variables that
@@ -7775,14 +7777,22 @@ void LoadConfigFile(bool parallel_shaders)
 			IniWarningW(L"Invalid material definition\n - [%ls]\n", it->first.c_str());
 	}
 
-	for (auto it = ini_sections.lower_bound(L"Pass"), end = prefix_upper_bound(ini_sections, L"Pass"); it != end; ++it) {
-		IniSectionScope scope(*it);
-		static const wchar_t *const keys[] = { L"match", nullptr };
-		auto *program = ModEngine::Find(it->first, nullptr);
-		program->valid = ModEngine::CompileMatch(*program, it->second) &&
-			ParseCommandList(it->first.c_str(), &program->body.command_list, &program->body.post_command_list, keys);
-		if (!program->valid)
-			IniWarningW(L"Invalid pass\n - [%ls]\n", it->first.c_str());
+	for (const auto prefix : { L"Pass", L"Scope" }) {
+		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it) {
+			IniSectionScope scope(*it);
+			static const wchar_t *const pass_keys[] = { L"match", L"scoped", nullptr };
+			static const wchar_t *const scope_keys[] = { L"match", nullptr };
+			auto *program = ModEngine::Find(it->first, nullptr);
+			const auto &fields = it->second.kv_map;
+			auto flag = fields.find(L"scoped");
+			program->valid = (flag == fields.end() || (program->is_pass &&
+				ParseBoolValue(it->first.c_str(), L"scoped", flag->second, program->scoped))) &&
+				ModEngine::CompileMatch(*program, it->second) &&
+				ParseCommandList(it->first.c_str(), &program->body.command_list, &program->body.post_command_list,
+					program->is_pass ? pass_keys : scope_keys);
+			if (!program->valid)
+				IniWarningW(L"Invalid %ls\n - [%ls]\n", prefix, it->first.c_str());
+		}
 	}
 
 	// Second pass for the Constants command list:

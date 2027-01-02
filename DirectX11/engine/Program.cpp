@@ -112,11 +112,12 @@ bool ResolveBinding(std::wstring_view name, const std::wstring *ini_namespace, R
 	return true;
 }
 
-Program &Declare(const std::wstring &name)
+void Declare(const std::wstring &name, bool is_pass)
 {
 	auto &program = programs[name];
 	program.id = static_cast<unsigned>(programs.size());
-	return program;
+	program.is_pass = is_pass;
+	program.scoped = !is_pass;
 }
 
 Program *Find(const std::wstring &name, const std::wstring *ini_namespace)
@@ -147,13 +148,25 @@ void Program::Run(CommandListState *state)
 {
 	if (state->aborted || !Matches(state))
 		return;
-	const auto *previous = state->active_pass;
-	state->active_pass = this;
+	struct ActivePass {
+		CommandListState *state;
+		const Program *previous;
+		bool post;
+		~ActivePass()
+		{
+			state->active_pass = previous;
+			state->post = post;
+		}
+	} active{state, state->active_pass, state->post};
+	if (is_pass)
+		state->active_pass = this;
 	RunExplicitCommandList call;
 	call.command_list_section = &body;
 	call.run_pre_and_post_together = true;
-	call.run(state);
-	state->active_pass = previous;
+	if (scoped)
+		RunScoped(call, state);
+	else
+		call.run(state);
 }
 
 class Invoke final : public CommandListCommand {

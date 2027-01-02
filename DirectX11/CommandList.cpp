@@ -14459,6 +14459,177 @@ static void SetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shade
 	}
 }
 
+namespace ModEngine {
+
+class BindingScope {
+	CommandListState *state;
+	HackerContext &context;
+	ShimContext *shim;
+	std::unique_ptr<ShimState> saved;
+	UINT targets = 0, uavs = 0;
+	bool cb_ranges = false;
+	decltype(HackerContext::mCommandListSrvSlots) command_slots;
+	decltype(HackerContext::material_selection) selection;
+	std::vector<HackerContext::MaterialSlot> materials, effects, colors;
+	std::vector<DirectX::XMFLOAT4> params;
+	static constexpr wchar_t stages[] = L"vhdgpc";
+
+	static void references(ShimState &bindings, bool shim, auto visit)
+	{
+		const auto ref = [&](auto *object) { if (object) visit(object); };
+		for (auto &stage : bindings.stages) {
+			ref(stage.shader);
+			for (auto *cb : stage.cbs) ref(cb);
+			if (shim) {
+				for (unsigned word = 0; word < ARRAYSIZE(stage.srv_mask); ++word)
+					for (auto bits = stage.srv_mask[word]; bits; bits &= bits - 1)
+						ref(stage.srvs[32 * word + std::countr_zero(bits)]);
+			} else {
+				for (auto *srv : stage.srvs) ref(srv);
+			}
+			for (auto *sampler : stage.samplers) ref(sampler);
+		}
+		if (shim) {
+			// A dispatch may temporarily lend a UAV without transferring a reference.
+			for (auto bits = bindings.om_uav_mask; bits; bits &= bits - 1)
+				ref(bindings.om_uavs[std::countr_zero(bits)]);
+			for (auto bits = bindings.cs_uav_mask; bits; bits &= bits - 1)
+				ref(bindings.cs_uavs[std::countr_zero(bits)]);
+		} else {
+			for (auto *uav : bindings.om_uavs) ref(uav);
+			for (auto *uav : bindings.cs_uavs) ref(uav);
+		}
+		for (auto *rtv : bindings.rtvs) ref(rtv);
+		for (auto *vb : bindings.vbs) ref(vb);
+		ref(bindings.dsv);
+		ref(bindings.ib);
+		ref(bindings.blend);
+		ref(bindings.depth_stencil);
+		ref(bindings.rasterizer);
+		ref(bindings.input_layout);
+	}
+
+	void save_native()
+	{
+		auto *device = state->mOrigDevice1;
+		auto *ctx = state->mOrigContext1;
+		D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+		cb_ranges = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options))) &&
+			options.ConstantBufferOffsetting;
+		uavs = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+		for (int i = 0; stages[i]; ++i) {
+			auto &stage = saved->stages[i];
+			GetShaderResourcesBatch(ctx, stages[i], 0, ARRAYSIZE(stage.srvs), stage.srvs);
+			GetConstantBuffersBatch(ctx, stages[i], 0, ARRAYSIZE(stage.cbs), stage.cbs, stage.cb_first, stage.cb_count);
+			get_samplers(ctx, i, 0, ARRAYSIZE(stage.samplers), stage.samplers);
+		}
+		ctx->IAGetVertexBuffers(0, ARRAYSIZE(saved->vbs), saved->vbs, saved->vb_strides, saved->vb_offsets);
+		ctx->IAGetIndexBuffer(&saved->ib, &saved->ib_format, &saved->ib_offset);
+		ctx->IAGetInputLayout(&saved->input_layout);
+		ctx->IAGetPrimitiveTopology(&saved->topology);
+		ctx->OMGetRenderTargets(ARRAYSIZE(saved->rtvs), saved->rtvs, &saved->dsv);
+		for (UINT i = 0; i < ARRAYSIZE(saved->rtvs); ++i)
+			if (saved->rtvs[i])
+				targets = i + 1;
+		if (targets < uavs)
+			ctx->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, targets, uavs - targets, saved->om_uavs + targets);
+		ctx->CSGetUnorderedAccessViews(0, uavs, saved->cs_uavs);
+		ctx->OMGetBlendState(&saved->blend, saved->blend_factor, &saved->sample_mask);
+		ctx->OMGetDepthStencilState(&saved->depth_stencil, &saved->stencil_ref);
+		ctx->RSGetState(&saved->rasterizer);
+		saved->viewport_count = ARRAYSIZE(saved->viewports);
+		ctx->RSGetViewports(&saved->viewport_count, saved->viewports);
+		saved->scissor_count = ARRAYSIZE(saved->scissors);
+		ctx->RSGetScissorRects(&saved->scissor_count, saved->scissors);
+	}
+
+	void restore_native()
+	{
+		auto *ctx = state->mOrigContext1;
+		// Drop transient writes first. D3D11 nulls an input overlapping an output.
+		ID3D11UnorderedAccessView *empty[SHIM_UAV_SLOTS]{};
+		ctx->CSSetUnorderedAccessViews(0, uavs, empty, nullptr);
+		ctx->OMSetRenderTargetsAndUnorderedAccessViews(targets, saved->rtvs, saved->dsv, targets,
+			uavs - targets, saved->om_uavs + targets, nullptr);
+		ctx->CSSetUnorderedAccessViews(0, uavs, saved->cs_uavs, nullptr);
+		ctx->IASetVertexBuffers(0, ARRAYSIZE(saved->vbs), saved->vbs, saved->vb_strides, saved->vb_offsets);
+		ctx->IASetIndexBuffer(saved->ib, saved->ib_format, saved->ib_offset);
+		ctx->IASetInputLayout(saved->input_layout);
+		ctx->IASetPrimitiveTopology(saved->topology);
+		ctx->OMSetBlendState(saved->blend, saved->blend_factor, saved->sample_mask);
+		ctx->OMSetDepthStencilState(saved->depth_stencil, saved->stencil_ref);
+		ctx->RSSetState(saved->rasterizer);
+		ctx->RSSetViewports(saved->viewport_count, saved->viewports);
+		ctx->RSSetScissorRects(saved->scissor_count, saved->scissors);
+		for (int i = 0; stages[i]; ++i) {
+			const auto &stage = saved->stages[i];
+			SetShaderResourcesBatch(ctx, stages[i], 0, ARRAYSIZE(stage.srvs), stage.srvs);
+			if (cb_ranges)
+				SetConstantBufferRegionsBatch(ctx, stages[i], 0, ARRAYSIZE(stage.cbs), stage.cbs, stage.cb_first, stage.cb_count);
+			else
+				SetConstantBuffersBatch(ctx, stages[i], 0, ARRAYSIZE(stage.cbs), stage.cbs);
+			set_samplers(ctx, i, 0, ARRAYSIZE(stage.samplers), stage.samplers);
+		}
+		references(*saved, false, [](IUnknown *object) { object->Release(); });
+	}
+
+public:
+	explicit BindingScope(CommandListState *state) :
+		state(state), context(*state->mHackerContext),
+		shim(context.IsDx12ShimContext() ? dx12_shim->shim_context : nullptr),
+		saved(std::make_unique<ShimState>()), selection(context.material_selection),
+		materials(context.material_slots), effects(context.effect_slots), colors(context.color_slots)
+	{
+		flush_slot_cache(state);
+		memcpy(command_slots, context.mCommandListSrvSlots, sizeof(command_slots));
+		if (shim) {
+			const auto values = ShimMaterialParams();
+			params.assign(values.begin(), values.end());
+			// The shim distinguishes an inherited game descriptor from an explicit null.
+			*saved = *shim->mState;
+			references(*saved, true, [](IUnknown *object) { object->AddRef(); });
+		} else {
+			params = context.material_params;
+			save_native();
+		}
+	}
+
+	~BindingScope()
+	{
+		if (shim) {
+			references(*shim->mState, true, [](IUnknown *object) { object->Release(); });
+			*shim->mState = *saved;
+			shim->mChanged = true;
+			std::ranges::copy(params, ShimMaterialParams().begin());
+		} else {
+			restore_native();
+			context.material_params = std::move(params);
+		}
+		memcpy(context.mCommandListSrvSlots, command_slots, sizeof(command_slots));
+		context.material_selection = selection;
+		context.material_slots = std::move(materials);
+		context.effect_slots = std::move(effects);
+		context.color_slots = std::move(colors);
+		if (material_effects)
+			state->update_params = true;
+		if (state->slot_cache)
+			state->slot_cache->Reset();
+		context.ForgetDrawOutputViews();
+		forget_command_bindings(state);
+		invalidate_resolved_resources(state);
+		state->scissor_valid = false;
+		state->rt_width = state->rt_height = -1;
+	}
+};
+
+void RunScoped(RunExplicitCommandList &call, CommandListState *state)
+{
+	BindingScope bindings(state);
+	call.run(state);
+}
+
+}
+
 // Only the pixel and compute stages have UAV slots,
 // and the pixel ones are part of the output merger rather than of the stage,
 // which is why they come and go with the render targets.

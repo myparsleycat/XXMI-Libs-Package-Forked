@@ -111,3 +111,34 @@ fingerprint mapping still applies to the selected slot. Use the normal
 INI namespace rules, for example `run = Pass\Core\CameraLighting` and
 `\Core\Scene.depth` for a group in the Core namespace. The numbers in this
 example illustrate a game-specific mapping. Profile the actual pass first.
+
+## Automatic binding restoration
+
+```ini
+[PassFabric]
+match = scene.depth->is_depth
+scoped = true
+scene.mask = ResourceMask
+run = ScopeTint
+drawindexed = auto
+
+[ScopeTint]
+ps-t0 = ResourceTint
+drawindexed = auto
+```
+
+`ScopeTint` runs immediately. Its draw sees the tint and mask. On return the
+outer pass sees its own texture and the mask. When the pass ends the caller
+gets its original bindings. A scope preserves the enclosing `pass` identity.
+Use `scoped = true` on a pass for the same isolation. Restoration runs on
+`abort` too, even when no post command can run.
+
+The snapshot covers SRVs, constant buffer ranges, samplers, vertex and index
+bindings, input layout, topology, color and depth outputs, UAV bindings,
+blend, rasterizer, depth-stencil state, viewports, scissors and active material
+bindings. Custom shaders keep their normal shader restoration. D3D12 and
+Vulkan retain the difference between inherited descriptors and explicit nulls.
+D3D11 reads the complete supported binding set, so use a scope around a group
+of draws when possible. Stream-output cursors, UAV counter values, variables,
+ordinary IniParams, resource contents and commands already issued are outside
+this scope.

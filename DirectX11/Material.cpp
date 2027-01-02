@@ -1,6 +1,7 @@
 #include "lock.h"
 #include "HackerContext.h"
 #include "IniSections.h"
+#include "engine/Program.h"
 #include "ShaderRegex.h"
 #include "ShaderStats.h"
 #include "DxbcAssembly.h"
@@ -909,6 +910,13 @@ void MaterialCommand::run(CommandListState *state)
 		context->material_selection = {material->layout, bindings, resolved.pass};
 	invalidate_resolved_resources(state);
 }
+}
+
+std::span<DirectX::XMFLOAT4> ModEngine::ShimMaterialParams()
+{
+	if (material_param_start >= G->iniParams.size())
+		return {};
+	return std::span(G->iniParams).subspan(material_param_start);
 }
 
 DirectX::XMFLOAT4 &HackerContext::MaterialParam(UINT index)
