@@ -28,7 +28,7 @@ vb0 = ResourcePosition
 
 - Keep an applicable hash in the same section. A normal match that passes the draw filters takes precedence. Repeat `fingerprint` for alternatives. Keep fuzzy resource conditions separate. Conflicting unconditional static replacements for one token can disable that key without explicit priorities.
 - With D3D11 or D3D12 region tracking, direct matching requires evidence of full use starting at offset zero. Preserve existing region hashes for partial ranges.
-- For skinning, match the producer input and size the output independently. Keep size-only rules free of draw filters and iteration limits. Consult `$xxmi-dx12-modding` for split producer and consumer paths.
+- For skinning, match the producer input and size the output independently. Keep size-only rules free of draw filters and iteration limits. See [D3D12 skinning](../../xxmi-dx12-modding/SKILL.md#skinning-inputs-outputs-and-mesh-identity) for split producer and consumer paths.
 
 **Check portability.** Direct declarations work in all three `mesh_fingerprints` modes. Mode 0 disables learning, 1 learns and reports exact-version observations, and 2 also permits recovery from a uniquely verified candidate. Compare the first draw with draws after the worker finishes. Verify that a distributed mod works without relying on the author's learned cache.
 

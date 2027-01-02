@@ -5,7 +5,7 @@ description: Use for XXMI Vulkan and EFMI modding, including descriptor sets, ma
 
 # Vulkan modding reference
 
-Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) matching the target DLL. In the repository, start at `../..` relative to this directory. `INI/` refers to `docs/ini-language-extensions/`.
+Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) matching the target DLL. In the repository, start at `../..` relative to this directory. If a linked skill is missing, look under `skills/` in that checkout. `INI/` refers to `docs/ini-language-extensions/`.
 
 ## Runtime backends and dependencies
 
@@ -17,7 +17,7 @@ The startup log identifies the game API, importer, active providers, DLL build a
 
 ## Indexed draws and mesh overrides
 
-Locate the original indexed draw and `checktextureoverride = ib`. With `track_region_hashes`, check which range the hash identifies. Compare first index, count, base vertex, replacement VB strides, `ElementFormat`, IB width and subdraw bounds. If `handling = skip` ran without a replacement draw, fix that path first. Use `$xxmi-mod-authoring` for mesh and LOD checks.
+Locate the original indexed draw and `checktextureoverride = ib`. With `track_region_hashes`, check which range the hash identifies. Compare first index, count, base vertex, replacement VB strides, `ElementFormat`, IB width and subdraw bounds. If `handling = skip` ran without a replacement draw, fix that path first. See [Meshes and LOD](../xxmi-mod-authoring/references/mesh.md) for buffer and LOD checks.
 
 ## Descriptor sets, slot numbering and buffer reads
 
@@ -56,7 +56,7 @@ Vulkan ignores `ps-sN` writes. `DLL_GAME_TEXTURE_COPY` is 0. `DLL_GAME_TARGETS` 
 
 ## SPIR-V pattern rules
 
-Use `INI/spirv-shader-regex/README.md` and `$xxmi-shader-patching`.
+Use `INI/spirv-shader-regex/README.md` and [shader patching](../xxmi-shader-patching/SKILL.md).
 
 - **Draw eligibility.** `SpirvPattern` applies to vertex and pixel stages on mod draws that inherit game shaders. Original game draws and paths that supply their own `vs` or `ps` are ineligible. Fingerprint callbacks and whole-binary replacements have separate eligibility rules.
 - **Group syntax.** Give each group a `shader_model` and the required `InsertDeclarations`. Use `.SpirvPatternA` and `.SpirvPatternA.Replace` for edits. A legacy `.Pattern` in this group checks reflection declarations only. Keep `.Pattern.Replace` and DXIL patterns out of the group. Check `spirv_projection` restrictions for explicit projections.

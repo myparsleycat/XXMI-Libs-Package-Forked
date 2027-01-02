@@ -5,7 +5,7 @@ description: Use for XXMI shader selection and patching across DXBC, DXIL and SP
 
 # Shader selection and patching reference
 
-Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) for the target DLL. In this repository, resolve paths from `../..`. Start with `docs/ini-language-extensions/shader-fingerprints/README.md`. Check parsing in `DirectX11/IniHandler.cpp` and group execution in `DirectX11/ShaderRegex.cpp`. Route texture `v1:` and buffer `bf1:` selectors to `$xxmi-mod-authoring`.
+Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) for the target DLL. In this repository, resolve paths from `../..`. If a linked skill is missing, look under `skills/` in that checkout. Start with `docs/ini-language-extensions/shader-fingerprints/README.md`. Check parsing in `DirectX11/IniHandler.cpp` and group execution in `DirectX11/ShaderRegex.cpp`. For `v1:` selectors, see [texture filters](../xxmi-mod-authoring/references/materials.md#image-filters). For `bf1:` selectors, see [buffer fingerprints](../xxmi-mod-authoring/references/mesh.md#direct-buffer-fingerprints-and-local-recovery).
 
 ## Rule types and scope
 
@@ -14,7 +14,7 @@ Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked
 | Run commands for a known original | Use `[ShaderOverride...]` with `hash`, `hash_dx12` or `hash_vulkan`. Vulkan checks its dedicated value first, then the DX12 or base fallback. |
 | Keep a callback across hash changes | Start with a Strict `[FingerprintOverride...]`. Verify what else matches before broadening it. |
 | Require both structural similarity and a code pattern | Use `[FingerprintRegex...]` with a real pattern subsection. A group without a pattern is invalid. Older DLLs may ignore a fingerprint key added to an ordinary `ShaderRegex` group. |
-| Change part of a shader or preserve a D3D11 effect | Check [translation and patch patterns](references/patterns.md) and the relevant `$xxmi-dx12-modding` or `$xxmi-vulkan-modding` guidance. |
+| Change part of a shader or preserve a D3D11 effect | Check [translation and patch patterns](references/patterns.md) and the relevant [D3D12](../xxmi-dx12-modding/SKILL.md) or [Vulkan](../xxmi-vulkan-modding/SKILL.md) guidance. |
 | Replace an entire binary | Use `[FingerprintFix...]` and supply the applicable `replace_dxbc`, `replace_dxil` or `replace_spirv` files. See [binary compatibility](references/patterns.md#whole-shader-compatibility-and-precedence). |
 
 ## Combining exact hashes and shader fingerprints

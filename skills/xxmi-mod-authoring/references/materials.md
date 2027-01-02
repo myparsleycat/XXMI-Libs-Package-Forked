@@ -37,7 +37,7 @@ A verified fixed binding such as `ps-tN = ref ResourceName` is sufficient when t
 
 ### Original and current views
 
-On D3D12 and Vulkan compare `ps->srv_original_format($slot)` with `ps-t[$slot]->format` at the same physical slot. An original BC5 view can still report 83 after a BC7 replacement reports 98. Fixed slots can move on both APIs. Check `$xxmi-dx12-modding` or `$xxmi-vulkan-modding` for the applicable mapping rules. In this example the second distinct sample has already been identified as the normal map. Declare `$slot` and place the binding inside the existing save/restore scope.
+On D3D12 and Vulkan compare `ps->srv_original_format($slot)` with `ps-t[$slot]->format` at the same physical slot. An original BC5 view can still report 83 after a BC7 replacement reports 98. Fixed slots can move on both APIs. Check the slot mapping rules for [D3D12](../../xxmi-dx12-modding/SKILL.md#shader-declarations-and-binding-rules) or [Vulkan](../../xxmi-vulkan-modding/SKILL.md#descriptor-sets-slot-numbering-and-buffer-reads). In this example the second distinct sample has already been identified as the normal map. Declare `$slot` and place the binding inside the existing save/restore scope.
 
 ```ini
 $slot = ps->srv_sampled(1)

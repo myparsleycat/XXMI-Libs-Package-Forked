@@ -5,7 +5,7 @@ description: Use for XXMI mods on D3D12 (DX12), including ZZMI and WWMI compute 
 
 # D3D12 modding reference
 
-Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) matching the DLL. In the repository the root is `../..` from here. `INI/` below means `docs/ini-language-extensions/`.
+Use the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) matching the DLL. In the repository the root is `../..` from here. If a linked skill is missing, look under `skills/` in that checkout. `INI/` below means `docs/ini-language-extensions/`.
 
 ## Runtime and submission model
 
@@ -34,11 +34,11 @@ Within a namespace, group names are case-insensitive and cannot contain a backsl
 - **Capacity and ordering.** Separate producer positions and weights from the consumer's vb0, UV stream and IB. Verify the replacement vertex count, vb2 weight coverage and available bytes at the game's output stride. `override_vertex_count` and `override_byte_stride` specify capacity. The draw determines work. Check intervening writes, cross-queue ordering and previous poses.
 - **Input fingerprints.** For direct fingerprints, take the Position (vb0) or Blend (vb2) token from the original `skinning` record in `log.txt`. If a size-only rule is needed, repeat the producer's input token and size it using the output stride.
 - **Learned UV metadata.** During a dispatch, the vb1 filter index, `vb1->size` and `vb1->stride` can describe UVs learned from a submitted indexed draw. The first dispatch or a reload can leave them unavailable. Conflicting observations disable the association. This metadata cannot supply a GPU `ref`, `copy` or UV `checktextureoverride`.
-- **Shared Blend lists.** Reuse across LODs depends on matching guards, actual files, constants, command order, fixed draw arguments and palettes. See the mesh reference in `$xxmi-mod-authoring` for LOD-specific rules.
+- **Shared Blend lists.** Reuse across LODs depends on matching guards, actual files, constants, command order, fixed draw arguments and palettes. See [Meshes and LOD](../xxmi-mod-authoring/references/mesh.md) for LOD-specific rules.
 
 ## Shader declarations and binding rules
 
-Check `docs/unified-shader.md` and `$xxmi-shader-patching` for existing translation support. Identify the container first. D3D12 can run DXBC. Use `DxilPattern` only on DXIL disassembly. Use `hash_dx12` for one known original. For a declaration-only callback, replace the example's numbers with measured values.
+Check `docs/unified-shader.md` and [shader patching](../xxmi-shader-patching/SKILL.md) for existing translation support. Identify the container first. D3D12 can run DXBC. Use `DxilPattern` only on DXIL disassembly. Use `hash_dx12` for one known original. For a declaration-only callback, replace the example's numbers with measured values.
 
 ```ini
 [ShaderRegexBody]

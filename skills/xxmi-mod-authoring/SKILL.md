@@ -11,13 +11,13 @@ description: Use for XXMI fork modding in GIMI, SRMI, WWMI, ZZMI and EFMI. Cover
 | --- | --- |
 | Which texture should a draw sample? | [Materials and resources](references/materials.md) covers texture hashes, dHash and RGBA `v1:` filters, slots, masks, emission, color, samplers and buffer reads. |
 | Which geometry does a draw use? | [Meshes and LOD](references/mesh.md) covers VB/IB ranges, `bf1:` fingerprints, resizing, skinning and distance transitions. |
-| Which shader or pass should run the effect? | `$xxmi-shader-patching` covers shader hashes, `sfp1-` and `sff1-` selectors, patterns and replacement binaries. See `docs/ini-language-extensions/shader-fingerprints/README.md`. |
+| Which shader or pass should run the effect? | [Shader patching](../xxmi-shader-patching/SKILL.md) covers shader hashes, `sfp1-` and `sff1-` selectors, patterns and replacement binaries. See `docs/ini-language-extensions/shader-fingerprints/README.md`. |
 | How does a control affect the mod? | [Menus and media](references/interaction.md) covers WebView2 bindings, mouse capture, video textures and sound. |
-| Which API rules affect the result? | `$xxmi-dx12-modding` covers compute skinning, DXIL, render targets and DXR. `$xxmi-vulkan-modding` covers descriptor mapping, attachments and SPIR-V. The `DX12` operand can be 1 on either API. |
+| Which API rules affect the result? | [D3D12 modding](../xxmi-dx12-modding/SKILL.md) covers compute skinning, DXIL, render targets and DXR. [Vulkan modding](../xxmi-vulkan-modding/SKILL.md) covers descriptor mapping, attachments and SPIR-V. The `DX12` operand can be 1 on either API. |
 
 These topics can overlap. For example, a normal map shared by several outfits may need a mesh condition to select the outfit, a shader condition to select the pass and a material binding to select the texture slot. Use only the conditions needed to distinguish the target.
 
-Paths refer to the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) matching the target DLL. In the repository, the root is `../..` from this directory. Use `docs/ini-language-extensions/README.md` to distinguish fork features from upstream D3D11 syntax at `eee4e2af`. Check defaults in `Dependencies/d3dx.ini` and resolve questions about parsing and execution in `DirectX11/IniHandler.cpp` and `DirectX11/CommandList.cpp`. Flag any capability that depends on an unverified build.
+Paths refer to the [fork checkout](https://github.com/myparsleycat/XXMI-Libs-Package-Forked) matching the target DLL. In the repository, the root is `../..` from this directory. If a linked skill is missing, look under `skills/` in that checkout. Use `docs/ini-language-extensions/README.md` to distinguish fork features from upstream D3D11 syntax at `eee4e2af`. Check defaults in `Dependencies/d3dx.ini` and resolve questions about parsing and execution in `DirectX11/IniHandler.cpp` and `DirectX11/CommandList.cpp`. Flag any capability that depends on an unverified build.
 
 ## Override scope and command execution
 
