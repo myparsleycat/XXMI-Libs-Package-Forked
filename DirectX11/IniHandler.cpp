@@ -110,6 +110,7 @@ static Section CommandListSections[] = {
 // and in this list if it is not:
 static Section RegularSections[] = {
 	{L"Bindings", true},
+	{L"Compatibility", true},
 	{L"WebUI", true},
 	{L"TextureLayout", true},
 	{L"TexturePolicy", false},
@@ -475,6 +476,7 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
+		result.first->second.malformed = true;
 		WebUI::InvalidateDeclaration(*section);
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
 		section->clear();
@@ -3457,6 +3459,50 @@ static uint64_t hash_ini_section(const wstring &name, const IniSectionVector &li
 	for (const auto &entry : lines)
 		hash = fnv_64_buf(entry.raw_line.c_str(), (entry.raw_line.size() + 1) * sizeof(wchar_t), hash);
 	return hash;
+}
+
+static void ParseCompatibility(const wstring &id, const IniSection &section)
+{
+	const auto &fields = section.kv_map;
+	if (section.malformed || !fields.contains(L"target") || !fields.contains(L"signature")) {
+		IniWarningW(L"Expected a target and section signature in [%ls]\n", id.c_str());
+		return;
+	}
+	const auto target = NormalizeString(fields.at(L"target"));
+	const auto source = ini_sections.find(target);
+	if ((!target.starts_with(L"commandlist\\") && !target.starts_with(L"customshader\\")) ||
+		source == ini_sections.end() || source->second.ini_namespace.empty() || source->second.malformed) {
+		IniWarningW(L"Missing or ambiguous Legacy target [%ls] in [%ls]\n", target.c_str(), id.c_str());
+		return;
+	}
+	const auto signature = hash_ini_section(source->first, source->second.kv_vec);
+	const auto &expected = fields.at(L"signature");
+	if (!_wcsicmp(expected.c_str(), L"inspect")) {
+		LogOverlayW(LOG_NOTICE, L"[%ls] signature = %016llx\n", source->first.c_str(), signature);
+		return;
+	}
+	bool found;
+	if (expected.size() != 16 || !std::ranges::all_of(expected, [](wchar_t c) { return iswxdigit(c); }) ||
+		GetIniHash(id.c_str(), L"signature", 0, &found) != signature || !found) {
+		IniWarningW(L"[%ls] has changed. Skipped [%ls], current signature = %016llx\n", source->first.c_str(), id.c_str(), signature);
+		return;
+	}
+	if (fields.size() != 4 || !fields.contains(L"api") || !fields.contains(L"replace")) {
+		IniWarningW(L"Expected target, signature, api and replace in [%ls]\n", id.c_str());
+		return;
+	}
+	const auto api = ModEngine::FindApi(NormalizeString(fields.at(L"api")));
+	const auto &name = fields.at(L"replace");
+	auto *replacement = ModEngine::Find(name, &section.ini_namespace);
+	wstring qualified;
+	const auto &entry = get_namespaced_section_name(&name, &section.ini_namespace, &qualified) &&
+		ini_sections.contains(qualified) ? qualified : name;
+	if (!api || !replacement || ini_sections.at(entry).kv_map.contains(L"match")) {
+		IniWarningW(L"[%ls] requires a known API and an unconditional pass or scope\n", id.c_str());
+		return;
+	}
+	if (!ModEngine::RegisterRedirect(target, *api, *replacement))
+		IniWarningW(L"Conflicting or missing target [%ls] in [%ls]. Keeping the Legacy call.\n", target.c_str(), id.c_str());
 }
 
 // List of keys in [ShaderRegex] sections that are processed in this
@@ -7736,6 +7782,10 @@ void LoadConfigFile(bool parallel_shaders)
 	for (const auto prefix : { L"Pass", L"Scope" })
 		for (auto it = ini_sections.lower_bound(prefix), end = prefix_upper_bound(ini_sections, prefix); it != end; ++it)
 			ModEngine::Declare(it->first, std::wstring_view(prefix) == L"Pass");
+	for (auto it = ini_sections.lower_bound(L"Compatibility"), end = prefix_upper_bound(ini_sections, L"Compatibility"); it != end; ++it) {
+		IniSectionScope scope(*it);
+		ParseCompatibility(it->first, it->second);
+	}
 	// Splitting enumeration of presets out, because [Constants] could
 	// theoretically use a preset (however unlikely), but needs to be
 	// parsed before presets to allocate any global variables that

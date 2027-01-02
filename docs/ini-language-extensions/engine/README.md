@@ -142,3 +142,47 @@ D3D11 reads the complete supported binding set, so use a scope around a group
 of draws when possible. Stream-output cursors, UAV counter values, variables,
 ordinary IniParams, resource contents and commands already issued are outside
 this scope.
+
+## Compatibility files for Legacy mods
+
+Put a small INI in a separate folder. The guarded target is a fully qualified
+Legacy `CommandList` or `CustomShader` section. To read its signature, load
+the first example once and check the notice. It leaves all calls intact.
+
+```ini
+[CompatibilityFabric]
+target = CommandList\Rover\Submit
+signature = inspect
+```
+
+Review the target commands, then use the reported 16 hexadecimal digits.
+The value below is illustrative.
+
+```ini
+[CompatibilityFabric]
+target = CommandList\Rover\Submit
+signature = 0123456789abcdef
+api = d3d12
+replace = ScopeFabric
+
+[ScopeFabric]
+if available(game_depth_copy)
+    run = CommandListNewFabric
+else
+    run = CommandList\Rover\Submit
+endif
+```
+
+The signature covers the parsed section name and ordered, trimmed source
+lines. Renaming the namespace or editing a command can invalidate it. The
+loader requires an exact target, one API and an unconditional replacement
+pass or scope. Put runtime decisions **inside** the replacement. When the
+replacement calls Legacy code, redirects are suspended so it can delegate
+to the original. Missing or changed targets, duplicate redirects for the
+same target and API, and invalid replacements keep the original behavior.
+
+The replacement runs once where `run` normally enters the target, including
+an explicit `post run`. For a plain two-part command list call the replacement
+finishes before the game draw. Do not redirect a list whose logic needs to
+span the original draw. Resource references, shader selectors and command
+list copies keep their existing meaning. The original INI stays unchanged.

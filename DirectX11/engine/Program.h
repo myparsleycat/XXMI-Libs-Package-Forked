@@ -24,6 +24,8 @@ bool DefineBindings(const std::wstring &name, const IniSection &section);
 bool ResolveBinding(std::wstring_view name, const std::wstring *ini_namespace, ResourceCopyTarget &target);
 void Declare(const std::wstring &name, bool is_pass);
 Program *Find(const std::wstring &name, const std::wstring *ini_namespace);
+bool RegisterRedirect(const std::wstring &target, Api api, Program &replacement);
+CommandListCommand *ApplyRedirect(CommandListCommand *command);
 bool CompileMatch(Program &program, const IniSection &section);
 CommandListCommand *ParseRun(const std::wstring &name, const std::wstring *ini_namespace);
 void RunScoped(RunExplicitCommandList &call, CommandListState *state);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <ranges>
+#include <variant>
 
 namespace ModEngine {
 
@@ -25,9 +26,13 @@ struct Binding final : CommandListEvaluatable {
 using Bindings = std::map<std::wstring, std::shared_ptr<Binding>, WStringInsensitiveLess>;
 static Bindings bindings;
 static std::map<std::wstring, Program, WStringInsensitiveLess> programs;
+using Target = std::variant<ExplicitCommandListSection*, CustomShader*>;
+using Redirects = std::map<Api, Program*>;
+static std::map<Target, Redirects> redirects;
 
 void Reset()
 {
+	redirects.clear();
 	programs.clear();
 	bindings.clear();
 }
@@ -66,12 +71,11 @@ bool DefineBindings(const std::wstring &name, const IniSection &section)
 			binding = std::make_shared<Binding>();
 		auto *target = &binding->base;
 		if (dot != std::wstring::npos) {
-			static constexpr std::wstring_view suffixes[] = { L"d3d11", L"d3d12", L"vulkan" };
-			const auto variant = std::ranges::find(suffixes, std::wstring_view(role).substr(dot + 1));
-			if (variant == std::end(suffixes))
+			const auto api = FindApi(std::wstring_view(role).substr(dot + 1));
+			if (!api)
 				return false;
 			binding->varies = true;
-			target = &binding->variants[variant - suffixes];
+			target = &binding->variants[static_cast<unsigned>(*api) - static_cast<unsigned>(Api::D3D11)];
 		}
 		if (target->type != ResourceCopyTargetType::INVALID || value.find(L'[') != std::wstring::npos ||
 			!target->ParseTarget(value.c_str(), false, &section.ini_namespace, nullptr, false) ||
@@ -124,6 +128,69 @@ Program *Find(const std::wstring &name, const std::wstring *ini_namespace)
 {
 	auto it = lookup(programs, name, ini_namespace);
 	return it == programs.end() ? nullptr : &it->second;
+}
+
+bool RegisterRedirect(const std::wstring &target, Api api, Program &replacement)
+{
+	Target key;
+	if (auto it = explicitCommandListSections.find(target); it != explicitCommandListSections.end())
+		key = &it->second;
+	else if (auto shader = customShaders.find(target); shader != customShaders.end())
+		key = &shader->second;
+	else
+		return false;
+	auto [it, inserted] = redirects[key].emplace(api, &replacement);
+	if (!inserted)
+		it->second = nullptr;
+	return inserted;
+}
+
+class Redirect final : public CommandListCommand {
+	std::unique_ptr<CommandListCommand> original;
+	const Redirects &routes;
+	bool split;
+public:
+	Redirect(CommandListCommand *command, const Redirects &routes, bool split) :
+		original(command), routes(routes), split(split)
+	{
+		ini_line = command->ini_line;
+	}
+
+	void run(CommandListState *state) override
+	{
+		auto it = routes.find(CurrentApi());
+		if (state->in_redirect || it == routes.end() || !it->second || !it->second->valid) {
+			original->run(state);
+			return;
+		}
+		// A plain Legacy run has a second call after the draw. The replacement
+		// has already executed both halves together at the first call.
+		if (split && state->post)
+			return;
+		struct Guard {
+			CommandListState *state;
+			~Guard() { state->in_redirect = false; }
+		} guard{state};
+		state->in_redirect = true;
+		it->second->Run(state);
+	}
+};
+
+CommandListCommand *ApplyRedirect(CommandListCommand *command)
+{
+	if (redirects.empty())
+		return command;
+	Target key;
+	bool split = false;
+	if (auto *list = dynamic_cast<RunExplicitCommandList*>(command)) {
+		key = list->command_list_section;
+		split = !list->run_pre_and_post_together;
+	} else if (auto *shader = dynamic_cast<RunCustomShaderCommand*>(command))
+		key = shader->custom_shader;
+	else
+		return command;
+	auto it = redirects.find(key);
+	return it == redirects.end() ? command : new Redirect(command, it->second, split);
 }
 
 bool CompileMatch(Program &program, const IniSection &section)

@@ -1459,6 +1459,8 @@ static bool AddCommandToList(CommandListCommand *command,
 		command->ini_line = L"[" + wstring(section) + L"] " + wstring(key);
 		if (val)
 			command->ini_line += L" = " + *val;
+		if (!wcscmp(key, L"run"))
+			command = ModEngine::ApplyRedirect(command);
 	}
 
 	if (explicit_command_list) {
@@ -9600,9 +9602,8 @@ bool CommandListOperand::parse_sound(const wstring* operand, const wstring* ini_
 
 bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
 {
-	if (*operand == L"d3d11" || *operand == L"d3d12" || *operand == L"vulkan") {
-		val = static_cast<float>(*operand == L"d3d11" ? ModEngine::Api::D3D11 :
-			*operand == L"d3d12" ? ModEngine::Api::D3D12 : ModEngine::Api::Vulkan);
+	if (auto api = ModEngine::FindApi(*operand)) {
+		val = static_cast<float>(*api);
 		type = ParamOverrideType::VALUE;
 	}
 	else if (operand->starts_with(L"pass") && operand->size() > 4) {

@@ -14,6 +14,14 @@ Api CurrentApi()
 	return dx12_shim ? Api::D3D12 : Api::D3D11;
 }
 
+std::optional<Api> FindApi(std::wstring_view name)
+{
+	if (name == L"d3d11") return Api::D3D11;
+	if (name == L"d3d12") return Api::D3D12;
+	if (name == L"vulkan") return Api::Vulkan;
+	return std::nullopt;
+}
+
 std::optional<Feature> FindFeature(std::wstring_view name)
 {
 	static constexpr std::pair<std::wstring_view, Feature> names[] = {

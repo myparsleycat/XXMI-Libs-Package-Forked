@@ -117,6 +117,7 @@ namespace ModEngine { struct Program; }
 class CommandListState {
 public:
 	const ModEngine::Program *active_pass = nullptr;
+	bool in_redirect = false;
 	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
 	struct LodTextureBindings *lod_textures = nullptr;
