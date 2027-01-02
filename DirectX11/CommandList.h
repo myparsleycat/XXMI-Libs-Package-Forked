@@ -450,6 +450,7 @@ public:
 class ExplicitCommandListSection
 {
 public:
+	std::optional<uint64_t> signature;
 	CommandList command_list;
 	CommandList post_command_list;
 };
@@ -568,6 +569,7 @@ enum class ShimShaderRestore : uint8_t {
 class CustomShader
 {
 public:
+	std::optional<uint64_t> signature;
 	bool parsed = false;
 	bool vs_override, hs_override, ds_override, gs_override, ps_override, cs_override;
 	D3DCompileFlags compile_flags;

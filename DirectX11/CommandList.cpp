@@ -5381,6 +5381,8 @@ static void run_compute_shader(CustomShader &shader, CommandListState *state, co
 
 void RunCustomShaderCommand::run(CommandListState *state)
 {
+	if (G->analyse_frame && DesktopAnalysis::commands && !state->in_redirect && !ini_line.empty() && custom_shader->signature)
+		DesktopAnalysis::commands->Legacy(custom_shader->command_list.ini_section, *custom_shader->signature, false);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_CUSTOM_SHADER);
 	ID3D11Device *mOrigDevice1 = state->mOrigDevice1;
 	ID3D11DeviceContext *mOrigContext1 = state->mOrigContext1;
@@ -5643,6 +5645,10 @@ void SamplerBindCommand::run(CommandListState *state)
 void RunExplicitCommandList::run(CommandListState *state)
 {
 	bool saved_post;
+
+	if (G->analyse_frame && DesktopAnalysis::commands && !state->in_redirect && !ini_line.empty() && command_list_section->signature)
+		DesktopAnalysis::commands->Legacy(command_list_section->command_list.ini_section, *command_list_section->signature,
+			!run_pre_and_post_together && !command_list_section->post_command_list.commands.empty());
 
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
@@ -19205,6 +19211,19 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_COPY);
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
+
+	if (auto *trace = G->analyse_frame ? DesktopAnalysis::commands : nullptr) {
+		using ModEngine::Feature;
+		using Type = ResourceCopyTargetType;
+		if (options & ResourceCopyOptions::COPY) {
+			if (src.type == Type::DEPTH_STENCIL_TARGET)
+				trace->Check("game_depth_copy", ModEngine::Available(Feature::GameDepthCopy, state));
+			if (src.type == Type::RENDER_TARGET && !src.slot_expression && !src.slot)
+				trace->Check("game_color_copy", ModEngine::Available(Feature::GameColorCopy, state));
+		}
+		if (dst.type == Type::RENDER_TARGET || dst.type == Type::DEPTH_STENCIL_TARGET)
+			trace->Check("target_switch", ModEngine::Available(Feature::TargetSwitch, state));
+	}
 
 	if (src.type == ResourceCopyTargetType::EMPTY) {
 		SetOrDeferResource(state, dst, ResourceCopyInfo(), deferred);

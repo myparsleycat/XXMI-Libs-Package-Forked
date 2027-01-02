@@ -383,3 +383,38 @@ nested custom shaders. A callback cannot re-enter itself. Use
 section invalidates the declaration. A failed load, compilation or command
 parse makes the pass unavailable to the graph. Shader linkage, GPU pipeline
 creation and draw success still depend on the active game pipeline.
+
+## Inspecting a captured call
+
+With a compatible Nahida Desktop MCP server, request `"metadata":["commands"]`
+for a short frame capture. Run `xxmi_suggest_compatibility` with the session,
+capture and draw IDs. The result lists executed Legacy calls, their signatures
+and the available format information. Save the returned `baseline` and supply
+it on the corresponding draw after switching APIs. Check shader and geometry
+identity before interpreting a difference. Slot numbers can change across APIs.
+
+For example, select a recorded call with a depth copy and request a preview.
+
+```json
+{
+  "session": "SESSION",
+  "capture": "CAPTURE",
+  "draw": "000002",
+  "target": "CommandList\\Cloth\\Submit",
+  "strategy": "guard",
+  "fallback": "CommandList\\Cloth\\Simple"
+}
+```
+
+The preview calls the original list when the observed capabilities are
+available. Supply an existing fallback that can run without them. Review
+all call sites and put the INI in its own included folder. The tool never
+writes the file. A split pre/post call cannot be replaced automatically.
+Use `inspect` with a qualified target when a capture has no signatures.
+
+The optional `compatibility.jsonl` file associates a Legacy call with its
+one-based event sequence in `commands.jsonl`. Checks cover observed copies
+from o0 and oD and assignments to output targets, including nested commands.
+They sample availability at the command. An earlier guard runs at the call
+boundary, where the attached resources can differ. Neither a check nor an
+issued command proves that a shader produced the intended pixels.

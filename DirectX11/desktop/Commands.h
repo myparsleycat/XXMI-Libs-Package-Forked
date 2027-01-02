@@ -21,20 +21,30 @@ class CommandBatch {
 		std::string slot;
 		float value = 0;
 		bool assigned = false;
+		uint32_t call = 0;
 	};
 	struct Execution {
 		uint32_t id, start, end;
 		const char *outcome = "unknown";
 		std::vector<Draw> draws;
 	};
+	struct LegacyCall {
+		uint32_t execution, seq;
+		std::string target;
+		uint64_t signature;
+		bool split;
+		std::map<std::string, bool> checks;
+	};
+	std::vector<LegacyCall> calls;
 	using Definitions = std::map<std::pair<std::wstring, std::wstring>, uint32_t>;
 	Definitions definitions;
 	std::vector<Definitions::iterator> pending;
 	std::vector<Event> events;
 	std::vector<Execution> executions;
 	uint32_t next = 0, cursor = 0, depth = 0;
-	size_t remaining = 16 << 20;
-	size_t checkpoint = 0;
+	static constexpr size_t limit = 16 << 20;
+	size_t remaining = limit, call_remaining = limit;
+	size_t checkpoint = 0, call_checkpoint = 0, call_start = 0;
 	bool reserve(size_t bytes);
 	void begin();
 	void end();
@@ -64,6 +74,8 @@ public:
 	void Link(uint32_t frame, uint32_t draw, bool mod);
 	void Enter(const std::wstring &line, bool post, const std::wstring *section = nullptr);
 	void Result(const char *result);
+	void Legacy(const std::wstring &target, uint64_t signature, bool split);
+	void Check(const char *name, bool available);
 	void Assign(float value);
 	void Bind(std::string slot, const char *result);
 	void Outcome(const char *outcome);

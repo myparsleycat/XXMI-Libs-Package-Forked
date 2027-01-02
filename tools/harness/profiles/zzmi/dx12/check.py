@@ -352,6 +352,12 @@ drawindexed = 3, 9, 0
         views=[dict(role="o", slot=0, resource=1), dict(role="oD", slot=0, resource=2)]))
     result = capture.run_analysis(root, scene, debug=True)
     recorded = capture.read_log(result.directory, None, count=1)
+    if cycle:
+        evidence = (result.directory / "compatibility.jsonl").read_text(encoding="utf-8")
+        calls = [json.loads(row) for row in evidence.splitlines()]
+        assert {row["execution"] for row in calls} == {1, 2}
+        assert all(row["target"] == r"commandlist\cloth\submit" and not row["split"]
+                   and row["signature"] == "bb3efe9e629ad107" for row in calls), calls
     return [(call.mod, call.args[2]) for call in recorded]
 
 

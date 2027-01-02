@@ -6538,7 +6538,9 @@ static void _EnumerateCustomShaderSections(IniSections::iterator lower, IniSecti
 		std::transform(shader_id.begin(), shader_id.end(), shader_id.begin(), ::towlower);
 
 		// Construct a custom shader in the global list:
-		customShaders[shader_id];
+		auto &shader = customShaders[shader_id];
+		if (shader_id.starts_with(L"customshader\\") && !i->second.malformed && !i->second.ini_namespace.empty())
+			shader.signature = hash_ini_section(i->first, i->second.kv_vec);
 	}
 }
 static void EnumerateCustomShaderSections()
@@ -6613,7 +6615,9 @@ static void _EnumerateExplicitCommandListSections(IniSections::iterator lower, I
 		std::transform(section_id.begin(), section_id.end(), section_id.begin(), ::towlower);
 
 		// Construct an explicit command list section in the global list:
-		explicitCommandListSections[section_id];
+		auto &section = explicitCommandListSections[section_id];
+		if (section_id.starts_with(L"commandlist\\") && !i->second.malformed && !i->second.ini_namespace.empty())
+			section.signature = hash_ini_section(i->first, i->second.kv_vec);
 	}
 }
 static void EnumerateExplicitCommandListSections()
