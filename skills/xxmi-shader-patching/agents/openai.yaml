@@ -1,0 +1,4 @@
+interface:
+  display_name: "XXMI Shader Patching"
+  short_description: "Shader fingerprints and patches for DXBC, DXIL and SPIR-V"
+  default_prompt: "Use $xxmi-shader-patching to select this pass by fingerprint and check for matches on nearby draws."
